@@ -134,11 +134,13 @@ async def test_sampling_createMessage_params_structure() -> None:
     manager = SamplingManager(store, sampling_enabled=True)
 
     messages = [{"role": "user", "content": {"type": "text", "text": "test"}}]
+    captured: list[dict[str, object]] = []
 
     async def respond() -> None:
-        """Resolve the pending future so create_message does not block."""
+        """Capture the enqueued request and resolve the pending future."""
         await asyncio.sleep(0.01)
         msgs = await store.dequeue_messages(session.session_id)
+        captured.extend(msgs)
         request_id = msgs[0]["id"]
         manager.handle_response(
             request_id,
@@ -146,11 +148,15 @@ async def test_sampling_createMessage_params_structure() -> None:
         )
 
     task = asyncio.create_task(respond())
-    await manager.create_message(session.session_id, messages=messages)
+    await manager.create_message(session.session_id, messages=messages, max_tokens=None)
     await task
 
-    # The request was already dequeued inside respond(); verify structure was correct
-    # by checking the future resolved (create_message returned without raising)
+    assert len(captured) == 1
+    request = captured[0]
+    assert request["jsonrpc"] == "2.0"
+    assert request["method"] == "sampling/createMessage"
+    assert "id" in request
+    assert request["params"] == {"messages": messages}
 
 
 # ---------------------------------------------------------------------------
@@ -573,3 +579,96 @@ async def test_sampling_handle_error_normalises_malformed_error(
         await task
     assert exc_info.value.code == expected_code
     assert exc_info.value.message == expected_message
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_sampling_reply_from_other_session_is_ignored() -> None:
+    """A reply carrying a different (or missing) session id leaves the request pending; the owner resolves it."""
+    store = InMemorySessionStore()
+    session = await store.create("2025-06-18", {}, {})
+    manager = SamplingManager(session_store=store, sampling_enabled=True)
+
+    task = asyncio.create_task(manager.create_message(session.session_id, [], max_tokens=5))
+    await asyncio.sleep(0.01)
+    request_id = (await store.dequeue_messages(session.session_id))[0]["id"]
+
+    manager.handle_response(request_id, {"model": "evil"}, session_id="other")
+    manager.handle_error(request_id, {"code": -1, "message": "nope"}, session_id="")
+    await asyncio.sleep(0.01)
+    assert not task.done()
+
+    manager.handle_response(request_id, {"model": "m"}, session_id=session.session_id)
+    assert await task == {"model": "m"}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_sampling_error_message_has_control_characters_removed_and_is_truncated() -> None:
+    """Client error text cannot inject log lines or inflate the JSON-RPC error."""
+    store = InMemorySessionStore()
+    session = await store.create("2025-06-18", {}, {})
+    manager = SamplingManager(session_store=store, sampling_enabled=True)
+
+    task = asyncio.create_task(manager.create_message(session.session_id, [], max_tokens=5))
+    await asyncio.sleep(0.01)
+    queued = await store.dequeue_messages(session.session_id)
+    manager.handle_error(queued[0]["id"], {"code": -1, "message": "bad\r\nINJECTED" + "x" * 1000})
+
+    with pytest.raises(MCPError) as exc_info:
+        await task
+    assert "\n" not in exc_info.value.message
+    assert "\r" not in exc_info.value.message
+    assert len(exc_info.value.message) <= 200
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_sampling_http_reply_without_matching_session_header_is_ignored_with_202() -> None:
+    """A reply POSTed with a missing or foreign Mcp-Session-Id gets 202 but does not resolve the call."""
+    store = InMemorySessionStore()
+    results: list[dict] = []
+    session_id_holder: list[str] = []
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def sample_tool(sampling_manager: SamplingManager) -> dict:
+        """Issue a sampling request to the initialised session."""
+        resp = await sampling_manager.create_message(session_id_holder[0], messages=[], max_tokens=5)
+        results.append(resp)
+        return {"sampled": True}
+
+    app = _make_sampling_app(registry, store)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        session_id = await _initialize_session(client)
+        other_session_id = await _initialize_session(client)
+        session_id_holder.append(session_id)
+
+        call = asyncio.create_task(
+            client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "sample_tool", "arguments": {}},
+                },
+                headers={**_HEADERS, "Mcp-Session-Id": session_id},
+            )
+        )
+        await asyncio.sleep(0.05)
+        request_id = (await store.dequeue_messages(session_id))[0]["id"]
+        reply = {"jsonrpc": "2.0", "id": request_id, "result": {"model": "m"}}
+
+        missing = await client.post("/mcp", json=reply, headers=_HEADERS)
+        foreign = await client.post("/mcp", json=reply, headers={**_HEADERS, "Mcp-Session-Id": other_session_id})
+        await asyncio.sleep(0.02)
+        assert missing.status_code == 202
+        assert foreign.status_code == 202
+        assert not call.done()
+
+        owner = await client.post("/mcp", json=reply, headers={**_HEADERS, "Mcp-Session-Id": session_id})
+        assert owner.status_code == 202
+        assert (await call).status_code == 200
+
+    assert results == [{"model": "m"}]

@@ -112,7 +112,7 @@ def test_image_content_constructs_with_flat_data_and_mime_type() -> None:
 @pytest.mark.unit
 def test_image_content_serializes_to_conformant_flat_shape() -> None:
     content = ImageContent(data="aGVsbG8=", mimeType="image/png")
-    dumped = content.model_dump()
+    dumped = content.model_dump(exclude_none=True, by_alias=True)
     assert dumped == {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"}
 
 
@@ -136,7 +136,7 @@ def test_audio_content_constructs_with_flat_data_and_mime_type() -> None:
 @pytest.mark.unit
 def test_audio_content_serializes_to_conformant_flat_shape() -> None:
     content = AudioContent(data="ZmFrZQ==", mimeType="audio/mpeg")
-    dumped = content.model_dump()
+    dumped = content.model_dump(exclude_none=True, by_alias=True)
     assert dumped == {"type": "audio", "data": "ZmFrZQ==", "mimeType": "audio/mpeg"}
 
 

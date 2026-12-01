@@ -116,43 +116,54 @@ def _is_progress_callback_annotation(annotation: object) -> bool:
     return annotation is ProgressCallback
 
 
-def _is_sampling_manager_annotation(annotation: object) -> bool:
-    """Check if an annotation is the SamplingManager class.
-
-    Performs identity comparison against SamplingManager from
-    fastapi_mcp_router.session. Import is deferred inside the function
-    body to avoid a circular import at module level (§LIB.3.1); session.py
-    imports exceptions.py (a leaf module) only, so the deferred import
-    introduces no circular risk.
+def _annotation_allows_none(annotation: object) -> bool:
+    """Check if an annotation is a union that includes None (``X | None``).
 
     Args:
         annotation: Type annotation to check
 
     Returns:
-        True if annotation is SamplingManager
+        True if None is one of the union members
+    """
+    return get_origin(annotation) is not None and type(None) in get_args(annotation)
+
+
+def _is_sampling_manager_annotation(annotation: object) -> bool:
+    """Check if an annotation is SamplingManager or a union containing it.
+
+    Matches ``SamplingManager`` and ``SamplingManager | None``. Import is
+    deferred inside the function body to avoid a circular import at module
+    level (§LIB.3.1); session.py imports exceptions.py (a leaf module) only,
+    so the deferred import introduces no circular risk.
+
+    Args:
+        annotation: Type annotation to check
+
+    Returns:
+        True if annotation is or contains SamplingManager
     """
     # Deferred import: session.py imports only exceptions (leaf module).
     # Module-level import of session.py is forbidden by §LIB.3.1.
     from fastapi_mcp_router.session import SamplingManager
 
-    return annotation is SamplingManager
+    return _is_type_or_contains_type(annotation, SamplingManager, "SamplingManager")
 
 
 def _is_tool_context_annotation(annotation: object) -> bool:
-    """Check if an annotation is the ToolContext class.
+    """Check if an annotation is ToolContext or a union containing it.
 
-    Performs identity comparison against ToolContext from session. The import
-    is deferred to avoid a circular dependency at module load time.
+    Matches ``ToolContext`` and ``ToolContext | None``. The import is deferred
+    to avoid a circular dependency at module load time.
 
     Args:
         annotation: The parameter annotation to check.
 
     Returns:
-        True if annotation is exactly ToolContext
+        True if annotation is or contains ToolContext
     """
     from fastapi_mcp_router.session import ToolContext
 
-    return annotation is ToolContext
+    return _is_type_or_contains_type(annotation, ToolContext, "ToolContext")
 
 
 class ToolDefinition:
@@ -976,11 +987,13 @@ class MCPToolRegistry:
                 if sampling_manager is not None:
                     call_kwargs[param_name] = sampling_manager
                 elif param.default is Parameter.empty:
-                    raise MCPError(
-                        code=-32601,
-                        message="Sampling requires stateful mode with sampling_enabled=True",
-                    )
-                # else: optional param, pass None implicitly
+                    if not _annotation_allows_none(param.annotation):
+                        raise MCPError(
+                            code=-32601,
+                            message="Sampling requires stateful mode with sampling_enabled=True",
+                        )
+                    call_kwargs[param_name] = None
+                # else: param has a default, which applies
 
             # Check if parameter is typed as ToolContext
             elif _is_tool_context_annotation(param.annotation):

@@ -807,7 +807,7 @@ def test_missing_method_returns_error(client: TestClient):
     assert response.status_code == 200
     data = response.json()
     assert "error" in data
-    assert data["error"]["code"] == -32601
+    assert data["error"]["code"] == -32600
 
 
 # NOTE: Test removed - invalid JSON body currently causes UnboundLocalError
@@ -1607,3 +1607,55 @@ def test_tools_call_without_id_is_accepted_and_tool_not_executed() -> None:
     assert response.status_code == 202
     assert response.content == b""
     assert calls == []
+
+
+def _make_stateful_client(store: InMemorySessionStore) -> TestClient:
+    """Create a stateful test client backed by the given session store."""
+    app = FastAPI()
+    app.include_router(create_mcp_router(MCPToolRegistry(), session_store=store, stateful=True), prefix="/mcp")
+    return TestClient(app)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("body", [{"jsonrpc": "2.0"}, {"jsonrpc": "2.0", "method": ["tools/list"], "id": 1}])
+def test_non_string_or_missing_method_returns_invalid_request(client: TestClient, body: dict[str, object]):
+    """A body without a string method is rejected with -32600 instead of being treated as a notification."""
+    response = post_mcp(client, body)
+
+    assert response.status_code == 200
+    assert response.json()["error"]["code"] == -32600
+
+
+@pytest.mark.integration
+def test_initialize_without_id_creates_no_session():
+    """An initialize notification is ignored: no session is stored and no session header is returned."""
+    store = InMemorySessionStore()
+    stateful_client = _make_stateful_client(store)
+
+    response = post_mcp(stateful_client, {"jsonrpc": "2.0", "method": "initialize", "params": {}})
+
+    assert response.status_code == 202
+    assert "Mcp-Session-Id" not in response.headers
+    assert store._sessions == {}
+
+
+@pytest.mark.integration
+def test_initialize_with_id_still_creates_session():
+    """Positive control: initialize with an id creates a session and returns its header."""
+    store = InMemorySessionStore()
+    stateful_client = _make_stateful_client(store)
+
+    response = post_mcp(stateful_client, make_jsonrpc_request("initialize", {"protocolVersion": "2025-06-18"}))
+
+    assert response.status_code == 200
+    assert response.headers["Mcp-Session-Id"] in store._sessions
+
+
+@pytest.mark.integration
+def test_unknown_notification_in_stateful_mode_returns_202_without_session():
+    """An unrecognised notification needs no session and is acknowledged with 202."""
+    stateful_client = _make_stateful_client(InMemorySessionStore())
+
+    response = post_mcp(stateful_client, {"jsonrpc": "2.0", "method": "notifications/unknown"})
+
+    assert response.status_code == 202

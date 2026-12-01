@@ -22,6 +22,7 @@ SSE response reading strategy:
 
 import asyncio
 import json
+from datetime import datetime
 
 import httpx
 import pytest
@@ -36,6 +37,7 @@ from fastapi_mcp_router import (
     ToolContext,
     create_mcp_router,
 )
+from fastapi_mcp_router import router as router_module
 from tests.conftest import SseCapture
 
 # ---------------------------------------------------------------------------
@@ -1412,3 +1414,113 @@ async def test_cancelled_notification_ends_stream_without_response_frame(with_to
         assert all(frame["method"] == "notifications/progress" for frame in call.frames)
     else:
         assert call.frames == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_sse_unserializable_log_payload_is_rejected_and_stream_still_responds(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def bad_log(ctx: ToolContext) -> str:
+        """Log a payload JSON cannot encode."""
+        await ctx.log("info", {"when": datetime.now()})
+        return "unreachable"
+
+    store = InMemorySessionStore()
+    app = _stream_app(registry, store)
+    sid = await _initialize(app)
+
+    with caplog.at_level("ERROR"):
+        call = _start_call(app, sid, _call_body("bad_log"))
+        await call.wait_finished()
+
+    # ctx.log is best-effort: the rejected payload is logged, never framed or requeued.
+    assert any("Failed to enqueue log notification" in r.getMessage() for r in caplog.records)
+    assert len(call.frames) == 1
+    assert call.frames[0]["id"] == 7
+    assert call.frames[0]["result"]["content"][0]["text"] == "unreachable"
+    assert await store.dequeue_messages(sid) == []
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_request_stream_send_fast_path_returns_true_when_room() -> None:
+    stream = router_module._RequestStream()
+
+    sent = await asyncio.wait_for(stream.send({"jsonrpc": "2.0", "method": "x"}), timeout=_FRAME_TIMEOUT)
+
+    assert sent is True
+    assert stream.drain() == [{"jsonrpc": "2.0", "method": "x"}]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_request_stream_blocked_send_times_out_and_returns_false(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(router_module, "_QUEUE_MAX", 1)
+    monkeypatch.setattr(router_module, "_STREAM_SEND_TIMEOUT", 0.01)
+    stream = router_module._RequestStream()
+    assert await stream.send({"method": "first"}) is True
+
+    sent = await asyncio.wait_for(
+        stream.send({"method": "second"}, timeout=router_module._STREAM_SEND_TIMEOUT), timeout=_FRAME_TIMEOUT
+    )
+
+    assert sent is False
+    assert stream.drain() == [{"method": "first"}]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_request_stream_final_and_terminator_wait_past_notification_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(router_module, "_QUEUE_MAX", 1)
+    monkeypatch.setattr(router_module, "_STREAM_SEND_TIMEOUT", 0.01)
+    stream = router_module._RequestStream()
+    assert await stream.send({"method": "first"}) is True
+    final = {"jsonrpc": "2.0", "id": 7, "result": {}}
+
+    async def _finish() -> None:
+        assert await stream.send(final) is True
+        assert await stream.send(None) is True
+
+    producer = asyncio.ensure_future(_finish())
+    await asyncio.sleep(0.1)  # well beyond the notification timeout
+    assert not producer.done()
+    frames = [frame async for frame in stream.frames()]
+    await asyncio.wait_for(producer, timeout=_FRAME_TIMEOUT)
+
+    assert [json.loads(f[len("data: ") :]) for f in frames] == [{"method": "first"}, final]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_request_stream_send_rejects_nan_payload() -> None:
+    stream = router_module._RequestStream()
+
+    with pytest.raises(ValueError):
+        await stream.send({"result": float("nan")})
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_sse_success_frame_equals_json_path_response() -> None:
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def echo() -> dict:
+        """Return structured data."""
+        return {"a": 1, "b": [1, 2]}
+
+    store = InMemorySessionStore()
+    app = _stream_app(registry, store)
+    sid = await _initialize(app)
+
+    call = _start_call(app, sid, _call_body("echo"))
+    await call.wait_finished()
+    json_response = await _post_json(app, sid, _call_body("echo"))
+
+    assert call.frames == [json_response.json()]

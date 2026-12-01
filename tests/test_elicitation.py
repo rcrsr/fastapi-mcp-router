@@ -455,9 +455,8 @@ async def test_elicitation_enum_membership_validated_for_select_variants(variant
     with pytest.raises(MCPError) as exc_info:
         await _elicit_with_response(schema, {"action": "accept", "content": {"choice": bad}})
     assert exc_info.value.code == -32602
-    assert exc_info.value.message == (
-        f"Elicitation content field 'choice' has value {bad!r} outside the allowed values"
-    )
+    assert exc_info.value.message == "Elicitation content field 'choice' has a value outside the allowed values"
+    assert repr(bad) not in exc_info.value.message
 
 
 _MULTI_NUMBER = {"type": "array", "items": {"type": "string", "enum": [1]}}
@@ -725,3 +724,89 @@ async def test_elicitation_handle_error_normalises_malformed_error(
         await task
     assert exc_info.value.code == expected_code
     assert exc_info.value.message == expected_message
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["maybe", "", None, ["accept"]])
+async def test_elicitation_rejects_action_outside_allowed_set(action: object) -> None:
+    """An action other than accept, decline or cancel raises -32602."""
+    with pytest.raises(MCPError) as exc_info:
+        await _elicit_with_response({"type": "object", "properties": {}}, {"action": action})
+
+    assert exc_info.value.code == -32602
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["accept", "decline", "cancel"])
+async def test_elicitation_allowed_actions_pass_without_required_fields(action: str) -> None:
+    """Positive control: each allowed action succeeds when the schema requires nothing."""
+    result = await _elicit_with_response({"type": "object", "properties": {}}, {"action": action})
+
+    assert result == {"action": action, "content": None}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_elicitation_accept_without_content_rejected_when_schema_has_required_fields() -> None:
+    """Accept with no content cannot bypass a schema that requires fields."""
+    schema = {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}
+
+    with pytest.raises(MCPError) as exc_info:
+        await _elicit_with_response(schema, {"action": "accept"})
+
+    assert exc_info.value.code == -32602
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_elicitation_decline_without_content_allowed_when_schema_has_required_fields() -> None:
+    """Decline needs no content even when the schema requires fields."""
+    schema = {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}
+
+    result = await _elicit_with_response(schema, {"action": "decline"})
+
+    assert result == {"action": "decline", "content": None}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_elicitation_error_message_has_control_characters_removed_and_is_truncated() -> None:
+    """Client error text cannot inject log lines or inflate the JSON-RPC error."""
+    store = InMemorySessionStore()
+    session = await store.create("2025-06-18", {}, {})
+    manager = ElicitationManager(session_store=store)
+
+    task = asyncio.create_task(manager.create(session.session_id, "Pick", {"type": "object"}))
+    await asyncio.sleep(0.01)
+    queued = await store.dequeue_messages(session.session_id)
+    manager.handle_error(queued[0]["id"], {"code": -1, "message": "bad\nINJECTED\x00" + "x" * 1000})
+
+    with pytest.raises(MCPError) as exc_info:
+        await task
+    assert "\n" not in exc_info.value.message
+    assert "\x00" not in exc_info.value.message
+    assert exc_info.value.message.startswith("badINJECTED")
+    assert len(exc_info.value.message) <= 200
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_elicitation_reply_from_other_session_is_ignored() -> None:
+    """A reply carrying a different (or missing) session id leaves the request pending; the owner resolves it."""
+    store = InMemorySessionStore()
+    session = await store.create("2025-06-18", {}, {})
+    manager = ElicitationManager(session_store=store)
+
+    task = asyncio.create_task(manager.create(session.session_id, "Pick", {"type": "object"}))
+    await asyncio.sleep(0.01)
+    request_id = (await store.dequeue_messages(session.session_id))[0]["id"]
+
+    manager.handle_response(request_id, {"action": "accept", "content": {}}, session_id="other")
+    manager.handle_error(request_id, {"code": -1, "message": "nope"}, session_id="")
+    await asyncio.sleep(0.01)
+    assert not task.done()
+
+    manager.handle_response(request_id, {"action": "decline"}, session_id=session.session_id)
+    assert await task == {"action": "decline", "content": None}

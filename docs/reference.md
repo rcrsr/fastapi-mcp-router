@@ -447,7 +447,7 @@ Note: `MCPRouter.tool()` (the decorator on the router-level facade, see [MCPRout
 - `self`, `cls`, `*args`, `**kwargs`
 - `FastAPI.Depends()` defaults
 - `Request`, `BackgroundTasks` (FastAPI types)
-- `ProgressCallback`, `SamplingManager` (MCP types)
+- `ProgressCallback`, `SamplingManager`, `ToolContext` (MCP types)
 
 #### list_tools()
 
@@ -494,6 +494,7 @@ async MCPToolRegistry.call_tool(
     stateful: bool = False,
     progress_callback: object | None = None,
     sampling_manager: object | None = None,
+    tool_context: object | None = None,
 ) -> object
 ```
 
@@ -508,6 +509,7 @@ Executes a registered tool with dependency injection.
 | `stateful` | Return raw AsyncGenerator for streaming tools |
 | `progress_callback` | ProgressCallback for progress injection |
 | `sampling_manager` | SamplingManager for sampling injection |
+| `tool_context` | ToolContext for per-request context injection |
 
 **Returns:** Tool result (any JSON-serializable value). Generator tools return `list[dict]` (or `AsyncGenerator` when `stateful=True`).
 

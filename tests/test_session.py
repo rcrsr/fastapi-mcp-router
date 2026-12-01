@@ -355,8 +355,18 @@ def test_request_cancellation_and_is_cancelled():
     store = InMemorySessionStore()
     tracker = ProgressTracker(session_store=store)
     assert not tracker.is_cancelled("req-1")
-    tracker.request_cancellation("req-1")
+    tracker.track_request("req-1")
+    assert tracker.request_cancellation("req-1") is True
     assert tracker.is_cancelled("req-1")
+
+
+@pytest.mark.unit
+def test_request_cancellation_ignores_untracked_request():
+    """request_cancellation() drops IDs that are not in flight."""
+    store = InMemorySessionStore()
+    tracker = ProgressTracker(session_store=store)
+    assert tracker.request_cancellation("req-1") is False
+    assert not tracker.is_cancelled("req-1")
 
 
 @pytest.mark.unit
@@ -364,6 +374,7 @@ def test_clear_cancellation_is_idempotent():
     """clear_cancellation() removes the ID; a second call does not raise."""
     store = InMemorySessionStore()
     tracker = ProgressTracker(session_store=store)
+    tracker.track_request("req-1")
     tracker.request_cancellation("req-1")
     tracker.clear_cancellation("req-1")
     assert not tracker.is_cancelled("req-1")

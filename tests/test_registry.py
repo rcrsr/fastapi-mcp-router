@@ -1430,6 +1430,109 @@ async def test_call_tool_injects_passed_tool_context_by_identity():
 
 
 @pytest.mark.unit
+def test_optional_tool_context_and_sampling_manager_absent_from_input_schema():
+    """`ToolContext | None` and `SamplingManager | None` parameters are excluded from the schema."""
+    from fastapi_mcp_router import ToolContext
+    from fastapi_mcp_router.session import SamplingManager
+
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def optional_tool(
+        value: str,
+        ctx: ToolContext | None = None,
+        sm: SamplingManager | None = None,
+    ) -> str:
+        """Tool with optional injected parameters."""
+        return value
+
+    schema = cast(dict[str, object], registry.list_tools()[0]["inputSchema"])
+    props = cast(dict[str, object], schema["properties"])
+
+    assert list(props) == ["value"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_injects_passed_context_for_optional_tool_context():
+    """A supplied tool_context is injected into a `ToolContext | None` parameter."""
+    from fastapi_mcp_router import ToolContext
+
+    registry = MCPToolRegistry()
+    received: list[object] = []
+
+    @registry.tool()
+    async def optional_tool(ctx: ToolContext | None = None) -> str:
+        """Tool capturing its optional context."""
+        received.append(ctx)
+        return "done"
+
+    context = ToolContext()
+    await registry.call_tool("optional_tool", {}, tool_context=context)
+
+    assert received[0] is context
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_injects_default_context_for_optional_tool_context_when_not_passed():
+    """Without a supplied context, `ToolContext | None` receives a ToolContext instance."""
+    from fastapi_mcp_router import ToolContext
+
+    registry = MCPToolRegistry()
+    received: list[object] = []
+
+    @registry.tool()
+    async def optional_tool(ctx: ToolContext | None = None) -> str:
+        """Tool capturing its optional context."""
+        received.append(ctx)
+        return "done"
+
+    await registry.call_tool("optional_tool", {})
+
+    assert isinstance(received[0], ToolContext)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_optional_sampling_manager_without_default_receives_none():
+    """`SamplingManager | None` with no default gets None when no manager is configured."""
+    from fastapi_mcp_router.session import SamplingManager
+
+    registry = MCPToolRegistry()
+    received: list[object] = ["unset"]
+
+    @registry.tool()
+    async def optional_tool(sm: SamplingManager | None) -> str:
+        """Tool capturing its optional sampling manager."""
+        received[0] = sm
+        return "done"
+
+    await registry.call_tool("optional_tool", {})
+
+    assert received[0] is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_required_sampling_manager_without_manager_raises():
+    """A non-optional `SamplingManager` parameter still raises when no manager is configured."""
+    from fastapi_mcp_router.session import SamplingManager
+
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def required_tool(sm: SamplingManager) -> str:
+        """Tool requiring a sampling manager."""
+        return "done"
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.call_tool("required_tool", {})
+
+    assert exc_info.value.code == -32601
+
+
+@pytest.mark.unit
 @pytest.mark.asyncio
 async def test_progress_callback_and_sampling_manager_injection_still_work():
     """ProgressCallback and SamplingManager injection is unaffected by ToolContext support."""

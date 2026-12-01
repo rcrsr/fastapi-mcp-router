@@ -34,7 +34,7 @@ from typing import TypedDict
 from urllib.parse import unquote
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class ServerIcon(TypedDict, total=False):
@@ -80,7 +80,22 @@ class ServerInfo(TypedDict, total=False):
     websiteUrl: str
 
 
-class TextContent(BaseModel):
+class _ContentBlockBase(BaseModel):
+    """
+    Shared optional fields for MCP content blocks.
+
+    Attributes:
+        annotations: Optional spec-defined annotations (audience, priority, ...)
+        meta: Optional protocol metadata, carried on the wire as ``_meta``
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    annotations: dict[str, object] | None = None
+    meta: dict[str, object] | None = Field(default=None, alias="_meta")
+
+
+class TextContent(_ContentBlockBase):
     """
     Text content in MCP response.
 
@@ -335,7 +350,7 @@ def icons_supported(protocol_version: str | None) -> bool:
     return protocol_version is not None and protocol_version >= _ICONS_MIN_PROTOCOL_VERSION
 
 
-class ImageContent(BaseModel):
+class ImageContent(_ContentBlockBase):
     """
     Image content in MCP response.
 
@@ -353,7 +368,7 @@ class ImageContent(BaseModel):
     mimeType: str
 
 
-class AudioContent(BaseModel):
+class AudioContent(_ContentBlockBase):
     """
     Audio content in MCP response.
 
@@ -371,7 +386,7 @@ class AudioContent(BaseModel):
     mimeType: str
 
 
-class ResourceLinkContent(BaseModel):
+class ResourceLinkContent(_ContentBlockBase):
     """
     Resource link content in MCP response.
 
@@ -410,10 +425,13 @@ class EmbeddedResourceContents(BaseModel):
         blob: Base64-encoded binary contents (mutually exclusive with ``text``)
     """
 
+    model_config = ConfigDict(populate_by_name=True)
+
     uri: str
     mimeType: str | None = None
     text: str | None = None
     blob: str | None = None
+    meta: dict[str, object] | None = Field(default=None, alias="_meta")
 
     @model_validator(mode="after")
     def _require_exactly_one_of_text_or_blob(self) -> "EmbeddedResourceContents":
@@ -422,7 +440,7 @@ class EmbeddedResourceContents(BaseModel):
         return self
 
 
-class EmbeddedResource(BaseModel):
+class EmbeddedResource(_ContentBlockBase):
     """
     Embedded resource content in MCP response.
 

@@ -707,10 +707,13 @@ class ProgressTracker:
     Attributes:
         _session_store: SessionStore used to enqueue progress notifications.
         _cancelled: Set of request IDs that have been requested for cancellation.
+        _in_flight: Set of request IDs currently executing; only these can be
+            marked cancelled.
 
     Example::
 
         tracker = ProgressTracker(session_store=store)
+        tracker.track_request("req-1")
         await tracker.report_progress("sess-1", "req-1", 5, 10, "halfway")
         tracker.request_cancellation("req-1")
         assert tracker.is_cancelled("req-1")
@@ -725,6 +728,7 @@ class ProgressTracker:
         """
         self._session_store = session_store
         self._cancelled: set[str] = set()
+        self._in_flight: set[str] = set()
 
     async def report_progress(
         self,
@@ -777,16 +781,47 @@ class ProgressTracker:
                 request_id,
             )
 
-    def request_cancellation(self, request_id: str) -> None:
-        """Mark a request as cancelled.
+    def request_cancellation(self, request_id: str) -> bool:
+        """Mark a request as cancelled if it is in flight.
+
+        Delegates to ``cancel_in_flight`` so the cancelled set cannot grow
+        without bound; requests that were never tracked are ignored.
 
         Args:
             request_id: JSON-RPC request ID to cancel.
 
         Returns:
+            True if the request was in flight and is now marked cancelled.
+        """
+        return self.cancel_in_flight(request_id)
+
+    def track_request(self, request_id: str) -> None:
+        """Mark a request as in flight so a later cancellation can be recorded.
+
+        Args:
+            request_id: Key of the request that started executing.
+
+        Returns:
             None
         """
+        self._in_flight.add(request_id)
+
+    def cancel_in_flight(self, request_id: str) -> bool:
+        """Mark a request as cancelled only when it is currently in flight.
+
+        Cancellations for finished, unknown, or never-started requests are
+        dropped so the cancelled set cannot grow without bound.
+
+        Args:
+            request_id: Key of the request to cancel.
+
+        Returns:
+            True if the request was in flight and is now marked cancelled.
+        """
+        if request_id not in self._in_flight:
+            return False
         self._cancelled.add(request_id)
+        return True
 
     def is_cancelled(self, request_id: str) -> bool:
         """Return True if the request has been marked for cancellation.
@@ -800,7 +835,7 @@ class ProgressTracker:
         return request_id in self._cancelled
 
     def clear_cancellation(self, request_id: str) -> None:
-        """Remove a request ID from the cancelled set.
+        """Remove a request ID from the cancelled and in-flight sets.
 
         Args:
             request_id: JSON-RPC request ID to remove.
@@ -809,6 +844,7 @@ class ProgressTracker:
             None
         """
         self._cancelled.discard(request_id)
+        self._in_flight.discard(request_id)
 
 
 _SAMPLING_TIMEOUT = 60.0
@@ -847,6 +883,9 @@ def _normalise_log_level(level: object) -> str:
     return normalised
 
 
+_CLIENT_ERROR_MESSAGE_LIMIT = 200
+
+
 def _client_error_to_mcp_error(error: object) -> MCPError:
     """Convert a client JSON-RPC error object into an MCPError.
 
@@ -855,7 +894,9 @@ def _client_error_to_mcp_error(error: object) -> MCPError:
 
     Returns:
         MCPError with the client's integer code and string message, falling
-        back to -32603 and "Client returned an error".
+        back to -32603 and "Client returned an error". The message has control
+        characters removed and is truncated so client text cannot inject log
+        lines or inflate the JSON-RPC error.
     """
     code = -32603
     message = "Client returned an error"
@@ -865,7 +906,8 @@ def _client_error_to_mcp_error(error: object) -> MCPError:
             code = raw_code
         raw_message = error.get("message")
         if isinstance(raw_message, str):
-            message = raw_message
+            cleaned = "".join(ch for ch in raw_message if ch.isprintable())
+            message = cleaned[:_CLIENT_ERROR_MESSAGE_LIMIT] or message
     return MCPError(code=code, message=message)
 
 
@@ -915,6 +957,7 @@ class SamplingManager:
         self._session_store = session_store
         self._sampling_enabled = sampling_enabled
         self._pending: dict[str, asyncio.Future] = {}
+        self._owners: dict[str, str] = {}
 
     async def create_message(
         self,
@@ -974,6 +1017,7 @@ class SamplingManager:
         }
         future: asyncio.Future = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
+        self._owners[request_id] = session_id
         try:
             if send is not None:
                 await send(message)
@@ -987,8 +1031,16 @@ class SamplingManager:
             ) from err
         finally:
             self._pending.pop(request_id, None)
+            self._owners.pop(request_id, None)
 
-    def handle_response(self, request_id: str, response: dict) -> None:
+    def _owned_future(self, request_id: str, session_id: str | None) -> asyncio.Future | None:
+        """Return the pending future for request_id unless another session owns it."""
+        if session_id is not None and self._owners.get(request_id) != session_id:
+            logger.debug("Ignoring sampling reply for request %.80r from a non-owning session", request_id)
+            return None
+        return self._pending.get(request_id)
+
+    def handle_response(self, request_id: str, response: dict, *, session_id: str | None = None) -> None:
         """Correlate a client sampling response to the waiting create_message call.
 
         Looks up the Future registered for request_id and sets its result,
@@ -997,15 +1049,17 @@ class SamplingManager:
         Args:
             request_id: Request ID matching the original sampling/createMessage.
             response: Response dict from the client containing model, role, content.
+            session_id: Session that sent the reply. When given, the reply is
+                ignored unless it matches the session that issued the request.
 
         Returns:
             None
         """
-        future = self._pending.get(request_id)
+        future = self._owned_future(request_id, session_id)
         if future is not None and not future.done():
             future.set_result(response)
 
-    def handle_error(self, request_id: str, error: dict) -> None:
+    def handle_error(self, request_id: str, error: dict, *, session_id: str | None = None) -> None:
         """Fail the waiting create_message call with the client's JSON-RPC error.
 
         Silently ignores unknown IDs.
@@ -1013,11 +1067,13 @@ class SamplingManager:
         Args:
             request_id: Request ID matching the original sampling/createMessage.
             error: JSON-RPC error object with code and message.
+            session_id: Session that sent the reply. When given, the reply is
+                ignored unless it matches the session that issued the request.
 
         Returns:
             None
         """
-        future = self._pending.get(request_id)
+        future = self._owned_future(request_id, session_id)
         if future is not None and not future.done():
             future.set_exception(_client_error_to_mcp_error(error))
 

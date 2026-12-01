@@ -661,16 +661,102 @@ async def test_handle_tools_call_mixed_models_and_embedded_resource_keep_order()
     assert [b["type"] for b in blocks] == ["text", "image", "resource"]
 
 
+_NON_BLOCK_DICTS = [
+    pytest.param({"type": "image", "data": "aGVsbG8="}, id="missing_required_field"),
+    pytest.param({"type": "image", "url": "http://x/y.png", "alt": "pic"}, id="plain_data_image"),
+    pytest.param({"type": "text", "body": "hi"}, id="plain_data_text"),
+    pytest.param({"type": "text", "text": "hi", "extra": 1}, id="valid_block_with_extra_key"),
+]
+
+
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_handle_tools_call_invalid_content_shaped_dict_raises_instead_of_guessing():
+@pytest.mark.parametrize("data", _NON_BLOCK_DICTS)
+async def test_handle_tools_call_non_block_dict_with_content_type_falls_back_to_json_text(data: dict[str, object]):
     # Arrange
     registry = MCPToolRegistry()
 
     @registry.tool()
-    async def bad_tool() -> dict[str, object]:
-        return {"type": "image", "data": "aGVsbG8="}
+    async def data_tool() -> dict[str, object]:
+        return data
 
-    # Act / Assert
-    with pytest.raises(ValueError):
-        await _call_tool(registry, "bad_tool")
+    # Act
+    result = await _call_tool(registry, "data_tool")
+
+    # Assert
+    assert result["content"] == [{"type": "text", "text": json.dumps(data)}]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_handle_tools_call_list_with_non_block_dict_falls_back_to_json_text():
+    # Arrange
+    registry = MCPToolRegistry()
+    items: list[object] = [{"type": "text", "text": "ok"}, {"type": "image", "url": "u"}]
+
+    @registry.tool()
+    async def list_tool() -> list[object]:
+        return items
+
+    # Act
+    result = await _call_tool(registry, "list_tool")
+
+    # Assert
+    assert result["content"] == [{"type": "text", "text": json.dumps(items)}]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_handle_tools_call_valid_block_dict_yields_content_block():
+    # Arrange
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def block_tool() -> dict[str, object]:
+        return {"type": "text", "text": "hi"}
+
+    # Act
+    result = await _call_tool(registry, "block_tool")
+
+    # Assert
+    assert result["content"] == [{"type": "text", "text": "hi"}]
+
+
+_BLOCKS_WITH_OPTIONAL_KEYS = [
+    pytest.param({"type": "text", "text": "a", "annotations": {"priority": 1}}, id="text_annotations"),
+    pytest.param({"type": "text", "text": "a", "_meta": {"k": "v"}}, id="text_meta"),
+    pytest.param(
+        {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png", "annotations": {"audience": ["user"]}},
+        id="image_annotations",
+    ),
+    pytest.param(
+        {"type": "audio", "data": "aGVsbG8=", "mimeType": "audio/mpeg", "_meta": {"k": 1}},
+        id="audio_meta",
+    ),
+    pytest.param(
+        {"type": "resource_link", "uri": "file:///a", "name": "a", "annotations": {"priority": 0.5}, "_meta": {"x": 1}},
+        id="resource_link_both",
+    ),
+    pytest.param(
+        {"type": "resource", "resource": {"uri": "file:///a", "text": "t", "_meta": {"r": 1}}, "annotations": {"a": 1}},
+        id="resource_annotations_and_nested_meta",
+    ),
+]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", _BLOCKS_WITH_OPTIONAL_KEYS)
+async def test_handle_tools_call_block_with_annotations_or_meta_keeps_keys_on_wire(content: dict[str, object]):
+    # Arrange
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def dict_tool() -> dict[str, object]:
+        return content
+
+    # Act
+    result = await _call_tool(registry, "dict_tool")
+
+    # Assert
+    assert result["content"] == [content]

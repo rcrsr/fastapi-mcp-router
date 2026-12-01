@@ -337,7 +337,7 @@ def build_content_block(
     elif isinstance(model, EmbeddedResource) and model.resource.blob is not None:
         _validate_content_data_scheme(model.resource.blob, model.type, "blob")
 
-    return model.model_dump(exclude_none=True)
+    return model.model_dump(exclude_none=True, by_alias=True)
 
 
 _CONTENT_BLOCK_MODEL_TYPES: tuple[
@@ -346,13 +346,29 @@ _CONTENT_BLOCK_MODEL_TYPES: tuple[
 
 
 def _is_content_item(item: object) -> bool:
-    """Return True for a content model instance or a content-shaped dict."""
+    """Return True for a content model instance or a dict that is a valid content block.
+
+    A dict qualifies only when its ``type`` names a content model, it carries
+    no keys beyond that model's fields, and it validates against the model.
+    Anything else (plain data that happens to use a colliding ``type``) is not
+    a content block and keeps its JSON-text serialization.
+    """
     if isinstance(item, _CONTENT_BLOCK_MODEL_TYPES):
         return True
     if not isinstance(item, dict):
         return False
     item_type = item.get("type")
-    return isinstance(item_type, str) and item_type in _CONTENT_MODEL_BY_TYPE
+    model_cls = _CONTENT_MODEL_BY_TYPE.get(item_type) if isinstance(item_type, str) else None
+    if model_cls is None:
+        return False
+    allowed = {field.alias or name for name, field in model_cls.model_fields.items()} | set(model_cls.model_fields)
+    if not set(item) <= allowed:
+        return False
+    try:
+        model_cls.model_validate(item)
+    except ValidationError:
+        return False
+    return True
 
 
 def _as_content_blocks(
@@ -363,8 +379,9 @@ def _as_content_blocks(
     A tool may return a single content block (a model instance such as
     ``ImageContent``, or a dict whose ``type`` is one of ``text``, ``image``,
     ``audio``, ``resource_link``, ``resource``) or a non-empty list in which
-    every item is such a block. Models and dicts may be mixed. Dicts without a
-    content ``type`` (plain data) are not content blocks.
+    every item is such a block. Models and dicts may be mixed. Dicts that do
+    not validate as a content block with no extra keys (plain data) are not
+    content blocks.
 
     Args:
         result: The raw value returned by a tool handler.
@@ -378,6 +395,9 @@ def _as_content_blocks(
     if isinstance(result, list) and result and all(_is_content_item(item) for item in result):
         return cast("list[_ContentBlock | dict[str, object]]", result)
     return None
+
+
+_ELICITATION_ACTIONS = frozenset({"accept", "decline", "cancel"})
 
 
 class ElicitationManager:
@@ -410,6 +430,7 @@ class ElicitationManager:
         """
         self._session_store = session_store
         self._pending: dict[str, asyncio.Future] = {}
+        self._owners: dict[str, str] = {}
 
     async def create(
         self,
@@ -450,6 +471,7 @@ class ElicitationManager:
         }
         future: asyncio.Future = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
+        self._owners[request_id] = session_id
         try:
             if send is not None:
                 await send(notification)
@@ -458,9 +480,21 @@ class ElicitationManager:
             client_response = await asyncio.wait_for(future, timeout=_ELICITATION_TIMEOUT)
             action = client_response.get("action", "cancel")
             content = client_response.get("content")
+            if not isinstance(action, str) or action not in _ELICITATION_ACTIONS:
+                raise MCPError(
+                    code=-32602,
+                    message="Elicitation action must be one of: accept, decline, cancel",
+                )
             # Validate content against requestedSchema only for accept action
-            if action == "accept" and content is not None:
-                _validate_elicitation_content(content, requested_schema)
+            if action == "accept":
+                if content is None:
+                    if requested_schema.get("required"):
+                        raise MCPError(
+                            code=-32602,
+                            message="Elicitation accept response requires content for the requested schema",
+                        )
+                else:
+                    _validate_elicitation_content(content, requested_schema)
             return {"action": action, "content": content}
         except TimeoutError as err:
             raise MCPError(
@@ -469,8 +503,16 @@ class ElicitationManager:
             ) from err
         finally:
             self._pending.pop(request_id, None)
+            self._owners.pop(request_id, None)
 
-    def handle_response(self, request_id: str, response: dict) -> None:
+    def _owned_future(self, request_id: str, session_id: str | None) -> asyncio.Future | None:
+        """Return the pending future for request_id unless another session owns it."""
+        if session_id is not None and self._owners.get(request_id) != session_id:
+            logger.debug("Ignoring elicitation reply for request %.80r from a non-owning session", request_id)
+            return None
+        return self._pending.get(request_id)
+
+    def handle_response(self, request_id: str, response: dict, *, session_id: str | None = None) -> None:
         """Correlate a client elicitation response to the waiting create call.
 
         Looks up the Future registered for request_id and sets its result.
@@ -479,15 +521,17 @@ class ElicitationManager:
         Args:
             request_id: Request ID matching the original elicitation/create.
             response: Response dict from the client containing action and content.
+            session_id: Session that sent the reply. When given, the reply is
+                ignored unless it matches the session that issued the request.
 
         Returns:
             None
         """
-        future = self._pending.get(request_id)
+        future = self._owned_future(request_id, session_id)
         if future is not None and not future.done():
             future.set_result(response)
 
-    def handle_error(self, request_id: str, error: dict) -> None:
+    def handle_error(self, request_id: str, error: dict, *, session_id: str | None = None) -> None:
         """Fail the waiting create call with the client's JSON-RPC error.
 
         Silently ignores unknown IDs.
@@ -495,13 +539,29 @@ class ElicitationManager:
         Args:
             request_id: Request ID matching the original elicitation/create.
             error: JSON-RPC error object with code and message.
+            session_id: Session that sent the reply. When given, the reply is
+                ignored unless it matches the session that issued the request.
 
         Returns:
             None
         """
-        future = self._pending.get(request_id)
+        future = self._owned_future(request_id, session_id)
         if future is not None and not future.done():
             future.set_exception(_client_error_to_mcp_error(error))
+
+
+def _is_wire_id(value: object) -> bool:
+    """Return True for a JSON-RPC id or progress token: a str or a non-bool int."""
+    return isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool))
+
+
+def _cancel_key(session_id: str, request_id: object) -> str:
+    """Build the per-session cancellation key, keeping 1 and "1" distinct."""
+    return f"{session_id}\x1f{type(request_id).__name__}:{request_id}"
+
+
+_STREAM_SEND_TIMEOUT = 30.0
+"""Seconds a producer waits on a full request stream before falling back to the session queue."""
 
 
 class _RequestStream:
@@ -514,7 +574,7 @@ class _RequestStream:
 
     def __init__(self) -> None:
         """Create an open stream with a queue bounded at the session queue size."""
-        self._queue: asyncio.Queue[dict | None] = asyncio.Queue(maxsize=_QUEUE_MAX)
+        self._queue: asyncio.Queue[tuple[dict, str] | None] = asyncio.Queue(maxsize=_QUEUE_MAX)
         self._closed = asyncio.Event()
         self._in_flight: dict | None = None
         self.flush: asyncio.Task[None] | None = None
@@ -524,24 +584,43 @@ class _RequestStream:
         """Whether the stream can still accept messages."""
         return not self._closed.is_set()
 
-    async def send(self, message: dict | None) -> bool:
+    async def send(self, message: dict | None, *, timeout: float | None = None) -> bool:
         """Queue a message for the stream, waiting while the queue is full.
+
+        The message is serialized here so an unserializable payload raises in
+        the producing tool rather than inside the response body generator.
 
         Args:
             message: JSON-RPC message, or None to end the stream.
+            timeout: Seconds to wait on a full queue before giving up; None
+                waits until the message is queued or the stream closes. The
+                final response and end marker must not use a timeout.
 
         Returns:
-            True if queued, False if the stream closed before it could be.
+            True if queued, False if the stream closed or the queue stayed
+            full for ``timeout`` seconds before it could be.
             A producer blocked on a full queue can, in rare cases, still have
             its put complete after ``drain`` freed a slot; that message then
             sits in the closed, never-read queue.
+
+        Raises:
+            TypeError: If ``message`` is not JSON serializable.
+            ValueError: If ``message`` contains a circular reference or a
+                NaN or infinite number.
         """
         if self._closed.is_set():
             return False
-        put = asyncio.ensure_future(self._queue.put(message))
+        item = None if message is None else (message, f"data: {json.dumps(message, allow_nan=False)}\n\n")
+        try:
+            self._queue.put_nowait(item)
+        except asyncio.QueueFull:
+            pass
+        else:
+            return True
+        put = asyncio.ensure_future(self._queue.put(item))
         closed = asyncio.ensure_future(self._closed.wait())
         try:
-            await asyncio.wait({put, closed}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait({put, closed}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
             return put.done() and not put.cancelled()
         finally:
             put.cancel()
@@ -563,11 +642,12 @@ class _RequestStream:
         """
         while True:
             self._in_flight = None
-            message = await self._queue.get()
-            if message is None:
+            item = await self._queue.get()
+            if item is None:
                 return
+            message, frame = item
             self._in_flight = message
-            yield f"data: {json.dumps(message)}\n\n"
+            yield frame
 
     async def wait_flushed(self) -> None:
         """Wait for the post-close leftover flush so later messages queue behind it."""
@@ -585,9 +665,9 @@ class _RequestStream:
             pending.append(self._in_flight)
             self._in_flight = None
         while not self._queue.empty():
-            message = self._queue.get_nowait()
-            if message is not None:
-                pending.append(message)
+            item = self._queue.get_nowait()
+            if item is not None:
+                pending.append(item[0])
         return pending
 
 
@@ -661,9 +741,7 @@ def _validate_elicitation_content(content: object, schema: dict) -> None:
                 if (multi and not isinstance(value, list)) or any(not is_allowed(v, allowed) for v in values):
                     raise MCPError(
                         code=-32602,
-                        message=(
-                            f"Elicitation content field {field_name!r} has value {value!r} outside the allowed values"
-                        ),
+                        message=(f"Elicitation content field {field_name!r} has a value outside the allowed values"),
                     )
     elif schema_type == "array":
         if not isinstance(content, list):
@@ -1446,26 +1524,10 @@ def create_mcp_router(
         logger.debug("Request body: %s", body)
         method = body.get("method")
 
-        # Handle JSON-RPC responses from the client (sampling/elicitation correlation).
-        # A response has "result" and "id" but no "method".
-        if "result" in body and "id" in body and method is None:
-            response_id = str(body["id"])
-            response_result: dict = body["result"] if isinstance(body["result"], dict) else {}
-            if _sampling_manager is not None:
-                _sampling_manager.handle_response(response_id, response_result)
-            if _elicitation_manager is not None:
-                _elicitation_manager.handle_response(response_id, response_result)
-            return _accepted_response()
-
-        # A client error reply to a server-initiated request fails the waiting call.
-        if "error" in body and "id" in body and method is None:
-            response_id = str(body["id"])
-            client_error: dict = body["error"] if isinstance(body["error"], dict) else {}
-            if _sampling_manager is not None:
-                _sampling_manager.handle_error(response_id, client_error)
-            if _elicitation_manager is not None:
-                _elicitation_manager.handle_error(response_id, client_error)
-            return _accepted_response()
+        # A client reply (result or error) has "id" but no "method"; the caller
+        # correlates it once the session is known.
+        if method is None and "id" in body and ("result" in body or "error" in body):
+            return (body, None, body["id"], {})
 
         if body.get("jsonrpc") != "2.0":
             logger.warning("Invalid JSON-RPC version: %s", body.get("jsonrpc"))
@@ -1475,9 +1537,44 @@ def create_mcp_router(
                 message="Invalid JSON-RPC version",
             )
 
+        if not isinstance(method, str):
+            logger.warning("Invalid JSON-RPC request: method must be a string")
+            return json_rpc_error(
+                request_id=body.get("id"),
+                code=-32600,
+                message="Invalid Request: method must be a string",
+            )
+
         request_id = body.get("id")
         params = body.get("params") or {}
         return (body, method, request_id, params)
+
+    def _correlate_client_reply(body: dict, reply_session_id: str | None) -> Response:
+        """Correlate a client JSON-RPC reply to the waiting server-initiated request.
+
+        The reply only resolves a pending request issued to the same session.
+
+        Args:
+            body: Parsed JSON-RPC reply carrying "id" and "result" or "error".
+            reply_session_id: Mcp-Session-Id the reply arrived on, or None.
+
+        Returns:
+            The 202 accepted response.
+        """
+        response_id = str(body["id"])
+        if "result" in body:
+            response_result: dict = body["result"] if isinstance(body["result"], dict) else {}
+            if _sampling_manager is not None:
+                _sampling_manager.handle_response(response_id, response_result, session_id=reply_session_id or "")
+            if _elicitation_manager is not None:
+                _elicitation_manager.handle_response(response_id, response_result, session_id=reply_session_id or "")
+        else:
+            client_error: dict = body["error"] if isinstance(body["error"], dict) else {}
+            if _sampling_manager is not None:
+                _sampling_manager.handle_error(response_id, client_error, session_id=reply_session_id or "")
+            if _elicitation_manager is not None:
+                _elicitation_manager.handle_error(response_id, client_error, session_id=reply_session_id or "")
+        return _accepted_response()
 
     async def _validate_session_header(
         request: Request,
@@ -1814,11 +1911,16 @@ def create_mcp_router(
                 if request_id_to_cancel is None:
                     request_id_to_cancel = params.get("id")
             logger.debug(
-                "Received notifications/cancelled for requestId: %s",
+                "Received notifications/cancelled for requestId: %.80r",
                 request_id_to_cancel,
             )
-            if _progress_tracker is not None and active_session_id is not None and request_id_to_cancel is not None:
-                _progress_tracker.request_cancellation(f"{active_session_id}\x1f{request_id_to_cancel}")
+            if (
+                _progress_tracker is not None
+                and active_session_id is not None
+                and _is_wire_id(request_id_to_cancel)
+                and not _progress_tracker.cancel_in_flight(_cancel_key(active_session_id, request_id_to_cancel))
+            ):
+                logger.debug("Ignoring cancellation for a request that is not in flight")
             return _accepted_response()
 
         if method == "initialize":
@@ -1884,7 +1986,7 @@ def create_mcp_router(
 
                     async def _send(message: dict) -> None:
                         if stream is not None:
-                            if await stream.send(message):
+                            if await stream.send(message, timeout=_STREAM_SEND_TIMEOUT):
                                 return
                             await stream.wait_flushed()
                         await store_ref.enqueue_message(sid, message)
@@ -1894,11 +1996,13 @@ def create_mcp_router(
                 progress_cb: object | None = None
                 if _progress_tracker is not None and active_session_id is not None and sender is not None:
                     _meta = params.get("_meta")
-                    progress_token = _meta.get("progressToken") if isinstance(_meta, dict) else None
-                    # Cancellation is keyed on (session id, str(request id)); the wire token
+                    raw_token = _meta.get("progressToken") if isinstance(_meta, dict) else None
+                    progress_token = raw_token if _is_wire_id(raw_token) else None
+                    # Cancellation is keyed on (session id, typed request id); the wire token
                     # is client-supplied only and keeps its JSON type.
-                    cancel_key = f"{active_session_id}\x1f{request_id}"
+                    cancel_key = _cancel_key(active_session_id, request_id)
                     own_cancel_key = cancel_key
+                    _progress_tracker.track_request(cancel_key)
                     tracker_ref = _progress_tracker
                     captured_session_id = active_session_id
                     send_ref = sender
@@ -2176,14 +2280,14 @@ def create_mcp_router(
                 if isinstance(dispatched, Response):
                     final = json.loads(_response_text(dispatched))
                 else:
-                    final = json.loads(_response_text(json_rpc_response(request_id, dispatched)))
+                    final = {"jsonrpc": "2.0", "id": request_id, "result": dispatched}
             except MCPError as e:
                 logger.warning("MCP protocol error: %s (code: %s)", e.message, e.code)
                 final = json.loads(
                     _response_text(json_rpc_error(request_id=request_id, code=e.code, message=e.message, data=e.data))
                 )
             except asyncio.CancelledError:
-                logger.info("tools/call %s cancelled; closing stream without a response", request_id)
+                logger.info("tools/call %.80r cancelled; closing stream without a response", request_id)
                 current = asyncio.current_task()
                 if current is not None and current.cancelling() > 0:
                     await stream.send(None)
@@ -2198,7 +2302,7 @@ def create_mcp_router(
             await stream.send(None)
 
         def _warn_response_dropped() -> None:
-            logger.warning("Client disconnected; response for request %s dropped before delivery", request_id)
+            logger.warning("Client disconnected; response for request %.80r dropped before delivery", request_id)
 
         task = asyncio.ensure_future(_run())
         _running_calls.add(task)
@@ -2344,16 +2448,20 @@ def create_mcp_router(
             request: FastAPI Request object containing headers and body
 
         Returns:
-            JSONResponse with JSON-RPC formatted response or error. Success
+            A Response: a JSONResponse with the JSON-RPC result or error, a
+            StreamingResponse (text/event-stream) when the client sends
+            ``Accept: text/event-stream``, or an empty 202 Response for a
+            client reply, a notification, or a cancelled call. Success
             responses return HTTP 200 with result field. Protocol errors,
             including an unclampable protocol version, return HTTP 200 with
             error field (JSON-RPC convention).
 
         Status Codes:
             - 200: Successful JSON-RPC response or JSON-RPC error (including
-              unsupported protocol version, -32602)
+              unsupported protocol version, -32602), as JSON or an SSE stream
             - 202: Accepted, empty body: a client JSON-RPC response or a
-              notification (a message with a method and no id)
+              notification (a message with a method and no id), or a
+              JSON-mode call cancelled via notifications/cancelled
             - 400: Invalid request (missing session ID when required)
             - 401: Authentication required or identity not found
             - 404: Session terminated, expired, or unknown (stateful mode)
@@ -2462,8 +2570,20 @@ def create_mcp_router(
 
             # 3. Protocol version
             protocol_version = _validate_protocol_version(request.headers.get("MCP-Protocol-Version"))
+
+            # Client replies are matched against the session that issued the request.
+            if method is None:
+                return _correlate_client_reply(body, request.headers.get("Mcp-Session-Id"))
+
+            # Notifications (method, no id) never get a JSON-RPC reply. Known ones
+            # are handled by dispatch once the session resolves; any other is
+            # accepted and ignored without touching session state.
+            if "id" not in body and method not in _HANDLED_NOTIFICATIONS:
+                logger.debug("Ignoring unhandled notification: %s", method)
+                return _accepted_response()
+
             # 4. OTel counter
-            logger.info("Processing method: %s (id: %s)", method, request_id)
+            logger.info("Processing method: %s (id: %.80r)", method, request_id)
             if _request_counter is not None:
                 with contextlib.suppress(Exception):  # Meter failure must not break request handling
                     _request_counter.add(1, {"rpc.method": method})
@@ -2474,12 +2594,6 @@ def create_mcp_router(
             if isinstance(session_result, Response):
                 return session_result
             active_session_id, session_id_to_return, effective_protocol_version = session_result
-
-            # Notifications (method, no id) never get a JSON-RPC reply. Known ones
-            # are handled by dispatch; any other is accepted and ignored.
-            if "id" not in body and method not in _HANDLED_NOTIFICATIONS:
-                logger.debug("Ignoring unhandled notification: %s", method)
-                return _accepted_response()
 
             # 6. Dispatch
             if method == "tools/call" and _wants_sse(request):
@@ -2519,6 +2633,13 @@ def create_mcp_router(
                 code=-32603,
                 message=f"Internal error: {e}",
             )
+        except asyncio.CancelledError:
+            # A cancelled call gets no JSON-RPC reply; a real server-task cancellation propagates.
+            current = asyncio.current_task()
+            if current is not None and current.cancelling() > 0:
+                raise
+            logger.info("Request cancelled; returning no response")
+            return _accepted_response()
         except ClientDisconnect:
             # Client disconnected before request completed - normal behavior
             logger.info("Client disconnected during request processing")
