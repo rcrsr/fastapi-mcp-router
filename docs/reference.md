@@ -264,7 +264,7 @@ create_mcp_router(
 
 `tools/list`, `resources/list`, `resources/templates/list`, and `prompts/list` all accept an optional `cursor` param and return an opaque `nextCursor` when more items remain. Cursors are base64-encoded offsets (`fastapi_mcp_router.protocol.encode_cursor`/`paginate`) and are not stable across list mutations. Page size defaults to 100 items.
 
-Note: on `resources/list`, only the top-level `resources` array is paginated via `cursor`/`nextCursor`; the `resourceTemplates` array in the same response is always returned in full. Call `resources/templates/list` directly if templates also need to be paginated.
+`resources/list` returns only `resources`; templates are served by `resources/templates/list`.
 
 **Request (first page):**
 

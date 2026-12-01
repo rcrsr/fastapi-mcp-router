@@ -127,9 +127,7 @@ def _shape_resource(resource: Resource, protocol_version: str | None = None) -> 
 def _shape_resource_template(template: ResourceTemplate, protocol_version: str | None = None) -> dict[str, object]:
     """Format a resource template for the MCP wire protocol.
 
-    Shared by the ``resources/list`` inline ``resourceTemplates`` bundle and
-    the ``resources/templates/list`` method so both surfaces emit identical
-    shapes. Optional fields that are unset are omitted rather than emitted
+    Used by the ``resources/templates/list`` method. Optional fields that are unset are omitted rather than emitted
     as ``null``. Icons are only emitted when the negotiated protocol_version
     supports them ("2025-11-25" or later); the default of None omits icons
     regardless of whether the template defines them.
@@ -1676,7 +1674,6 @@ def create_mcp_router(
             if resource_registry is None or not resource_registry.has_resources():
                 raise MCPError(-32601, "Method not found: resources/list")
             resources = resource_registry.list_resources()
-            templates = resource_registry.list_templates()
             resources_cursor = params.get("cursor") if params else None
             resources_page_raw, resources_next_cursor = _paginate_or_raise(
                 resources,
@@ -1684,7 +1681,6 @@ def create_mcp_router(
             )
             resources_result: dict[str, object] = {
                 "resources": [_shape_resource(r, protocol_version) for r in resources_page_raw],
-                "resourceTemplates": [_shape_resource_template(t, protocol_version) for t in templates],
             }
             if resources_next_cursor is not None:
                 resources_result["nextCursor"] = resources_next_cursor

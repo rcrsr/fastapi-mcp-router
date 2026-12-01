@@ -906,19 +906,16 @@ async def test_resources_templates_list_omits_mime_type_when_unset() -> None:
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         templates_resp = await client.post("/mcp", json=_rpc("resources/templates/list"), headers=_MCP_HEADERS)
-        resources_resp = await client.post("/mcp", json=_rpc("resources/list"), headers=_MCP_HEADERS)
 
     templates_template = templates_resp.json()["result"]["resourceTemplates"][0]
-    resources_template = resources_resp.json()["result"]["resourceTemplates"][0]
 
     assert "mimeType" not in templates_template
-    assert "mimeType" not in resources_template
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_resources_list_and_templates_list_emit_identical_template_shape() -> None:
-    """resources/list's inline bundle and resources/templates/list share one shaper."""
+async def test_resources_list_omits_resource_templates_key() -> None:
+    """resources/list returns only resources; templates come from resources/templates/list."""
     registry = ResourceRegistry()
 
     @registry.resource(
@@ -937,9 +934,8 @@ async def test_resources_list_and_templates_list_emit_identical_template_shape()
         templates_resp = await client.post("/mcp", json=_rpc("resources/templates/list"), headers=_MCP_HEADERS)
         resources_resp = await client.post("/mcp", json=_rpc("resources/list"), headers=_MCP_HEADERS)
 
-    templates_shape = templates_resp.json()["result"]["resourceTemplates"][0]
-    resources_shape = resources_resp.json()["result"]["resourceTemplates"][0]
-    assert templates_shape == resources_shape
+    assert templates_resp.json()["result"]["resourceTemplates"][0]["uriTemplate"] == "notes://{id}"
+    assert "resourceTemplates" not in resources_resp.json()["result"]
 
 
 # ---------------------------------------------------------------------------
@@ -972,7 +968,7 @@ def _register_resource_with_icon(registry: ResourceRegistry) -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_resources_list_emits_icons_when_negotiated_version_supports_them() -> None:
-    """Icons appear in resources/list (both resources and resourceTemplates) at 2025-11-25."""
+    """Icons appear in resources/list resources at 2025-11-25."""
     registry = ResourceRegistry()
     _register_resource_with_icon(registry)
 
@@ -984,7 +980,6 @@ async def test_resources_list_emits_icons_when_negotiated_version_supports_them(
 
     result = resp.json()["result"]
     assert result["resources"][0]["icons"] == [{"src": "https://example.com/icon.png"}]
-    assert result["resourceTemplates"][0]["icons"] == [{"src": "https://example.com/icon.png"}]
 
 
 @pytest.mark.integration
@@ -1003,7 +998,6 @@ async def test_resources_list_omits_icons_below_negotiated_version(protocol_vers
 
     result = resp.json()["result"]
     assert "icons" not in result["resources"][0]
-    assert "icons" not in result["resourceTemplates"][0]
 
 
 @pytest.mark.integration
@@ -1097,7 +1091,6 @@ async def test_resources_list_omits_icons_when_no_protocol_version_header_sent()
 
     result = resp.json()["result"]
     assert "icons" not in result["resources"][0]
-    assert "icons" not in result["resourceTemplates"][0]
 
 
 @pytest.mark.unit
@@ -1244,5 +1237,5 @@ async def test_resources_list_wire_excludes_templated_uris_from_resources() -> N
 
     result = listed.json()["result"]
     assert [r["uri"] for r in result["resources"]] == ["a://static"]
-    assert [t["uriTemplate"] for t in result["resourceTemplates"]] == ["a://{id}/data"]
+    assert "resourceTemplates" not in result
     assert [t["uriTemplate"] for t in templates.json()["result"]["resourceTemplates"]] == ["a://{id}/data"]
