@@ -36,6 +36,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ValidationError
 from starlette.requests import ClientDisconnect
 from starlette.responses import Response
+from starlette.types import Receive, Scope, Send
 
 from fastapi_mcp_router.exceptions import MCPError, ToolError
 from fastapi_mcp_router.prompts import PromptRegistry
@@ -43,15 +44,20 @@ from fastapi_mcp_router.protocol import json_rpc_error, json_rpc_response, pagin
 from fastapi_mcp_router.registry import MCPToolRegistry
 from fastapi_mcp_router.resources import Resource, ResourceProvider, ResourceRegistry, ResourceTemplate
 from fastapi_mcp_router.session import (
+    _QUEUE_MAX,
     _SUBSCRIPTIONS_MAX,
     MCPLoggingHandler,
+    MessageSender,
     ProgressTracker,
     SamplingManager,
     SessionStore,
+    ToolContext,
+    _client_error_to_mcp_error,
 )
 from fastapi_mcp_router.telemetry import get_meter, get_tracer
 from fastapi_mcp_router.types import (
     AudioContent,
+    EmbeddedResource,
     EventSubscriber,
     Icon,
     ImageContent,
@@ -80,6 +86,9 @@ ToolFilter = Callable[[bool], list[str] | None]
 CompletionHandler = Callable[[dict, dict], Awaitable[dict[str, object]]]
 
 _ELICITATION_TIMEOUT = 30.0
+
+# Notifications dispatched to a handler; every other notification is ignored.
+_HANDLED_NOTIFICATIONS = frozenset({"notifications/initialized", "notifications/cancelled"})
 
 # Upper bound on concurrent enqueue_message() calls during a notification
 # fan-out (notify_resource_updated / _broadcast_list_changed). No numeric
@@ -230,11 +239,14 @@ _CONTENT_MODEL_BY_TYPE: dict[str, type[BaseModel]] = {
     "image": ImageContent,
     "audio": AudioContent,
     "resource_link": ResourceLinkContent,
+    "resource": EmbeddedResource,
 }
+
+_ContentBlock = TextContent | ImageContent | AudioContent | ResourceLinkContent | EmbeddedResource
 
 
 def _content_block_type(
-    block: TextContent | ImageContent | AudioContent | ResourceLinkContent | dict[str, object],
+    block: _ContentBlock | dict[str, object],
 ) -> str | None:
     """Read the ``type`` discriminator off a content block instance or dict."""
     if isinstance(block, dict):
@@ -244,7 +256,7 @@ def _content_block_type(
     return block_type if isinstance(block_type, str) else None
 
 
-def _validate_content_data_scheme(data: str, content_type: str) -> None:
+def _validate_content_data_scheme(data: str, content_type: str, field_name: str = "data") -> None:
     """Reject image/audio ``data`` values that carry a URI scheme.
 
     The flat wire shape stores raw base64 in ``data`` (never a ``data:`` URI
@@ -254,8 +266,9 @@ def _validate_content_data_scheme(data: str, content_type: str) -> None:
 
     Args:
         data: The candidate base64 payload.
-        content_type: The content block type ("image" or "audio"), used to
-            name the offending field in the error message.
+        content_type: The content block type ("image", "audio", or
+            "resource"), used to name the block in the error message.
+        field_name: The field holding the payload, named in the error message.
 
     Raises:
         MCPError: If ``data`` contains a URI scheme prefix.
@@ -267,22 +280,23 @@ def _validate_content_data_scheme(data: str, content_type: str) -> None:
     raise MCPError(
         code=-32602,
         message=(
-            f"Invalid {content_type} content: 'data' must be a raw base64-encoded string, not a {scheme!r} scheme value"
+            f"Invalid {content_type} content: '{field_name}' must be a raw base64-encoded string, "
+            f"not a {scheme!r} scheme value"
         ),
     )
 
 
 def build_content_block(
-    block: TextContent | ImageContent | AudioContent | ResourceLinkContent | dict[str, object],
+    block: _ContentBlock | dict[str, object],
     negotiated_version: str,
 ) -> dict[str, object]:
     """Build a single MCP content block for the wire.
 
     Accepts either a content model instance or an equivalent dict (keyed by a
     ``type`` discriminator: ``"text"``, ``"image"``, ``"audio"``, or
-    ``"resource_link"``) and serializes it to the wire shape, omitting unset
+    ``"resource_link"``, or ``"resource"``) and serializes it to the wire shape, omitting unset
     optional fields rather than emitting them as ``null``. ``ImageContent``,
-    ``AudioContent``, and ``ResourceLinkContent`` are emitted unconditionally
+    ``AudioContent``, ``ResourceLinkContent``, and ``EmbeddedResource`` are emitted unconditionally
     regardless of negotiated protocol version: image content has existed
     since the first spec revision, audio content was added in `2025-03-26`,
     and resource links in tool results were added in `2025-06-18`. None of
@@ -300,8 +314,8 @@ def build_content_block(
 
     Raises:
         MCPError: If the block's ``type`` is unrecognized, or if an
-            image/audio block's ``data`` field carries a URI scheme instead
-            of raw base64.
+            image/audio block's ``data`` (or embedded resource's ``blob``)
+            carries a URI scheme instead of raw base64.
 
     Example:
         >>> build_content_block(TextContent(text="hi"), "2025-06-18")
@@ -320,36 +334,49 @@ def build_content_block(
 
     if isinstance(model, (ImageContent, AudioContent)):
         _validate_content_data_scheme(model.data, model.type)
+    elif isinstance(model, EmbeddedResource) and model.resource.blob is not None:
+        _validate_content_data_scheme(model.resource.blob, model.type, "blob")
 
     return model.model_dump(exclude_none=True)
 
 
 _CONTENT_BLOCK_MODEL_TYPES: tuple[
-    type[TextContent], type[ImageContent], type[AudioContent], type[ResourceLinkContent]
-] = (TextContent, ImageContent, AudioContent, ResourceLinkContent)
+    type[TextContent], type[ImageContent], type[AudioContent], type[ResourceLinkContent], type[EmbeddedResource]
+] = (TextContent, ImageContent, AudioContent, ResourceLinkContent, EmbeddedResource)
+
+
+def _is_content_item(item: object) -> bool:
+    """Return True for a content model instance or a content-shaped dict."""
+    if isinstance(item, _CONTENT_BLOCK_MODEL_TYPES):
+        return True
+    if not isinstance(item, dict):
+        return False
+    item_type = item.get("type")
+    return isinstance(item_type, str) and item_type in _CONTENT_MODEL_BY_TYPE
 
 
 def _as_content_blocks(
     result: object,
-) -> list[TextContent | ImageContent | AudioContent | ResourceLinkContent] | None:
-    """Recognize a tool result as one or more content-block model instances.
+) -> list[_ContentBlock | dict[str, object]] | None:
+    """Recognize a tool result as one or more content blocks.
 
-    A tool may return a single content-block instance (e.g. ``ImageContent``)
-    or a list mixing content-block instances (e.g. ``[ImageContent(...),
-    TextContent(...)]``) to emit multiple blocks in one response.
+    A tool may return a single content block (a model instance such as
+    ``ImageContent``, or a dict whose ``type`` is one of ``text``, ``image``,
+    ``audio``, ``resource_link``, ``resource``) or a non-empty list in which
+    every item is such a block. Models and dicts may be mixed. Dicts without a
+    content ``type`` (plain data) are not content blocks.
 
     Args:
         result: The raw value returned by a tool handler.
 
     Returns:
-        A list of content-block instances if ``result`` matches one of the
-        recognized shapes, otherwise None so the caller falls back to
-        JSON/text wrapping.
+        A list of content blocks if ``result`` matches one of the recognized
+        shapes, otherwise None so the caller falls back to JSON/text wrapping.
     """
-    if isinstance(result, _CONTENT_BLOCK_MODEL_TYPES):
-        return [result]
-    if isinstance(result, list) and result and all(isinstance(item, _CONTENT_BLOCK_MODEL_TYPES) for item in result):
-        return cast("list[TextContent | ImageContent | AudioContent | ResourceLinkContent]", result)
+    if _is_content_item(result):
+        return [cast("_ContentBlock | dict[str, object]", result)]
+    if isinstance(result, list) and result and all(_is_content_item(item) for item in result):
+        return cast("list[_ContentBlock | dict[str, object]]", result)
     return None
 
 
@@ -389,6 +416,8 @@ class ElicitationManager:
         session_id: str,
         message: str,
         requested_schema: dict,
+        *,
+        send: MessageSender | None = None,
     ) -> dict[str, object]:
         """Send an elicitation/create request to the client and await the response.
 
@@ -400,12 +429,14 @@ class ElicitationManager:
             session_id: UUID4 string identifying the target session.
             message: Human-readable message to display to the user.
             requested_schema: JSON Schema dict describing the expected content.
+            send: Optional sender that replaces the session queue for the request.
 
         Returns:
             Dict with action ("accept", "decline", "cancel") and optional content.
 
         Raises:
             MCPError: -32603 if the client does not respond within 30 seconds.
+            MCPError: the client's error code if the client replies with an error.
         """
         request_id = str(uuid4())
         notification: dict[str, object] = {
@@ -420,7 +451,10 @@ class ElicitationManager:
         future: asyncio.Future = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
         try:
-            await self._session_store.enqueue_message(session_id, notification)
+            if send is not None:
+                await send(notification)
+            else:
+                await self._session_store.enqueue_message(session_id, notification)
             client_response = await asyncio.wait_for(future, timeout=_ELICITATION_TIMEOUT)
             action = client_response.get("action", "cancel")
             content = client_response.get("content")
@@ -453,21 +487,145 @@ class ElicitationManager:
         if future is not None and not future.done():
             future.set_result(response)
 
+    def handle_error(self, request_id: str, error: dict) -> None:
+        """Fail the waiting create call with the client's JSON-RPC error.
+
+        Silently ignores unknown IDs.
+
+        Args:
+            request_id: Request ID matching the original elicitation/create.
+            error: JSON-RPC error object with code and message.
+
+        Returns:
+            None
+        """
+        future = self._pending.get(request_id)
+        if future is not None and not future.done():
+            future.set_exception(_client_error_to_mcp_error(error))
+
+
+class _RequestStream:
+    """Private per-request message channel backing a tools/call SSE response.
+
+    Messages sent while the stream is open are framed onto the POST's own SSE
+    response. A bounded queue makes a producer wait when the client reads
+    slowly. ``None`` is the end-of-stream marker.
+    """
+
+    def __init__(self) -> None:
+        """Create an open stream with a queue bounded at the session queue size."""
+        self._queue: asyncio.Queue[dict | None] = asyncio.Queue(maxsize=_QUEUE_MAX)
+        self._closed = asyncio.Event()
+        self._in_flight: dict | None = None
+        self.flush: asyncio.Task[None] | None = None
+
+    @property
+    def is_open(self) -> bool:
+        """Whether the stream can still accept messages."""
+        return not self._closed.is_set()
+
+    async def send(self, message: dict | None) -> bool:
+        """Queue a message for the stream, waiting while the queue is full.
+
+        Args:
+            message: JSON-RPC message, or None to end the stream.
+
+        Returns:
+            True if queued, False if the stream closed before it could be.
+            A producer blocked on a full queue can, in rare cases, still have
+            its put complete after ``drain`` freed a slot; that message then
+            sits in the closed, never-read queue.
+        """
+        if self._closed.is_set():
+            return False
+        put = asyncio.ensure_future(self._queue.put(message))
+        closed = asyncio.ensure_future(self._closed.wait())
+        try:
+            await asyncio.wait({put, closed}, return_when=asyncio.FIRST_COMPLETED)
+            return put.done() and not put.cancelled()
+        finally:
+            put.cancel()
+            closed.cancel()
+
+    def close(self) -> None:
+        """Stop accepting messages and release producers waiting on a full queue."""
+        self._closed.set()
+
+    async def frames(self) -> AsyncGenerator[str]:
+        """Yield SSE data frames until the end-of-stream marker.
+
+        The message behind the last yielded frame stays recorded as in flight
+        until the consumer asks for the next one, so a frame whose send failed
+        or was cancelled can still be recovered by ``drain``.
+
+        Yields:
+            ``data: <json>\\n\\n`` frames.
+        """
+        while True:
+            self._in_flight = None
+            message = await self._queue.get()
+            if message is None:
+                return
+            self._in_flight = message
+            yield f"data: {json.dumps(message)}\n\n"
+
+    async def wait_flushed(self) -> None:
+        """Wait for the post-close leftover flush so later messages queue behind it."""
+        if self.flush is not None:
+            await asyncio.shield(self.flush)
+
+    def drain(self) -> list[dict]:
+        """Remove and return messages that were queued but never delivered.
+
+        Includes the frame that was being sent when the stream ended, since its
+        delivery cannot be confirmed.
+        """
+        pending: list[dict] = []
+        if self._in_flight is not None:
+            pending.append(self._in_flight)
+            self._in_flight = None
+        while not self._queue.empty():
+            message = self._queue.get_nowait()
+            if message is not None:
+                pending.append(message)
+        return pending
+
 
 def _validate_elicitation_content(content: object, schema: dict) -> None:
-    """Validate elicitation content against a JSON Schema (basic type checking).
+    """Validate elicitation content against a JSON Schema (limited checks).
 
-    Performs structural type validation based on the schema's ``type`` and
-    ``properties`` fields. Only validates ``type`` and required field presence.
-    Full JSON Schema validation requires an external library not in scope.
+    Checks the top-level ``type``; required field presence for object schemas;
+    and enum/const membership (``enum`` or ``oneOf``/``anyOf`` ``const``) for
+    string properties and array items, keeping bool and number distinct
+    (``True`` never matches ``1``; ``1.0`` matches ``1``). Full JSON Schema
+    validation requires an external library not in scope.
 
     Args:
         content: The content value returned by the client.
         schema: JSON Schema dict with optional ``type`` and ``properties``.
 
     Raises:
-        MCPError: -32602 if content type or required properties do not match.
+        MCPError: -32602 if content type or required properties do not match,
+            or if a field value is outside its allowed values.
     """
+
+    def is_allowed(value: object, allowed: list) -> bool:
+        """Return True if an allowed value equals ``value`` and both or neither are bool."""
+        return any(isinstance(a, bool) == isinstance(value, bool) and a == value for a in allowed)
+
+    def allowed_values(field_schema: dict) -> list | None:
+        """Return values allowed via ``enum`` or ``oneOf``/``anyOf`` ``const``, or None."""
+        enum = field_schema.get("enum")
+        if isinstance(enum, list):
+            return enum
+        for key in ("oneOf", "anyOf"):
+            entries = field_schema.get(key)
+            if isinstance(entries, list):
+                consts = [e["const"] for e in entries if isinstance(e, dict) and "const" in e]
+                if consts:
+                    return consts
+        return None
+
     schema_type = schema.get("type")
     if schema_type == "object":
         if not isinstance(content, dict):
@@ -482,6 +640,30 @@ def _validate_elicitation_content(content: object, schema: dict) -> None:
                     raise MCPError(
                         code=-32602,
                         message=f"Elicitation content missing required field: {field_name}",
+                    )
+        properties = schema.get("properties")
+        if isinstance(properties, dict):
+            for field_name, value in content.items():
+                prop = properties.get(field_name)
+                if not isinstance(prop, dict):
+                    continue
+                if prop.get("type") == "array" and isinstance(prop.get("items"), dict):
+                    allowed = allowed_values(prop["items"])
+                    multi = True
+                elif prop.get("type") == "string":
+                    allowed = allowed_values(prop)
+                    multi = False
+                else:
+                    continue
+                if allowed is None:
+                    continue
+                values = value if multi and isinstance(value, list) else [value]
+                if (multi and not isinstance(value, list)) or any(not is_allowed(v, allowed) for v in values):
+                    raise MCPError(
+                        code=-32602,
+                        message=(
+                            f"Elicitation content field {field_name!r} has value {value!r} outside the allowed values"
+                        ),
                     )
     elif schema_type == "array":
         if not isinstance(content, list):
@@ -745,6 +927,9 @@ def create_mcp_router(
     router = APIRouter()
 
     # Create ProgressTracker for stateful mode; None in stateless mode
+    # Strong references keep streaming tools/call tasks alive until they finish.
+    _running_calls: set[asyncio.Task[None]] = set()
+
     _progress_tracker = ProgressTracker(session_store=session_store) if session_store is not None else None
 
     # Create SamplingManager for stateful mode; None in stateless mode
@@ -1206,21 +1391,33 @@ def create_mcp_router(
         logger.info("Session deleted: %s", session_id_hdr)
         return Response(status_code=204)
 
+    def _accepted_response() -> Response:
+        """Build the 202 Accepted response with an empty body.
+
+        MCP Streamable HTTP requires this for POSTed JSON-RPC responses and
+        notifications. No body means no JSON content type is set.
+
+        Returns:
+            Response with status 202 and no body.
+        """
+        return Response(status_code=202)
+
     def _parse_and_validate(
         raw_body: bytes,
-    ) -> tuple[dict, str | None, object, dict] | JSONResponse:
+    ) -> tuple[dict, str | None, object, dict] | Response:
         """Parse raw bytes into JSON-RPC body and extract fields.
 
         Returns (body, method, request_id, params) on success.
-        Returns JSONResponse directly on any validation failure.
-        Caller: if isinstance(result, JSONResponse): return result
+        Returns a Response directly on validation failure, or the 202 accepted
+        response for a client JSON-RPC response (after correlation).
+        Caller: if isinstance(result, Response): return result
 
         Args:
             raw_body: Raw request body bytes to parse.
 
         Returns:
             Tuple (body, method, request_id, params) on success, or
-            JSONResponse on parse/validation failure.
+            Response on parse/validation failure or for a client response.
         """
         if not raw_body or raw_body.strip() == b"":
             logger.info("Empty body received - returning server info")
@@ -1258,7 +1455,17 @@ def create_mcp_router(
                 _sampling_manager.handle_response(response_id, response_result)
             if _elicitation_manager is not None:
                 _elicitation_manager.handle_response(response_id, response_result)
-            return JSONResponse(status_code=200, content={})
+            return _accepted_response()
+
+        # A client error reply to a server-initiated request fails the waiting call.
+        if "error" in body and "id" in body and method is None:
+            response_id = str(body["id"])
+            client_error: dict = body["error"] if isinstance(body["error"], dict) else {}
+            if _sampling_manager is not None:
+                _sampling_manager.handle_error(response_id, client_error)
+            if _elicitation_manager is not None:
+                _elicitation_manager.handle_error(response_id, client_error)
+            return _accepted_response()
 
         if body.get("jsonrpc") != "2.0":
             logger.warning("Invalid JSON-RPC version: %s", body.get("jsonrpc"))
@@ -1487,6 +1694,81 @@ def create_mcp_router(
         # Path 3: stateless — no session to consult, use the header-derived version
         return (None, None, protocol_version)
 
+    def _build_tool_context(
+        sender: MessageSender | None,
+        active_session_id: str | None,
+        tool_name: str,
+        progress_cb: object | None,
+    ) -> ToolContext:
+        """Bind a ToolContext to one tools/call request.
+
+        Operations the connection cannot support (stateless mode) stay unbound
+        and degrade as documented on ToolContext.
+
+        Args:
+            sender: Message sender for this request, or None when stateless.
+            active_session_id: Current session ID, or None in stateless mode.
+            tool_name: Tool name, used as the default log logger name.
+            progress_cb: Progress closure for this request, or None.
+
+        Returns:
+            ToolContext bound to the request.
+        """
+        if sender is None or session_store is None or active_session_id is None:
+            return ToolContext()
+        store_ref = session_store
+        sid = active_session_id
+        send_ref = sender
+        sampling_ref = _sampling_manager
+        elicitation_ref = _elicitation_manager
+        logging_ref = _logging_handler
+
+        async def _require_capability(capability: str, label: str) -> None:
+            session = await store_ref.get(sid)
+            client_caps = session.capabilities if session is not None else None
+            if not isinstance(client_caps, dict) or capability not in client_caps:
+                raise MCPError(code=-32601, message=f"Client does not support {label}")
+
+        async def _log(level: str, data: object, logger_name: str | None) -> None:
+            if logging_ref is not None:
+                await logging_ref.log_message(sid, level, logger_name or tool_name, data, send=send_ref)
+
+        async def _sample(
+            messages: list[dict],
+            *,
+            max_tokens: int,
+            system_prompt: str | None = None,
+            temperature: float | None = None,
+            stop_sequences: list[str] | None = None,
+            model_preferences: dict | None = None,
+        ) -> dict:
+            await _require_capability("sampling", "sampling")
+            if sampling_ref is None:
+                raise MCPError(code=-32601, message="Sampling requires stateful mode")
+            return await sampling_ref.create_message(
+                sid,
+                messages,
+                model_preferences=model_preferences,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                stop_sequences=stop_sequences,
+                send=send_ref,
+            )
+
+        async def _elicit(message: str, requested_schema: dict) -> dict:
+            await _require_capability("elicitation", "elicitation")
+            if elicitation_ref is None:
+                raise MCPError(code=-32601, message="Elicitation requires stateful mode")
+            return cast(dict, await elicitation_ref.create(sid, message, requested_schema, send=send_ref))
+
+        return ToolContext(
+            progress=cast("Callable[[int, int, str | None], Awaitable[None]] | None", progress_cb),
+            log=_log,
+            sample=_sample,
+            elicit=_elicit,
+        )
+
     async def _dispatch_method(
         method: str | None,
         params: dict,
@@ -1496,10 +1778,11 @@ def create_mcp_router(
         is_oauth_connection: bool,
         active_session_id: str | None,
         protocol_version: str,
-    ) -> dict | JSONResponse:
+        stream: _RequestStream | None = None,
+    ) -> dict | Response:
         """Route method to handler, return result dict or early-exit JSONResponse.
 
-        Notifications return JSONResponse(202) directly.
+        Notifications return the shared 202 accepted response directly.
         Unknown method returns JSONResponse via json_rpc_error(-32601).
         All other methods return dict.
 
@@ -1512,6 +1795,9 @@ def create_mcp_router(
             is_oauth_connection: True when connection uses Bearer token auth.
             active_session_id: Current session ID, or None in stateless mode.
             protocol_version: Negotiated MCP protocol version string.
+            stream: Per-request SSE stream for tools/call, or None. While open,
+                messages emitted during the call go onto it; afterwards, and
+                when None, they go to the session queue.
 
         Returns:
             Result dict on success, or JSONResponse for notifications/errors.
@@ -1519,17 +1805,21 @@ def create_mcp_router(
         if method == "notifications/initialized" and request_id is None:
             logger.info("Handling notifications/initialized")
             handle_initialized()
-            return JSONResponse(status_code=202, content={})
+            return _accepted_response()
 
         if method == "notifications/cancelled":
-            request_id_to_cancel = params.get("requestId") or params.get("id") if params else None
+            request_id_to_cancel = None
+            if params:
+                request_id_to_cancel = params.get("requestId")
+                if request_id_to_cancel is None:
+                    request_id_to_cancel = params.get("id")
             logger.debug(
                 "Received notifications/cancelled for requestId: %s",
                 request_id_to_cancel,
             )
-            if _progress_tracker is not None and request_id_to_cancel is not None:
-                _progress_tracker.request_cancellation(str(request_id_to_cancel))
-            return JSONResponse(status_code=202, content={})
+            if _progress_tracker is not None and active_session_id is not None and request_id_to_cancel is not None:
+                _progress_tracker.request_cancellation(f"{active_session_id}\x1f{request_id_to_cancel}")
+            return _accepted_response()
 
         if method == "initialize":
             logger.info(
@@ -1585,33 +1875,59 @@ def create_mcp_router(
 
             # create per-request progress callback in stateful mode
             # pass None in stateless mode (registry injects no-op)
+            cancel_key: str | None = None
             try:
-                if _progress_tracker is not None and active_session_id is not None:
+                sender: MessageSender | None = None
+                if session_store is not None and active_session_id is not None:
+                    store_ref = session_store
+                    sid = active_session_id
+
+                    async def _send(message: dict) -> None:
+                        if stream is not None:
+                            if await stream.send(message):
+                                return
+                            await stream.wait_flushed()
+                        await store_ref.enqueue_message(sid, message)
+
+                    sender = _send
+
+                progress_cb: object | None = None
+                if _progress_tracker is not None and active_session_id is not None and sender is not None:
                     _meta = params.get("_meta")
                     progress_token = _meta.get("progressToken") if isinstance(_meta, dict) else None
-                    rpc_request_id = str(progress_token or request_id)
+                    # Cancellation is keyed on (session id, str(request id)); the wire token
+                    # is client-supplied only and keeps its JSON type.
+                    cancel_key = f"{active_session_id}\x1f{request_id}"
+                    own_cancel_key = cancel_key
                     tracker_ref = _progress_tracker
                     captured_session_id = active_session_id
-                    captured_request_id = rpc_request_id
+                    send_ref = sender
 
                     async def _progress_callback(
                         current: int,
                         total: int,
                         message: str | None = None,
                     ) -> None:
-                        await tracker_ref.report_progress(
-                            captured_session_id,
-                            captured_request_id,
-                            current,
-                            total,
-                            message,
-                        )
-                        if tracker_ref.is_cancelled(captured_request_id):
-                            raise asyncio.CancelledError(f"Request {captured_request_id} cancelled")
+                        if tracker_ref.is_cancelled(own_cancel_key):
+                            raise asyncio.CancelledError(f"Request {request_id} cancelled")
+                        if progress_token is not None:
+                            await tracker_ref.report_progress(
+                                captured_session_id,
+                                cast("str | int", progress_token),
+                                current,
+                                total,
+                                message,
+                                send=send_ref,
+                            )
 
-                    progress_cb: object | None = _progress_callback
-                else:
-                    progress_cb = None
+                    progress_cb = _progress_callback
+
+                tool_context = _build_tool_context(
+                    sender,
+                    active_session_id,
+                    str(tool_name),
+                    progress_cb,
+                )
 
                 return await handle_tools_call(
                     registry,
@@ -1623,6 +1939,7 @@ def create_mcp_router(
                     progress_callback=progress_cb,
                     sampling_manager=_sampling_manager,
                     negotiated_version=protocol_version,
+                    tool_context=tool_context,
                 )
             except Exception as _tools_call_exc:
                 if _span is not None:
@@ -1630,6 +1947,8 @@ def create_mcp_router(
                         _span.set_attribute("error.type", type(_tools_call_exc).__name__)
                 raise
             finally:
+                if _progress_tracker is not None and cancel_key is not None:
+                    _progress_tracker.clear_cancellation(cancel_key)
                 if _span_cm is not None:
                     with contextlib.suppress(Exception):
                         _exc_info = sys.exc_info()
@@ -1782,22 +2101,148 @@ def create_mcp_router(
                 completion_dict["values"] = raw_values[:100]
             return {"completion": completion_dict}
 
-        if method == "elicitation/create":
-            logger.info("Handling elicitation/create request")
-            if session_store is None or _elicitation_manager is None:
-                raise MCPError(
-                    code=-32601,
-                    message="elicitation/create requires stateful mode",
-                )
-            elicit_message = params.get("message", "") if params else ""
-            requested_schema = params.get("requestedSchema", {}) if params else {}
-            return await _elicitation_manager.create(
-                active_session_id or "",
-                str(elicit_message),
-                requested_schema if isinstance(requested_schema, dict) else {},
-            )
-
         raise MCPError(-32601, f"Method not found: {method}")
+
+    def _wants_sse(request: Request) -> bool:
+        """Return True when the response should be SSE-framed.
+
+        True when Accept includes text/event-stream AND a session_store is configured.
+        """
+        return "text/event-stream" in request.headers.get("Accept", "") and session_store is not None
+
+    def _sse_headers(session_id_to_return: str | None) -> dict[str, str]:
+        """Build SSE response headers, including Mcp-Session-Id when present."""
+        headers: dict[str, str] = {"Cache-Control": "no-cache"}
+        if session_id_to_return:
+            headers["Mcp-Session-Id"] = session_id_to_return
+            logger.info(
+                "Including Mcp-Session-Id header in SSE response: %s",
+                session_id_to_return,
+            )
+        return headers
+
+    def _response_text(response: Response) -> str:
+        """Decode a Response body to text for use in an SSE data frame."""
+        raw_body = response.body
+        return bytes(raw_body).decode() if isinstance(raw_body, memoryview) else raw_body.decode()
+
+    def _stream_tools_call(
+        request: Request,
+        background_tasks: BackgroundTasks,
+        method_params: dict,
+        request_id: object,
+        is_oauth_connection: bool,
+        active_session_id: str | None,
+        session_id_to_return: str | None,
+        protocol_version: str,
+    ) -> StreamingResponse:
+        """Run tools/call as a task and stream its messages and final response.
+
+        Messages the tool emits arrive as SSE frames on this POST's own stream,
+        followed by exactly one response frame (none when the call is
+        cancelled), after which the stream closes. If the client disconnects
+        the tool keeps running: later messages go to the session queue and a
+        final response that cannot be delivered is logged.
+
+        Args:
+            request: FastAPI Request object.
+            background_tasks: FastAPI BackgroundTasks, run after the stream ends.
+            method_params: Parsed params of the tools/call request.
+            request_id: JSON-RPC request ID.
+            is_oauth_connection: True when connection uses Bearer token auth.
+            active_session_id: Current session ID.
+            session_id_to_return: Session ID for the response header, or None.
+            protocol_version: Negotiated MCP protocol version string.
+
+        Returns:
+            StreamingResponse with text/event-stream media type.
+        """
+        stream = _RequestStream()
+
+        async def _run() -> None:
+            final: dict | None = None
+            try:
+                dispatched = await _dispatch_method(
+                    "tools/call",
+                    method_params,
+                    request_id,
+                    request,
+                    background_tasks,
+                    is_oauth_connection,
+                    active_session_id,
+                    protocol_version,
+                    stream,
+                )
+                if isinstance(dispatched, Response):
+                    final = json.loads(_response_text(dispatched))
+                else:
+                    final = json.loads(_response_text(json_rpc_response(request_id, dispatched)))
+            except MCPError as e:
+                logger.warning("MCP protocol error: %s (code: %s)", e.message, e.code)
+                final = json.loads(
+                    _response_text(json_rpc_error(request_id=request_id, code=e.code, message=e.message, data=e.data))
+                )
+            except asyncio.CancelledError:
+                logger.info("tools/call %s cancelled; closing stream without a response", request_id)
+                current = asyncio.current_task()
+                if current is not None and current.cancelling() > 0:
+                    await stream.send(None)
+                    raise
+            except Exception as e:
+                logger.error("Internal error: %s", e, exc_info=True)
+                final = json.loads(
+                    _response_text(json_rpc_error(request_id=request_id, code=-32603, message=f"Internal error: {e}"))
+                )
+            if final is not None and not await stream.send(final):
+                _warn_response_dropped()
+            await stream.send(None)
+
+        def _warn_response_dropped() -> None:
+            logger.warning("Client disconnected; response for request %s dropped before delivery", request_id)
+
+        task = asyncio.ensure_future(_run())
+        _running_calls.add(task)
+        task.add_done_callback(_running_calls.discard)
+
+        async def _flush_leftovers() -> None:
+            # Messages with a "method" only exist when a session sender is set,
+            # so a session id and store are present whenever one is queued.
+            for leftover in stream.drain():
+                if "method" not in leftover:
+                    _warn_response_dropped()
+                    continue
+                try:
+                    if active_session_id is None or session_store is None:
+                        raise RuntimeError("no session to receive undelivered message")
+                    await session_store.enqueue_message(active_session_id, leftover)
+                except Exception:
+                    logger.error(
+                        "Failed to move undelivered message to the session queue for request %s",
+                        request_id,
+                        exc_info=True,
+                    )
+
+        class _ClosingStreamingResponse(StreamingResponse):
+            """Closes the request stream however the response ends.
+
+            Runs on both ASGI disconnect paths (cancellation and send errors)
+            without relying on the body iterator being garbage-collected.
+            """
+
+            async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+                try:
+                    await super().__call__(scope, receive, send)
+                finally:
+                    stream.close()
+                    flush = stream.flush = asyncio.ensure_future(_flush_leftovers())
+                    _running_calls.add(flush)
+                    flush.add_done_callback(_running_calls.discard)
+
+        return _ClosingStreamingResponse(
+            stream.frames(),
+            media_type="text/event-stream",
+            headers=_sse_headers(session_id_to_return),
+        )
 
     def _format_response(
         result: dict,
@@ -1824,19 +2269,9 @@ def create_mcp_router(
         """
         response = json_rpc_response(request_id, result)
 
-        accept_header = request.headers.get("Accept", "")
-        wants_sse = "text/event-stream" in accept_header
-        if wants_sse and session_store is not None:
-            sse_headers: dict[str, str] = {"Cache-Control": "no-cache"}
-            if session_id_to_return:
-                sse_headers["Mcp-Session-Id"] = session_id_to_return
-                logger.info(
-                    "Including Mcp-Session-Id header in SSE response: %s",
-                    session_id_to_return,
-                )
-
-            raw_body = response.body
-            result_body = bytes(raw_body).decode() if isinstance(raw_body, memoryview) else raw_body.decode()
+        if _wants_sse(request):
+            sse_headers = _sse_headers(session_id_to_return)
+            result_body = _response_text(response)
 
             async def _single_event() -> AsyncGenerator[str]:
                 yield f"data: {result_body}\n\n"
@@ -1891,7 +2326,7 @@ def create_mcp_router(
     async def handle_mcp_request(
         request: Request,
         background_tasks: BackgroundTasks,
-    ) -> JSONResponse | StreamingResponse:
+    ) -> Response:
         """
         Handle MCP JSON-RPC request.
 
@@ -1917,6 +2352,8 @@ def create_mcp_router(
         Status Codes:
             - 200: Successful JSON-RPC response or JSON-RPC error (including
               unsupported protocol version, -32602)
+            - 202: Accepted, empty body: a client JSON-RPC response or a
+              notification (a message with a method and no id)
             - 400: Invalid request (missing session ID when required)
             - 401: Authentication required or identity not found
             - 404: Session terminated, expired, or unknown (stateful mode)
@@ -2019,7 +2456,7 @@ def create_mcp_router(
             # 2. Parse
             raw_body = await request.body()
             parsed = _parse_and_validate(raw_body)
-            if isinstance(parsed, JSONResponse):
+            if isinstance(parsed, Response):
                 return parsed
             body, method, request_id, params = parsed
 
@@ -2034,11 +2471,28 @@ def create_mcp_router(
             # 5. Session
             is_oauth_connection = _bearer_token is not None
             session_result = await _resolve_session(method, request, is_oauth_connection, body, protocol_version)
-            if isinstance(session_result, JSONResponse):
+            if isinstance(session_result, Response):
                 return session_result
             active_session_id, session_id_to_return, effective_protocol_version = session_result
 
+            # Notifications (method, no id) never get a JSON-RPC reply. Known ones
+            # are handled by dispatch; any other is accepted and ignored.
+            if "id" not in body and method not in _HANDLED_NOTIFICATIONS:
+                logger.debug("Ignoring unhandled notification: %s", method)
+                return _accepted_response()
+
             # 6. Dispatch
+            if method == "tools/call" and _wants_sse(request):
+                return _stream_tools_call(
+                    request,
+                    background_tasks,
+                    params,
+                    request_id,
+                    is_oauth_connection,
+                    active_session_id,
+                    session_id_to_return,
+                    effective_protocol_version,
+                )
             dispatch_result = await _dispatch_method(
                 method,
                 params,
@@ -2049,7 +2503,7 @@ def create_mcp_router(
                 active_session_id,
                 effective_protocol_version,
             )
-            if isinstance(dispatch_result, JSONResponse):
+            if isinstance(dispatch_result, Response):
                 return dispatch_result
 
             # 7. Format
@@ -2744,6 +3198,7 @@ async def handle_tools_call(
     progress_callback: object | None = None,
     sampling_manager: object | None = None,
     negotiated_version: str = _SUPPORTED_PROTOCOL_VERSIONS[-1],
+    tool_context: object | None = None,
 ) -> dict[str, object]:
     """
     Handle tools/call request.
@@ -2788,6 +3243,8 @@ async def handle_tools_call(
             blocks when a tool returns content-block model instances.
             Defaults to the oldest supported version (most restrictive
             gating) when not explicitly provided.
+        tool_context: Optional ToolContext injected into tools that declare a
+            ``ToolContext`` parameter. A detached context is used when None.
 
     Returns:
         Dictionary containing:
@@ -2877,6 +3334,7 @@ async def handle_tools_call(
             stateful=use_stateful_streaming,
             progress_callback=progress_callback,
             sampling_manager=sampling_manager,
+            tool_context=tool_context,
         )
 
         # Stateful generator — collect all yielded items into a list for the POST response

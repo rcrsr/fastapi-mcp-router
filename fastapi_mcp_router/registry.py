@@ -138,6 +138,23 @@ def _is_sampling_manager_annotation(annotation: object) -> bool:
     return annotation is SamplingManager
 
 
+def _is_tool_context_annotation(annotation: object) -> bool:
+    """Check if an annotation is the ToolContext class.
+
+    Performs identity comparison against ToolContext from session. The import
+    is deferred to avoid a circular dependency at module load time.
+
+    Args:
+        annotation: The parameter annotation to check.
+
+    Returns:
+        True if annotation is exactly ToolContext
+    """
+    from fastapi_mcp_router.session import ToolContext
+
+    return annotation is ToolContext
+
+
 class ToolDefinition:
     """Internal storage for tool metadata.
 
@@ -524,6 +541,10 @@ class MCPToolRegistry:
             if _is_sampling_manager_annotation(param.annotation):
                 continue
 
+            # Skip ToolContext parameters (injected at call time, not from client)
+            if _is_tool_context_annotation(param.annotation):
+                continue
+
             # Extract type annotation
             param_type = param.annotation
             if param_type is Parameter.empty:
@@ -698,6 +719,7 @@ class MCPToolRegistry:
         stateful: bool = False,
         progress_callback: object | None = None,
         sampling_manager: object | None = None,
+        tool_context: object | None = None,
     ) -> object:
         """Call registered tool with arguments and optional injection.
 
@@ -766,6 +788,8 @@ class MCPToolRegistry:
             sampling_manager: Optional SamplingManager for server-to-client LLM
                 sampling. Injected into tools that have a SamplingManager parameter.
                 When None, parameter is not injected.
+            tool_context: Optional ToolContext injected into tools that have a
+                ToolContext parameter. When None, a detached ToolContext is injected.
 
         Returns:
             Tool execution result (any JSON-serializable value).
@@ -831,7 +855,7 @@ class MCPToolRegistry:
         try:
             sig = signature(tool.handler)
             call_kwargs = await self._inject_parameters(
-                name, sig, arguments, request, background_tasks, progress_callback, sampling_manager
+                name, sig, arguments, request, background_tasks, progress_callback, sampling_manager, tool_context
             )
 
             if tool.is_generator:
@@ -878,6 +902,7 @@ class MCPToolRegistry:
         background_tasks: object | None,
         progress_callback: object | None,
         sampling_manager: object | None,
+        tool_context: object | None = None,
     ) -> dict[str, object]:
         """Build call_kwargs by injecting framework objects into tool parameters.
 
@@ -895,6 +920,8 @@ class MCPToolRegistry:
             progress_callback: Optional ProgressCallback to inject; a no-op is
                 injected when None so the tool can call it unconditionally.
             sampling_manager: Optional SamplingManager to inject.
+            tool_context: Optional ToolContext to inject; a detached ToolContext
+                is injected when None.
 
         Returns:
             Populated call_kwargs dict ready to unpack into the tool handler.
@@ -905,6 +932,8 @@ class MCPToolRegistry:
                 sampling_manager is None.
         """
         from fastapi import BackgroundTasks, Request
+
+        from fastapi_mcp_router.session import ToolContext
 
         call_kwargs = dict(arguments)
 
@@ -952,6 +981,10 @@ class MCPToolRegistry:
                         message="Sampling requires stateful mode with sampling_enabled=True",
                     )
                 # else: optional param, pass None implicitly
+
+            # Check if parameter is typed as ToolContext
+            elif _is_tool_context_annotation(param.annotation):
+                call_kwargs[param_name] = tool_context if tool_context is not None else ToolContext()
 
             # Check if parameter has Depends() default - resolve at runtime
             # Use class name check since Depends is a special marker

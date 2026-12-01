@@ -27,7 +27,7 @@ import json
 import logging
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Protocol, runtime_checkable
@@ -66,6 +66,9 @@ class _AsyncRedisClient(Protocol):
 
 logger = logging.getLogger(__name__)
 
+# Delivers one JSON-RPC message to the client, replacing the session queue.
+MessageSender = Callable[[dict], Awaitable[None]]
+
 _QUEUE_MAX = 1000
 _SUBSCRIPTIONS_MAX = 100
 _SCAN_MGET_CHUNK_SIZE = 500
@@ -83,8 +86,8 @@ class Session:
         created_at: UTC datetime when the session was created, immutable.
         last_activity: UTC datetime of the last access; updated on each get().
         protocol_version: Negotiated MCP protocol version string.
-        client_info: Client capabilities dict from the initialize request.
-        capabilities: Negotiated server capabilities dict.
+        client_info: Client implementation info (clientInfo) from the initialize request.
+        capabilities: Client capabilities from the initialize request.
         message_queue: Queued server-to-client messages, max 1000.
         subscriptions: Resource URIs with active subscriptions, max 100.
     """
@@ -124,8 +127,8 @@ class SessionStore(ABC):
 
         Args:
             protocol_version: Negotiated MCP protocol version string.
-            client_info: Client capabilities dict from the initialize request.
-            capabilities: Negotiated server capabilities dict.
+            client_info: Client implementation info (clientInfo) from the initialize request.
+            capabilities: Client capabilities from the initialize request.
 
         Returns:
             Newly created Session with generated session_id and UTC timestamps.
@@ -247,8 +250,8 @@ class InMemorySessionStore(SessionStore):
 
         Args:
             protocol_version: Negotiated MCP protocol version string.
-            client_info: Client capabilities dict from the initialize request.
-            capabilities: Negotiated server capabilities dict.
+            client_info: Client implementation info (clientInfo) from the initialize request.
+            capabilities: Client capabilities from the initialize request.
 
         Returns:
             Newly created Session stored in memory.
@@ -458,8 +461,8 @@ class RedisSessionStore(SessionStore):
 
         Args:
             protocol_version: Negotiated MCP protocol version string.
-            client_info: Client capabilities dict from the initialize request.
-            capabilities: Negotiated server capabilities dict.
+            client_info: Client implementation info (clientInfo) from the initialize request.
+            capabilities: Client capabilities from the initialize request.
 
         Returns:
             Newly created Session stored in Redis.
@@ -726,10 +729,12 @@ class ProgressTracker:
     async def report_progress(
         self,
         session_id: str,
-        request_id: str,
+        request_id: str | int,
         current: int,
         total: int,
         message: str | None,
+        *,
+        send: MessageSender | None = None,
     ) -> None:
         """Enqueue a notifications/progress JSON-RPC notification.
 
@@ -739,10 +744,11 @@ class ProgressTracker:
 
         Args:
             session_id: UUID4 string identifying the target session.
-            request_id: JSON-RPC request ID used as the progressToken.
+            request_id: Progress token emitted unchanged (str or int).
             current: Number of units of work completed.
             total: Total units of work expected.
             message: Optional human-readable status message; omitted when None.
+            send: Optional sender that replaces the session queue for this message.
 
         Returns:
             None
@@ -760,7 +766,10 @@ class ProgressTracker:
             "params": params,
         }
         try:
-            await self._session_store.enqueue_message(session_id, notification)
+            if send is not None:
+                await send(notification)
+            else:
+                await self._session_store.enqueue_message(session_id, notification)
         except Exception:
             logger.exception(
                 "Failed to enqueue progress notification for session %s request %s",
@@ -814,6 +823,50 @@ _LOG_LEVEL_PRIORITY: dict[str, int] = {
     "alert": 6,
     "emergency": 7,
 }
+
+
+def _normalise_log_level(level: object) -> str:
+    """Lower-case a log level and check it against the known MCP levels.
+
+    Args:
+        level: Log level value (case-insensitive).
+
+    Returns:
+        Normalised (lowercase) log level string.
+
+    Raises:
+        MCPError: -32602 if level is not a recognised log level string.
+    """
+    normalised = level.lower() if isinstance(level, str) else str(level).lower()
+    if normalised not in _LOG_LEVEL_PRIORITY:
+        valid = ", ".join(_LOG_LEVEL_PRIORITY)
+        raise MCPError(
+            code=-32602,
+            message=f"Invalid log level: {level!r}. Valid levels: {valid}",
+        )
+    return normalised
+
+
+def _client_error_to_mcp_error(error: object) -> MCPError:
+    """Convert a client JSON-RPC error object into an MCPError.
+
+    Args:
+        error: Client error object; non-dict values yield the defaults.
+
+    Returns:
+        MCPError with the client's integer code and string message, falling
+        back to -32603 and "Client returned an error".
+    """
+    code = -32603
+    message = "Client returned an error"
+    if isinstance(error, dict):
+        raw_code = error.get("code")
+        if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+            code = raw_code
+        raw_message = error.get("message")
+        if isinstance(raw_message, str):
+            message = raw_message
+    return MCPError(code=code, message=message)
 
 
 class SamplingManager:
@@ -872,6 +925,8 @@ class SamplingManager:
         temperature: float | None = None,
         max_tokens: int | None = None,
         stop_sequences: list[str] | None = None,
+        *,
+        send: MessageSender | None = None,
     ) -> dict:
         """Send a sampling/createMessage request to the client and await the response.
 
@@ -886,13 +941,15 @@ class SamplingManager:
             temperature: Optional sampling temperature float.
             max_tokens: Optional maximum tokens integer.
             stop_sequences: Optional list of stop sequence strings.
+            send: Optional sender that replaces the session queue for the request.
 
         Returns:
-            SamplingResponse dict with model, role, content, and stop_reason fields.
+            CreateMessageResult dict with model, role, content, and stopReason fields.
 
         Raises:
             MCPError: -32601 if sampling_enabled is False.
             MCPError: -32603 if the client does not respond within 60 seconds.
+            MCPError: the client's error code if the client replies with an error.
         """
         if not self._sampling_enabled:
             raise MCPError(
@@ -900,23 +957,28 @@ class SamplingManager:
                 message="Sampling is not enabled on this server",
             )
         request_id = str(uuid.uuid4())
+        optional_params: dict[str, object] = {
+            "modelPreferences": model_preferences,
+            "systemPrompt": system_prompt,
+            "temperature": temperature,
+            "maxTokens": max_tokens,
+            "stopSequences": stop_sequences,
+        }
+        params: dict[str, object] = {"messages": messages}
+        params.update({key: value for key, value in optional_params.items() if value is not None})
         message: dict[str, object] = {
             "jsonrpc": "2.0",
             "method": "sampling/createMessage",
             "id": request_id,
-            "params": {
-                "messages": messages,
-                "modelPreferences": model_preferences,
-                "systemPrompt": system_prompt,
-                "temperature": temperature,
-                "maxTokens": max_tokens,
-                "stopSequences": stop_sequences,
-            },
+            "params": params,
         }
         future: asyncio.Future = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
         try:
-            await self._session_store.enqueue_message(session_id, message)
+            if send is not None:
+                await send(message)
+            else:
+                await self._session_store.enqueue_message(session_id, message)
             return await asyncio.wait_for(future, timeout=_SAMPLING_TIMEOUT)
         except TimeoutError as err:
             raise MCPError(
@@ -942,6 +1004,22 @@ class SamplingManager:
         future = self._pending.get(request_id)
         if future is not None and not future.done():
             future.set_result(response)
+
+    def handle_error(self, request_id: str, error: dict) -> None:
+        """Fail the waiting create_message call with the client's JSON-RPC error.
+
+        Silently ignores unknown IDs.
+
+        Args:
+            request_id: Request ID matching the original sampling/createMessage.
+            error: JSON-RPC error object with code and message.
+
+        Returns:
+            None
+        """
+        future = self._pending.get(request_id)
+        if future is not None and not future.done():
+            future.set_exception(_client_error_to_mcp_error(error))
 
 
 class MCPLoggingHandler:
@@ -985,27 +1063,6 @@ class MCPLoggingHandler:
         self._session_store = session_store
         self._levels: dict[str, str] = {}
 
-    def _validate_log_level(self, level: str) -> str:
-        """Normalise and validate a log level string.
-
-        Args:
-            level: Log level string to validate (case-insensitive).
-
-        Returns:
-            Normalised (lowercase) log level string.
-
-        Raises:
-            MCPError: -32602 if level is not a recognised log level string.
-        """
-        normalised = level.lower() if isinstance(level, str) else str(level).lower()
-        if normalised not in _LOG_LEVEL_PRIORITY:
-            valid = ", ".join(_LOG_LEVEL_PRIORITY)
-            raise MCPError(
-                code=-32602,
-                message=f"Invalid log level: {level!r}. Valid levels: {valid}",
-            )
-        return normalised
-
     def set_level(self, session_id: str, level: str) -> None:
         """Set the minimum log level for a session.
 
@@ -1020,7 +1077,7 @@ class MCPLoggingHandler:
         Raises:
             MCPError: -32602 if level is not a recognised log level string.
         """
-        normalised = self._validate_log_level(level)
+        normalised = _normalise_log_level(level)
         self._levels[session_id] = normalised
 
     async def log_message(
@@ -1029,6 +1086,8 @@ class MCPLoggingHandler:
         level: str,
         logger: str,
         data: object,
+        *,
+        send: MessageSender | None = None,
     ) -> None:
         """Send a log notification to the client if level meets the session minimum.
 
@@ -1041,6 +1100,7 @@ class MCPLoggingHandler:
             level: Log level string for this message.
             logger: Logger name string identifying the source component.
             data: Arbitrary log data payload (serialisable object).
+            send: Optional sender that replaces the session queue for this message.
 
         Returns:
             None
@@ -1048,7 +1108,7 @@ class MCPLoggingHandler:
         Raises:
             MCPError: -32602 if level is not a recognised log level string.
         """
-        normalised = self._validate_log_level(level)
+        normalised = _normalise_log_level(level)
         min_level = self._levels.get(session_id, self._DEFAULT_LEVEL)
         if _LOG_LEVEL_PRIORITY[normalised] < _LOG_LEVEL_PRIORITY[min_level]:
             return
@@ -1062,9 +1122,132 @@ class MCPLoggingHandler:
             },
         }
         try:
-            await self._session_store.enqueue_message(session_id, notification)
+            if send is not None:
+                await send(notification)
+            else:
+                await self._session_store.enqueue_message(session_id, notification)
         except Exception:
             logging.getLogger(__name__).exception(
                 "Failed to enqueue log notification for session %s",
                 session_id,
             )
+
+
+_UNBOUND_SAMPLING = "Sampling requires stateful mode"
+_UNBOUND_ELICITATION = "Elicitation requires stateful mode"
+
+
+class ToolContext:
+    """Per-request handle a tool uses to report progress, log, sample, and elicit.
+
+    The router binds each operation to the current request; operations left
+    unbound degrade as documented on each method.
+
+    Example::
+
+        async def my_tool(ctx: ToolContext) -> str:
+            await ctx.report_progress(1, 2, "halfway")
+            await ctx.log("info", "working")
+            return "done"
+    """
+
+    def __init__(
+        self,
+        *,
+        progress: Callable[[int, int, str | None], Awaitable[None]] | None = None,
+        log: Callable[[str, object, str | None], Awaitable[None]] | None = None,
+        sample: Callable[..., Awaitable[dict]] | None = None,
+        elicit: Callable[[str, dict], Awaitable[dict]] | None = None,
+    ) -> None:
+        """Bind the context to request-scoped operations.
+
+        Args:
+            progress: Async function receiving (current, total, message), or None.
+            log: Async function receiving (level, data, logger), or None.
+            sample: Async function forwarding a sampling request, or None.
+            elicit: Async function receiving (message, requested_schema), or None.
+        """
+        self._progress = progress
+        self._log = log
+        self._sample = sample
+        self._elicit = elicit
+
+    async def report_progress(self, current: int, total: int, message: str | None = None) -> None:
+        """Report progress; a no-op when unbound.
+
+        Args:
+            current: Units of work completed.
+            total: Total units of work expected.
+            message: Optional human-readable status message.
+        """
+        if self._progress is not None:
+            await self._progress(current, total, message)
+
+    async def log(self, level: str, data: object, logger: str | None = None) -> None:
+        """Send a log message to the client; the level is validated even when unbound.
+
+        Args:
+            level: MCP log level name.
+            data: Serialisable log payload.
+            logger: Optional logger name.
+
+        Raises:
+            MCPError: -32602 if level is not a recognised log level.
+        """
+        normalised = _normalise_log_level(level)
+        if self._log is not None:
+            await self._log(normalised, data, logger)
+
+    async def sample(
+        self,
+        messages: list[dict],
+        *,
+        max_tokens: int,
+        system_prompt: str | None = None,
+        temperature: float | None = None,
+        stop_sequences: list[str] | None = None,
+        model_preferences: dict | None = None,
+    ) -> dict:
+        """Request an LLM completion from the client.
+
+        Args:
+            messages: Sampling messages.
+            max_tokens: Maximum tokens to generate.
+            system_prompt: Optional system prompt.
+            temperature: Optional sampling temperature.
+            stop_sequences: Optional stop sequences.
+            model_preferences: Optional model preference hints.
+
+        Returns:
+            The raw CreateMessageResult dict.
+
+        Raises:
+            MCPError: -32601 when unbound; the client's code on a client error.
+        """
+        if self._sample is None:
+            raise MCPError(code=-32601, message=_UNBOUND_SAMPLING)
+        return await self._sample(
+            messages,
+            max_tokens=max_tokens,
+            system_prompt=system_prompt,
+            temperature=temperature,
+            stop_sequences=stop_sequences,
+            model_preferences=model_preferences,
+        )
+
+    async def elicit(self, message: str, requested_schema: dict) -> dict:
+        """Ask the client for structured user input.
+
+        Args:
+            message: Prompt shown to the user.
+            requested_schema: JSON schema forwarded unchanged.
+
+        Returns:
+            Dict with "action" and "content".
+
+        Raises:
+            MCPError: -32601 when unbound; the client's code on a client error.
+        """
+        if self._elicit is None:
+            raise MCPError(code=-32601, message=_UNBOUND_ELICITATION)
+        return await self._elicit(message, requested_schema)

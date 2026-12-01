@@ -1,12 +1,11 @@
 """Tests for MCP logging/setLevel method and MCPLoggingHandler behaviour.
 
-Covers AC-57, AC-58, AC-59, EC-22, EC-23.
-
-AC-57: logging/setLevel sets minimum level per session
-AC-58: Log notifications filtered by level, delivered via SSE
-AC-59: Default log level is info
-EC-22: Invalid log level → MCPError -32602
-EC-23: Logging without stateful mode → MCPError -32601
+Covers:
+- logging/setLevel sets minimum level per session
+- Log notifications filtered by level, delivered via SSE
+- Default log level is info
+- Invalid log level → MCPError -32602
+- Logging without stateful mode → MCPError -32601
 """
 
 import httpx
@@ -95,14 +94,14 @@ async def _initialize_session(client: httpx.AsyncClient) -> str:
 
 
 # ---------------------------------------------------------------------------
-# AC-57: logging/setLevel sets minimum level per session
+# logging/setLevel sets minimum level per session
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_logging_setLevel_success() -> None:
-    """AC-57: logging/setLevel returns {} and does not error when level is valid."""
+    """logging/setLevel returns {} and does not error when level is valid."""
     store = InMemorySessionStore()
     app = _make_stateful_app(store)
 
@@ -124,14 +123,14 @@ async def test_logging_setLevel_success() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-59: Default log level is info
+# Default log level is info
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_logging_default_level_info() -> None:
-    """AC-59: Default minimum level is info; info-level messages enqueue, debug does not."""
+    """Default minimum level is info; info-level messages enqueue, debug does not."""
     store = InMemorySessionStore()
     session = await store.create("2025-06-18", {}, {})
     session_id = session.session_id
@@ -149,14 +148,14 @@ async def test_logging_default_level_info() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-58: Log notifications filtered by level
+# Log notifications filtered by level
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_logging_level_filtering() -> None:
-    """AC-58: Messages below the configured minimum level are not enqueued."""
+    """Messages below the configured minimum level are not enqueued."""
     store = InMemorySessionStore()
     session = await store.create("2025-06-18", {}, {})
     session_id = session.session_id
@@ -180,14 +179,14 @@ async def test_logging_level_filtering() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-58: notifications/message format verification
+# notifications/message format verification
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_logging_notification_format() -> None:
-    """AC-58: Enqueued log message uses notifications/message JSON-RPC format."""
+    """Enqueued log message uses notifications/message JSON-RPC format."""
     store = InMemorySessionStore()
     session = await store.create("2025-06-18", {}, {})
     session_id = session.session_id
@@ -209,14 +208,14 @@ async def test_logging_notification_format() -> None:
 
 
 # ---------------------------------------------------------------------------
-# EC-22: Invalid log level → MCPError -32602
+# Invalid log level → MCPError -32602
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_logging_invalid_level_returns_32602() -> None:
-    """EC-22: logging/setLevel with an unrecognised level returns MCPError -32602."""
+    """logging/setLevel with an unrecognised level returns MCPError -32602."""
     store = InMemorySessionStore()
     app = _make_stateful_app(store)
 
@@ -237,14 +236,14 @@ async def test_logging_invalid_level_returns_32602() -> None:
 
 
 # ---------------------------------------------------------------------------
-# EC-23: Logging without stateful mode → MCPError -32601
+# Logging without stateful mode → MCPError -32601
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_logging_requires_stateful() -> None:
-    """EC-23: logging/setLevel on a stateless router returns MCPError -32601."""
+    """logging/setLevel on a stateless router returns MCPError -32601."""
     app = _make_stateless_app()
 
     transport = httpx.ASGITransport(app=app)
@@ -259,3 +258,26 @@ async def test_logging_requires_stateful() -> None:
     body = resp.json()
     assert "error" in body, f"Expected error, got: {body}"
     assert body["error"]["code"] == -32601
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_log_message_send_replaces_session_queue() -> None:
+    store = InMemorySessionStore()
+    session = await store.create("2025-06-18", {}, {})
+    handler = MCPLoggingHandler(session_store=store)
+    sent: list[dict] = []
+
+    async def send(msg: dict) -> None:
+        sent.append(msg)
+
+    await handler.log_message(session.session_id, "error", "app", "boom", send=send)
+
+    assert await store.dequeue_messages(session.session_id) == []
+    assert sent == [
+        {
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {"level": "error", "logger": "app", "data": "boom"},
+        }
+    ]

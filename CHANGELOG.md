@@ -7,13 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`EmbeddedResource` content block:** Tools can return `EmbeddedResource` (a `resource` content block carrying inline `text` or `blob` contents), exported from the top-level package.
+- **`ToolContext`:** A single injectable per-request handle exposing `report_progress()`, `log()`, `sample()`, and `elicit()`. Declare a `ctx: ToolContext` parameter on a tool; it is excluded from the generated schema. `ProgressCallback` and `SamplingManager` injection keep working.
+- **Per-request SSE stream delivery:** For `tools/call` POSTs with `Accept: text/event-stream` and a configured session store, progress, log, sampling, and elicitation messages are sent on the POST's own SSE stream before the final response. JSON-mode POSTs still use the session message queue.
+
 ### Changed
 
+- **Progress requires a `progressToken`:** Progress notifications are sent only when the client supplies a `progressToken`.
+- **Cancellation keyed on request id:** `notifications/cancelled` is matched on the request id within the session.
+- **Content-shaped dict results become content blocks:** A tool result that is a dict whose `type` is `text`, `image`, `audio`, `resource_link`, or `resource` (or a list containing only such dicts and content models) is now emitted as content blocks. Other dicts and lists are still serialized as JSON text.
+- **`SamplingManager` omits null params:** Optional sampling parameters that are `None` are no longer sent in `sampling/createMessage` requests.
 - **BREAKING: 404 for terminated or unknown sessions:** Requests carrying an `Mcp-Session-Id` for a session that was terminated, expired, or never existed now return HTTP 404 instead of 410. This is a client-visible status change; clients should treat 404 as the signal to send a fresh `initialize`. ([#32](https://github.com/rcrsr/fastapi-mcp-router/pull/32))
 - **BREAKING: Static resources and templates listed separately:** `ResourceRegistry.list_resources()` now returns only function-based resources with static URIs (plus provider resources), and `list_templates()` returns only handlers whose URI contains `{param}` placeholders. Previously templated handlers appeared in both lists, with the raw template as a `uri` in `list_resources()`. This changes the public return values of both methods. ([#32](https://github.com/rcrsr/fastapi-mcp-router/pull/32))
 - **BREAKING: Invalid resource URI templates rejected at registration:** Decorator URIs (`@registry.resource` / `@mcp.resource`) containing anything other than simple `{name}` placeholders (e.g. `{+path}`, `{?q}`, `{a,b}`) now raise `ValueError` at registration, instead of being listed as a concrete resource with an invalid URI that could never be read. ([#32](https://github.com/rcrsr/fastapi-mcp-router/pull/32))
 - **BREAKING: `resources/list` no longer returns `resourceTemplates`:** The result now carries only `resources` and `nextCursor`, matching the MCP `ListResourcesResult` schema. Clients fetch templates via `resources/templates/list`. ([#32](https://github.com/rcrsr/fastapi-mcp-router/pull/32))
 - **Dependency sweep:** Bumped dev pins (httpx 0.29.0, pytest 9.2.0, pytest-asyncio 1.5.0, ruff 0.17.6, ty 0.0.115, uvicorn 0.55.0, lefthook 2.2.4, build 1.6.1) and SHA-pinned GitHub Actions (setup-uv v10.4.0, setup-python v7.1.0, setup-node v7.1.0, upload-artifact v7.0.2, pypi-publish v1.14.3). Runtime floors unchanged; verified against fastapi 0.165.0 and pydantic 2.14.4. ([#23](https://github.com/rcrsr/fastapi-mcp-router/pull/23))
+
+### Fixed
+
+- **202 for responses and notifications:** POSTed client responses and notifications return HTTP 202 with an empty body.
+- **Elicitation enum validation:** Elicitation results are validated against enum constraints, with booleans and numbers kept distinct (`true` never matches `1`).
+- **Deterministic stream closure on disconnect:** Per-request SSE streams close deterministically when the client disconnects.
+- **Client-error defaults:** Client error replies to server-initiated requests use correct defaults.
+- **Client error replies matched to requests:** A JSON-RPC error reply from the client to a server-initiated sampling or elicitation request is matched to the waiting request and raised as `MCPError` inside the tool, instead of being ignored until timeout.
+- **`progressToken` keeps its type:** An explicit `progressToken` is echoed in progress notifications with its original JSON type (string or integer).
+
+### Removed
+
+- **BREAKING: Client-to-server `elicitation/create` branch and `SamplingRequest`, `SamplingResponse`, `ElicitationRequest`, `ElicitationResponse`:** The inbound `elicitation/create` dispatch and these four types in `fastapi_mcp_router.types` are removed. Submodule imports of them break.
+- **BREAKING (submodule imports only):** `LogLevel`, `CompletionRef`, `CompletionArgument`, `CompletionResult` removed from `fastapi_mcp_router.types`. They were never exported or used; `completion/complete` handlers return plain dicts.
+- **Conformance baseline entries:** Scenarios closed by the changes above are removed from `conformance/baseline.yml`.
 
 ## [0.4.0] - 2026-09-08
 

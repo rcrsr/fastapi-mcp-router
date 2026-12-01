@@ -41,7 +41,7 @@ Git hooks live in `lefthook.yml`: pre-commit runs ruff on staged files, commit-m
 
 ## Architecture
 
-The package has 10 modules across 5,909 LOC with this dependency flow:
+The package has 10 modules across 8,195 LOC with this dependency flow:
 
 ```
 router.py → registry.py → exceptions.py
@@ -53,7 +53,7 @@ telemetry.py (leaf, zero internal imports)
 session.py, resources.py, prompts.py
 ```
 
-**router.py** — `create_mcp_router()` factory and `MCPRouter` class. Handles 17 MCP methods. Streamable HTTP POST returns `JSONResponse` or `StreamingResponse` based on `Accept` header. `legacy_sse=True` registers GET endpoint for backward compatibility. OTel instrumentation via `telemetry.py`.
+**router.py** — `create_mcp_router()` factory and `MCPRouter` class. Handles 15 inbound MCP methods (plus outbound `sampling/createMessage` and `elicitation/create`). Streamable HTTP POST returns `JSONResponse` or `StreamingResponse` based on `Accept` header. `legacy_sse=True` registers GET endpoint for backward compatibility. OTel instrumentation via `telemetry.py`.
 
 **registry.py** — `MCPToolRegistry` stores tool definitions registered via `@registry.tool()` decorator. Auto-generates JSON schemas from function signatures using Pydantic `TypeAdapter`. Filters out FastAPI `Depends()`, `Request`, and `BackgroundTasks` parameters from schemas.
 
@@ -61,11 +61,11 @@ session.py, resources.py, prompts.py
 
 **protocol.py** — Pure functions for formatting JSON-RPC 2.0 responses and errors.
 
-**types.py** — Pydantic models: `TextContent`, `ToolResponse`, `ServerInfo`, `ServerIcon`, `McpSessionData`.
+**types.py** — Pydantic models: `TextContent`, `ImageContent`, `AudioContent`, `ResourceLinkContent`, `EmbeddedResource`, `ToolResponse`, `ServerInfo`, `ServerIcon`, `McpSessionData`.
 
 **exceptions.py** — `MCPError` (protocol-level, JSON-RPC error codes -32700 to -32603) vs `ToolError` (business logic, returns `isError: true` so LLM can recover).
 
-**session.py** — `SessionStore` ABC, `InMemorySessionStore`, `RedisSessionStore`, `SamplingManager`, `RootsManager`.
+**session.py** — `SessionStore` ABC, `InMemorySessionStore`, `RedisSessionStore`, `SamplingManager`, `ToolContext` (injected per-request handle for progress, log, sample, elicit).
 
 **resources.py** — `ResourceRegistry`, `ResourceProvider` ABC, `FileResourceProvider`.
 
@@ -73,19 +73,20 @@ session.py, resources.py, prompts.py
 
 ## Key Patterns
 
+- `tools/call` POST with `Accept: text/event-stream` and a session store streams multiple SSE frames (progress, log, sampling, elicitation, then the final response); JSON-mode POSTs use the session queue.
 - Streamable HTTP: POST with `Accept: text/event-stream` returns `StreamingResponse`; without returns `JSONResponse`.
 - `legacy_sse=True` registers SSE GET endpoint alongside Streamable HTTP POST. Default is `False`.
-- All JSON-RPC responses use HTTP 200. Errors are at the protocol level, not HTTP status codes.
+- JSON-RPC responses use HTTP 200. Errors are at the protocol level, not HTTP status codes. Client responses and notifications POSTed to the server return 202 with an empty body.
 - Tool handlers can be sync or async. Registry detects and handles both.
 - `ToolFilter` callback enables per-connection tool filtering (e.g., OAuth vs API key scopes).
 - Auth validation uses `auth_validator` callback passed to `create_mcp_router()`.
-- Protocol versions supported: `2025-06-18` (primary), `2025-03-26` (fallback).
-- Public API is defined in `__init__.py` via `__all__` (17 exports).
+- Protocol versions supported: `2025-11-25` (primary), `2025-06-18` and `2025-03-26` accepted; a requested version is clamped to the highest supported version <= the request.
+- Public API is defined in `__init__.py` via `__all__` (27 exports).
 - OTel tracing is optional: `enable_telemetry=True` (default) emits spans when `opentelemetry-api` is installed. Install via `pip install fastapi-mcp-router[otel]`.
 
 ## Testing
 
-- 544 tests across 33 files using pytest + pytest-asyncio.
+- 926 tests across 42 files using pytest + pytest-asyncio.
 - Integration tests use `httpx.AsyncClient` with FastAPI `TestClient`.
 - Tests use `@pytest.mark.unit` and `@pytest.mark.integration` markers.
 - Async test functions use explicit `@pytest.mark.asyncio` decorator (`asyncio_mode = "auto"` is NOT configured).
