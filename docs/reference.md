@@ -91,7 +91,7 @@ MCPRouter.resource(
 ) -> Callable
 ```
 
-Decorator. Registers an async function as an MCP resource handler. URI supports `{param}` templates (RFC 6570).
+Decorator. Registers an async function as an MCP resource handler. URI supports simple `{name}` placeholders only; other RFC 6570 expressions (e.g. `{+path}`, `{?q}`, `{a,b}`) raise `ValueError` at registration.
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
@@ -101,7 +101,7 @@ Decorator. Registers an async function as an MCP resource handler. URI supports 
 | `mime_type` | `None` | MIME type for the content |
 | `icons` | `None` | List of icon descriptor dicts, forwarded to `ResourceRegistry.resource()` (see [ResourceRegistry](#resourceregistry) below) |
 
-**Raises:** `TypeError` if the function is not async.
+**Raises:** `TypeError` if the function is not async; `ValueError` if the URI contains anything other than simple `{name}` placeholders.
 
 #### prompt()
 
@@ -264,7 +264,7 @@ create_mcp_router(
 
 `tools/list`, `resources/list`, `resources/templates/list`, and `prompts/list` all accept an optional `cursor` param and return an opaque `nextCursor` when more items remain. Cursors are base64-encoded offsets (`fastapi_mcp_router.protocol.encode_cursor`/`paginate`) and are not stable across list mutations. Page size defaults to 100 items.
 
-Note: on `resources/list`, only the top-level `resources` array is paginated via `cursor`/`nextCursor`; the `resourceTemplates` array in the same response is always returned in full. Call `resources/templates/list` directly if templates also need to be paginated.
+`resources/list` returns only `resources`; templates are served by `resources/templates/list`.
 
 **Request (first page):**
 
@@ -547,7 +547,7 @@ ResourceRegistry.resource(
 ) -> Callable
 ```
 
-Decorator. Registers an async function as a resource handler. The `uri_template` supports `{param}` placeholders per RFC 6570.
+Decorator. Registers an async function as a resource handler. The `uri_template` supports simple `{name}` placeholders only; other RFC 6570 expressions (e.g. `{+path}`, `{?q}`, `{a,b}`) raise `ValueError` at registration.
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
@@ -556,6 +556,8 @@ Decorator. Registers an async function as a resource handler. The `uri_template`
 | `description` | Docstring | Resource description |
 | `mime_type` | `None` | Optional MIME type override |
 | `icons` | `None` | List of icon descriptor dicts. Each entry is validated via `Icon.model_validate()` at registration time. Only emitted in `resources/list` and `resources/templates/list` for clients negotiating a protocol version of `2025-11-25` or later |
+
+**Raises:** `TypeError` if the function is not async; `ValueError` if the URI template contains anything other than simple `{name}` placeholders.
 
 #### register_provider()
 
@@ -568,10 +570,10 @@ Registers a `ResourceProvider` for all URIs matching `uri_prefix`.
 #### list_resources()
 
 ```python
-ResourceRegistry.list_resources() -> list[dict]
+ResourceRegistry.list_resources() -> list[Resource]
 ```
 
-Returns all resources and templates in MCP format.
+Returns provider resources and function-based resources with static URIs. Handlers whose URI contains `{param}` placeholders are not included; they are returned by `list_templates()` as `ResourceTemplate` objects.
 
 #### read_resource()
 

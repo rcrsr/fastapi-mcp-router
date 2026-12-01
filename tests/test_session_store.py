@@ -432,3 +432,85 @@ def test_stateful_without_session_store_raises_value_error() -> None:
 
     with pytest.raises(ValueError):
         create_mcp_router(registry, stateful=True)
+
+
+# ---------------------------------------------------------------------------
+# Terminated or unknown session returns 404
+# ---------------------------------------------------------------------------
+
+
+def _build_session_store_app(*, legacy_sse: bool = False) -> FastAPI:
+    """Build an app with a session_store router and API-key auth."""
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def dummy() -> dict:
+        """Dummy tool for test setup."""
+        return {}
+
+    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+        """Accept requests with X-API-Key: test-key."""
+        return api_key == "test-key"
+
+    router = create_mcp_router(
+        registry,
+        session_store=InMemorySessionStore(),
+        auth_validator=auth_validator,
+        legacy_sse=legacy_sse,
+    )
+    app = FastAPI()
+    app.include_router(router, prefix="/mcp")
+    return app
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accept", ["application/json", "application/json, text/event-stream"])
+async def test_post_after_delete_session_returns_404(accept: str) -> None:
+    """POST with a session ID terminated via DELETE returns 404 for either Accept header."""
+    app = _build_session_store_app()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        init_resp = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18", "clientInfo": {}, "capabilities": {}},
+            },
+            headers={"X-API-Key": "test-key"},
+        )
+        session_id = init_resp.headers.get("Mcp-Session-Id")
+        assert session_id is not None
+
+        del_resp = await client.delete("/mcp", headers={"Mcp-Session-Id": session_id})
+        assert del_resp.status_code == 204
+
+        response = await client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            headers={
+                "X-API-Key": "test-key",
+                "Mcp-Session-Id": session_id,
+                "MCP-Protocol-Version": "2025-06-18",
+                "Accept": accept,
+            },
+        )
+        assert response.status_code == 404
+        assert response.json()["error"] == "session_expired"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_get_unknown_session_with_legacy_sse_returns_404() -> None:
+    """GET with an unknown Mcp-Session-Id on a session_store router returns 404."""
+    app = _build_session_store_app(legacy_sse=True)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get(
+            "/mcp",
+            headers={"X-API-Key": "test-key", "Mcp-Session-Id": "unknown-session-id"},
+        )
+        assert response.status_code == 404
+        assert response.json()["error"] == "session_not_found"

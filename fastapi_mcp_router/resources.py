@@ -94,10 +94,10 @@ class Resource:
 
 @dataclass
 class ResourceTemplate:
-    """An MCP resource template using RFC 6570 URI templates.
+    """An MCP resource template using simple {name} placeholders (RFC 6570 level 1).
 
     Attributes:
-        uri_template: URI template with {param} placeholders (RFC 6570)
+        uri_template: URI template with simple {name} placeholders (RFC 6570 level 1)
         name: Human-readable resource name
         description: Human-readable resource description
         mime_type: Optional MIME type for the resource content
@@ -257,8 +257,9 @@ class _ResourceDefinition:
 def _compile_uri_template(uri_template: str) -> tuple[list[str], re.Pattern]:
     """Compile a URI template into a regex pattern and parameter name list.
 
-    Converts {param} placeholders into named regex capture groups. All other
-    characters in the template are treated as literals and regex-escaped.
+    Converts simple {name} placeholders (RFC 6570 level 1) into named regex
+    capture groups. All other characters in the template are treated as
+    literals and regex-escaped.
 
     Args:
         uri_template: URI template string, e.g. "file://{path}"
@@ -266,6 +267,10 @@ def _compile_uri_template(uri_template: str) -> tuple[list[str], re.Pattern]:
     Returns:
         Tuple of (param_names, compiled_pattern) where param_names is an
         ordered list of parameter names extracted from the template.
+
+    Raises:
+        ValueError: If a brace remains outside a simple {name} placeholder
+            (e.g. operator expansion like {+path}, or an unbalanced brace).
 
     Example:
         >>> names, pattern = _compile_uri_template("file://{path}")
@@ -275,11 +280,13 @@ def _compile_uri_template(uri_template: str) -> tuple[list[str], re.Pattern]:
     """
     param_names: list[str] = []
     regex_parts: list[str] = []
+    literals: list[str] = []
     last_end = 0
 
     for match in re.finditer(r"\{(\w+)\}", uri_template):
         # Escape the literal part before this placeholder
         literal = uri_template[last_end : match.start()]
+        literals.append(literal)
         regex_parts.append(re.escape(literal))
         param_name = match.group(1)
         param_names.append(param_name)
@@ -288,8 +295,13 @@ def _compile_uri_template(uri_template: str) -> tuple[list[str], re.Pattern]:
 
     # Append any remaining literal suffix
     remaining = uri_template[last_end:]
+    literals.append(remaining)
     if remaining:
         regex_parts.append(re.escape(remaining))
+
+    # Any brace left in a literal segment is an unsupported expression or a typo.
+    if any("{" in segment or "}" in segment for segment in literals):
+        raise ValueError(f"Unsupported URI template {uri_template!r}: only simple {{name}} placeholders are supported")
 
     pattern = re.compile("".join(regex_parts))
     return param_names, pattern
@@ -599,6 +611,8 @@ class ResourceRegistry:
 
         Raises:
             TypeError: If the decorated function is not async
+            ValueError: If uri_template uses anything other than simple
+                {name} placeholders (e.g. {+path} or an unbalanced brace)
             pydantic.ValidationError: If an icon dict fails Icon validation
                 (e.g. src uses a disallowed scheme)
 
@@ -665,9 +679,10 @@ class ResourceRegistry:
     def list_resources(self) -> list[Resource]:
         """Return all resources from function-based handlers and providers.
 
-        Function-based handlers contribute a single Resource where ``uri`` is
-        set to the URI template (since the concrete URIs are not enumerable).
-        Provider-based resources are enumerated by calling each provider's
+        Function-based handlers contribute a Resource only when their URI has
+        no ``{param}`` placeholders (static URIs). Templated handlers are
+        listed by ``list_templates()`` instead, so no returned ``uri`` contains
+        a placeholder. Provider-based resources are enumerated by calling each provider's
         ``list_resources()`` method.
 
         Returns:
@@ -687,6 +702,8 @@ class ResourceRegistry:
         result: list[Resource] = []
 
         for defn in self._handlers:
+            if defn.param_names:
+                continue
             result.append(
                 Resource(
                     uri=defn.uri_template,
@@ -710,12 +727,12 @@ class ResourceRegistry:
     def list_templates(self) -> list[ResourceTemplate]:
         """Return URI templates for function-based resource handlers only.
 
-        Templates are returned for any URI template that contains at least one
-        ``{param}`` placeholder. Static (parameter-free) URI templates are
-        also included.
+        Templates are returned only for URI templates that contain at least one
+        ``{param}`` placeholder. Static (parameter-free) URIs are listed by
+        ``list_resources()`` instead.
 
         Returns:
-            List of ResourceTemplate objects for all function-based handlers
+            List of ResourceTemplate objects for templated function-based handlers
 
         Example:
             >>> templates = registry.list_templates()
@@ -731,6 +748,7 @@ class ResourceRegistry:
                 icons=defn.icons,
             )
             for defn in self._handlers
+            if defn.param_names
         ]
 
     async def read_resource(self, uri: str, request: object = None) -> ResourceContents:

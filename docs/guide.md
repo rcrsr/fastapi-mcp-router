@@ -231,7 +231,7 @@ async def send(message: str, db=Depends(get_db)) -> dict:
 
 ### Decorator-Based Resources
 
-Register resources with URI templates (RFC 6570):
+Register resources with URI templates using simple `{name}` placeholders:
 
 ```python
 @mcp.resource("config://{env}/settings")
@@ -240,7 +240,7 @@ async def env_settings(env: str) -> dict:
     return {"env": env, "debug": False}
 ```
 
-Parameters in `{braces}` map to function arguments. Resources without parameters are static:
+Parameters in `{braces}` map to function arguments. Operator expressions such as `{+path}`, `{?q}`, or `{a,b}` are rejected with `ValueError` at registration. Static URIs are listed in `resources/list`; parameterized ones appear only as templates in `resources/templates/list`. Resources without parameters are static:
 
 ```python
 @mcp.resource("time://now", name="Current Time")
@@ -373,6 +373,7 @@ Keys follow the pattern `mcp:session:{id}` (JSON) and `mcp:queue:{id}` (list). R
 4. For SSE streaming: client POSTs with `Accept: text/event-stream` to receive SSE responses
 5. With `legacy_sse=True`: client may also open GET SSE stream for server-push events
 6. Client sends DELETE to terminate, or session expires after TTL
+7. A request with a terminated, expired, or unknown session ID returns HTTP 404; the client re-initializes to get a new session
 
 ### Message Queue
 

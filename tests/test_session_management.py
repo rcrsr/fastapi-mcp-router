@@ -407,11 +407,11 @@ def test_oauth_tools_call_with_valid_session_succeeds(
 
 
 @pytest.mark.integration
-def test_oauth_tools_call_with_expired_session_returns_410(
+def test_oauth_tools_call_with_expired_session_returns_404(
     registry: MCPToolRegistry,
     session_store: dict[str, McpSessionData],
 ):
-    """Test OAuth tools/call with expired/nonexistent session returns 410."""
+    """Test OAuth tools/call with expired/nonexistent session returns 404."""
 
     async def session_getter(session_id: str) -> McpSessionData | None:
         """Get session from store - simulate expired session."""
@@ -458,7 +458,7 @@ def test_oauth_tools_call_with_expired_session_returns_410(
         },
     )
 
-    assert response.status_code == 410
+    assert response.status_code == 404
     data = response.json()
     assert "error" in data
     assert data["error"] == "session_expired"

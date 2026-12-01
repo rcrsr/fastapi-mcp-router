@@ -63,6 +63,12 @@ def _build_many_entries_registries() -> tuple[MCPToolRegistry, ResourceRegistry,
 
         resource_registry.resource(uri_template=f"item://{i:03d}", name=f"resource_{i:03d}")(resource_handler)
 
+        async def template_handler(id: str) -> str:
+            """Test templated resource handler."""
+            return id
+
+        resource_registry.resource(uri_template=f"tmpl://{i:03d}/{{id}}", name=f"template_{i:03d}")(template_handler)
+
     prompt_registry = PromptRegistry()
     for i in range(_ENTRY_COUNT):
 
