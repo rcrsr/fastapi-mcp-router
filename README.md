@@ -60,12 +60,13 @@ That's it. Your FastAPI app now speaks MCP over Streamable HTTP.
 - **Pagination** — `tools/list`, `resources/list`, `resources/templates/list`, and `prompts/list` accept an opaque `cursor` and return `nextCursor` when more items remain.
 - **`resources/templates/list`** — resource templates are discoverable as their own paginated method, not only nested inside `resources/list`.
 - **Notifications** — `MCPRouter.notify_tools_list_changed()`, `notify_resources_list_changed()`, `notify_prompts_list_changed()`, and `notify_resource_updated(uri)` push list-changed and resource-update notifications to live sessions (stateful mode).
-- **Content blocks** — tools can return `ImageContent`, `AudioContent`, and `ResourceLinkContent` alongside `TextContent`; blocks are gated to connections negotiating `2025-11-25` or later.
+- **Content blocks** — tools can return `ImageContent`, `AudioContent`, `ResourceLinkContent`, and `EmbeddedResource` alongside `TextContent`; blocks are gated to connections negotiating `2025-11-25` or later.
 - **Icons** — attach `Icon` (validated, HTTPS/`data:` only, SVG-script-scanned) to tools via `title`/`icons` params on `MCPToolRegistry.tool()`, and server-wide via `ServerIcon` on `ServerInfo`.
 - **Streamable HTTP** — JSON or SSE response based on `Accept` header
 - **Streaming tools** — return `AsyncGenerator` for incremental results
 - **Session management** — in-memory and Redis stores for stateful connections
 - **Progress reporting** — inject `ProgressCallback` into tool signatures
+- **ToolContext** — inject one `ToolContext` for progress, logging, sampling, and elicitation; messages stream on the POST's own SSE response
 - **Auth** — `auth_validator` callback + OAuth 2.1 PRM (RFC 9728)
 - **OpenTelemetry** — opt-in spans and counters via `pip install fastapi-mcp-router[otel]`
 - **Lambda-ready** — stateless mode works with Mangum, no adapter overhead

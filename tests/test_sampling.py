@@ -1,18 +1,18 @@
 """Tests for SamplingManager: request enqueue, response correlation, timeout, and mode checks.
 
-Covers AC-52, AC-53, AC-54, AC-55, AC-80, EC-19, EC-20, EC-21.
-
-AC-52: sampling/createMessage sends request to client via SSE
-AC-53: Client sampling response correlated by request ID
-AC-54: 60s sampling timeout produces MCPError -32603
-AC-55: Sampling requires stateful=True + sampling_enabled=True
-AC-80: Timeout test variant (duplicate of AC-54 via short-timeout patch)
-EC-19: Sampling without stateful mode (no session_store) → MCPError -32601
-EC-20: Sampling without sampling_enabled=True → MCPError -32601
-EC-21: Sampling timeout (60s) → MCPError -32603
+Covers:
+- sampling/createMessage sends request to client via SSE
+- Client sampling response correlated by request ID
+- 60s sampling timeout produces MCPError -32603
+- Sampling requires stateful=True + sampling_enabled=True
+- Timeout test variant: a short-timeout patch also yields MCPError -32603
+- Sampling without stateful mode (no session_store) → MCPError -32601
+- Sampling without sampling_enabled=True → MCPError -32601
+- Sampling timeout (60s) → MCPError -32603
 """
 
 import asyncio
+from typing import cast
 from unittest.mock import patch
 
 import httpx
@@ -85,14 +85,14 @@ async def _initialize_session(client: httpx.AsyncClient) -> str:
 
 
 # ---------------------------------------------------------------------------
-# AC-52: sampling/createMessage enqueues request into session queue
+# sampling/createMessage enqueues request into session queue
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_sampling_createMessage_enqueues_request() -> None:
-    """AC-52: create_message() enqueues a sampling/createMessage JSON-RPC request."""
+    """create_message() enqueues a sampling/createMessage JSON-RPC request."""
     store = InMemorySessionStore()
     session = await store.create(
         protocol_version="2025-06-18",
@@ -124,7 +124,7 @@ async def test_sampling_createMessage_enqueues_request() -> None:
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_sampling_createMessage_params_structure() -> None:
-    """AC-52: Enqueued request contains jsonrpc, method, id, and params fields."""
+    """Enqueued request contains jsonrpc, method, id, and params fields."""
     store = InMemorySessionStore()
     session = await store.create(
         protocol_version="2025-06-18",
@@ -134,11 +134,13 @@ async def test_sampling_createMessage_params_structure() -> None:
     manager = SamplingManager(store, sampling_enabled=True)
 
     messages = [{"role": "user", "content": {"type": "text", "text": "test"}}]
+    captured: list[dict[str, object]] = []
 
     async def respond() -> None:
-        """Resolve the pending future so create_message does not block."""
+        """Capture the enqueued request and resolve the pending future."""
         await asyncio.sleep(0.01)
         msgs = await store.dequeue_messages(session.session_id)
+        captured.extend(msgs)
         request_id = msgs[0]["id"]
         manager.handle_response(
             request_id,
@@ -146,22 +148,26 @@ async def test_sampling_createMessage_params_structure() -> None:
         )
 
     task = asyncio.create_task(respond())
-    await manager.create_message(session.session_id, messages=messages)
+    await manager.create_message(session.session_id, messages=messages, max_tokens=None)
     await task
 
-    # The request was already dequeued inside respond(); verify structure was correct
-    # by checking the future resolved (create_message returned without raising)
+    assert len(captured) == 1
+    request = captured[0]
+    assert request["jsonrpc"] == "2.0"
+    assert request["method"] == "sampling/createMessage"
+    assert "id" in request
+    assert request["params"] == {"messages": messages}
 
 
 # ---------------------------------------------------------------------------
-# AC-53: Client sampling response correlated by request ID
+# Client sampling response correlated by request ID
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_sampling_response_correlated_by_id() -> None:
-    """AC-53: handle_response() resolves the create_message future by request ID."""
+    """handle_response() resolves the create_message future by request ID."""
     store = InMemorySessionStore()
     session = await store.create(
         protocol_version="2025-06-18",
@@ -195,7 +201,7 @@ async def test_sampling_response_correlated_by_id() -> None:
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_sampling_handle_response_unknown_id_is_silent() -> None:
-    """AC-53: handle_response() with unknown request_id does not raise."""
+    """handle_response() with unknown request_id does not raise."""
     store = InMemorySessionStore()
     manager = SamplingManager(store, sampling_enabled=True)
     # Must not raise for an unknown or stale request ID
@@ -203,14 +209,14 @@ async def test_sampling_handle_response_unknown_id_is_silent() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-54 / AC-80 / EC-21: Sampling timeout → MCPError -32603
+# Sampling timeout → MCPError -32603
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_sampling_timeout_raises_mcp_error() -> None:
-    """AC-54/EC-21: create_message() raises MCPError(-32603) when future times out."""
+    """create_message() raises MCPError(-32603) when future times out."""
     store = InMemorySessionStore()
     session = await store.create(
         protocol_version="2025-06-18",
@@ -231,7 +237,7 @@ async def test_sampling_timeout_raises_mcp_error() -> None:
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_sampling_timeout_error_code_is_32603() -> None:
-    """AC-80: Timeout variant — MCPError code is exactly -32603."""
+    """Timeout variant — MCPError code is exactly -32603."""
     store = InMemorySessionStore()
     session = await store.create(
         protocol_version="2025-06-18",
@@ -254,7 +260,7 @@ async def test_sampling_timeout_error_code_is_32603() -> None:
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_sampling_timeout_cleans_up_pending() -> None:
-    """EC-21: After timeout, the request_id is removed from _pending."""
+    """After timeout, the request_id is removed from _pending."""
     store = InMemorySessionStore()
     session = await store.create(
         protocol_version="2025-06-18",
@@ -273,14 +279,14 @@ async def test_sampling_timeout_cleans_up_pending() -> None:
 
 
 # ---------------------------------------------------------------------------
-# EC-20: sampling_enabled=False → MCPError -32601
+# sampling_enabled=False → MCPError -32601
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_sampling_disabled_raises_mcp_error_32601() -> None:
-    """EC-20: create_message() raises MCPError(-32601) when sampling_enabled=False."""
+    """create_message() raises MCPError(-32601) when sampling_enabled=False."""
     store = InMemorySessionStore()
     session = await store.create(
         protocol_version="2025-06-18",
@@ -299,13 +305,13 @@ async def test_sampling_disabled_raises_mcp_error_32601() -> None:
 
 
 # ---------------------------------------------------------------------------
-# EC-19: No session_store → MCPError -32601 at construction
+# No session_store → MCPError -32601 at construction
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 def test_sampling_manager_requires_session_store() -> None:
-    """EC-19: SamplingManager(session_store=None) raises MCPError(-32601)."""
+    """SamplingManager(session_store=None) raises MCPError(-32601)."""
     with pytest.raises(MCPError) as exc_info:
         SamplingManager(session_store=None, sampling_enabled=True)
 
@@ -313,14 +319,14 @@ def test_sampling_manager_requires_session_store() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-55: Sampling requires stateful=True + sampling_enabled=True (integration)
+# Sampling requires stateful=True + sampling_enabled=True (integration)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_sampling_tool_in_stateless_router_raises_mcp_error() -> None:
-    """AC-55/EC-19: Tool with required sampling_manager param in stateless mode → MCPError -32601."""
+    """Tool with required sampling_manager param in stateless mode → MCPError -32601."""
     registry = MCPToolRegistry()
 
     @registry.tool()
@@ -351,7 +357,7 @@ async def test_sampling_tool_in_stateless_router_raises_mcp_error() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_sampling_tool_with_sampling_disabled_raises_mcp_error() -> None:
-    """AC-55/EC-20: Tool calling create_message when sampling_enabled=False → MCPError -32601."""
+    """Tool calling create_message when sampling_enabled=False → MCPError -32601."""
     registry = MCPToolRegistry()
 
     @registry.tool()
@@ -404,7 +410,7 @@ async def test_sampling_tool_with_sampling_disabled_raises_mcp_error() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_sampling_full_roundtrip_via_http() -> None:
-    """AC-52/AC-53/AC-55: Full HTTP roundtrip — tool enqueues request; POST result resolves it."""
+    """Full HTTP roundtrip — tool enqueues request; POST result resolves it."""
     store = InMemorySessionStore()
     result_holder: list[dict] = []
     final_response = {
@@ -488,3 +494,181 @@ async def test_sampling_full_roundtrip_via_http() -> None:
     assert "result" in body, f"Expected result, got: {body}"
     assert len(result_holder) == 1
     assert result_holder[0] == final_response
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_sampling_request_omits_none_params_and_keeps_max_tokens() -> None:
+    store = InMemorySessionStore()
+    session = await store.create("2025-06-18", {}, {})
+    manager = SamplingManager(session_store=store, sampling_enabled=True)
+
+    task = asyncio.create_task(manager.create_message(session.session_id, [{"role": "user"}], max_tokens=50))
+    await asyncio.sleep(0.01)
+    queued = await store.dequeue_messages(session.session_id)
+    manager.handle_response(queued[0]["id"], {"model": "m"})
+    await task
+
+    params = queued[0]["params"]
+    assert params == {"messages": [{"role": "user"}], "maxTokens": 50}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_sampling_handle_error_raises_client_code() -> None:
+    store = InMemorySessionStore()
+    session = await store.create("2025-06-18", {}, {})
+    manager = SamplingManager(session_store=store, sampling_enabled=True)
+
+    task = asyncio.create_task(manager.create_message(session.session_id, [], max_tokens=5))
+    await asyncio.sleep(0.01)
+    queued = await store.dequeue_messages(session.session_id)
+    manager.handle_error(queued[0]["id"], {"code": -1, "message": "user rejected"})
+
+    with pytest.raises(MCPError) as exc_info:
+        await task
+    assert exc_info.value.code == -1
+    assert exc_info.value.message == "user rejected"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_sampling_send_replaces_session_queue() -> None:
+    store = InMemorySessionStore()
+    session = await store.create("2025-06-18", {}, {})
+    manager = SamplingManager(session_store=store, sampling_enabled=True)
+    sent: list[dict] = []
+
+    async def send(msg: dict) -> None:
+        sent.append(msg)
+
+    task = asyncio.create_task(manager.create_message(session.session_id, [], max_tokens=5, send=send))
+    await asyncio.sleep(0.01)
+    manager.handle_response(sent[0]["id"], {"model": "m"})
+    await task
+
+    assert await store.dequeue_messages(session.session_id) == []
+    assert sent[0]["method"] == "sampling/createMessage"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "expected_code", "expected_message"),
+    [
+        ({}, -32603, "Client returned an error"),
+        ({"code": -1}, -1, "Client returned an error"),
+        ({"message": "x"}, -32603, "x"),
+        ({"code": "bad", "message": 5}, -32603, "Client returned an error"),
+        ("oops", -32603, "Client returned an error"),
+    ],
+)
+async def test_sampling_handle_error_normalises_malformed_error(
+    error: object, expected_code: int, expected_message: str
+) -> None:
+    store = InMemorySessionStore()
+    session = await store.create("2025-06-18", {}, {})
+    manager = SamplingManager(session_store=store, sampling_enabled=True)
+
+    task = asyncio.create_task(manager.create_message(session.session_id, [], max_tokens=5))
+    await asyncio.sleep(0.01)
+    queued = await store.dequeue_messages(session.session_id)
+    manager.handle_error(queued[0]["id"], cast(dict, error))
+
+    with pytest.raises(MCPError) as exc_info:
+        await task
+    assert exc_info.value.code == expected_code
+    assert exc_info.value.message == expected_message
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_sampling_reply_from_other_session_is_ignored() -> None:
+    """A reply carrying a different (or missing) session id leaves the request pending; the owner resolves it."""
+    store = InMemorySessionStore()
+    session = await store.create("2025-06-18", {}, {})
+    manager = SamplingManager(session_store=store, sampling_enabled=True)
+
+    task = asyncio.create_task(manager.create_message(session.session_id, [], max_tokens=5))
+    await asyncio.sleep(0.01)
+    request_id = (await store.dequeue_messages(session.session_id))[0]["id"]
+
+    manager.handle_response(request_id, {"model": "evil"}, session_id="other")
+    manager.handle_error(request_id, {"code": -1, "message": "nope"}, session_id="")
+    await asyncio.sleep(0.01)
+    assert not task.done()
+
+    manager.handle_response(request_id, {"model": "m"}, session_id=session.session_id)
+    assert await task == {"model": "m"}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_sampling_error_message_has_control_characters_removed_and_is_truncated() -> None:
+    """Client error text cannot inject log lines or inflate the JSON-RPC error."""
+    store = InMemorySessionStore()
+    session = await store.create("2025-06-18", {}, {})
+    manager = SamplingManager(session_store=store, sampling_enabled=True)
+
+    task = asyncio.create_task(manager.create_message(session.session_id, [], max_tokens=5))
+    await asyncio.sleep(0.01)
+    queued = await store.dequeue_messages(session.session_id)
+    manager.handle_error(queued[0]["id"], {"code": -1, "message": "bad\r\nINJECTED" + "x" * 1000})
+
+    with pytest.raises(MCPError) as exc_info:
+        await task
+    assert "\n" not in exc_info.value.message
+    assert "\r" not in exc_info.value.message
+    assert len(exc_info.value.message) <= 200
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_sampling_http_reply_without_matching_session_header_is_ignored_with_202() -> None:
+    """A reply POSTed with a missing or foreign Mcp-Session-Id gets 202 but does not resolve the call."""
+    store = InMemorySessionStore()
+    results: list[dict] = []
+    session_id_holder: list[str] = []
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def sample_tool(sampling_manager: SamplingManager) -> dict:
+        """Issue a sampling request to the initialised session."""
+        resp = await sampling_manager.create_message(session_id_holder[0], messages=[], max_tokens=5)
+        results.append(resp)
+        return {"sampled": True}
+
+    app = _make_sampling_app(registry, store)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        session_id = await _initialize_session(client)
+        other_session_id = await _initialize_session(client)
+        session_id_holder.append(session_id)
+
+        call = asyncio.create_task(
+            client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "sample_tool", "arguments": {}},
+                },
+                headers={**_HEADERS, "Mcp-Session-Id": session_id},
+            )
+        )
+        await asyncio.sleep(0.05)
+        request_id = (await store.dequeue_messages(session_id))[0]["id"]
+        reply = {"jsonrpc": "2.0", "id": request_id, "result": {"model": "m"}}
+
+        missing = await client.post("/mcp", json=reply, headers=_HEADERS)
+        foreign = await client.post("/mcp", json=reply, headers={**_HEADERS, "Mcp-Session-Id": other_session_id})
+        await asyncio.sleep(0.02)
+        assert missing.status_code == 202
+        assert foreign.status_code == 202
+        assert not call.done()
+
+        owner = await client.post("/mcp", json=reply, headers={**_HEADERS, "Mcp-Session-Id": session_id})
+        assert owner.status_code == 202
+        assert (await call).status_code == 200
+
+    assert results == [{"model": "m"}]

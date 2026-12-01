@@ -28,14 +28,13 @@ Example:
 import base64
 import re
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
-from enum import IntEnum
 from typing import TypedDict
 from urllib.parse import unquote
-from uuid import UUID, uuid4
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class ServerIcon(TypedDict, total=False):
@@ -81,7 +80,22 @@ class ServerInfo(TypedDict, total=False):
     websiteUrl: str
 
 
-class TextContent(BaseModel):
+class _ContentBlockBase(BaseModel):
+    """
+    Shared optional fields for MCP content blocks.
+
+    Attributes:
+        annotations: Optional spec-defined annotations (audience, priority, ...)
+        meta: Optional protocol metadata, carried on the wire as ``_meta``
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    annotations: dict[str, object] | None = None
+    meta: dict[str, object] | None = Field(default=None, alias="_meta")
+
+
+class TextContent(_ContentBlockBase):
     """
     Text content in MCP response.
 
@@ -336,7 +350,7 @@ def icons_supported(protocol_version: str | None) -> bool:
     return protocol_version is not None and protocol_version >= _ICONS_MIN_PROTOCOL_VERSION
 
 
-class ImageContent(BaseModel):
+class ImageContent(_ContentBlockBase):
     """
     Image content in MCP response.
 
@@ -354,7 +368,7 @@ class ImageContent(BaseModel):
     mimeType: str
 
 
-class AudioContent(BaseModel):
+class AudioContent(_ContentBlockBase):
     """
     Audio content in MCP response.
 
@@ -372,7 +386,7 @@ class AudioContent(BaseModel):
     mimeType: str
 
 
-class ResourceLinkContent(BaseModel):
+class ResourceLinkContent(_ContentBlockBase):
     """
     Resource link content in MCP response.
 
@@ -398,6 +412,48 @@ class ResourceLinkContent(BaseModel):
     mimeType: str | None = None
     icons: list[Icon] | None = None
     size: int | None = None
+
+
+class EmbeddedResourceContents(BaseModel):
+    """
+    Contents of an embedded resource: exactly one of ``text`` or ``blob``.
+
+    Attributes:
+        uri: URI identifying the resource
+        mimeType: Optional MIME type of the resource
+        text: Text contents (mutually exclusive with ``blob``)
+        blob: Base64-encoded binary contents (mutually exclusive with ``text``)
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    uri: str
+    mimeType: str | None = None
+    text: str | None = None
+    blob: str | None = None
+    meta: dict[str, object] | None = Field(default=None, alias="_meta")
+
+    @model_validator(mode="after")
+    def _require_exactly_one_of_text_or_blob(self) -> "EmbeddedResourceContents":
+        if (self.text is None) == (self.blob is None):
+            raise ValueError("embedded resource requires exactly one of 'text' or 'blob'")
+        return self
+
+
+class EmbeddedResource(_ContentBlockBase):
+    """
+    Embedded resource content in MCP response.
+
+    Carries the resource contents inline, matching the conformant MCP wire
+    shape for ``resource`` content blocks.
+
+    Attributes:
+        type: Content type identifier, always "resource"
+        resource: The embedded resource contents (text or blob)
+    """
+
+    type: str = "resource"
+    resource: EmbeddedResourceContents
 
 
 class ToolAnnotations(BaseModel):
@@ -538,161 +594,3 @@ class McpSessionData:
     connection_id: UUID | None
     last_event_id: int
     created_at: datetime
-
-
-class LogLevel(IntEnum):
-    """
-    MCP logging severity levels in ascending priority order.
-
-    Integer values reflect priority so level comparisons work directly:
-    ``LogLevel.debug < LogLevel.info`` evaluates to ``True``.
-
-    Attributes:
-        debug: Lowest priority; verbose diagnostic information
-        info: General informational messages (default level)
-        notice: Normal but significant events
-        warning: Potentially harmful situations
-        error: Error events that may still allow continued operation
-        critical: Severe errors causing partial functionality loss
-        alert: Action must be taken immediately
-        emergency: Highest priority; system is unusable
-    """
-
-    debug = 0
-    info = 1
-    notice = 2
-    warning = 3
-    error = 4
-    critical = 5
-    alert = 6
-    emergency = 7
-
-
-@dataclass
-class SamplingRequest:
-    """
-    Request sent to the client to perform LLM sampling on behalf of the server.
-
-    Encapsulates all parameters needed for a ``sampling/createMessage`` MCP
-    request. The client fulfils the request using its own LLM connection and
-    returns a ``SamplingResponse``.
-
-    Attributes:
-        messages: Conversation context passed to the LLM
-        request_id: UUID4 identifying this request, auto-generated
-        model_preferences: Optional hints for model selection
-        system_prompt: Optional system prompt prepended to the conversation
-        temperature: Optional sampling temperature (0.0-1.0)
-        max_tokens: Optional maximum tokens the LLM may generate
-        stop_sequences: Optional list of sequences that stop generation
-    """
-
-    messages: list[dict]
-    request_id: str = field(default_factory=lambda: str(uuid4()))
-    model_preferences: dict | None = None
-    system_prompt: str | None = None
-    temperature: float | None = None
-    max_tokens: int | None = None
-    stop_sequences: list[str] | None = None
-
-
-@dataclass
-class SamplingResponse:
-    """
-    Response returned by the client after fulfilling a sampling request.
-
-    Contains the LLM-generated message along with metadata about which model
-    produced it and why generation stopped.
-
-    Attributes:
-        model: Identifier of the model that generated the response
-        role: Conversation role of the generated message (e.g. "assistant")
-        content: Generated message content as a dict (type + text or image data)
-        stop_reason: Optional reason generation stopped (e.g. "end_turn", "max_tokens")
-    """
-
-    model: str
-    role: str
-    content: dict
-    stop_reason: str | None = None
-
-
-class CompletionRef(BaseModel):
-    """
-    Reference to a prompt or resource for argument completion.
-
-    Identifies the prompt or resource whose argument the client is requesting
-    completions for.
-
-    Attributes:
-        type: Reference type; either "ref/prompt" or "ref/resource"
-        name: Name of the prompt or resource being referenced
-    """
-
-    type: str
-    name: str
-
-
-class CompletionArgument(BaseModel):
-    """
-    Argument being completed in a completion request.
-
-    Holds the argument name and the partial value the user has typed so far.
-
-    Attributes:
-        name: Name of the argument being completed
-        value: Current partial value entered by the user
-    """
-
-    name: str
-    value: str
-
-
-class CompletionResult(BaseModel):
-    """
-    Completion suggestions returned for a completion request.
-
-    Contains the list of suggested values along with pagination metadata
-    indicating whether additional results exist.
-
-    Attributes:
-        values: Suggested completion strings, max 100 items
-        total: Total number of matching completions if known, or None
-        hasMore: Whether more completions exist beyond those returned
-    """
-
-    values: list[str]
-    total: int | None = None
-    hasMore: bool = False
-
-
-class ElicitationRequest(BaseModel):
-    """
-    Request sent to the client to elicit structured input from the user.
-
-    Prompts the user with a human-readable message and an expected JSON Schema
-    describing the structure of the requested input.
-
-    Attributes:
-        message: Human-readable prompt shown to the user
-        requestedSchema: JSON Schema describing the expected user input structure
-    """
-
-    message: str
-    requestedSchema: dict
-
-
-class ElicitationResponse(BaseModel):
-    """
-    Response returned by the client after presenting an elicitation request.
-
-    Captures both the user's action (accept, decline, or cancel) and any
-    structured content the user provided when accepting.
-
-    Attributes:
-        action: User's choice; one of "accept", "decline", or "cancel"
-        content: User-provided data matching requestedSchema (only when accepted), or None
-    """
-
-    action: str
-    content: dict | None = None

@@ -2,9 +2,8 @@
 
 Exposes the tools, resources, and prompts that the server-side scenarios in
 ``@modelcontextprotocol/conformance`` call by name. Every handler uses only
-documented public and injection-only APIs (e.g. ``SamplingManager`` via
-constructor injection, per ``docs/guide.md``) so that a failing scenario
-points at a library gap, not at fixture trickery.
+documented public APIs (e.g. ``ToolContext`` injection) so that a failing
+scenario points at a library gap, not at fixture trickery.
 
 Start with:  uvicorn conformance.app:app --port 3001
 Run suite:   bash conformance/run.sh
@@ -19,6 +18,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from fastapi_mcp_router import (
     AudioContent,
+    EmbeddedResource,
     ImageContent,
     InMemorySessionStore,
     MCPToolRegistry,
@@ -27,10 +27,10 @@ from fastapi_mcp_router import (
     ResourceRegistry,
     ServerInfo,
     TextContent,
+    ToolContext,
     ToolError,
     create_mcp_router,
 )
-from fastapi_mcp_router.session import SamplingManager
 
 # 1x1 red PNG and a 44-byte silent WAV header: the smallest valid payloads.
 PNG_1X1 = base64.b64decode(
@@ -109,32 +109,34 @@ async def test_audio_content() -> AudioContent:
 
 
 @tools.tool()
-async def test_embedded_resource() -> dict:
-    """Return an embedded resource content block.
-
-    The public API has no EmbeddedResource content model, so this dict is
-    JSON-stringified into a text block. Baselined.
-    """
-    return {
-        "type": "resource",
-        "resource": {
-            "uri": "test://embedded-resource",
-            "mimeType": "text/plain",
-            "text": "This is an embedded resource for testing.",
-        },
-    }
+async def test_embedded_resource() -> EmbeddedResource:
+    """Return an embedded resource content block."""
+    return EmbeddedResource.model_validate(
+        {
+            "resource": {
+                "uri": "test://embedded-resource",
+                "mimeType": "text/plain",
+                "text": "This is an embedded resource for testing.",
+            }
+        }
+    )
 
 
 @tools.tool()
-async def test_multiple_content_types() -> list[TextContent | ImageContent]:
-    """Return text and image blocks in one response.
-
-    The scenario also expects an embedded resource block, which the public
-    API cannot express. Baselined.
-    """
+async def test_multiple_content_types() -> list[TextContent | ImageContent | EmbeddedResource]:
+    """Return text, image, and embedded resource blocks in one response."""
     return [
         TextContent(text="Multiple content types test:"),
         ImageContent(data=base64.b64encode(PNG_1X1).decode(), mimeType="image/png"),
+        EmbeddedResource.model_validate(
+            {
+                "resource": {
+                    "uri": "test://mixed-content-resource",
+                    "mimeType": "application/json",
+                    "text": '{"test":"data","value":123}',
+                }
+            }
+        ),
     ]
 
 
@@ -156,46 +158,119 @@ async def test_tool_with_progress(progress: ProgressCallback) -> str:
 
 
 @tools.tool()
-async def test_tool_with_logging() -> str:
-    """Log three messages during execution.
-
-    The library has no public handle for emitting notifications/message from
-    inside a tool, so this returns text only. The scenario is baselined.
-    """
+async def test_tool_with_logging(ctx: ToolContext) -> str:
+    """Log three messages during execution."""
+    await ctx.log("info", "Tool execution started")
     await asyncio.sleep(0.05)
+    await ctx.log("info", "Tool processing data")
     await asyncio.sleep(0.05)
+    await ctx.log("info", "Tool execution completed")
     return "Logging tool completed"
 
 
 @tools.tool()
-async def test_sampling(prompt: str, sampling_manager: SamplingManager) -> str:
-    """Ask the client's LLM to answer the prompt.
-
-    SamplingManager.create_message() requires a session_id the tool cannot
-    obtain from the public API, so this cannot complete. Baselined.
-    """
-    raise ToolError("test_sampling cannot resolve its session id via the public API")
-
-
-@tools.tool()
-async def test_elicitation(message: str) -> str:
-    """Request structured input from the client.
-
-    No public API lets a tool issue elicitation/create. Baselined.
-    """
-    raise ToolError(f"elicitation is not reachable from a tool handler: {message}")
+async def test_sampling(prompt: str, ctx: ToolContext) -> str:
+    """Ask the client's LLM to answer the prompt."""
+    result = await ctx.sample(
+        [{"role": "user", "content": {"type": "text", "text": prompt}}],
+        max_tokens=100,
+    )
+    content = result.get("content")
+    text = content.get("text", "") if isinstance(content, dict) else ""
+    return f"LLM response: {text}"
 
 
 @tools.tool()
-async def test_elicitation_sep1034_defaults() -> str:
-    """Elicitation with default values. Baselined, see test_elicitation."""
-    raise ToolError("elicitation is not reachable from a tool handler")
+async def test_elicitation(message: str, ctx: ToolContext) -> str:
+    """Request structured input from the client."""
+    result = await ctx.elicit(
+        message,
+        {
+            "type": "object",
+            "properties": {
+                "username": {"type": "string", "description": "User's response"},
+                "email": {"type": "string", "description": "User's email address"},
+            },
+            "required": ["username", "email"],
+        },
+    )
+    return f"User response: action={result.get('action')}, content={json.dumps(result.get('content'))}"
 
 
 @tools.tool()
-async def test_elicitation_sep1330_enums() -> str:
-    """Elicitation with enum variants. Baselined, see test_elicitation."""
-    raise ToolError("elicitation is not reachable from a tool handler")
+async def test_elicitation_sep1034_defaults(ctx: ToolContext) -> str:
+    """Elicitation with default values for every primitive type."""
+    result = await ctx.elicit(
+        "Please review and update the form fields with defaults",
+        {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "User name", "default": "John Doe"},
+                "age": {"type": "integer", "description": "User age", "default": 30},
+                "score": {"type": "number", "description": "User score", "default": 95.5},
+                "status": {
+                    "type": "string",
+                    "description": "User status",
+                    "enum": ["active", "inactive", "pending"],
+                    "default": "active",
+                },
+                "verified": {"type": "boolean", "description": "Verification status", "default": True},
+            },
+            "required": [],
+        },
+    )
+    return f"Elicitation completed: action={result.get('action')}, content={json.dumps(result.get('content'))}"
+
+
+@tools.tool()
+async def test_elicitation_sep1330_enums(ctx: ToolContext) -> str:
+    """Elicitation with all five enum schema variants."""
+    result = await ctx.elicit(
+        "Select options from the enum fields",
+        {
+            "type": "object",
+            "properties": {
+                "untitledSingle": {
+                    "type": "string",
+                    "description": "Untitled single-select",
+                    "enum": ["option1", "option2", "option3"],
+                },
+                "titledSingle": {
+                    "type": "string",
+                    "description": "Titled single-select",
+                    "oneOf": [
+                        {"const": "value1", "title": "First Option"},
+                        {"const": "value2", "title": "Second Option"},
+                        {"const": "value3", "title": "Third Option"},
+                    ],
+                },
+                "legacyEnum": {
+                    "type": "string",
+                    "description": "Legacy titled enum",
+                    "enum": ["opt1", "opt2", "opt3"],
+                    "enumNames": ["Option One", "Option Two", "Option Three"],
+                },
+                "untitledMulti": {
+                    "type": "array",
+                    "description": "Untitled multi-select",
+                    "items": {"type": "string", "enum": ["option1", "option2", "option3"]},
+                },
+                "titledMulti": {
+                    "type": "array",
+                    "description": "Titled multi-select",
+                    "items": {
+                        "anyOf": [
+                            {"const": "value1", "title": "First Choice"},
+                            {"const": "value2", "title": "Second Choice"},
+                            {"const": "value3", "title": "Third Choice"},
+                        ]
+                    },
+                },
+            },
+            "required": [],
+        },
+    )
+    return f"Elicitation completed: action={result.get('action')}, content={json.dumps(result.get('content'))}"
 
 
 @tools.tool(name="json_schema_2020_12_tool", input_schema=JSON_SCHEMA_2020_12_FIXTURE)
@@ -312,10 +387,6 @@ app.include_router(
         prompt_registry=prompts,
         sampling_enabled=True,
         completion_handler=_complete,
-        # Progress and log notifications are only drained on the GET stream,
-        # never on the POST response stream. Enable it so clients that open
-        # a GET stream (the TS SDK does) can receive them.
-        legacy_sse=True,
     ),
     prefix="/mcp",
 )

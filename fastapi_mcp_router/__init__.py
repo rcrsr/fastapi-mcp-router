@@ -15,9 +15,10 @@ from fastapi_mcp_router.protocol import encode_cursor, paginate
 from fastapi_mcp_router.registry import MCPToolRegistry
 from fastapi_mcp_router.resources import ResourceRegistry
 from fastapi_mcp_router.router import AuthValidator, MCPRouter, ToolFilter, create_mcp_router, create_prm_router
-from fastapi_mcp_router.session import InMemorySessionStore, SessionStore
+from fastapi_mcp_router.session import InMemorySessionStore, SessionStore, ToolContext
 from fastapi_mcp_router.types import (
     AudioContent,
+    EmbeddedResource,
     EventSubscriber,
     Icon,
     ImageContent,
@@ -33,6 +34,7 @@ from fastapi_mcp_router.types import (
 __all__ = [
     "AudioContent",
     "AuthValidator",
+    "EmbeddedResource",
     "EventSubscriber",
     "Icon",
     "ImageContent",
@@ -49,6 +51,7 @@ __all__ = [
     "SessionStore",
     "TextContent",
     "ToolAnnotations",
+    "ToolContext",
     "ToolError",
     "ToolFilter",
     "ToolResponse",

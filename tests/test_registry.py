@@ -772,7 +772,7 @@ async def test_call_tool_preserves_return_types():
     assert await registry.call_tool("return_list", {}) == [1, 2, 3]
 
 
-# IR-21: varargs schema exclusion
+# varargs schema exclusion
 
 
 @pytest.mark.unit
@@ -790,7 +790,7 @@ def test_register_tool_with_varargs_schema_excludes_varargs():
     assert "kwargs" not in properties
 
 
-# IR-22: unannotated param defaults to string
+# unannotated param defaults to string
 
 
 @pytest.mark.unit
@@ -808,7 +808,7 @@ def test_register_tool_with_unannotated_param_defaults_to_str():
     assert cast(dict[str, object], props["x"])["type"] == "string"
 
 
-# IR-23: duplicate tool name overwrites first registration
+# duplicate tool name overwrites first registration
 
 
 @pytest.mark.unit
@@ -828,7 +828,7 @@ def test_register_duplicate_tool_overwrites_first():
     assert registry._tools["same_name"].handler is second_handler
 
 
-# IR-24: Depends(None) does not raise AttributeError
+# Depends(None) does not raise AttributeError
 
 
 @pytest.mark.unit
@@ -851,7 +851,7 @@ async def test_call_tool_with_none_dependency_continues():
     assert result == 1
 
 
-# IR-25: bound method filters self from schema
+# bound method filters self from schema
 
 
 @pytest.mark.unit
@@ -971,7 +971,7 @@ async def test_call_tool_raises_mcp_error_when_request_required_but_none():
     assert "requires Request" in exc_info.value.message
 
 
-# AC-41: ProgressCallback injection behavior
+# ProgressCallback injection behavior
 
 
 @pytest.mark.unit
@@ -1365,3 +1365,195 @@ def test_tool_icon_valid_https_and_data_uri_survive_registration_and_list_tools(
     assert icons[0]["vendor:acme:tier"] == "gold"
     assert icons[1]["src"] == "data:image/png;base64,aGVsbG8="
     assert icons[1]["vendor:acme:tier"] == "silver"
+
+
+@pytest.mark.unit
+def test_tool_context_param_absent_from_input_schema():
+    """ToolContext parameters are injected at call time and never exposed to clients."""
+    from fastapi_mcp_router import ToolContext
+
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def tool_with_context(value: str, ctx: ToolContext) -> str:
+        """Tool with an injected context."""
+        return value
+
+    schema = cast(dict[str, object], registry.list_tools()[0]["inputSchema"])
+    props = cast(dict[str, object], schema["properties"])
+
+    assert "value" in props
+    assert "ctx" not in props
+    assert schema["required"] == ["value"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_injects_detached_tool_context_when_none_passed():
+    """Without a supplied context, tools receive a detached ToolContext instance."""
+    from fastapi_mcp_router import ToolContext
+
+    registry = MCPToolRegistry()
+    received: list[object] = []
+
+    @registry.tool()
+    async def tool_with_context(ctx: ToolContext) -> str:
+        """Tool capturing its context."""
+        received.append(ctx)
+        return "done"
+
+    await registry.call_tool("tool_with_context", {})
+
+    assert len(received) == 1
+    assert isinstance(received[0], ToolContext)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_injects_passed_tool_context_by_identity():
+    """A supplied tool_context is injected unchanged."""
+    from fastapi_mcp_router import ToolContext
+
+    registry = MCPToolRegistry()
+    received: list[object] = []
+
+    @registry.tool()
+    async def tool_with_context(ctx: ToolContext) -> str:
+        """Tool capturing its context."""
+        received.append(ctx)
+        return "done"
+
+    context = ToolContext()
+    await registry.call_tool("tool_with_context", {}, tool_context=context)
+
+    assert received[0] is context
+
+
+@pytest.mark.unit
+def test_optional_tool_context_and_sampling_manager_absent_from_input_schema():
+    """`ToolContext | None` and `SamplingManager | None` parameters are excluded from the schema."""
+    from fastapi_mcp_router import ToolContext
+    from fastapi_mcp_router.session import SamplingManager
+
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def optional_tool(
+        value: str,
+        ctx: ToolContext | None = None,
+        sm: SamplingManager | None = None,
+    ) -> str:
+        """Tool with optional injected parameters."""
+        return value
+
+    schema = cast(dict[str, object], registry.list_tools()[0]["inputSchema"])
+    props = cast(dict[str, object], schema["properties"])
+
+    assert list(props) == ["value"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_injects_passed_context_for_optional_tool_context():
+    """A supplied tool_context is injected into a `ToolContext | None` parameter."""
+    from fastapi_mcp_router import ToolContext
+
+    registry = MCPToolRegistry()
+    received: list[object] = []
+
+    @registry.tool()
+    async def optional_tool(ctx: ToolContext | None = None) -> str:
+        """Tool capturing its optional context."""
+        received.append(ctx)
+        return "done"
+
+    context = ToolContext()
+    await registry.call_tool("optional_tool", {}, tool_context=context)
+
+    assert received[0] is context
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_injects_default_context_for_optional_tool_context_when_not_passed():
+    """Without a supplied context, `ToolContext | None` receives a ToolContext instance."""
+    from fastapi_mcp_router import ToolContext
+
+    registry = MCPToolRegistry()
+    received: list[object] = []
+
+    @registry.tool()
+    async def optional_tool(ctx: ToolContext | None = None) -> str:
+        """Tool capturing its optional context."""
+        received.append(ctx)
+        return "done"
+
+    await registry.call_tool("optional_tool", {})
+
+    assert isinstance(received[0], ToolContext)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_optional_sampling_manager_without_default_receives_none():
+    """`SamplingManager | None` with no default gets None when no manager is configured."""
+    from fastapi_mcp_router.session import SamplingManager
+
+    registry = MCPToolRegistry()
+    received: list[object] = ["unset"]
+
+    @registry.tool()
+    async def optional_tool(sm: SamplingManager | None) -> str:
+        """Tool capturing its optional sampling manager."""
+        received[0] = sm
+        return "done"
+
+    await registry.call_tool("optional_tool", {})
+
+    assert received[0] is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_required_sampling_manager_without_manager_raises():
+    """A non-optional `SamplingManager` parameter still raises when no manager is configured."""
+    from fastapi_mcp_router.session import SamplingManager
+
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def required_tool(sm: SamplingManager) -> str:
+        """Tool requiring a sampling manager."""
+        return "done"
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.call_tool("required_tool", {})
+
+    assert exc_info.value.code == -32601
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_progress_callback_and_sampling_manager_injection_still_work():
+    """ProgressCallback and SamplingManager injection is unaffected by ToolContext support."""
+    from fastapi_mcp_router import ProgressCallback
+    from fastapi_mcp_router.session import InMemorySessionStore, SamplingManager
+
+    registry = MCPToolRegistry()
+    received: dict[str, object] = {}
+
+    @registry.tool()
+    async def mixed_tool(progress: ProgressCallback, sampling: SamplingManager) -> str:
+        """Tool capturing both injected objects."""
+        received["progress"] = progress
+        received["sampling"] = sampling
+        return "done"
+
+    async def my_callback(current: int, total: int, message: str | None) -> None:
+        pass
+
+    manager = SamplingManager(InMemorySessionStore(), sampling_enabled=True)
+    await registry.call_tool("mixed_tool", {}, progress_callback=my_callback, sampling_manager=manager)
+
+    assert received["progress"] is my_callback
+    assert received["sampling"] is manager

@@ -116,26 +116,54 @@ def _is_progress_callback_annotation(annotation: object) -> bool:
     return annotation is ProgressCallback
 
 
-def _is_sampling_manager_annotation(annotation: object) -> bool:
-    """Check if an annotation is the SamplingManager class.
-
-    Performs identity comparison against SamplingManager from
-    fastapi_mcp_router.session. Import is deferred inside the function
-    body to avoid a circular import at module level (§LIB.3.1); session.py
-    imports exceptions.py (a leaf module) only, so the deferred import
-    introduces no circular risk.
+def _annotation_allows_none(annotation: object) -> bool:
+    """Check if an annotation is a union that includes None (``X | None``).
 
     Args:
         annotation: Type annotation to check
 
     Returns:
-        True if annotation is SamplingManager
+        True if None is one of the union members
+    """
+    return get_origin(annotation) is not None and type(None) in get_args(annotation)
+
+
+def _is_sampling_manager_annotation(annotation: object) -> bool:
+    """Check if an annotation is SamplingManager or a union containing it.
+
+    Matches ``SamplingManager`` and ``SamplingManager | None``. Import is
+    deferred inside the function body to avoid a circular import at module
+    level (§LIB.3.1); session.py imports exceptions.py (a leaf module) only,
+    so the deferred import introduces no circular risk.
+
+    Args:
+        annotation: Type annotation to check
+
+    Returns:
+        True if annotation is or contains SamplingManager
     """
     # Deferred import: session.py imports only exceptions (leaf module).
     # Module-level import of session.py is forbidden by §LIB.3.1.
     from fastapi_mcp_router.session import SamplingManager
 
-    return annotation is SamplingManager
+    return _is_type_or_contains_type(annotation, SamplingManager, "SamplingManager")
+
+
+def _is_tool_context_annotation(annotation: object) -> bool:
+    """Check if an annotation is ToolContext or a union containing it.
+
+    Matches ``ToolContext`` and ``ToolContext | None``. The import is deferred
+    to avoid a circular dependency at module load time.
+
+    Args:
+        annotation: The parameter annotation to check.
+
+    Returns:
+        True if annotation is or contains ToolContext
+    """
+    from fastapi_mcp_router.session import ToolContext
+
+    return _is_type_or_contains_type(annotation, ToolContext, "ToolContext")
 
 
 class ToolDefinition:
@@ -524,6 +552,10 @@ class MCPToolRegistry:
             if _is_sampling_manager_annotation(param.annotation):
                 continue
 
+            # Skip ToolContext parameters (injected at call time, not from client)
+            if _is_tool_context_annotation(param.annotation):
+                continue
+
             # Extract type annotation
             param_type = param.annotation
             if param_type is Parameter.empty:
@@ -698,6 +730,7 @@ class MCPToolRegistry:
         stateful: bool = False,
         progress_callback: object | None = None,
         sampling_manager: object | None = None,
+        tool_context: object | None = None,
     ) -> object:
         """Call registered tool with arguments and optional injection.
 
@@ -766,6 +799,8 @@ class MCPToolRegistry:
             sampling_manager: Optional SamplingManager for server-to-client LLM
                 sampling. Injected into tools that have a SamplingManager parameter.
                 When None, parameter is not injected.
+            tool_context: Optional ToolContext injected into tools that have a
+                ToolContext parameter. When None, a detached ToolContext is injected.
 
         Returns:
             Tool execution result (any JSON-serializable value).
@@ -831,7 +866,7 @@ class MCPToolRegistry:
         try:
             sig = signature(tool.handler)
             call_kwargs = await self._inject_parameters(
-                name, sig, arguments, request, background_tasks, progress_callback, sampling_manager
+                name, sig, arguments, request, background_tasks, progress_callback, sampling_manager, tool_context
             )
 
             if tool.is_generator:
@@ -878,6 +913,7 @@ class MCPToolRegistry:
         background_tasks: object | None,
         progress_callback: object | None,
         sampling_manager: object | None,
+        tool_context: object | None = None,
     ) -> dict[str, object]:
         """Build call_kwargs by injecting framework objects into tool parameters.
 
@@ -895,6 +931,8 @@ class MCPToolRegistry:
             progress_callback: Optional ProgressCallback to inject; a no-op is
                 injected when None so the tool can call it unconditionally.
             sampling_manager: Optional SamplingManager to inject.
+            tool_context: Optional ToolContext to inject; a detached ToolContext
+                is injected when None.
 
         Returns:
             Populated call_kwargs dict ready to unpack into the tool handler.
@@ -905,6 +943,8 @@ class MCPToolRegistry:
                 sampling_manager is None.
         """
         from fastapi import BackgroundTasks, Request
+
+        from fastapi_mcp_router.session import ToolContext
 
         call_kwargs = dict(arguments)
 
@@ -947,11 +987,17 @@ class MCPToolRegistry:
                 if sampling_manager is not None:
                     call_kwargs[param_name] = sampling_manager
                 elif param.default is Parameter.empty:
-                    raise MCPError(
-                        code=-32601,
-                        message="Sampling requires stateful mode with sampling_enabled=True",
-                    )
-                # else: optional param, pass None implicitly
+                    if not _annotation_allows_none(param.annotation):
+                        raise MCPError(
+                            code=-32601,
+                            message="Sampling requires stateful mode with sampling_enabled=True",
+                        )
+                    call_kwargs[param_name] = None
+                # else: param has a default, which applies
+
+            # Check if parameter is typed as ToolContext
+            elif _is_tool_context_annotation(param.annotation):
+                call_kwargs[param_name] = tool_context if tool_context is not None else ToolContext()
 
             # Check if parameter has Depends() default - resolve at runtime
             # Use class name check since Depends is a special marker

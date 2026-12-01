@@ -447,7 +447,7 @@ Note: `MCPRouter.tool()` (the decorator on the router-level facade, see [MCPRout
 - `self`, `cls`, `*args`, `**kwargs`
 - `FastAPI.Depends()` defaults
 - `Request`, `BackgroundTasks` (FastAPI types)
-- `ProgressCallback`, `SamplingManager` (MCP types)
+- `ProgressCallback`, `SamplingManager`, `ToolContext` (MCP types)
 
 #### list_tools()
 
@@ -494,6 +494,7 @@ async MCPToolRegistry.call_tool(
     stateful: bool = False,
     progress_callback: object | None = None,
     sampling_manager: object | None = None,
+    tool_context: object | None = None,
 ) -> object
 ```
 
@@ -508,6 +509,7 @@ Executes a registered tool with dependency injection.
 | `stateful` | Return raw AsyncGenerator for streaming tools |
 | `progress_callback` | ProgressCallback for progress injection |
 | `sampling_manager` | SamplingManager for sampling injection |
+| `tool_context` | ToolContext for per-request context injection |
 
 **Returns:** Tool result (any JSON-serializable value). Generator tools return `list[dict]` (or `AsyncGenerator` when `stateful=True`).
 
@@ -909,7 +911,43 @@ Pydantic model that points a tool result at a resource without embedding its ful
 
 Gated the same way as `ImageContent`: omitted on the wire for connections negotiated below `2025-11-25`.
 
-A tool may return a single content-block instance (`TextContent`, `ImageContent`, `AudioContent`, or `ResourceLinkContent`) or a list mixing them to emit multiple blocks in one response — the router recognizes these types directly and skips JSON/text wrapping.
+A tool may return a single content-block instance (`TextContent`, `ImageContent`, `AudioContent`, `ResourceLinkContent`, or `EmbeddedResource`) or a list mixing them to emit multiple blocks in one response — the router recognizes these types directly and skips JSON/text wrapping.
+
+---
+
+## EmbeddedResource
+
+```python
+from fastapi_mcp_router import EmbeddedResource
+```
+
+Content block carrying a resource inline.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `type` | `str` | `"resource"` | Always `"resource"` |
+| `resource` | `EmbeddedResourceContents` | (required) | `uri`, optional `mimeType`, and exactly one of `text` or `blob` (base64) |
+
+Validation fails if both or neither of `text` and `blob` are set.
+
+---
+
+## ToolContext
+
+```python
+from fastapi_mcp_router import ToolContext
+```
+
+Per-request handle injected into tools that declare a `ToolContext` parameter. Excluded from the generated JSON Schema. The router binds each operation to the current request.
+
+| Method | Description |
+|--------|-------------|
+| `await report_progress(current, total, message=None)` | Emit a progress notification; no-op when unbound |
+| `await log(level, data, logger=None)` | Send a log message; raises `MCPError` (-32602) for an invalid level |
+| `await sample(messages, *, max_tokens, system_prompt=None, temperature=None, stop_sequences=None, model_preferences=None)` | Request an LLM completion; returns the raw `CreateMessageResult` dict. `None` options are omitted |
+| `await elicit(message, requested_schema)` | Request user input; returns a dict with `action` and `content` |
+
+`sample()` and `elicit()` raise `MCPError` (-32601) when unavailable, and raise `MCPError` with the client's code when the client replies with a JSON-RPC error.
 
 ---
 
@@ -1098,8 +1136,8 @@ Dataclass tracking a single MCP session.
 | `created_at` | `datetime` | UTC creation time |
 | `last_activity` | `datetime` | Last access time |
 | `protocol_version` | `str` | Negotiated protocol version |
-| `client_info` | `dict` | Client capabilities |
-| `capabilities` | `dict` | Server capabilities |
+| `client_info` | `dict` | Client `clientInfo` |
+| `capabilities` | `dict` | Client capabilities |
 | `message_queue` | `list[dict]` | Queued messages (max 1000) |
 | `subscriptions` | `set[str]` | Resource URIs (max 100) |
 
@@ -1174,38 +1212,6 @@ from fastapi_mcp_router.resources import Resource, ResourceTemplate, ResourceCon
 ```
 
 Dataclasses for resource metadata and content. `ResourceContents` uses mutually exclusive `text` and `blob` fields.
-
-### LogLevel
-
-```python
-from fastapi_mcp_router.types import LogLevel
-```
-
-IntEnum: `debug=0`, `info=1`, `notice=2`, `warning=3`, `error=4`, `critical=5`, `alert=6`, `emergency=7`.
-
-### SamplingRequest / SamplingResponse
-
-```python
-from fastapi_mcp_router.types import SamplingRequest, SamplingResponse
-```
-
-Dataclasses for server-to-client LLM sampling.
-
-### CompletionRef / CompletionArgument / CompletionResult
-
-```python
-from fastapi_mcp_router.types import CompletionRef, CompletionArgument, CompletionResult
-```
-
-Pydantic models for argument completion.
-
-### ElicitationRequest / ElicitationResponse
-
-```python
-from fastapi_mcp_router.types import ElicitationRequest, ElicitationResponse
-```
-
-Pydantic models for structured user input.
 
 ### McpSessionData
 

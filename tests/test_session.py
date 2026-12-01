@@ -1,7 +1,7 @@
 """Unit tests for fastapi_mcp_router.session module.
 
-Tests SessionStore ABC, Session dataclass, and InMemorySessionStore
-across all acceptance criteria: AC-16, AC-17, AC-21/AC-89, AC-88, AC-97, AC-98.
+Tests SessionStore ABC, Session dataclass, and InMemorySessionStore,
+including ABC method set, TTL, empty-queue dequeue, queue bound, expiry, and concurrent enqueue.
 """
 
 import asyncio
@@ -30,7 +30,7 @@ async def _create_session(store: InMemorySessionStore) -> Session:
 
 
 # ---------------------------------------------------------------------------
-# AC-16: SessionStore ABC has exactly 6 abstract methods
+# SessionStore ABC has exactly 6 abstract methods
 # ---------------------------------------------------------------------------
 
 
@@ -122,20 +122,20 @@ def test_session_dataclass_independent_defaults():
 
 
 # ---------------------------------------------------------------------------
-# AC-17: InMemorySessionStore with configurable TTL
+# InMemorySessionStore with configurable TTL
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 def test_in_memory_store_default_ttl():
-    """InMemorySessionStore defaults to ttl_seconds=3600 (AC-17)."""
+    """InMemorySessionStore defaults to ttl_seconds=3600."""
     store = InMemorySessionStore()
     assert store.ttl_seconds == 3600
 
 
 @pytest.mark.unit
 def test_in_memory_store_custom_ttl():
-    """InMemorySessionStore accepts a custom ttl_seconds value (AC-17)."""
+    """InMemorySessionStore accepts a custom ttl_seconds value."""
     store = InMemorySessionStore(ttl_seconds=120)
     assert store.ttl_seconds == 120
 
@@ -238,14 +238,14 @@ async def test_delete_nonexistent_session_is_silent():
 
 
 # ---------------------------------------------------------------------------
-# AC-88: dequeue_messages() returns [] for empty queue
+# dequeue_messages() returns [] for empty queue
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_dequeue_empty_queue_returns_empty_list(caplog):
-    """dequeue_messages() returns [] when the session queue is empty (AC-88)."""
+    """dequeue_messages() returns [] when the session queue is empty."""
     store = _make_store()
     session = await _create_session(store)
     result = await store.dequeue_messages(session.session_id)
@@ -255,7 +255,7 @@ async def test_dequeue_empty_queue_returns_empty_list(caplog):
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_dequeue_missing_session_returns_empty_list():
-    """dequeue_messages() returns [] for an unknown session_id (AC-88)."""
+    """dequeue_messages() returns [] for an unknown session_id."""
     store = _make_store()
     result = await store.dequeue_messages("no-such-session")
     assert result == []
@@ -279,14 +279,14 @@ async def test_dequeue_returns_and_clears_atomically():
 
 
 # ---------------------------------------------------------------------------
-# AC-21 / AC-89: message queue bounded at 1000
+# message queue bounded at 1000
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_enqueue_up_to_limit_succeeds():
-    """enqueue_message() accepts exactly 1000 messages (AC-21/AC-89)."""
+    """enqueue_message() accepts exactly 1000 messages."""
     store = _make_store()
     session = await _create_session(store)
     for i in range(1000):
@@ -299,7 +299,7 @@ async def test_enqueue_up_to_limit_succeeds():
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_enqueue_1001st_message_is_dropped():
-    """The 1001st enqueue_message() call is silently dropped (AC-21/AC-89)."""
+    """The 1001st enqueue_message() call is silently dropped."""
     store = _make_store()
     session = await _create_session(store)
     for i in range(1000):
@@ -314,15 +314,15 @@ async def test_enqueue_1001st_message_is_dropped():
 
 
 # ---------------------------------------------------------------------------
-# IR-12: ProgressTracker — report_progress, request_cancellation,
-#         is_cancelled, clear_cancellation; EC-18: exception swallowed
+# ProgressTracker — report_progress, request_cancellation,
+#   is_cancelled, clear_cancellation; exception swallowed
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_report_progress_enqueues_notification_with_message():
-    """report_progress() enqueues a notifications/progress dict with message (IR-12)."""
+    """report_progress() enqueues a notifications/progress dict with message."""
     store = InMemorySessionStore()
     session = await store.create("2025-06-18", {}, {})
     tracker = ProgressTracker(session_store=store)
@@ -339,7 +339,7 @@ async def test_report_progress_enqueues_notification_with_message():
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_report_progress_omits_message_key_when_none():
-    """report_progress() omits the message key when message=None (IR-12)."""
+    """report_progress() omits the message key when message=None."""
     store = InMemorySessionStore()
     session = await store.create("2025-06-18", {}, {})
     tracker = ProgressTracker(session_store=store)
@@ -351,19 +351,30 @@ async def test_report_progress_omits_message_key_when_none():
 
 @pytest.mark.unit
 def test_request_cancellation_and_is_cancelled():
-    """request_cancellation() marks a request; is_cancelled() returns True (IR-12)."""
+    """request_cancellation() marks a request; is_cancelled() returns True."""
     store = InMemorySessionStore()
     tracker = ProgressTracker(session_store=store)
     assert not tracker.is_cancelled("req-1")
-    tracker.request_cancellation("req-1")
+    tracker.track_request("req-1")
+    assert tracker.request_cancellation("req-1") is True
     assert tracker.is_cancelled("req-1")
 
 
 @pytest.mark.unit
-def test_clear_cancellation_is_idempotent():
-    """clear_cancellation() removes the ID; a second call does not raise (IR-12)."""
+def test_request_cancellation_ignores_untracked_request():
+    """request_cancellation() drops IDs that are not in flight."""
     store = InMemorySessionStore()
     tracker = ProgressTracker(session_store=store)
+    assert tracker.request_cancellation("req-1") is False
+    assert not tracker.is_cancelled("req-1")
+
+
+@pytest.mark.unit
+def test_clear_cancellation_is_idempotent():
+    """clear_cancellation() removes the ID; a second call does not raise."""
+    store = InMemorySessionStore()
+    tracker = ProgressTracker(session_store=store)
+    tracker.track_request("req-1")
     tracker.request_cancellation("req-1")
     tracker.clear_cancellation("req-1")
     assert not tracker.is_cancelled("req-1")
@@ -373,7 +384,7 @@ def test_clear_cancellation_is_idempotent():
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_report_progress_catches_exception_and_continues(caplog):
-    """EC-18: exception from enqueue_message is swallowed and logged; no raise."""
+    """exception from enqueue_message is swallowed and logged; no raise."""
 
     class FailingStore(InMemorySessionStore):
         async def enqueue_message(self, session_id: str, message: dict) -> None:
@@ -393,14 +404,14 @@ async def test_enqueue_missing_session_is_silent():
 
 
 # ---------------------------------------------------------------------------
-# AC-97: get() returns None for expired session
+# get() returns None for expired session
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_get_returns_none_for_expired_session():
-    """get() returns None and deletes a session whose TTL has elapsed (AC-97)."""
+    """get() returns None and deletes a session whose TTL has elapsed."""
     store = _make_store(ttl_seconds=1)
     session = await _create_session(store)
     # Backdate last_activity beyond TTL
@@ -491,14 +502,14 @@ async def test_find_subscribers_returns_empty_list_when_no_matches():
 
 
 # ---------------------------------------------------------------------------
-# AC-98: concurrent enqueue_message() — asyncio.Lock prevents race
+# concurrent enqueue_message() — asyncio.Lock prevents race
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_concurrent_enqueue_no_race_condition():
-    """Concurrent enqueue_message() calls produce no lost writes (AC-98)."""
+    """Concurrent enqueue_message() calls produce no lost writes."""
     store = _make_store()
     session = await _create_session(store)
 
@@ -541,3 +552,27 @@ async def test_concurrent_enqueue_at_capacity_drops_excess():
     found = await store.get(session.session_id)
     assert found is not None
     assert len(found.message_queue) == 1000
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_progress_send_replaces_session_queue_and_keeps_int_token() -> None:
+    store = InMemorySessionStore()
+    session = await store.create("2025-06-18", {}, {})
+    tracker = ProgressTracker(session_store=store)
+    sent: list[dict] = []
+
+    async def send(msg: dict) -> None:
+        sent.append(msg)
+
+    await tracker.report_progress(session.session_id, 7, 1, 2, "half", send=send)
+
+    assert await store.dequeue_messages(session.session_id) == []
+    assert sent == [
+        {
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": {"progressToken": 7, "progress": 1, "total": 2, "message": "half"},
+        }
+    ]
+    assert isinstance(sent[0]["params"]["progressToken"], int)

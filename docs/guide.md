@@ -164,6 +164,7 @@ The registry auto-injects several FastAPI and MCP types when they appear in a to
 | `BackgroundTasks` | FastAPI | Injected for post-response task scheduling |
 | `ProgressCallback` | MCP types | Injected for progress reporting (no-op in stateless) |
 | `SamplingManager` | MCP session | Injected for server-to-client LLM sampling |
+| `ToolContext` | MCP request | Injected handle for progress, logging, sampling, and elicitation |
 | `Depends(fn)` | FastAPI | Resolved at call time, including nested `Request` deps |
 
 These parameters are excluded from the generated JSON Schema. The LLM client never sees them.
@@ -185,6 +186,19 @@ async def process(
     await progress(0, 1, "Processing")
     tasks.add_task(log_usage, api_key)
     return {"result": data.upper()}
+```
+
+### Content Blocks
+
+Tools may return `TextContent`, `ImageContent`, `AudioContent`, `ResourceLinkContent`, or `EmbeddedResource` (inline `text` or `blob` resource contents), or a list mixing them. A dict whose `type` is `text`, `image`, `audio`, `resource_link`, or `resource` (or a list of only such dicts and content models) is also treated as content blocks; any other dict or list is serialized as JSON text.
+
+```python
+from fastapi_mcp_router import EmbeddedResource
+
+
+@mcp.tool()
+async def read_note() -> EmbeddedResource:
+    return EmbeddedResource(resource={"uri": "note://1", "mimeType": "text/plain", "text": "hello"})
 ```
 
 ### Streaming Tools
@@ -403,7 +417,7 @@ async def train_model(dataset: str, progress: ProgressCallback) -> dict:
 | `total` | `int` | Total units |
 | `message` | `str \| None` | Optional status text |
 
-In stateful mode, each call emits a `notifications/progress` SSE event. In stateless mode, progress calls are silently dropped (a no-op callback is injected). Tools without `progress` in their signature are unaffected.
+In stateful mode, each call emits a `notifications/progress` SSE event only when the client supplied a `progressToken` in the request `_meta`; otherwise the call is a no-op. In stateless mode, progress calls are silently dropped (a no-op callback is injected). Tools without `progress` in their signature are unaffected.
 
 ## SSE Event Delivery
 
@@ -432,6 +446,14 @@ mcp = MCPRouter(
     event_subscriber=my_events,
 )
 ```
+
+### Per-Request Streams and Delivery Notes
+
+When a `tools/call` POST sends `Accept: text/event-stream` and a session store is configured, progress, log, sampling, and elicitation messages for that request are delivered on the POST's own SSE stream, followed by the final response. A client disconnect does not cancel the tool; later messages go to the session queue and the dropped final response is logged.
+
+- JSON-mode POSTs (no `text/event-stream` in `Accept`) still use the session queue, so the client needs a GET stream to receive those messages.
+- Request correlation for sampling and elicitation replies is in-process only: the client's reply must reach the same worker that issued the request.
+- Code before an `ctx.elicit()` or `ctx.sample()` call may be re-run if the server later adopts multi-round-trip requests (MRTR); keep it idempotent.
 
 The SSE stream merges application events with protocol messages (progress, sampling, logs). The `Last-Event-ID` header enables stream resumption after disconnection.
 
@@ -592,20 +614,23 @@ Tool raises Exception  -->  Wrapped as MCPError -32603  -->  Request terminates
 
 ## Sampling
 
-Server-to-client LLM sampling lets a tool ask the connected client to perform an LLM request:
+Server-to-client LLM sampling lets a tool ask the connected client to perform an LLM request. Inject a `ToolContext` and call `ctx.sample()`:
 
 ```python
-from fastapi_mcp_router.session import SamplingManager
+from fastapi_mcp_router import ToolContext
 
 
 @mcp.tool()
-async def ask_llm(question: str, sampler: SamplingManager) -> dict:
+async def ask_llm(question: str, ctx: ToolContext) -> dict:
     """Ask the client's LLM a question."""
-    response = await sampler.create_message(
+    result = await ctx.sample(
         messages=[{"role": "user", "content": {"type": "text", "text": question}}],
+        max_tokens=256,
     )
-    return {"answer": response.content, "model": response.model}
+    return {"answer": result["content"], "model": result["model"]}
 ```
+
+`ctx.sample()` returns the raw `CreateMessageResult` dict. Optional parameters (`system_prompt`, `temperature`, `stop_sequences`, `model_preferences`) that are `None` are omitted from the request. A JSON-RPC error reply from the client is raised as `MCPError` in the tool.
 
 Sampling requires `stateful=True` and `sampling_enabled=True`:
 
@@ -638,14 +663,35 @@ router = create_mcp_router(tools, completion_handler=complete)
 Structured user input requests (stateful mode only). The server sends a schema to the client, the user fills it in, and the response comes back:
 
 ```python
-# Handled internally by the router via elicitation/create JSON-RPC method.
-# The client receives a message + requestedSchema and responds with:
-# {"action": "accept", "content": {...}} or {"action": "decline"} or {"action": "cancel"}
+from fastapi_mcp_router import ToolContext
+
+
+@mcp.tool()
+async def book_table(ctx: ToolContext) -> str:
+    """Ask the user for booking details."""
+    result = await ctx.elicit(
+        "Party size?",
+        {"type": "object", "properties": {"size": {"type": "integer"}}, "required": ["size"]},
+    )
+    if result["action"] != "accept":
+        return "Booking cancelled"
+    return f"Booked for {result['content']['size']}"
 ```
+
+The client responds with `{"action": "accept", "content": {...}}`, `{"action": "decline"}`, or `{"action": "cancel"}`.
 
 Elicitation has a 30-second timeout. The response content is validated against the requested schema.
 
 ## Logging
+
+Tools can send log messages through `ToolContext`; the level is validated and an invalid level raises `MCPError` (-32602):
+
+```python
+@mcp.tool()
+async def work(ctx: ToolContext) -> str:
+    await ctx.log("info", "starting", logger="work")
+    return "ok"
+```
 
 In stateful mode, `MCPLoggingHandler` sends log messages to connected clients via `notifications/message` SSE events. Clients set the minimum log level via the `logging/setLevel` method.
 
@@ -672,7 +718,7 @@ mcp = MCPRouter(
 
 ## MCP Protocol Methods
 
-The router participates in 17 MCP methods: 16 are dispatched inbound over JSON-RPC, and one (`sampling/createMessage`) is sent outbound by the server to the client.
+The router participates in 17 MCP methods: 15 are dispatched inbound over JSON-RPC, and two (`sampling/createMessage`, `elicitation/create`) are sent outbound by the server to the client.
 
 | Method | Type | Description |
 |--------|------|-------------|
@@ -687,9 +733,9 @@ The router participates in 17 MCP methods: 16 are dispatched inbound over JSON-R
 | `prompts/list` | Request | Returns registered prompts |
 | `prompts/get` | Request | Executes prompt with validated arguments |
 | `sampling/createMessage` | Outbound request | Server-to-client LLM sampling (stateful) |
+| `elicitation/create` | Outbound request | Server-to-client structured user input (stateful) |
 | `logging/setLevel` | Request | Sets minimum log level for the session |
 | `completion/complete` | Request | Returns argument completion suggestions |
-| `elicitation/create` | Request | Requests structured user input (stateful) |
 | `ping` | Request | Health check (returns `{}`) |
 | `notifications/initialized` | Notification | Post-init acknowledgment (returns 202) |
 | `notifications/cancelled` | Notification | Request cancellation |
@@ -724,9 +770,9 @@ Without `opentelemetry-api` installed, all tracing is a silent no-op. The librar
 
 ## Protocol Details
 
-- **Protocol versions**: 2025-06-18 (primary), 2025-03-26 (fallback)
+- **Protocol versions**: 2025-11-25 (primary), 2025-06-18 and 2025-03-26 accepted; requested versions clamp to the highest supported version <= the request
 - **Transport**: Streamable HTTP (POST with JSON or SSE response). Legacy SSE GET via `legacy_sse=True`.
 - **Header**: `MCP-Protocol-Version` required on every POST request
 - **Responses**: All JSON-RPC responses use HTTP 200 (errors are at protocol level)
-- **Notifications**: Return HTTP 202 Accepted with no body
+- **Notifications and client responses**: Return HTTP 202 Accepted with an empty body
 - **Observability**: Optional OTel spans and counters via `fastapi-mcp-router[otel]`

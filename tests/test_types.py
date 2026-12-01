@@ -1,9 +1,7 @@
 """
 Unit tests for public API models in fastapi_mcp_router.types.
 
-Covers TextContent, ToolResponse, ServerIcon, ServerInfo, McpSessionData,
-CompletionRef, CompletionArgument, CompletionResult, ElicitationRequest,
-and ElicitationResponse.
+Covers TextContent, ToolResponse, ServerIcon, ServerInfo, McpSessionData.
 """
 
 import base64
@@ -19,11 +17,6 @@ from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.router import handle_initialize
 from fastapi_mcp_router.types import (
     AudioContent,
-    CompletionArgument,
-    CompletionRef,
-    CompletionResult,
-    ElicitationRequest,
-    ElicitationResponse,
     Icon,
     ImageContent,
     McpSessionData,
@@ -105,120 +98,6 @@ def test_mcp_session_data_stores_fields() -> None:
     assert session.created_at == created_at
 
 
-# --- CompletionRef ---
-
-
-@pytest.mark.unit
-def test_completion_ref_stores_type_and_name() -> None:
-    ref = CompletionRef(type="ref/prompt", name="my_prompt")
-    assert ref.type == "ref/prompt"
-    assert ref.name == "my_prompt"
-
-
-@pytest.mark.unit
-def test_completion_ref_resource_type() -> None:
-    ref = CompletionRef(type="ref/resource", name="my_resource")
-    assert ref.type == "ref/resource"
-
-
-@pytest.mark.unit
-def test_completion_ref_requires_type_and_name() -> None:
-    with pytest.raises(ValidationError):
-        CompletionRef.model_validate({})
-
-
-# --- CompletionArgument ---
-
-
-@pytest.mark.unit
-def test_completion_argument_stores_name_and_value() -> None:
-    arg = CompletionArgument(name="query", value="par")
-    assert arg.name == "query"
-    assert arg.value == "par"
-
-
-@pytest.mark.unit
-def test_completion_argument_requires_name_and_value() -> None:
-    with pytest.raises(ValidationError):
-        CompletionArgument.model_validate({})
-
-
-# --- CompletionResult ---
-
-
-@pytest.mark.unit
-def test_completion_result_stores_values() -> None:
-    result = CompletionResult(values=["Paris", "Parma"])
-    assert result.values == ["Paris", "Parma"]
-
-
-@pytest.mark.unit
-def test_completion_result_defaults_total_none_and_has_more_false() -> None:
-    result = CompletionResult(values=[])
-    assert result.total is None
-    assert result.hasMore is False
-
-
-@pytest.mark.unit
-def test_completion_result_accepts_total_and_has_more() -> None:
-    result = CompletionResult(values=["a"], total=50, hasMore=True)
-    assert result.total == 50
-    assert result.hasMore is True
-
-
-@pytest.mark.unit
-def test_completion_result_requires_values() -> None:
-    with pytest.raises(ValidationError):
-        CompletionResult.model_validate({})
-
-
-# --- ElicitationRequest ---
-
-
-@pytest.mark.unit
-def test_elicitation_request_stores_message_and_schema() -> None:
-    schema = {"type": "object", "properties": {"name": {"type": "string"}}}
-    req = ElicitationRequest(message="Enter your name", requestedSchema=schema)
-    assert req.message == "Enter your name"
-    assert req.requestedSchema == schema
-
-
-@pytest.mark.unit
-def test_elicitation_request_requires_message_and_schema() -> None:
-    with pytest.raises(ValidationError):
-        ElicitationRequest.model_validate({})
-
-
-# --- ElicitationResponse ---
-
-
-@pytest.mark.unit
-def test_elicitation_response_accept_with_content() -> None:
-    resp = ElicitationResponse(action="accept", content={"name": "Alice"})
-    assert resp.action == "accept"
-    assert resp.content == {"name": "Alice"}
-
-
-@pytest.mark.unit
-def test_elicitation_response_decline_has_no_content() -> None:
-    resp = ElicitationResponse(action="decline")
-    assert resp.action == "decline"
-    assert resp.content is None
-
-
-@pytest.mark.unit
-def test_elicitation_response_cancel_has_no_content() -> None:
-    resp = ElicitationResponse(action="cancel")
-    assert resp.action == "cancel"
-    assert resp.content is None
-
-
-@pytest.mark.unit
-def test_elicitation_response_requires_action() -> None:
-    with pytest.raises(ValidationError):
-        ElicitationResponse.model_validate({})
-
-
 # --- ImageContent ---
 
 
@@ -233,7 +112,7 @@ def test_image_content_constructs_with_flat_data_and_mime_type() -> None:
 @pytest.mark.unit
 def test_image_content_serializes_to_conformant_flat_shape() -> None:
     content = ImageContent(data="aGVsbG8=", mimeType="image/png")
-    dumped = content.model_dump()
+    dumped = content.model_dump(exclude_none=True, by_alias=True)
     assert dumped == {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"}
 
 
@@ -257,7 +136,7 @@ def test_audio_content_constructs_with_flat_data_and_mime_type() -> None:
 @pytest.mark.unit
 def test_audio_content_serializes_to_conformant_flat_shape() -> None:
     content = AudioContent(data="ZmFrZQ==", mimeType="audio/mpeg")
-    dumped = content.model_dump()
+    dumped = content.model_dump(exclude_none=True, by_alias=True)
     assert dumped == {"type": "audio", "data": "ZmFrZQ==", "mimeType": "audio/mpeg"}
 
 
@@ -696,15 +575,8 @@ def test_create_mcp_router_rejects_invalid_server_info_icon_at_construction() ->
 
 
 @pytest.mark.unit
-def test_new_completion_elicitation_types_not_in_public_all() -> None:
+def test_embedded_resource_in_public_all_but_contents_is_not() -> None:
     import fastapi_mcp_router
 
-    new_types = [
-        "CompletionRef",
-        "CompletionArgument",
-        "CompletionResult",
-        "ElicitationRequest",
-        "ElicitationResponse",
-    ]
-    for name in new_types:
-        assert name not in fastapi_mcp_router.__all__, f"{name} must not be in __all__"
+    assert "EmbeddedResource" in fastapi_mcp_router.__all__
+    assert "EmbeddedResourceContents" not in fastapi_mcp_router.__all__

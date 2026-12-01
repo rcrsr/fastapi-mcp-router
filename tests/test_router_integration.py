@@ -5,6 +5,7 @@ Covers initialize, notifications/initialized, tools/list, tools/call, ping metho
 header validation, and JSON-RPC error handling.
 """
 
+import asyncio
 from collections.abc import Mapping
 from unittest.mock import patch
 from uuid import UUID, uuid4
@@ -15,6 +16,7 @@ from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from fastapi_mcp_router import (
+    InMemorySessionStore,
     MCPError,
     MCPToolRegistry,
     ToolError,
@@ -22,6 +24,7 @@ from fastapi_mcp_router import (
     create_mcp_router,
 )
 from fastapi_mcp_router.router import _SUPPORTED_PROTOCOL_VERSIONS, _negotiate_protocol_version
+from fastapi_mcp_router.session import SamplingManager
 from fastapi_mcp_router.types import McpSessionData, ServerInfo
 
 # Test fixtures
@@ -288,7 +291,7 @@ def test_initialized_notification_no_response_body(client: TestClient):
     response = post_mcp(client, request)
 
     assert response.status_code == 202
-    assert response.json() == {}
+    assert response.content == b""
 
 
 @pytest.mark.integration
@@ -303,7 +306,7 @@ def test_initialized_notification_without_id(client: TestClient):
     response = post_mcp(client, request)
 
     assert response.status_code == 202
-    assert response.json() == {}
+    assert response.content == b""
 
 
 # Tools/list method tests
@@ -804,7 +807,7 @@ def test_missing_method_returns_error(client: TestClient):
     assert response.status_code == 200
     data = response.json()
     assert "error" in data
-    assert data["error"]["code"] == -32601
+    assert data["error"]["code"] == -32600
 
 
 # NOTE: Test removed - invalid JSON body currently causes UnboundLocalError
@@ -1048,7 +1051,7 @@ def test_post_endpoint_requires_authentication(client: TestClient):
     data = response.json()
     assert "error" in data
     assert "Authentication required" in data["error"]
-    # WWW-Authenticate: Bearer realm="mcp" is always present on 401 (EC-1)
+    # WWW-Authenticate: Bearer realm="mcp" is always present on 401
     assert response.headers["WWW-Authenticate"] == 'Bearer realm="mcp"'
 
 
@@ -1159,7 +1162,7 @@ def test_get_endpoint_requires_authentication(client: TestClient):
     data = response.json()
     assert "error" in data
     assert "Authentication required" in data["error"]
-    # WWW-Authenticate: Bearer realm="mcp" is always present on 401 (EC-1)
+    # WWW-Authenticate: Bearer realm="mcp" is always present on 401
     assert response.headers["WWW-Authenticate"] == 'Bearer realm="mcp"'
 
 
@@ -1223,7 +1226,7 @@ def test_get_endpoint_sse_with_auth_returns_server_info(client: TestClient):
     assert "supportedVersions" in data
 
 
-# Error handler tests (IR-15 through IR-20)
+# Error handler tests
 
 
 @pytest.mark.asyncio
@@ -1357,7 +1360,7 @@ async def test_notifications_cancelled_returns_202(
     )
 
     assert response.status_code == 202
-    assert response.json() == {}
+    assert response.content == b""
 
 
 @pytest.mark.asyncio
@@ -1502,3 +1505,157 @@ async def test_unexpected_runtime_error_in_handler_returns_32603() -> None:
     data = response.json()
     assert "error" in data
     assert data["error"]["code"] == -32603
+
+
+# Response and notification POSTs get 202 with no body
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_sampling_reply_post_returns_202_empty_and_resolves_waiting_call() -> None:
+    store = InMemorySessionStore()
+    final_response = {"model": "m", "role": "assistant", "content": {"type": "text", "text": "pong"}}
+    session_ids: list[str] = []
+    sampled: list[dict] = []
+    replies: list[httpx.Response] = []
+    headers = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
+
+    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+        return api_key == "test-key"
+
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def ask(sampling_manager: SamplingManager) -> dict:
+        """Issue a sampling request and wait for the client's reply."""
+        sampled.append(
+            await sampling_manager.create_message(
+                session_ids[0], messages=[{"role": "user", "content": {"type": "text", "text": "ping"}}]
+            )
+        )
+        return {"sampled": True}
+
+    app = FastAPI()
+    app.include_router(
+        create_mcp_router(
+            registry, session_store=store, stateful=True, sampling_enabled=True, auth_validator=auth_validator
+        ),
+        prefix="/mcp",
+    )
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        init = await client.post(
+            "/mcp", json={"jsonrpc": "2.0", "method": "initialize", "id": 1, "params": {}}, headers=headers
+        )
+        session_id = init.headers["mcp-session-id"]
+        session_ids.append(session_id)
+        headers = {**headers, "Mcp-Session-Id": session_id}
+
+        async def reply_to_sampling() -> None:
+            await asyncio.sleep(0.02)
+            msgs = await store.dequeue_messages(session_id)
+            request = next(m for m in msgs if m.get("method") == "sampling/createMessage")
+            replies.append(
+                await client.post(
+                    "/mcp", json={"jsonrpc": "2.0", "result": final_response, "id": request["id"]}, headers=headers
+                )
+            )
+
+        reply_task = asyncio.create_task(reply_to_sampling())
+        call = await client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "ask", "arguments": {}}},
+            headers=headers,
+        )
+        await reply_task
+
+    assert replies[0].status_code == 202
+    assert replies[0].content == b""
+    assert "content-type" not in replies[0].headers
+    assert call.status_code == 200
+    assert sampled == [final_response]
+
+
+@pytest.mark.integration
+def test_unhandled_notification_returns_202_empty_not_method_not_found(client: TestClient) -> None:
+    request = make_jsonrpc_request("notifications/roots/list_changed", request_id=None)
+
+    response = post_mcp(client, request)
+
+    assert response.status_code == 202
+    assert response.content == b""
+
+
+@pytest.mark.integration
+def test_tools_call_without_id_is_accepted_and_tool_not_executed() -> None:
+    calls: list[str] = []
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def side_effect() -> str:
+        """Record that it ran."""
+        calls.append("ran")
+        return "ran"
+
+    app = FastAPI()
+    app.include_router(create_mcp_router(registry), prefix="/mcp")
+    test_client = TestClient(app)
+    request = make_jsonrpc_request("tools/call", {"name": "side_effect", "arguments": {}}, request_id=None)
+
+    response = post_mcp(test_client, request)
+
+    assert response.status_code == 202
+    assert response.content == b""
+    assert calls == []
+
+
+def _make_stateful_client(store: InMemorySessionStore) -> TestClient:
+    """Create a stateful test client backed by the given session store."""
+    app = FastAPI()
+    app.include_router(create_mcp_router(MCPToolRegistry(), session_store=store, stateful=True), prefix="/mcp")
+    return TestClient(app)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("body", [{"jsonrpc": "2.0"}, {"jsonrpc": "2.0", "method": ["tools/list"], "id": 1}])
+def test_non_string_or_missing_method_returns_invalid_request(client: TestClient, body: dict[str, object]):
+    """A body without a string method is rejected with -32600 instead of being treated as a notification."""
+    response = post_mcp(client, body)
+
+    assert response.status_code == 200
+    assert response.json()["error"]["code"] == -32600
+
+
+@pytest.mark.integration
+def test_initialize_without_id_creates_no_session():
+    """An initialize notification is ignored: no session is stored and no session header is returned."""
+    store = InMemorySessionStore()
+    stateful_client = _make_stateful_client(store)
+
+    response = post_mcp(stateful_client, {"jsonrpc": "2.0", "method": "initialize", "params": {}})
+
+    assert response.status_code == 202
+    assert "Mcp-Session-Id" not in response.headers
+    assert store._sessions == {}
+
+
+@pytest.mark.integration
+def test_initialize_with_id_still_creates_session():
+    """Positive control: initialize with an id creates a session and returns its header."""
+    store = InMemorySessionStore()
+    stateful_client = _make_stateful_client(store)
+
+    response = post_mcp(stateful_client, make_jsonrpc_request("initialize", {"protocolVersion": "2025-06-18"}))
+
+    assert response.status_code == 200
+    assert response.headers["Mcp-Session-Id"] in store._sessions
+
+
+@pytest.mark.integration
+def test_unknown_notification_in_stateful_mode_returns_202_without_session():
+    """An unrecognised notification needs no session and is acknowledged with 202."""
+    stateful_client = _make_stateful_client(InMemorySessionStore())
+
+    response = post_mcp(stateful_client, {"jsonrpc": "2.0", "method": "notifications/unknown"})
+
+    assert response.status_code == 202
