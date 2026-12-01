@@ -41,7 +41,7 @@ Git hooks live in `lefthook.yml`: pre-commit runs ruff on staged files, commit-m
 
 ## Architecture
 
-The package has 10 modules across 8,195 LOC with this dependency flow:
+The package modules follow this dependency flow:
 
 ```
 router.py → registry.py → exceptions.py
@@ -53,7 +53,7 @@ telemetry.py (leaf, zero internal imports)
 session.py, resources.py, prompts.py
 ```
 
-**router.py** — `create_mcp_router()` factory and `MCPRouter` class. Handles 15 inbound MCP methods (plus outbound `sampling/createMessage` and `elicitation/create`). Streamable HTTP POST returns `JSONResponse` or `StreamingResponse` based on `Accept` header. `legacy_sse=True` registers GET endpoint for backward compatibility. OTel instrumentation via `telemetry.py`.
+**router.py** — `create_mcp_router()` factory and `MCPRouter` class. Dispatches inbound MCP methods (plus outbound `sampling/createMessage` and `elicitation/create`). Streamable HTTP POST returns `JSONResponse` or `StreamingResponse` based on `Accept` header. `legacy_sse=True` registers GET endpoint for backward compatibility. OTel instrumentation via `telemetry.py`.
 
 **registry.py** — `MCPToolRegistry` stores tool definitions registered via `@registry.tool()` decorator. Auto-generates JSON schemas from function signatures using Pydantic `TypeAdapter`. Filters out FastAPI `Depends()`, `Request`, and `BackgroundTasks` parameters from schemas.
 
@@ -81,12 +81,12 @@ session.py, resources.py, prompts.py
 - `ToolFilter` callback enables per-connection tool filtering (e.g., OAuth vs API key scopes).
 - Auth validation uses `auth_validator` callback passed to `create_mcp_router()`.
 - Protocol versions supported: `2025-11-25` (primary), `2025-06-18` and `2025-03-26` accepted; a requested version is clamped to the highest supported version <= the request.
-- Public API is defined in `__init__.py` via `__all__` (27 exports).
+- Public API is defined in `__init__.py` via `__all__`.
 - OTel tracing is optional: `enable_telemetry=True` (default) emits spans when `opentelemetry-api` is installed. Install via `pip install fastapi-mcp-router[otel]`.
 
 ## Testing
 
-- 926 tests across 42 files using pytest + pytest-asyncio.
+- Tests use pytest + pytest-asyncio.
 - Integration tests use `httpx.AsyncClient` with FastAPI `TestClient`.
 - Tests use `@pytest.mark.unit` and `@pytest.mark.integration` markers.
 - Async test functions use explicit `@pytest.mark.asyncio` decorator (`asyncio_mode = "auto"` is NOT configured).
