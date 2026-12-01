@@ -1239,3 +1239,28 @@ async def test_resources_list_wire_excludes_templated_uris_from_resources() -> N
     assert [r["uri"] for r in result["resources"]] == ["a://static"]
     assert "resourceTemplates" not in result
     assert [t["uriTemplate"] for t in templates.json()["result"]["resourceTemplates"]] == ["a://{id}/data"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_resources_read_unknown_uri_includes_uri_in_error_data() -> None:
+    """Unknown resource URI returns -32602 with the URI in error data."""
+    registry = ResourceRegistry()
+
+    @registry.resource("known://{id}", name="Known", description="Known resource")
+    async def get_known(id: str) -> str:
+        """Return known content."""
+        return f"known:{id}"
+
+    app = _make_app_with_resource_registry(registry)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/mcp",
+            json=_rpc("resources/read", {"uri": "unknown://missing"}),
+            headers=_MCP_HEADERS,
+        )
+
+    error = resp.json()["error"]
+    assert error["code"] == -32602
+    assert error["data"] == {"uri": "unknown://missing"}

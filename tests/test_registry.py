@@ -5,10 +5,11 @@ schema generation, tool listing, and tool execution across various scenarios.
 """
 
 import base64
-from typing import Literal, cast
+from typing import Annotated, Literal, cast
 
 import pytest
 from fastapi import Depends
+from pydantic import Field
 
 from fastapi_mcp_router import MCPError, MCPToolRegistry, ToolError
 from fastapi_mcp_router.registry import ToolDefinition
@@ -1557,3 +1558,92 @@ async def test_progress_callback_and_sampling_manager_injection_still_work():
 
     assert received["progress"] is my_callback
     assert received["sampling"] is manager
+
+
+@pytest.mark.unit
+def test_mcp_header_map_from_annotated_field():
+    """x-mcp-header in Annotated Field json_schema_extra populates the header map."""
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def my_tool(region: Annotated[str, Field(json_schema_extra={"x-mcp-header": "Region"})], n: int = 1) -> dict:
+        return {}
+
+    assert registry.get_raw_tools()[0].mcp_headers == {"region": "Region"}
+
+
+@pytest.mark.unit
+def test_mcp_header_map_from_explicit_input_schema():
+    """x-mcp-header in an explicit input_schema populates the header map."""
+    registry = MCPToolRegistry()
+    schema = {
+        "type": "object",
+        "properties": {"count": {"type": "integer", "x-mcp-header": "Count"}, "other": {"type": "string"}},
+    }
+
+    @registry.tool(input_schema=schema)
+    async def my_tool(count: int, other: str = "") -> dict:
+        return {}
+
+    assert registry.get_raw_tools()[0].mcp_headers == {"count": "Count"}
+
+
+@pytest.mark.unit
+def test_mcp_header_map_empty_without_annotations():
+    """Tools without x-mcp-header get an empty header map."""
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def my_tool(a: str) -> dict:
+        return {}
+
+    assert registry.get_raw_tools()[0].mcp_headers == {}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "properties",
+    [
+        {"a": {"type": "string", "x-mcp-header": ""}},
+        {"a": {"type": "string", "x-mcp-header": "Bad:Name"}},
+        {"a": {"type": "string", "x-mcp-header": "Bad Name"}},
+        {"a": {"type": "string", "x-mcp-header": "Région"}},
+        {"a": {"type": "string", "x-mcp-header": "Region"}, "b": {"type": "string", "x-mcp-header": "region"}},
+        {"a": {"type": "object", "x-mcp-header": "Obj"}},
+        {"a": {"type": "array", "x-mcp-header": "Arr"}},
+    ],
+    ids=["empty", "colon", "space", "non-ascii", "duplicate-ignoring-case", "object", "array"],
+)
+def test_mcp_header_invalid_raises_value_error_at_decoration(properties):
+    """Invalid x-mcp-header declarations raise ValueError when decorating."""
+    registry = MCPToolRegistry()
+
+    with pytest.raises(ValueError):
+
+        @registry.tool(input_schema={"type": "object", "properties": properties})
+        async def my_tool() -> dict:
+            return {}
+
+
+@pytest.mark.unit
+def test_get_tool_returns_registered_definition():
+    """get_tool returns the stored definition itself, with header map populated."""
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def x(region: Annotated[str, Field(json_schema_extra={"x-mcp-header": "Region"})], n: int = 1) -> dict:
+        return {}
+
+    tool = registry.get_tool("x")
+
+    assert tool is registry.get_raw_tools()[0]
+    assert tool is not None
+    assert tool.mcp_headers == {"region": "Region"}
+
+
+@pytest.mark.unit
+def test_get_tool_unknown_name_returns_none():
+    """get_tool returns None for an unregistered name."""
+    registry = MCPToolRegistry()
+
+    assert registry.get_tool("missing") is None

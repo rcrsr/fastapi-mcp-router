@@ -12,8 +12,10 @@ Run suite:   bash conformance/run.sh
 import asyncio
 import base64
 import json
+from typing import Annotated
 
 from fastapi import FastAPI
+from pydantic import Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from fastapi_mcp_router import (
@@ -271,6 +273,41 @@ async def test_elicitation_sep1330_enums(ctx: ToolContext) -> str:
         },
     )
     return f"Elicitation completed: action={result.get('action')}, content={json.dumps(result.get('content'))}"
+
+
+@tools.tool()
+async def test_missing_capability(ctx: ToolContext) -> str:
+    """Request sampling without the client having declared the capability."""
+    await ctx.sample([{"role": "user", "content": {"type": "text", "text": "hello"}}], max_tokens=10)
+    return "sampling completed"
+
+
+@tools.tool()
+async def test_logging_tool(ctx: ToolContext) -> str:
+    """Log three info messages (delivered only when the request sets a log level)."""
+    await ctx.log("info", "Logging tool started")
+    await ctx.log("info", "Logging tool processing")
+    await ctx.log("info", "Logging tool finished")
+    return "logging tool completed"
+
+
+@tools.tool()
+async def test_streaming_elicitation(ctx: ToolContext) -> str:
+    """Report progress, then ask the client for input."""
+    await ctx.report_progress(0, 100, "waiting for input")
+    result = await ctx.elicit(
+        "Please provide your name",
+        {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+    )
+    return f"Elicitation completed: action={result.get('action')}"
+
+
+@tools.tool()
+async def test_custom_header(
+    region: Annotated[str, Field(json_schema_extra={"x-mcp-header": "Region"})],
+) -> str:
+    """Echo a parameter that is mirrored into the Mcp-Param-Region header."""
+    return f"region={region}"
 
 
 @tools.tool(name="json_schema_2020_12_tool", input_schema=JSON_SCHEMA_2020_12_FIXTURE)

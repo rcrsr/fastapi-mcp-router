@@ -305,23 +305,104 @@ When this is the final page, `nextCursor` is omitted from the result. A malforme
 
 ### Protocol version negotiation
 
-Negotiation is driven **exclusively** by the `MCP-Protocol-Version` HTTP header (`_validate_protocol_version`). The router accepts a header declaring any value — it does not reject unknown or future versions outright. Instead it **clamps** the requested version to the highest version in its supported whitelist that is `<=` the requested version, using ISO-date lexicographic comparison (`_negotiate_protocol_version`, whitelist in `_SUPPORTED_PROTOCOL_VERSIONS`).
+Each POST is classified per request as **stateless** (2026-07-28 and later) or **legacy** (everything else). There is no flag; the classification is always on.
 
-The `protocolVersion` field inside the `initialize` request params is accepted but never read — `handle_initialize` does not validate, clamp, or reflect it in the response. The response's `protocolVersion` is always the header-negotiated value from `_validate_protocol_version`, which may differ from whatever the client placed in `params.protocolVersion`.
+The requested version is the trimmed `MCP-Protocol-Version` header, else `params._meta["io.modelcontextprotocol/protocolVersion"]`. A request is stateless when:
 
-Supported whitelist (highest to lowest): `2025-11-25`, `2025-06-18`, `2025-03-26`.
+- the version is date-shaped (`YYYY-MM-DD`) and `>= 2026-07-28`, or
+- the version is not date-shaped and `params._meta` carries the `io.modelcontextprotocol/protocolVersion` key.
+
+Anything else is legacy and runs the 2025 negotiation described below, unchanged. A request that names no version at all is legacy and defaults to `2025-03-26`.
+
+#### Legacy negotiation (2025-03-26 to 2025-11-25)
+
+Negotiation is driven by the `MCP-Protocol-Version` HTTP header (`_validate_protocol_version`). The router does not reject unknown or future-looking values outright. It **clamps** the requested version to the highest version in its legacy whitelist that is `<=` the requested version, using ISO-date lexicographic comparison (`_negotiate_protocol_version`, whitelist in `_SUPPORTED_PROTOCOL_VERSIONS`).
+
+The `protocolVersion` field inside the `initialize` request params is accepted but never read. The response's `protocolVersion` is always the header-negotiated value, which may differ from whatever the client placed in `params.protocolVersion`.
+
+Legacy whitelist (highest to lowest): `2025-11-25`, `2025-06-18`, `2025-03-26`.
 
 | `MCP-Protocol-Version` header | Negotiated version | Why |
 |---|---|---|
-| *(absent/missing)* | `2025-03-26` | Missing header defaults to `2025-03-26` before negotiation (`_validate_protocol_version`) |
-| `2025-11-25` | `2025-11-25` | Exact match — highest supported version `<=` requested |
-| `2026-07-28` (future/unknown) | `2025-11-25` | No exact match; clamps down to the highest supported version `<=` requested |
+| *(absent/missing)* | `2025-03-26` | Missing header defaults to `2025-03-26` before negotiation |
+| `2025-11-25` | `2025-11-25` | Exact match |
 | `2025-06-18` | `2025-06-18` | Exact match |
 | `2025-08-01` (unknown, between supported versions) | `2025-06-18` | Highest supported version `<=` requested |
-| `2025-03-26` | `2025-03-26` | Exact match — lowest supported version |
-| `2024-01-01` (below all supported versions) | *(rejected)* | No eligible version `<=` requested; raises `MCPError(-32602, "Unsupported protocol version: ...")` with `data.supported` listing the whitelist |
+| `2025-03-26` | `2025-03-26` | Exact match, lowest supported version |
+| `2024-01-01` (below all supported versions) | *(rejected)* | Raises `MCPError(-32602, "Unsupported protocol version: ...")` with `data.supported` listing the whitelist |
 
-The negotiated version is never the raw client-requested string unless it happens to exactly match a supported version — the router does not echo unrecognized versions back. Content blocks gated to `2025-11-25` (`image`, `audio`, `resource_link`) are included only when the *negotiated* version is `2025-11-25` or later; on older negotiated versions those blocks are silently omitted rather than raising.
+The negotiated version is never the raw client string unless it exactly matches a supported version. Content blocks gated to `2025-11-25` (`image`, `audio`, `resource_link`) are included only when the negotiated version is `2025-11-25` or later.
+
+#### Stateless negotiation (2026-07-28)
+
+Stateless versions are never clamped. The only stateless version is `2026-07-28`; any other stateless-classified version (for example `2026-09-01`, or `draft` with the `_meta` key) is rejected with HTTP 400, code `-32022`, and `data` of `{"supported": [...], "requested": "<version>"}`. `supported` lists every version the server speaks, newest first: `2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26`.
+
+There is no `initialize` handshake and no `Mcp-Session-Id`: the session store is never read or written, and no session header is returned. The version, client capabilities, and routing headers travel with every request. `initialize`, `ping`, `logging/setLevel`, and resource subscriptions are not routable on a stateless version. GET and DELETE on the MCP endpoint (with a stateless `MCP-Protocol-Version` header) return HTTP 405 with `Allow: POST`, without authenticating. On POST, authentication runs first, exactly as for legacy requests.
+
+#### Stateless request validation and errors
+
+Validation runs before dispatch, in this order; the first failure wins. Requests with no `id` (notifications) and client replies return 202 and skip validation.
+
+| # | Check | HTTP | Code |
+|---|---|---|---|
+| 1 | `MCP-Protocol-Version` header missing | 400 | `-32020` (HeaderMismatch) |
+| 2 | `params._meta` missing or not an object | 400 | `-32602` |
+| 3 | `_meta["io.modelcontextprotocol/protocolVersion"]` missing or not a non-empty string | 400 | `-32602` |
+| 4 | `_meta["io.modelcontextprotocol/clientCapabilities"]` missing or not an object | 400 | `-32602` |
+| 5 | Header version differs from `_meta` version | 400 | `-32020` |
+| 6 | Version not supported | 400 | `-32022`, `data.supported` and `data.requested` |
+| 7 | `Mcp-Method` header missing or different from the body `method` | 400 | `-32020` |
+| 8 | `Mcp-Name` header missing or different from `params.name` (`tools/call`, `prompts/get`) or `params.uri` (`resources/read`) | 400 | `-32020` |
+| 9 | `Mcp-Param-*` header disagrees with its `x-mcp-header` argument (`tools/call` only) | 400 | `-32020` |
+| 10 | `_meta["io.modelcontextprotocol/logLevel"]` present but not a valid level | 400 | `-32602` |
+| 11 | Method not routable (unknown, `initialize`, `ping`, `logging/setLevel`, or a feature that is not configured) | 404 | `-32601` |
+| 12 | Tool needs a client capability that `clientCapabilities` did not declare (raised by `ctx.sample()` / `ctx.elicit()`) | 400 if no SSE frame has been sent yet, otherwise carried in the SSE stream | `-32021`, `data.requiredCapabilities` |
+| 13 | Any other JSON-RPC error (unknown tool name `-32601`, invalid params, `ToolError`, internal error) | 200 | as raised |
+
+Every error response is a JSON-RPC envelope echoing the request `id`.
+
+#### Stateless results
+
+- Every result carries `resultType: "complete"` unless the handler already set a `resultType`.
+- `server/discover`, `tools/list`, `prompts/list`, `resources/list`, `resources/templates/list`, and `resources/read` results also carry `ttlMs: 0` and `cacheScope: "private"` unless already set. These values are fixed; there is no configuration option.
+- `tools/list` returns tools in registration order.
+- A missing resource returns `-32602` with `data: {"uri": "<uri>"}` (all protocol versions).
+
+#### server/discover
+
+`server/discover` is a stateless-only method. Its result:
+
+```json
+{
+  "supportedVersions": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"],
+  "capabilities": {"tools": {}, "logging": {}},
+  "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "my-server", "version": "1.0.0"}},
+  "resultType": "complete",
+  "ttlMs": 0,
+  "cacheScope": "private"
+}
+```
+
+`capabilities` lists `tools` and `logging` always, plus `resources`, `prompts`, and `completions` when those features are configured. The same table decides which methods are routable. The server info is the default name/version merged with the router's `server_info`.
+
+#### x-mcp-header rules
+
+A tool input property annotated with `x-mcp-header` is mirrored by the client into an `Mcp-Param-<Name>` request header. Declare it with `Annotated[str, Field(json_schema_extra={"x-mcp-header": "Region"})]` or in an explicit `input_schema`. The router stores the property-to-header map on the tool definition.
+
+Registration fails with `ValueError` when:
+
+- the value is not a non-empty string, or contains a space, a colon, a non-ASCII character, or a control character;
+- two properties on the same tool use the same name (compared ignoring case);
+- the property type is not `string`, `integer`, `number`, or `boolean`.
+
+On `tools/call`, for every mapped property:
+
+- the header value is compared with the body value: strings raw, other types as their JSON text (`true`, `42`, `1.5`);
+- a value wrapped as `=?base64?<data>?=` is decoded strictly; bad characters, bad padding, or non-UTF-8 content are rejected;
+- a header omitted while the body has a value, or sent while the body has none, is rejected;
+- header names are case-insensitive, values are case-sensitive, and surrounding whitespace is trimmed.
+
+Any rejection is HTTP 400 with `-32020`.
 
 ---
 
@@ -482,6 +563,14 @@ MCPToolRegistry.get_raw_tools() -> list[ToolDefinition]
 ```
 
 Returns raw, unshaped tool definitions in registration order. Enables callers to paginate the raw registry before shaping items to the wire format.
+
+#### get_tool()
+
+```python
+MCPToolRegistry.get_tool(name: str) -> ToolDefinition | None
+```
+
+Returns the registered definition by name, or None.
 
 #### call_tool()
 

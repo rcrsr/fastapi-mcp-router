@@ -4,8 +4,10 @@ Runs the official `@modelcontextprotocol/conformance` server scenarios against
 a fixture app built only from this library's public API.
 
 ```bash
-bash conformance/run.sh                            # active suite, spec 2025-11-25 and 2025-06-18
+bash conformance/run.sh                            # spec 2025-11-25 and 2025-06-18, then requirements 2026-07-28
 bash conformance/run.sh --spec-version 2025-06-18  # one spec revision
+bash conformance/run.sh --requirements 2026-07-28  # requirements run only
+CONFORMANCE_SPEC_VERSIONS= bash conformance/run.sh # skip the spec-version runs
 bash conformance/run.sh --scenario tools-list      # one scenario
 bash conformance/run.sh --suite all                # include pending scenarios
 ```
@@ -15,16 +17,26 @@ the scenarios tagged for it, so the older run exercises the version-clamping
 path. `2025-03-26` is skipped on purpose: conformance 0.1.16 has no server
 scenarios for it and would exit 0 having tested nothing.
 
+The 2026-07-28 revision runs differently: it is a requirements suite
+(`--requirements 2026-07-28`), not a spec-version run, and needs a newer
+client than the spec-version runs. `CONFORMANCE_VERSION` (default 0.1.16) pins
+the spec-version runs; `CONFORMANCE_REQUIREMENTS_VERSION` (default
+0.2.0-alpha.12) pins the requirements run. `CONFORMANCE_REQUIREMENTS` selects
+revisions (default `2026-07-28`); an empty value skips them, as an empty
+`CONFORMANCE_SPEC_VERSIONS` skips the spec-version runs. The suite also reports
+`tasks-*` scenarios that do not affect the exit code (tasks are a later tranche).
+
 Requires Node.js 20+ (`npx`). Results land in `conformance/results/` (gitignored).
 
 | File | Purpose |
 |------|---------|
 | `app.py` | Fixture server: tools, resources, prompts named by the scenarios |
 | `run.sh` | Starts uvicorn on port 3001, runs the suite, tears down |
-| `baseline.yml` | Expected failures, one comment per library gap |
+| `baseline.yml` | Expected failures for the spec-version runs (currently none) |
+| `baseline.2026-07-28.yml` | Expected failures for the requirements run, one comment per later-tranche gap |
 
 The suite exits 1 on any scenario that fails outside the baseline, and also on
 any baselined scenario that starts passing. When you close a gap, delete its
-entry from `baseline.yml` in the same PR.
+entry from the matching baseline in the same PR.
 
-CI runs this in the `conformance` job, one matrix entry per spec revision. The `pre-push` lefthook gate runs it too.
+CI runs this in the `conformance` job, one matrix entry per spec revision plus one for the 2026-07-28 requirements run. The `pre-push` lefthook gate runs it too.

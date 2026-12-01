@@ -1,0 +1,32 @@
+# Expected failures for the 2026-07-28 requirements run of
+# `bash conformance/run.sh` (conformance/baseline.<revision>.yml).
+#
+# Every entry is a documented library gap on a later tranche of the stateless
+# 2026-07-28 work, not a fixture problem. The suite exits 1 when a listed
+# scenario or check starts passing, so remove the entry in the same PR that
+# closes the gap. Fixture: conformance/app.py.
+server:
+  # MRTR tranche (#28): InputRequiredResult is not implemented, so the
+  # fixture has no input-required tools and elicit/sample on a stateless
+  # request cannot be answered in-band.
+  - input-required-result-basic-elicitation
+  - input-required-result-basic-sampling
+  - input-required-result-basic-list-roots
+  - input-required-result-request-state
+  - input-required-result-multiple-input-requests
+  - input-required-result-multi-round
+  - input-required-result-missing-input-response
+  - input-required-result-non-tool-request
+  - input-required-result-result-type
+  - input-required-result-tampered-state
+  - input-required-result-capability-check
+  - input-required-result-ignore-extra-params
+  # MRTR tranche (#28): the in-stream elicitation probe needs MRTR rather
+  # than a -32601 for a declared elicitation capability.
+  - server-stateless:sep-2575-http-server-no-independent-requests-on-stream
+  # Subscriptions tranche (#29): subscriptions/listen is not implemented.
+  - server-stateless:sep-2575-server-sends-subscription-ack
+  - server-stateless:sep-2575-server-tags-subscription-id
+  - server-stateless:sep-2575-server-honors-notification-filter
+  - server-stateless:sep-2575-server-sends-prompts-list-changed-on-subscription
+  - server-stateless:sep-2575-server-sends-tools-list-changed-on-subscription

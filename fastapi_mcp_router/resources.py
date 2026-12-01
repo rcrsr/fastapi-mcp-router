@@ -481,7 +481,7 @@ def _resolve_file_uri(uri: str, root_path: Path) -> Path:
         raise MCPError(code=-32602, message=f"URI outside allowed root: {uri}") from exc
 
     if not candidate.exists():
-        raise MCPError(code=-32602, message=f"Resource not found: {uri}")
+        raise MCPError(code=-32602, message=f"Resource not found: {uri}", data={"uri": uri})
 
     return candidate
 
@@ -793,7 +793,7 @@ class ResourceRegistry:
                 except Exception as e:
                     raise MCPError(code=-32603, message=f"Resource read failed: {e}") from e
 
-        raise MCPError(code=-32602, message=f"Unknown resource URI: {uri}")
+        raise MCPError(code=-32602, message=f"Unknown resource URI: {uri}", data={"uri": uri})
 
 
 async def _invoke_handler(

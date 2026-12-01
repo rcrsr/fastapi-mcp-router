@@ -602,3 +602,14 @@ def test_paginate_raises_value_error_on_non_positive_page_size(page_size: int):
     """Test paginate rejects a zero or negative page_size instead of stalling or slicing backward."""
     with pytest.raises(ValueError):
         paginate(list(range(10)), None, page_size=page_size)
+
+
+@pytest.mark.unit
+def test_json_rpc_error_status_code_override_keeps_body_shape():
+    """A custom status_code sets the HTTP status without changing the body."""
+    default = json_rpc_error("req-1", -32602, "Bad", {"k": "v"})
+    response = json_rpc_error("req-1", -32602, "Bad", {"k": "v"}, status_code=400)
+
+    assert response.status_code == 400
+    assert default.status_code == 200
+    assert json.loads(response.body) == json.loads(default.body)
