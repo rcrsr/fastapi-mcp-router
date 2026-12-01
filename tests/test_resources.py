@@ -6,7 +6,7 @@ import httpx
 import pytest
 from fastapi import Depends, FastAPI
 
-from fastapi_mcp_router import MCPToolRegistry, ResourceRegistry, create_mcp_router
+from fastapi_mcp_router import MCPRouter, MCPToolRegistry, ResourceRegistry, create_mcp_router
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.resources import (
     FileResourceProvider,
@@ -113,14 +113,14 @@ async def test_resources_list_returns_correct_structure() -> None:
     registry = ResourceRegistry()
 
     @registry.resource(
-        "notes://{id}",
+        "notes://all",
         name="Note",
         description="A user note",
         mime_type="text/plain",
     )
-    async def get_note(id: str) -> str:
+    async def get_note() -> str:
         """Return note text."""
-        return f"note:{id}"
+        return "note"
 
     app = _make_app_with_resource_registry(registry)
     transport = httpx.ASGITransport(app=app)
@@ -133,7 +133,7 @@ async def test_resources_list_returns_correct_structure() -> None:
     resources = body["result"]["resources"]
     assert len(resources) == 1
     r = resources[0]
-    assert r["uri"] == "notes://{id}"
+    assert r["uri"] == "notes://all"
     assert r["name"] == "Note"
     assert r["description"] == "A user note"
     assert r["mimeType"] == "text/plain"
@@ -146,13 +146,13 @@ async def test_resources_list_omits_mime_type_when_unset() -> None:
     registry = ResourceRegistry()
 
     @registry.resource(
-        "notes://{id}",
+        "notes://all",
         name="Note",
         description="A user note",
     )
-    async def get_note(id: str) -> str:
+    async def get_note() -> str:
         """Return note text."""
-        return f"note:{id}"
+        return "note"
 
     app = _make_app_with_resource_registry(registry)
     transport = httpx.ASGITransport(app=app)
@@ -668,15 +668,15 @@ def test_resource_depends_param_excluded_from_list_resources_metadata() -> None:
         """Return order content."""
         return f"order:{id}"
 
-    resources = registry.list_resources()
+    templates = registry.list_templates()
 
-    assert len(resources) == 1
-    r = resources[0]
-    # Resource metadata only contains protocol fields — no db param leaks through
-    assert r.uri == "order://{id}"
-    assert r.name == "Order"
-    assert r.description == "Order by id"
-    assert not hasattr(r, "db")
+    assert len(templates) == 1
+    t = templates[0]
+    # Template metadata only contains protocol fields — no db param leaks through
+    assert t.uri_template == "order://{id}"
+    assert t.name == "Order"
+    assert t.description == "Order by id"
+    assert not hasattr(t, "db")
 
 
 @pytest.mark.integration
@@ -741,12 +741,12 @@ def test_resource_without_depends_list_resources_unchanged() -> None:
         """Return document content."""
         return f"doc:{id}"
 
-    resources = registry.list_resources()
+    templates = registry.list_templates()
 
-    assert len(resources) == 1
-    assert resources[0].uri == "doc://{id}"
-    assert resources[0].name == "Doc"
-    assert resources[0].mime_type == "text/markdown"
+    assert len(templates) == 1
+    assert templates[0].uri_template == "doc://{id}"
+    assert templates[0].name == "Doc"
+    assert templates[0].mime_type == "text/markdown"
 
 
 # ---------------------------------------------------------------------------
@@ -865,10 +865,10 @@ async def test_resources_templates_list_paginates_beyond_default_page_size() -> 
     registry = ResourceRegistry()
 
     def _register(index: int) -> None:
-        @registry.resource(f"item://{index:03d}", name=f"item_{index:03d}")
-        async def handler() -> str:
+        @registry.resource(f"item://{index:03d}/{{id}}", name=f"item_{index:03d}")
+        async def handler(id: str) -> str:
             """Test resource handler."""
-            return "content"
+            return id
 
     for i in range(105):
         _register(i)
@@ -957,6 +957,16 @@ def _register_resource_with_icon(registry: ResourceRegistry) -> None:
     async def get_icon_resource(id: str) -> str:
         """Return content for an icon-bearing resource."""
         return f"content:{id}"
+
+    @registry.resource(
+        "icon://static",
+        name="StaticIconResource",
+        description="A static resource with an icon",
+        icons=[{"src": "https://example.com/icon.png"}],
+    )
+    async def get_static_icon_resource() -> str:
+        """Return content for a static icon-bearing resource."""
+        return "content"
 
 
 @pytest.mark.integration
@@ -1109,3 +1119,130 @@ def test_resource_icon_with_disallowed_scheme_rejected_at_registration() -> None
         async def get_bad_icon_resource(id: str) -> str:
             """Resource with a disallowed icon scheme."""
             return f"content:{id}"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "uri_template",
+    [
+        "x://{+path}",
+        "x://{#frag}",
+        "x://{?q}",
+        "x://{a,b}",
+        "x://{path*}",
+        "x://{a:3}",
+        "x://{}",
+        "x://{id",
+        "x://id}",
+    ],
+)
+def test_resource_unsupported_uri_template_rejected_at_registration(uri_template: str) -> None:
+    """Templates with anything but simple {name} placeholders raise ValueError and register nothing."""
+    registry = ResourceRegistry()
+
+    with pytest.raises(ValueError, match="simple") as exc_info:
+
+        @registry.resource(uri_template, name="Bad")
+        async def get_bad() -> str:
+            """Resource with an unsupported template."""
+            return "content"
+
+    assert uri_template in str(exc_info.value)
+    assert registry.has_resources() is False
+
+
+@pytest.mark.unit
+def test_mcp_router_resource_unsupported_uri_template_raises_value_error() -> None:
+    """MCPRouter.resource() surfaces the ValueError for an unsupported template."""
+    mcp = MCPRouter()
+
+    with pytest.raises(ValueError, match=r"x://\{\+path\}"):
+
+        @mcp.resource("x://{+path}", name="Bad")
+        async def get_bad() -> str:
+            """Resource with an unsupported template."""
+            return "content"
+
+
+@pytest.mark.unit
+def test_resource_multiple_simple_placeholders_register_and_list() -> None:
+    """A template with several simple placeholders still registers and lists both params."""
+    registry = ResourceRegistry()
+
+    @registry.resource("x://{a}/{b}", name="Pair")
+    async def get_pair(a: str, b: str) -> str:
+        """Resource with two placeholders."""
+        return f"{a}{b}"
+
+    templates = registry.list_templates()
+
+    assert [t.uri_template for t in templates] == ["x://{a}/{b}"]
+    assert registry._handlers[0].param_names == ["a", "b"]
+
+
+@pytest.mark.unit
+def test_list_resources_and_templates_split_static_templated_and_provider() -> None:
+    """Templated handlers appear only in list_templates; static and provider items only in list_resources."""
+    registry = ResourceRegistry()
+
+    @registry.resource("a://static", name="Static")
+    async def get_static() -> str:
+        """Return static content."""
+        return "static"
+
+    @registry.resource("a://{id}/data", name="Templated")
+    async def get_templated(id: str) -> str:
+        """Return templated content."""
+        return id
+
+    class _StubProvider(ResourceProvider):
+        def list_resources(self) -> list[Resource]:
+            return [
+                Resource(uri="p://one", name="ProviderOne", description="Provider item", mime_type=None, icons=None)
+            ]
+
+        async def read_resource(self, uri: str) -> ResourceContents:
+            return ResourceContents(uri=uri, text="p")
+
+        def subscribe(self, uri: str) -> bool:
+            return False
+
+        def unsubscribe(self, uri: str) -> bool:
+            return False
+
+    registry.register_provider("p://", _StubProvider())
+
+    uris = [r.uri for r in registry.list_resources()]
+    template_uris = [t.uri_template for t in registry.list_templates()]
+
+    assert not any("{" in u for u in uris)
+    assert sorted(uris) == ["a://static", "p://one"]
+    assert template_uris == ["a://{id}/data"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_resources_list_wire_excludes_templated_uris_from_resources() -> None:
+    """resources/list keeps templated URIs out of resources; templates/list omits static URIs."""
+    registry = ResourceRegistry()
+
+    @registry.resource("a://static", name="Static")
+    async def get_static() -> str:
+        """Return static content."""
+        return "static"
+
+    @registry.resource("a://{id}/data", name="Templated")
+    async def get_templated(id: str) -> str:
+        """Return templated content."""
+        return id
+
+    app = _make_app_with_resource_registry(registry)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        listed = await client.post("/mcp", json=_rpc("resources/list"), headers=_MCP_HEADERS)
+        templates = await client.post("/mcp", json=_rpc("resources/templates/list"), headers=_MCP_HEADERS)
+
+    result = listed.json()["result"]
+    assert [r["uri"] for r in result["resources"]] == ["a://static"]
+    assert [t["uriTemplate"] for t in result["resourceTemplates"]] == ["a://{id}/data"]
+    assert [t["uriTemplate"] for t in templates.json()["result"]["resourceTemplates"]] == ["a://{id}/data"]

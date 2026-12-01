@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **404 for terminated or unknown sessions:** Requests carrying an `Mcp-Session-Id` for a session that was terminated, expired, or never existed now return HTTP 404 instead of 410. This is a client-visible status change; clients should treat 404 as the signal to send a fresh `initialize`. ([#25](https://github.com/rcrsr/fastapi-mcp-router/issues/25))
+- **Static resources and templates listed separately:** `ResourceRegistry.list_resources()` now returns only function-based resources with static URIs (plus provider resources), and `list_templates()` returns only handlers whose URI contains `{param}` placeholders. Previously templated handlers appeared in both lists, with the raw template as a `uri` in `list_resources()`. This changes the public return values of both methods. ([#25](https://github.com/rcrsr/fastapi-mcp-router/issues/25))
+- **Invalid resource URI templates rejected at registration:** Decorator URIs (`@registry.resource` / `@mcp.resource`) containing anything other than simple `{name}` placeholders (e.g. `{+path}`, `{?q}`, `{a,b}`) now raise `ValueError` at registration, instead of being listed as a concrete resource with an invalid URI that could never be read. ([#25](https://github.com/rcrsr/fastapi-mcp-router/issues/25))
+
 ### Changed
 
 - **Dependency sweep:** Bumped dev pins (httpx 0.29.0, pytest 9.2.0, pytest-asyncio 1.5.0, ruff 0.17.6, ty 0.0.115, uvicorn 0.55.0, lefthook 2.2.4, build 1.6.1) and SHA-pinned GitHub Actions (setup-uv v10.4.0, setup-python v7.1.0, setup-node v7.1.0, upload-artifact v7.0.2, pypi-publish v1.14.3). Runtime floors unchanged; verified against fastapi 0.165.0 and pydantic 2.14.4. ([#23](https://github.com/rcrsr/fastapi-mcp-router/pull/23))

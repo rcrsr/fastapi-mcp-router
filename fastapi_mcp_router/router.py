@@ -823,7 +823,7 @@ def create_mcp_router(
 
             Raises:
                 401 Unauthorized when authentication fails or identity not found
-                410 Gone when session expired or not found (for resume attempts)
+                404 Not Found when the session is terminated, expired, or unknown
                 500 Internal Server Error when session creation fails
             """
             logger.info("Received GET request to MCP endpoint")
@@ -867,7 +867,7 @@ def create_mcp_router(
                 if store_session is None:
                     logger.warning("Session not found in store: %s", session_id_hdr)
                     return JSONResponse(
-                        status_code=410,
+                        status_code=404,
                         content={
                             "error": "session_not_found",
                             "error_description": f"Session {session_id_hdr} not found or expired",
@@ -1035,7 +1035,7 @@ def create_mcp_router(
                 if session_data is None:
                     logger.warning("Session not found or expired: %s", session_id_header)
                     return JSONResponse(
-                        status_code=410,  # Gone
+                        status_code=404,
                         content={
                             "error": "session_expired",
                             "error_description": f"Session {session_id_header} expired or not found",
@@ -1310,7 +1310,7 @@ def create_mcp_router(
         if data is None:
             logger.warning("Session not found or expired for %s: %s", context, sid)
             return JSONResponse(
-                status_code=410,
+                status_code=404,
                 content={
                     "error": "session_expired",
                     "error_description": f"Session {sid} not found or expired",
@@ -1923,7 +1923,7 @@ def create_mcp_router(
               unsupported protocol version, -32602)
             - 400: Invalid request (missing session ID when required)
             - 401: Authentication required or identity not found
-            - 410: Session expired or not found (stateful mode)
+            - 404: Session terminated, expired, or unknown (stateful mode)
             - 500: Internal server error (session creation failures)
 
         Authentication:
@@ -1936,7 +1936,7 @@ def create_mcp_router(
             - OAuth connections require session management
             - "initialize" method creates new session and returns Mcp-Session-Id header
             - Other methods require Mcp-Session-Id header with valid session
-            - Returns 410 Gone if session expired or not found
+            - Returns 404 Not Found when the session is terminated, expired, or unknown
             - API key connections remain stateless (no session requirement)
 
         Protocol Version Validation:
@@ -2438,6 +2438,8 @@ class MCPRouter(APIRouter):
 
         Raises:
             TypeError: If the decorated function is not async
+            ValueError: If uri uses anything other than simple {name}
+                placeholders (e.g. {+path} or an unbalanced brace)
 
         Example:
             >>> @mcp.resource(uri="docs://{slug}", name="Document")
