@@ -1,0 +1,742 @@
+"""Tests for multi round-trip requests (input_required results) on stateless 2026-07-28 calls.
+
+Covers InputRequiredResult construction, signed requestState round trips,
+batching, multi-round flows, prompts/get, requestState rejection, the legacy
+session flow staying unchanged, and the validation error contracts.
+"""
+
+import asyncio
+import json
+import logging
+import time
+from collections.abc import AsyncGenerator, Mapping, MutableMapping
+from typing import Any, cast
+
+import httpx
+import pytest
+import pytest_asyncio
+from fastapi import FastAPI
+
+from fastapi_mcp_router import (
+    InMemorySessionStore,
+    MCPError,
+    MCPRouter,
+    MCPToolRegistry,
+    ToolContext,
+    create_mcp_router,
+)
+from fastapi_mcp_router.prompts import PromptRegistry
+from fastapi_mcp_router.protocol import decode_request_state, encode_request_state
+
+VERSION = "2026-07-28"
+META_VERSION = "io.modelcontextprotocol/protocolVersion"
+META_CAPS = "io.modelcontextprotocol/clientCapabilities"
+SECRET = b"0123456789abcdef0123456789abcdef"
+API_KEY = "test-key"
+JSON_ACCEPT = "application/json"
+SSE_ACCEPT = "application/json, text/event-stream"
+ALL_CAPS: dict[str, object] = {"elicitation": {}, "sampling": {}, "roots": {}}
+NAME_SCHEMA: dict[str, object] = {
+    "type": "object",
+    "properties": {"name": {"type": "string"}},
+    "required": ["name"],
+}
+SAMPLE_MESSAGES = [{"role": "user", "content": {"type": "text", "text": "hi"}}]
+
+
+def _accepted(name: str) -> dict[str, object]:
+    return {"action": "accept", "content": {"name": name}}
+
+
+def _sampled(text: str) -> dict[str, object]:
+    return {"role": "assistant", "content": {"type": "text", "text": text}, "model": "m"}
+
+
+def _register_tools(registry: MCPToolRegistry) -> None:
+    @registry.tool()
+    async def ask(ctx: ToolContext) -> str:
+        """Elicit a name."""
+        answer = await ctx.elicit("Your name?", NAME_SCHEMA, key="name")
+        return f"hello {answer['content']['name']}"
+
+    @registry.tool()
+    async def ask_other(ctx: ToolContext) -> str:
+        """Same as ask, under another name."""
+        answer = await ctx.elicit("Your name?", NAME_SCHEMA, key="name")
+        return f"hello {answer['content']['name']}"
+
+    @registry.tool()
+    async def ask_about(topic: str, ctx: ToolContext) -> str:
+        """Elicit a name about a topic."""
+        answer = await ctx.elicit(f"Name for {topic}?", NAME_SCHEMA, key="name")
+        return f"{topic}:{answer['content']['name']}"
+
+    @registry.tool()
+    async def sample(ctx: ToolContext) -> str:
+        """Ask the client for a sample."""
+        answer = await ctx.sample(SAMPLE_MESSAGES, max_tokens=5, system_prompt="be brief", key="sample")
+        return str(answer["content"]["text"])
+
+    @registry.tool()
+    async def roots(ctx: ToolContext) -> str:
+        """Ask the client for its roots."""
+        answer = await ctx.list_roots(key="roots")
+        return str(answer["roots"][0]["uri"])
+
+    @registry.tool()
+    async def batch(ctx: ToolContext) -> str:
+        """Ask three questions concurrently with default keys."""
+        answers = await asyncio.gather(
+            ctx.elicit("first?", NAME_SCHEMA),
+            ctx.elicit("second?", NAME_SCHEMA),
+            ctx.elicit("third?", NAME_SCHEMA),
+        )
+        return ",".join(a["content"]["name"] for a in answers)
+
+    @registry.tool()
+    async def two_steps(ctx: ToolContext) -> str:
+        """Ask two sequential questions."""
+        first = await ctx.elicit("step one?", NAME_SCHEMA, key="step1")
+        second = await ctx.elicit("step two?", NAME_SCHEMA, key="step2")
+        return f"{first['content']['name']}+{second['content']['name']}"
+
+    @registry.tool()
+    async def swallower(ctx: ToolContext) -> str:
+        """Catch everything around an elicitation."""
+        try:
+            answer = await ctx.elicit("Your name?", NAME_SCHEMA, key="name")
+        except Exception:
+            return "swallowed"
+        return f"hello {answer['content']['name']}"
+
+    @registry.tool()
+    async def progress_then_ask(ctx: ToolContext) -> str:
+        """Report progress before eliciting."""
+        await ctx.report_progress(1, 2, "working")
+        answer = await ctx.elicit("Your name?", NAME_SCHEMA, key="name")
+        return f"hello {answer['content']['name']}"
+
+
+def _build_prompts() -> PromptRegistry:
+    prompts = PromptRegistry()
+
+    @prompts.prompt()
+    async def intro(ctx: ToolContext) -> list[dict[str, object]]:
+        """Greet the person the client names."""
+        answer = await ctx.elicit("Who?", NAME_SCHEMA, key="who")
+        return [{"role": "user", "content": {"type": "text", "text": f"hi {answer['content']['name']}"}}]
+
+    return prompts
+
+
+def _build_app(secret: str | bytes | None = SECRET, registry: MCPToolRegistry | None = None) -> FastAPI:
+    tools = registry if registry is not None else MCPToolRegistry()
+    if registry is None:
+        _register_tools(tools)
+    router = create_mcp_router(tools, prompt_registry=_build_prompts(), request_state_secret=secret)
+    app = FastAPI()
+    app.include_router(router, prefix="/mcp")
+    return app
+
+
+def _client(app: FastAPI) -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+
+
+@pytest_asyncio.fixture(name="client")
+async def client_fixture() -> AsyncGenerator[httpx.AsyncClient]:
+    async with _client(_build_app()) as client:
+        yield client
+
+
+def _meta(caps: Mapping[str, object] | None = None, **extra: object) -> dict[str, object]:
+    return {META_VERSION: VERSION, META_CAPS: dict(ALL_CAPS if caps is None else caps), **extra}
+
+
+async def _rpc(
+    client: httpx.AsyncClient,
+    method: str,
+    name: str | None,
+    *,
+    arguments: object = None,
+    responses: object = None,
+    state: object = None,
+    caps: Mapping[str, object] | None = None,
+    api_key: str = API_KEY,
+    accept: str = JSON_ACCEPT,
+    meta: Mapping[str, object] | None = None,
+) -> httpx.Response:
+    params: dict[str, object] = {"_meta": {**_meta(caps), **(meta or {})}}
+    if name is not None:
+        params["name"] = name
+    if arguments is not None:
+        params["arguments"] = arguments
+    if responses is not None:
+        params["inputResponses"] = responses
+    if state is not None:
+        params["requestState"] = state
+    headers = {"MCP-Protocol-Version": VERSION, "Mcp-Method": method, "X-API-Key": api_key, "Accept": accept}
+    if name is not None:
+        headers["Mcp-Name"] = name
+    body = {"jsonrpc": "2.0", "id": 7, "method": method, "params": params}
+    return await client.post("/mcp", json=body, headers=headers)
+
+
+async def _call(client: httpx.AsyncClient, name: str, **kwargs: Any) -> httpx.Response:
+    return await _rpc(client, "tools/call", name, **kwargs)
+
+
+def _result(response: httpx.Response) -> dict[str, Any]:
+    body = response.json()
+    assert "error" not in body, body
+    return body["result"]
+
+
+def _frames(response: httpx.Response) -> list[dict[str, Any]]:
+    return [json.loads(line[len("data: ") :]) for line in response.text.splitlines() if line.startswith("data: ")]
+
+
+def _text(result: dict[str, Any]) -> str:
+    return result["content"][0]["text"]
+
+
+def _tampered_state(token: str, **changes: object) -> str:
+    payload = decode_request_state(token, SECRET)
+    return encode_request_state({**payload, **changes}, SECRET)
+
+
+# --- AC1: one input request and its answer --------------------------------
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool", "method", "key", "params", "answer", "expected"),
+    [
+        pytest.param(
+            "ask",
+            "elicitation/create",
+            "name",
+            {"message": "Your name?", "requestedSchema": NAME_SCHEMA},
+            _accepted("Ada"),
+            "hello Ada",
+            id="elicit",
+        ),
+        pytest.param(
+            "sample",
+            "sampling/createMessage",
+            "sample",
+            {"messages": SAMPLE_MESSAGES, "maxTokens": 5, "systemPrompt": "be brief"},
+            _sampled("sampled!"),
+            "sampled!",
+            id="sample",
+        ),
+        pytest.param(
+            "roots",
+            "roots/list",
+            "roots",
+            {},
+            {"roots": [{"uri": "file:///work"}]},
+            "file:///work",
+            id="roots",
+        ),
+    ],
+)
+async def test_missing_answer_returns_input_required_and_retry_completes(
+    client: httpx.AsyncClient,
+    tool: str,
+    method: str,
+    key: str,
+    params: dict[str, object],
+    answer: dict[str, object],
+    expected: str,
+) -> None:
+    first = _result(await _call(client, tool))
+
+    assert first["resultType"] == "input_required"
+    assert first["inputRequests"] == {key: {"method": method, "params": params}}
+    state = decode_request_state(first["requestState"], SECRET)
+    assert state["method"] == "tools/call"
+    assert state["name"] == tool
+
+    retry = _result(await _call(client, tool, responses={key: answer}, state=first["requestState"]))
+
+    assert retry["resultType"] == "complete"
+    assert _text(retry) == expected
+
+
+# --- AC2: batching ---------------------------------------------------------
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_gathered_requests_are_batched_into_one_round_in_issue_order(client: httpx.AsyncClient) -> None:
+    result = _result(await _call(client, "batch"))
+
+    assert result["resultType"] == "input_required"
+    requests = result["inputRequests"]
+    assert list(requests) == ["elicitation/create#1", "elicitation/create#2", "elicitation/create#3"]
+    assert [r["params"]["message"] for r in requests.values()] == ["first?", "second?", "third?"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_batched_answers_complete_on_retry(client: httpx.AsyncClient) -> None:
+    first = _result(await _call(client, "batch"))
+    answers = {key: _accepted(f"n{i}") for i, key in enumerate(first["inputRequests"], start=1)}
+
+    retry = _result(await _call(client, "batch", responses=answers, state=first["requestState"]))
+
+    assert _text(retry) == "n1,n2,n3"
+
+
+# --- AC3: multiple rounds --------------------------------------------------
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_multi_round_carries_earlier_answers_in_state(client: httpx.AsyncClient) -> None:
+    round1 = _result(await _call(client, "two_steps"))
+    round2 = _result(
+        await _call(client, "two_steps", responses={"step1": _accepted("A")}, state=round1["requestState"])
+    )
+    round3 = _result(
+        await _call(client, "two_steps", responses={"step2": _accepted("B")}, state=round2["requestState"])
+    )
+
+    assert list(round1["inputRequests"]) == ["step1"]
+    assert list(round2["inputRequests"]) == ["step2"]
+    assert round1["requestState"] != round2["requestState"]
+    assert round3["resultType"] == "complete"
+    assert _text(round3) == "A+B"
+
+
+# --- AC4: missing and extra answers ----------------------------------------
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_wrong_key_answer_asks_again_for_the_missing_key(client: httpx.AsyncClient) -> None:
+    result = _result(await _call(client, "ask", responses={"wrong": _accepted("Ada")}))
+
+    assert result["resultType"] == "input_required"
+    assert list(result["inputRequests"]) == ["name"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_missing_second_answer_asks_only_for_what_is_missing(client: httpx.AsyncClient) -> None:
+    round1 = _result(await _call(client, "two_steps"))
+
+    result = _result(
+        await _call(client, "two_steps", responses={"step2": _accepted("B")}, state=round1["requestState"])
+    )
+
+    assert result["resultType"] == "input_required"
+    assert list(result["inputRequests"]) == ["step1"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_extra_answers_are_ignored_and_not_carried_into_new_state(client: httpx.AsyncClient) -> None:
+    responses = {"step1": _accepted("A"), "unrelated": _accepted("Z")}
+
+    result = _result(await _call(client, "two_steps", responses=responses))
+
+    assert list(result["inputRequests"]) == ["step2"]
+    assert decode_request_state(result["requestState"], SECRET)["answers"] == {"step1": _accepted("A")}
+
+
+# --- AC5: prompts ----------------------------------------------------------
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_prompts_get_returns_input_required_then_messages_on_retry(client: httpx.AsyncClient) -> None:
+    first = _result(await _rpc(client, "prompts/get", "intro"))
+    retry = _result(
+        await _rpc(client, "prompts/get", "intro", responses={"who": _accepted("Ada")}, state=first["requestState"])
+    )
+
+    assert first["resultType"] == "input_required"
+    assert first["inputRequests"]["who"]["method"] == "elicitation/create"
+    assert retry["resultType"] == "complete"
+    assert retry["messages"][0]["content"]["text"] == "hi Ada"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["prompts/list", "tools/list"])
+async def test_list_methods_are_never_input_required(client: httpx.AsyncClient, method: str) -> None:
+    result = _result(await _rpc(client, method, None))
+
+    assert result["resultType"] == "complete"
+    assert "inputRequests" not in result
+
+
+# --- AC6: requestState rejection -------------------------------------------
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "different-secret",
+        "tampered-payload",
+        "resigned-other-tool-name",
+        "resigned-other-method",
+        "other-tool",
+        "other-caller",
+        "other-arguments",
+        "expired",
+        "garbage",
+        "unknown-version",
+    ],
+)
+async def test_invalid_request_state_is_rejected_with_one_message(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    first = _result(await _call(client, "ask_about", arguments={"topic": "x"}))
+    token = first["requestState"]
+    tool, arguments, api_key = "ask_about", {"topic": "x"}, API_KEY
+    if case == "different-secret":
+        token = encode_request_state(decode_request_state(token, SECRET), b"another-secret-another-secret-0000")
+    elif case == "tampered-payload":
+        head, body, mac = token.split(".")
+        token = f"{head}.{body[:-2]}AA.{mac}"
+    elif case == "resigned-other-tool-name":
+        token = _tampered_state(token, name="ask_other")
+    elif case == "resigned-other-method":
+        token = _tampered_state(token, method="prompts/get")
+    elif case == "other-tool":
+        tool, arguments = "ask_other", None
+    elif case == "other-caller":
+        api_key = "someone-else"
+    elif case == "other-arguments":
+        arguments = {"topic": "y"}
+    elif case == "expired":
+        now = time.time()
+        monkeypatch.setattr(time, "time", lambda: now + 3601)
+    elif case == "garbage":
+        token = "garbage"
+    elif case == "unknown-version":
+        token = token.replace("v1.", "v2.", 1)
+
+    response = await _call(
+        client, tool, arguments=arguments, responses={"name": _accepted("A")}, state=token, api_key=api_key
+    )
+
+    assert response.status_code == 200
+    error = response.json()["error"]
+    assert error["code"] == -32602
+    assert error["message"] == "Invalid or expired requestState"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_request_state_exactly_at_ttl_is_accepted(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = _result(await _call(client, "ask"))
+    issued = decode_request_state(first["requestState"], SECRET)["issuedAt"]
+    monkeypatch.setattr(time, "time", lambda: float(cast(int, issued)) + 3600)
+
+    retry = _result(await _call(client, "ask", responses={"name": _accepted("Ada")}, state=first["requestState"]))
+
+    assert _text(retry) == "hello Ada"
+
+
+# --- AC7: legacy session flow is unchanged ---------------------------------
+
+
+class _OpenCall:
+    """An in-flight SSE POST whose frames are captured as they are sent."""
+
+    def __init__(self) -> None:
+        self.frames: list[dict[str, Any]] = []
+        self.finished = asyncio.Event()
+        self.task: asyncio.Task[None] | None = None
+
+    async def wait_for_frames(self, count: int) -> None:
+        async def _poll() -> None:
+            while len(self.frames) < count:
+                await asyncio.sleep(0.005)
+
+        await asyncio.wait_for(_poll(), timeout=5)
+
+    async def wait_finished(self) -> None:
+        await asyncio.wait_for(self.finished.wait(), timeout=5)
+
+
+def _start_sse_call(app: FastAPI, session_id: str, body: dict[str, object]) -> _OpenCall:
+    call = _OpenCall()
+    headers = {
+        "accept": SSE_ACCEPT,
+        "content-type": "application/json",
+        "x-api-key": API_KEY,
+        "mcp-session-id": session_id,
+    }
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/mcp",
+        "raw_path": b"/mcp",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(k.encode(), v.encode()) for k, v in headers.items()],
+        "server": ("test", 80),
+        "client": ("127.0.0.1", 1234),
+    }
+    payload = json.dumps(body).encode()
+    sent_request = False
+    disconnect = asyncio.Event()
+    buffer = ""
+
+    async def receive() -> dict[str, object]:
+        nonlocal sent_request
+        if not sent_request:
+            sent_request = True
+            return {"type": "http.request", "body": payload, "more_body": False}
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: MutableMapping[str, Any]) -> None:
+        nonlocal buffer
+        if message["type"] != "http.response.body":
+            return
+        chunk = message.get("body", b"")
+        assert isinstance(chunk, bytes)
+        buffer += chunk.decode()
+        while "\n\n" in buffer:
+            frame, buffer = buffer.split("\n\n", 1)
+            if frame.startswith("data: "):
+                call.frames.append(json.loads(frame[len("data: ") :]))
+        if not message.get("more_body", False):
+            call.finished.set()
+
+    async def _run() -> None:
+        try:
+            await app(scope, receive, send)
+        finally:
+            call.finished.set()
+
+    call.task = asyncio.ensure_future(_run())
+    return call
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_session_router_still_sends_elicitation_request_frame_and_ignores_key() -> None:
+    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+        return api_key == API_KEY
+
+    registry = MCPToolRegistry()
+    _register_tools(registry)
+    router = create_mcp_router(
+        registry, session_store=InMemorySessionStore(), stateful=True, auth_validator=auth_validator
+    )
+    app = FastAPI()
+    app.include_router(router, prefix="/mcp")
+    auth = {"X-API-Key": API_KEY}
+    async with _client(app) as client:
+        init = await client.post(
+            "/mcp",
+            headers=auth,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18", "capabilities": {"elicitation": {}}},
+            },
+        )
+        session_id = init.headers["mcp-session-id"]
+        call_body: dict[str, object] = {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": "ask", "arguments": {}},
+        }
+        call = _start_sse_call(app, session_id, call_body)
+        await call.wait_for_frames(1)
+
+        request_frame = call.frames[0]
+        assert request_frame["method"] == "elicitation/create"
+        assert request_frame["params"]["message"] == "Your name?"
+
+        reply = await client.post(
+            "/mcp",
+            headers={**auth, "Mcp-Session-Id": session_id},
+            json={"jsonrpc": "2.0", "id": request_frame["id"], "result": _accepted("Ada")},
+        )
+        await call.wait_finished()
+
+    assert reply.status_code == 202
+    assert call.frames[-1]["result"]["content"][0]["text"] == "hello Ada"
+
+
+# --- AC8: warning without a configured secret ------------------------------
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_random_secret_warns_once_across_input_required_responses(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING, logger="fastapi_mcp_router.router")
+    async with _client(_build_app(secret=None)) as client:
+        first = _result(await _call(client, "ask"))
+        second = _result(await _call(client, "ask"))
+
+    assert first["resultType"] == second["resultType"] == "input_required"
+    warnings = [r for r in caplog.records if "request_state_secret" in r.getMessage()]
+    assert len(warnings) == 1
+
+
+# --- AC9: handlers cannot swallow the signal --------------------------------
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_handler_catching_exception_still_yields_input_required(client: httpx.AsyncClient) -> None:
+    result = _result(await _call(client, "swallower"))
+
+    assert result["resultType"] == "input_required"
+    assert list(result["inputRequests"]) == ["name"]
+
+
+# --- error contracts --------------------------------------------------------
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("responses", [None, [], "x", 5])
+async def test_input_responses_that_is_not_an_object_is_invalid_params(
+    client: httpx.AsyncClient, responses: object
+) -> None:
+    params: dict[str, object] = {"name": "ask", "arguments": {}, "_meta": _meta(), "inputResponses": responses}
+    headers = {"MCP-Protocol-Version": VERSION, "Mcp-Method": "tools/call", "Mcp-Name": "ask", "X-API-Key": API_KEY}
+
+    response = await client.post(
+        "/mcp", json={"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": params}, headers=headers
+    )
+
+    assert response.status_code == 200
+    assert response.json()["error"] == {"code": -32602, "message": "Invalid params: inputResponses must be an object"}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", [None, 5, {}, ["x"]])
+async def test_request_state_that_is_not_a_string_is_invalid_params(client: httpx.AsyncClient, state: object) -> None:
+    params: dict[str, object] = {"name": "ask", "arguments": {}, "_meta": _meta(), "requestState": state}
+    headers = {"MCP-Protocol-Version": VERSION, "Mcp-Method": "tools/call", "Mcp-Name": "ask", "X-API-Key": API_KEY}
+
+    response = await client.post(
+        "/mcp", json={"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": params}, headers=headers
+    )
+
+    assert response.status_code == 200
+    assert response.json()["error"] == {"code": -32602, "message": "Invalid params: requestState must be a string"}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool", "key", "answer", "message"),
+    [
+        pytest.param(
+            "ask",
+            "name",
+            {"action": "bogus"},
+            "Elicitation action must be one of: accept, decline, cancel",
+            id="elicit",
+        ),
+        pytest.param("ask", "name", "text", "Elicitation response must be an object", id="elicit-non-object"),
+        pytest.param("sample", "sample", "text", "Sampling response must be an object", id="sample"),
+        pytest.param("roots", "roots", {"nope": 1}, "Roots response must be an object with a roots list", id="roots"),
+    ],
+)
+async def test_invalid_consumed_answer_is_invalid_params(
+    client: httpx.AsyncClient, tool: str, key: str, answer: object, message: str
+) -> None:
+    response = await _call(client, tool, responses={key: answer})
+
+    assert response.json()["error"] == {"code": -32602, "message": message}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_unbound_list_roots_is_method_not_found() -> None:
+    with pytest.raises(MCPError) as excinfo:
+        await ToolContext().list_roots()
+
+    assert excinfo.value.code == -32601
+    assert excinfo.value.message == "Roots listing requires a 2026-07-28 request"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("secret", [b"x" * 31, "x" * 31, b""])
+def test_short_secret_is_rejected_at_construction(secret: str | bytes) -> None:
+    with pytest.raises(ValueError, match="request_state_secret"):
+        create_mcp_router(MCPToolRegistry(), request_state_secret=secret)
+    with pytest.raises(ValueError, match="request_state_secret"):
+        MCPRouter(request_state_secret=secret)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("secret", [b"x" * 32, "x" * 32])
+def test_secret_of_exactly_32_bytes_is_accepted(secret: str | bytes) -> None:
+    create_mcp_router(MCPToolRegistry(), request_state_secret=secret)
+    MCPRouter(request_state_secret=secret)
+
+
+# --- boundaries -------------------------------------------------------------
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_empty_input_responses_is_treated_as_a_first_call(client: httpx.AsyncClient) -> None:
+    result = _result(await _call(client, "ask", responses={}))
+
+    assert result["resultType"] == "input_required"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_missing_arguments_are_equivalent_to_empty_arguments_for_state_binding(
+    client: httpx.AsyncClient,
+) -> None:
+    first = _result(await _call(client, "ask"))
+
+    retry = _result(
+        await _call(client, "ask", arguments={}, responses={"name": _accepted("Ada")}, state=first["requestState"])
+    )
+
+    assert _text(retry) == "hello Ada"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_undeclared_capability_is_missing_capability_error_and_records_nothing(
+    client: httpx.AsyncClient,
+) -> None:
+    response = await _call(client, "ask", caps={})
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == -32021
+    assert error["data"] == {"requiredCapabilities": {"elicitation": {}}}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_sse_committed_call_delivers_input_required_as_final_frame(client: httpx.AsyncClient) -> None:
+    response = await _call(client, "progress_then_ask", accept=SSE_ACCEPT, meta={"progressToken": "tok"})
+
+    assert response.headers["content-type"].startswith("text/event-stream")
+    frames = _frames(response)
+    assert frames[0]["method"] == "notifications/progress"
+    assert frames[-1]["result"]["resultType"] == "input_required"
+    assert list(frames[-1]["result"]["inputRequests"]) == ["name"]

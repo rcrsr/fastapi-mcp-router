@@ -39,8 +39,11 @@ import hmac
 import json
 import logging
 import re
+import secrets
 import sys
+import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any, cast
 from uuid import UUID, uuid4
 
@@ -57,9 +60,16 @@ from fastapi_mcp_router.exceptions import (
     _UNSUPPORTED_PROTOCOL_VERSION,
     MCPError,
     ToolError,
+    _InputRequired,
 )
 from fastapi_mcp_router.prompts import PromptRegistry
-from fastapi_mcp_router.protocol import json_rpc_error, json_rpc_response, paginate
+from fastapi_mcp_router.protocol import (
+    decode_request_state,
+    encode_request_state,
+    json_rpc_error,
+    json_rpc_response,
+    paginate,
+)
 from fastapi_mcp_router.registry import MCPToolRegistry
 from fastapi_mcp_router.resources import Resource, ResourceProvider, ResourceRegistry, ResourceTemplate
 from fastapi_mcp_router.session import (
@@ -76,6 +86,7 @@ from fastapi_mcp_router.session import (
     _client_error_to_mcp_error,
     _log_level_enabled,
     _normalise_log_level,
+    _sampling_params,
 )
 from fastapi_mcp_router.telemetry import get_meter, get_tracer
 from fastapi_mcp_router.types import (
@@ -109,6 +120,11 @@ ToolFilter = Callable[[bool], list[str] | None]
 CompletionHandler = Callable[[dict, dict], Awaitable[dict[str, object]]]
 
 _ELICITATION_TIMEOUT = 30.0
+
+# requestState tokens older than this are rejected.
+_REQUEST_STATE_TTL_SECONDS = 3600
+_MIN_REQUEST_STATE_SECRET_BYTES = 32
+_INVALID_REQUEST_STATE = "Invalid or expired requestState"
 
 # Notifications dispatched to a handler; every other notification is ignored.
 _HANDLED_NOTIFICATIONS = frozenset({"notifications/initialized", "notifications/cancelled"})
@@ -653,6 +669,42 @@ def _as_content_blocks(
 _ELICITATION_ACTIONS = frozenset({"accept", "decline", "cancel"})
 
 
+def _validate_elicitation_response(client_response: object, requested_schema: dict) -> dict[str, object]:
+    """Validate a client elicitation answer and normalise it to action and content.
+
+    Args:
+        client_response: The client's answer: a dict with ``action`` and optional ``content``.
+        requested_schema: JSON Schema the accepted content must satisfy.
+
+    Returns:
+        Dict with ``action`` and ``content``.
+
+    Raises:
+        MCPError: -32602 if the answer is not an object, the action is unknown, or an
+            accepted answer lacks required content or has content that does not match the schema.
+    """
+    if not isinstance(client_response, dict):
+        raise MCPError(code=-32602, message="Elicitation response must be an object")
+    action = client_response.get("action", "cancel")
+    content = client_response.get("content")
+    if not isinstance(action, str) or action not in _ELICITATION_ACTIONS:
+        raise MCPError(
+            code=-32602,
+            message="Elicitation action must be one of: accept, decline, cancel",
+        )
+    # Validate content against requestedSchema only for accept action
+    if action == "accept":
+        if content is None:
+            if requested_schema.get("required"):
+                raise MCPError(
+                    code=-32602,
+                    message="Elicitation accept response requires content for the requested schema",
+                )
+        else:
+            _validate_elicitation_content(content, requested_schema)
+    return {"action": action, "content": content}
+
+
 class ElicitationManager:
     """Server-to-client elicitation request manager.
 
@@ -731,24 +783,7 @@ class ElicitationManager:
             else:
                 await self._session_store.enqueue_message(session_id, notification)
             client_response = await asyncio.wait_for(future, timeout=_ELICITATION_TIMEOUT)
-            action = client_response.get("action", "cancel")
-            content = client_response.get("content")
-            if not isinstance(action, str) or action not in _ELICITATION_ACTIONS:
-                raise MCPError(
-                    code=-32602,
-                    message="Elicitation action must be one of: accept, decline, cancel",
-                )
-            # Validate content against requestedSchema only for accept action
-            if action == "accept":
-                if content is None:
-                    if requested_schema.get("required"):
-                        raise MCPError(
-                            code=-32602,
-                            message="Elicitation accept response requires content for the requested schema",
-                        )
-                else:
-                    _validate_elicitation_content(content, requested_schema)
-            return {"action": action, "content": content}
+            return _validate_elicitation_response(client_response, requested_schema)
         except TimeoutError as err:
             raise MCPError(
                 code=-32603,
@@ -765,15 +800,17 @@ class ElicitationManager:
             return None
         return self._pending.get(request_id)
 
-    def handle_response(self, request_id: str, response: dict, *, session_id: str | None = None) -> None:
+    def handle_response(self, request_id: str, response: object, *, session_id: str | None = None) -> None:
         """Correlate a client elicitation response to the waiting create call.
 
         Looks up the Future registered for request_id and sets its result.
-        Silently ignores unknown IDs.
+        Silently ignores unknown IDs. The response is passed through unchanged;
+        a non-object value makes the waiting create call raise MCPError -32602.
 
         Args:
             request_id: Request ID matching the original elicitation/create.
-            response: Response dict from the client containing action and content.
+            response: Raw result from the client, normally a dict containing
+                action and content.
             session_id: Session that sent the reply. When given, the reply is
                 ignored unless it matches the session that issued the request.
 
@@ -1054,6 +1091,103 @@ def _validate_elicitation_content(content: object, schema: dict) -> None:
             )
 
 
+@dataclass
+class _InputRound:
+    """Answers available to, and input requests recorded by, one stateless handler run.
+
+    Attributes:
+        answers: Answers by key: those carried in requestState, overridden by inputResponses.
+        consumed: Answers the handler actually asked for, carried into the next requestState.
+        pending: Input requests the handler made that have no answer yet, by key.
+        counts: Default-key counters per input-request method.
+    """
+
+    answers: dict[str, object]
+    consumed: dict[str, object] = field(default_factory=dict)
+    pending: dict[str, dict[str, object]] = field(default_factory=dict)
+    counts: dict[str, int] = field(default_factory=dict)
+
+    def default_key(self, method: str) -> str:
+        """Return the next default key ``"<method>#<n>"``, counting from 1 per method."""
+        self.counts[method] = self.counts.get(method, 0) + 1
+        return f"{method}#{self.counts[method]}"
+
+
+def _validate_sampling_response(answer: object) -> dict[str, object]:
+    """Return a sampling answer unchanged once it is known to be a JSON object."""
+    if not isinstance(answer, dict):
+        raise MCPError(code=-32602, message="Sampling response must be an object")
+    return answer
+
+
+def _validate_roots_response(answer: object) -> dict[str, object]:
+    """Return a roots answer unchanged once it is known to carry a roots list."""
+    if not isinstance(answer, dict) or not isinstance(answer.get("roots"), list):
+        raise MCPError(code=-32602, message="Roots response must be an object with a roots list")
+    return answer
+
+
+def _sha256_hex(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _arguments_hash(arguments: object) -> str:
+    """Hash canonical JSON (sorted keys, compact) of the arguments; absent means ``{}``."""
+    canonical = json.dumps({} if arguments is None else arguments, sort_keys=True, separators=(",", ":"))
+    return _sha256_hex(canonical)
+
+
+def _principal_hash(caller: str | None) -> str | None:
+    return None if caller is None else _sha256_hex(caller)
+
+
+def _answers_from_request_state(
+    token: str,
+    secret: bytes,
+    method: str,
+    name: str,
+    arguments: object,
+    caller: str | None,
+) -> dict[str, object]:
+    """Verify a requestState token against this request and return its consumed answers.
+
+    Args:
+        token: requestState string from the retried request.
+        secret: HMAC key the token must be signed with.
+        method: JSON-RPC method of this request.
+        name: Tool or prompt name of this request.
+        arguments: Arguments of this request (None when absent).
+        caller: Identity from ``_caller_identity``, or None for anonymous.
+
+    Returns:
+        The answers the earlier run consumed, by key.
+
+    Raises:
+        MCPError: -32602 for any bad signature, format, version, binding mismatch
+            (method, name, arguments, caller), or a token older than the TTL. One
+            message covers every cause so a probe learns nothing.
+    """
+    try:
+        payload = decode_request_state(token, secret)
+    except ValueError as e:
+        raise MCPError(code=-32602, message=_INVALID_REQUEST_STATE) from e
+    issued_at = payload.get("issuedAt")
+    answers = payload.get("answers")
+    bound = (
+        payload.get("version") == 1
+        and payload.get("method") == method
+        and payload.get("name") == name
+        and payload.get("argumentsHash") == _arguments_hash(arguments)
+        and payload.get("principalHash") == _principal_hash(caller)
+        and isinstance(issued_at, int)
+        and not isinstance(issued_at, bool)
+        and isinstance(answers, dict)
+    )
+    if not bound or time.time() - cast(int, issued_at) > _REQUEST_STATE_TTL_SECONDS:
+        raise MCPError(code=-32602, message=_INVALID_REQUEST_STATE)
+    return cast("dict[str, object]", answers)
+
+
 def _caller_identity(request: Request, api_key: str | None, bearer_token: str | None) -> str | None:
     """Derive an opaque identity for the authenticated caller.
 
@@ -1245,6 +1379,7 @@ def create_mcp_router(
     legacy_sse: bool = False,
     enable_telemetry: bool = True,
     shutdown_event: asyncio.Event | None = None,
+    request_state_secret: str | bytes | None = None,
 ) -> APIRouter:
     """
     Create FastAPI router for MCP protocol.
@@ -1313,6 +1448,12 @@ def create_mcp_router(
             a ``: server-shutdown`` comment before returning. If None
             (default), generators run until client disconnect. MCPRouter
             creates and manages this automatically via its shutdown() method.
+        request_state_secret: HMAC key signing the requestState returned with
+            stateless input_required results. A str is encoded as UTF-8 and the
+            key must be at least 32 bytes. If None, a random key is generated
+            per router and a warning is logged on the first input_required
+            result: set an explicit secret when running multiple workers or
+            Lambda, where requests of one call may reach different processes.
 
     Returns:
         Configured APIRouter with POST endpoint at route "". When included
@@ -1324,6 +1465,7 @@ def create_mcp_router(
         ValueError: If sampling_enabled=True and stateful is False.
         ValueError: If oauth_resource_metadata is missing "resource" or
             "authorization_servers" keys.
+        ValueError: If request_state_secret is shorter than 32 bytes.
 
     Example:
         >>> from fastapi import FastAPI, HTTPException
@@ -1368,6 +1510,16 @@ def create_mcp_router(
 
     if sampling_enabled and not stateful:
         raise ValueError("sampling_enabled=True requires stateful=True.")
+
+    if request_state_secret is None:
+        state_secret = secrets.token_bytes(_MIN_REQUEST_STATE_SECRET_BYTES)
+    elif isinstance(request_state_secret, str):
+        state_secret = request_state_secret.encode()
+    else:
+        state_secret = request_state_secret
+    if len(state_secret) < _MIN_REQUEST_STATE_SECRET_BYTES:
+        raise ValueError(f"request_state_secret must be at least {_MIN_REQUEST_STATE_SECRET_BYTES} bytes.")
+    _secret_warning_pending = request_state_secret is None
 
     if oauth_resource_metadata is not None:
         missing = [key for key in ("resource", "authorization_servers") if key not in oauth_resource_metadata]
@@ -2004,7 +2156,7 @@ def create_mcp_router(
             if _sampling_manager is not None:
                 _sampling_manager.handle_response(response_id, response_result, session_id=reply_session_id or "")
             if _elicitation_manager is not None:
-                _elicitation_manager.handle_response(response_id, response_result, session_id=reply_session_id or "")
+                _elicitation_manager.handle_response(response_id, body["result"], session_id=reply_session_id or "")
         else:
             client_error: dict = body["error"] if isinstance(body["error"], dict) else {}
             if _sampling_manager is not None:
@@ -2308,6 +2460,7 @@ def create_mcp_router(
             temperature: float | None = None,
             stop_sequences: list[str] | None = None,
             model_preferences: dict | None = None,
+            key: str | None = None,  # Stateless retry key; the session flow has no use for it.
         ) -> dict:
             await _require_capability("sampling", "sampling")
             if sampling_ref is None:
@@ -2323,7 +2476,7 @@ def create_mcp_router(
                 send=send_ref,
             )
 
-        async def _elicit(message: str, requested_schema: dict) -> dict:
+        async def _elicit(message: str, requested_schema: dict, key: str | None = None) -> dict:
             await _require_capability("elicitation", "elicitation")
             if elicitation_ref is None:
                 raise MCPError(code=-32601, message="Elicitation requires stateful mode")
@@ -2340,20 +2493,24 @@ def create_mcp_router(
         params: dict,
         stream: _RequestStream | None,
         tool_name: str,
+        input_round: _InputRound,
     ) -> tuple[ToolContext, object | None]:
-        """Bind a ToolContext to one stateless tools/call request.
+        """Bind a ToolContext to one stateless tools/call or prompts/get request.
 
         Progress and log are bound only when the call has an SSE stream (the
         client accepts text/event-stream) and the request carries what they
         need: a progressToken for progress, a logLevel for log. Both emit onto
-        this POST's own stream. Sampling and elicitation never send a
-        server-to-client request: they raise -32021 when the client did not
-        declare the capability and -32601 when it did.
+        this POST's own stream. Sampling, elicitation, and roots listing never
+        send a server-to-client request: they raise -32021 when the client did
+        not declare the capability. Otherwise they return the answer found in
+        ``input_round`` (after validating it) or record the request there and
+        raise the internal input-required signal.
 
         Args:
             params: Validated tools/call params, including _meta.
             stream: This POST's SSE stream, or None for JSON-only clients.
-            tool_name: Tool name, used as the default log logger name.
+            tool_name: Tool or prompt name, used as the default log logger name.
+            input_round: Answers available to this run; receives the recorded requests.
 
         Returns:
             The bound ToolContext and the progress callable also injected into
@@ -2386,22 +2543,64 @@ def create_mcp_router(
 
             log_cb = _log
 
-        def _unavailable(capability: str) -> MCPError:
+        def _answer_or_signal(
+            capability: str,
+            method: str,
+            key: str | None,
+            request_params: dict[str, object],
+            validate: Callable[[object], dict[str, object]],
+        ) -> dict[str, object]:
             if capability not in client_caps:
-                return MCPError(
+                raise MCPError(
                     code=_MISSING_REQUIRED_CLIENT_CAPABILITY,
                     message=f"Client did not declare the {capability} capability",
                     data={"requiredCapabilities": {capability: {}}},
                 )
-            return MCPError(code=-32601, message=f"{capability} is not available on this protocol version")
+            resolved = key if key is not None else input_round.default_key(method)
+            if resolved in input_round.answers:
+                answer = input_round.answers[resolved]
+                validated = validate(answer)
+                input_round.consumed[resolved] = answer
+                return validated
+            input_round.pending[resolved] = {"method": method, "params": request_params}
+            raise _InputRequired
 
-        async def _sample(messages: list[dict], **_options: object) -> dict:
-            raise _unavailable("sampling")
+        async def _sample(
+            messages: list[dict],
+            *,
+            max_tokens: int,
+            system_prompt: str | None = None,
+            temperature: float | None = None,
+            stop_sequences: list[str] | None = None,
+            model_preferences: dict | None = None,
+            key: str | None = None,
+        ) -> dict:
+            request_params = _sampling_params(
+                messages,
+                model_preferences=model_preferences,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                stop_sequences=stop_sequences,
+            )
+            return _answer_or_signal(
+                "sampling", "sampling/createMessage", key, request_params, _validate_sampling_response
+            )
 
-        async def _elicit(message: str, requested_schema: dict) -> dict:
-            raise _unavailable("elicitation")
+        async def _elicit(message: str, requested_schema: dict, *, key: str | None = None) -> dict:
+            request_params: dict[str, object] = {"message": message, "requestedSchema": requested_schema}
+            return _answer_or_signal(
+                "elicitation",
+                "elicitation/create",
+                key,
+                request_params,
+                lambda answer: _validate_elicitation_response(answer, requested_schema),
+            )
 
-        context = ToolContext(progress=progress_cb, log=log_cb, sample=_sample, elicit=_elicit)
+        async def _list_roots(*, key: str | None = None) -> dict:
+            return _answer_or_signal("roots", "roots/list", key, {}, _validate_roots_response)
+
+        context = ToolContext(progress=progress_cb, log=log_cb, sample=_sample, elicit=_elicit, list_roots=_list_roots)
         return context, progress_cb
 
     def _stateless_features() -> dict[str, tuple[str, ...]]:
@@ -2452,6 +2651,79 @@ def create_mcp_router(
             stamped.setdefault("cacheScope", "private")
         return stamped
 
+    async def _run_with_input_requests(
+        method: str,
+        params: dict,
+        caller: str | None,
+        stream: _RequestStream | None,
+        handler: Callable[[ToolContext, object | None], Awaitable[dict[str, object]]],
+    ) -> dict[str, object]:
+        """Run a stateless tools/call or prompts/get handler, turning missing client input into a result.
+
+        Validates the inputResponses and requestState params, verifies the state
+        token's signature, binding and age, binds a ToolContext carrying the
+        answers, and runs the handler. When the handler asks for input that has no
+        answer yet it is stopped, and an ``input_required`` result is returned with
+        the requests it made and a freshly signed requestState holding only the
+        answers it consumed. The retry re-runs the handler from the start.
+
+        Args:
+            method: ``tools/call`` or ``prompts/get``.
+            params: Validated request params, including ``_meta``.
+            caller: Identity from ``_caller_identity``, or None for anonymous.
+            stream: This POST's SSE stream, or None.
+            handler: Runs the tool or prompt with the bound context and the
+                progress callable, returning the result dict.
+
+        Returns:
+            The handler's result, or the ``input_required`` result.
+
+        Raises:
+            MCPError: -32602 for bad inputResponses, requestState, or a consumed
+                answer that fails validation; -32021 when a needed client
+                capability was not declared; whatever the handler raises.
+        """
+        nonlocal _secret_warning_pending
+        input_responses = params.get("inputResponses", {})
+        if not isinstance(input_responses, dict):
+            raise MCPError(code=-32602, message="Invalid params: inputResponses must be an object")
+        state = params.get("requestState")
+        if "requestState" in params and not isinstance(state, str):
+            raise MCPError(code=-32602, message="Invalid params: requestState must be a string")
+        name = str(params.get("name", ""))
+        arguments = params.get("arguments")
+
+        answers: dict[str, object] = {}
+        if isinstance(state, str):
+            answers.update(_answers_from_request_state(state, state_secret, method, name, arguments, caller))
+        answers.update(input_responses)
+
+        input_round = _InputRound(answers=answers)
+        context, progress = _build_stateless_tool_context(params, stream, name, input_round)
+        try:
+            return await handler(context, progress)
+        except _InputRequired:
+            pass
+        if _secret_warning_pending:
+            _secret_warning_pending = False
+            logger.warning(
+                "Issuing requestState signed with a random per-process secret; "
+                "set request_state_secret so retries succeed across workers and restarts"
+            )
+        new_state = encode_request_state(
+            {
+                "version": 1,
+                "method": method,
+                "name": name,
+                "argumentsHash": _arguments_hash(arguments),
+                "principalHash": _principal_hash(caller),
+                "issuedAt": int(time.time()),
+                "answers": input_round.consumed,
+            },
+            state_secret,
+        )
+        return {"resultType": "input_required", "inputRequests": input_round.pending, "requestState": new_state}
+
     async def _dispatch_method(
         method: str | None,
         params: dict,
@@ -2463,6 +2735,7 @@ def create_mcp_router(
         protocol_version: str,
         stream: _RequestStream | None = None,
         excluded_tools: Collection[str] | None = None,
+        caller: str | None = None,
     ) -> dict | Response:
         """Route method to handler, return result dict or early-exit JSONResponse.
 
@@ -2484,6 +2757,7 @@ def create_mcp_router(
                 when None, they go to the session queue.
             excluded_tools: Tool names already resolved from ``tool_filter`` for
                 this request. When None, ``tools/call`` calls ``tool_filter``.
+            caller: Identity from ``_caller_identity``; binds stateless requestState.
 
         Returns:
             Result dict on success, or JSONResponse for notifications/errors.
@@ -2580,22 +2854,22 @@ def create_mcp_router(
                     # No session: the store, sampling manager and cancellation
                     # tracker are never touched. A stream is present only for
                     # clients that accept SSE.
-                    stateless_context, stateless_progress = _build_stateless_tool_context(
-                        params, stream, str(tool_name)
-                    )
-                    return await handle_tools_call(
-                        registry,
-                        params,
-                        request,
-                        background_tasks,
-                        session_store=None,
-                        session_id=None,
-                        progress_callback=stateless_progress,
-                        sampling_manager=None,
-                        negotiated_version=protocol_version,
-                        tool_context=stateless_context,
-                        excluded_tools=excluded,
-                    )
+                    async def _call_tool(context: ToolContext, progress: object | None) -> dict[str, object]:
+                        return await handle_tools_call(
+                            registry,
+                            params,
+                            request,
+                            background_tasks,
+                            session_store=None,
+                            session_id=None,
+                            progress_callback=progress,
+                            sampling_manager=None,
+                            negotiated_version=protocol_version,
+                            tool_context=context,
+                            excluded_tools=excluded,
+                        )
+
+                    return await _run_with_input_requests("tools/call", params, caller, stream, _call_tool)
 
                 sender: MessageSender | None = None
                 if session_store is not None and active_session_id is not None:
@@ -2783,10 +3057,15 @@ def create_mcp_router(
                 raise MCPError(-32601, "Method not found: prompts/get")
             prompt_name = params.get("name", "") if params else ""
             prompt_arguments = params.get("arguments", {}) if params else {}
-            messages = await prompt_registry.get_prompt(
-                str(prompt_name),
-                dict(prompt_arguments) if isinstance(prompt_arguments, dict) else {},
-            )
+            prompt_args = dict(prompt_arguments) if isinstance(prompt_arguments, dict) else {}
+            if protocol_version in _STATELESS_PROTOCOL_VERSIONS:
+                prompts = prompt_registry
+
+                async def _get_prompt(context: ToolContext, _progress: object | None) -> dict[str, object]:
+                    return {"messages": await prompts.get_prompt(str(prompt_name), prompt_args, context=context)}
+
+                return await _run_with_input_requests("prompts/get", params, caller, None, _get_prompt)
+            messages = await prompt_registry.get_prompt(str(prompt_name), prompt_args)
             return {"messages": messages}
 
         if method == "logging/setLevel":
@@ -3023,6 +3302,7 @@ def create_mcp_router(
         protocol_version: str,
         stream: _RequestStream | None,
         excluded_tools: Collection[str] | None,
+        caller: str | None,
     ) -> Response:
         """Run a stateless tools/call and return its final JSON-RPC response.
 
@@ -3038,6 +3318,7 @@ def create_mcp_router(
             protocol_version: Requested stateless protocol version.
             stream: This POST's SSE stream, or None for JSON-only clients.
             excluded_tools: Tool names ``tool_filter`` hid for this request.
+            caller: Identity from ``_caller_identity``, or None for anonymous.
 
         Returns:
             The stamped result or error as a JSON response.
@@ -3054,6 +3335,7 @@ def create_mcp_router(
                 protocol_version,
                 stream,
                 excluded_tools,
+                caller,
             )
         except MCPError as e:
             logger.warning("MCP protocol error: %s (code: %s)", e.message, e.code)
@@ -3074,6 +3356,7 @@ def create_mcp_router(
         is_oauth_connection: bool,
         protocol_version: str,
         excluded_tools: Collection[str] | None,
+        caller: str | None,
     ) -> Response:
         """Serve a stateless tools/call as JSON or SSE.
 
@@ -3094,6 +3377,7 @@ def create_mcp_router(
             is_oauth_connection: True when the connection uses Bearer auth.
             protocol_version: Requested stateless protocol version.
             excluded_tools: Tool names ``tool_filter`` hid for this request.
+            caller: Identity from ``_caller_identity``, or None for anonymous.
 
         Returns:
             A JSONResponse, or a StreamingResponse once a notification exists.
@@ -3108,6 +3392,7 @@ def create_mcp_router(
                 protocol_version,
                 None,
                 excluded_tools,
+                caller,
             )
 
         stream = _CommitStream()
@@ -3122,6 +3407,7 @@ def create_mcp_router(
                 protocol_version,
                 stream,
                 excluded_tools,
+                caller,
             )
             if stream.committed:
                 if not await stream.send(json.loads(_response_text(outcome))):
@@ -3167,6 +3453,7 @@ def create_mcp_router(
         request_id: object,
         params: dict,
         is_oauth_connection: bool,
+        caller: str | None,
     ) -> Response:
         """Serve one stateless (2026-07-28 and later) request.
 
@@ -3182,6 +3469,7 @@ def create_mcp_router(
             request_id: JSON-RPC request ID, echoed in every error.
             params: Parsed params from the body.
             is_oauth_connection: True when the connection uses Bearer auth.
+            caller: Identity from ``_caller_identity``, or None for anonymous.
 
         Returns:
             The 202 accepted response for replies and notifications, a JSON-RPC
@@ -3213,19 +3501,26 @@ def create_mcp_router(
         stateless_version = request.headers["MCP-Protocol-Version"].strip()
         if method == "tools/call":
             return await _serve_stateless_tools_call(
-                request, background_tasks, params, request_id, is_oauth_connection, stateless_version, excluded
+                request, background_tasks, params, request_id, is_oauth_connection, stateless_version, excluded, caller
             )
 
-        dispatch_result = await _dispatch_method(
-            method,
-            params,
-            request_id,
-            request,
-            background_tasks,
-            is_oauth_connection,
-            None,
-            stateless_version,
-        )
+        try:
+            dispatch_result = await _dispatch_method(
+                method,
+                params,
+                request_id,
+                request,
+                background_tasks,
+                is_oauth_connection,
+                None,
+                stateless_version,
+                caller=caller,
+            )
+        except MCPError as e:
+            if e.code != _MISSING_REQUIRED_CLIENT_CAPABILITY:
+                raise
+            logger.warning("MCP protocol error: %s (code: %s)", e.message, e.code)
+            return json_rpc_error(request_id, e.code, e.message, e.data, status_code=400)
         if isinstance(dispatch_result, Response):
             return dispatch_result
         return _format_response(_stamp_stateless_result(method, dispatch_result), request_id, request, None)
@@ -3427,6 +3722,7 @@ def create_mcp_router(
                     request_id,
                     params,
                     _bearer_token is not None,
+                    _caller_identity(request, _api_key, _bearer_token),
                 )
 
             # 3b. Protocol version
@@ -3586,6 +3882,7 @@ class MCPRouter(APIRouter):
         sampling_enabled: bool = False,
         legacy_sse: bool = False,
         enable_telemetry: bool = True,
+        request_state_secret: str | bytes | None = None,
     ) -> None:
         """Initialize MCPRouter with MCP configuration.
 
@@ -3610,10 +3907,14 @@ class MCPRouter(APIRouter):
             sampling_enabled: If True, enables sampling. Requires stateful=True.
             legacy_sse: If True, enables legacy SSE transport compatibility mode.
             enable_telemetry: If True, enables telemetry collection (default True).
+            request_state_secret: HMAC key (at least 32 bytes) signing stateless
+                requestState tokens. Defaults to a random per-router key; set it
+                explicitly for multi-worker or Lambda deployments.
 
         Raises:
             ValueError: If stateful=True and session_store is None.
             ValueError: If sampling_enabled=True and stateful is False.
+            ValueError: If request_state_secret is shorter than 32 bytes.
         """
         if stateful and session_store is None:
             raise ValueError("stateful=True requires session_store to be provided.")
@@ -3649,6 +3950,7 @@ class MCPRouter(APIRouter):
             legacy_sse=legacy_sse,
             enable_telemetry=enable_telemetry,
             shutdown_event=self._shutdown_event,
+            request_state_secret=request_state_secret,
         )
         # FastAPI blocks include_router when both prefix and route path are
         # empty strings. Since create_mcp_router() registers routes at ""

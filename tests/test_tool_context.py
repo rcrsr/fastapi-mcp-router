@@ -117,3 +117,62 @@ async def test_invalid_log_level_error_matches_between_context_and_handler() -> 
     assert ctx_exc.value.code == -32602
     assert handler_exc.value.code == -32602
     assert ctx_exc.value.message == handler_exc.value.message
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_unbound_list_roots_raises_32601() -> None:
+    with pytest.raises(MCPError) as exc_info:
+        await ToolContext().list_roots()
+
+    assert exc_info.value.code == -32601
+    assert exc_info.value.message == "Roots listing requires a 2026-07-28 request"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_key_forwarded_to_bound_callables_only_when_given() -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def sample(messages: list[dict], **options: Any) -> dict:
+        calls.append(("sample", options))
+        return {}
+
+    async def elicit(message: str, schema: dict, **options: Any) -> dict:
+        calls.append(("elicit", options))
+        return {}
+
+    async def list_roots(**options: Any) -> dict:
+        calls.append(("roots", options))
+        return {"roots": []}
+
+    ctx = ToolContext(sample=sample, elicit=elicit, list_roots=list_roots)
+
+    await ctx.sample([], max_tokens=1)
+    await ctx.elicit("q", {})
+    await ctx.list_roots()
+    await ctx.sample([], max_tokens=1, key="a")
+    await ctx.elicit("q", {}, key="b")
+    await ctx.list_roots(key="c")
+
+    assert "key" not in calls[0][1]
+    assert calls[1][1] == {}
+    assert calls[2][1] == {}
+    assert calls[3][1]["key"] == "a"
+    assert calls[4][1] == {"key": "b"}
+    assert calls[5][1] == {"key": "c"}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_bound_callable_without_key_param_works_when_key_omitted() -> None:
+    async def elicit(message: str, schema: dict) -> dict:
+        return {"action": "accept"}
+
+    async def list_roots() -> dict:
+        return {"roots": []}
+
+    ctx = ToolContext(elicit=elicit, list_roots=list_roots)
+
+    assert (await ctx.elicit("q", {}))["action"] == "accept"
+    assert await ctx.list_roots() == {"roots": []}

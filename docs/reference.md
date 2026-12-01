@@ -29,6 +29,7 @@ MCPRouter(
     sampling_enabled: bool = False,
     legacy_sse: bool = False,
     enable_telemetry: bool = True,
+    request_state_secret: str | bytes | None = None,
 )
 ```
 
@@ -50,10 +51,12 @@ All parameters are keyword-only.
 | `sampling_enabled` | `bool` | `False` | Enable server-to-client sampling |
 | `legacy_sse` | `bool` | `False` | Register GET endpoint for legacy SSE transport |
 | `enable_telemetry` | `bool` | `True` | Emit OTel spans and counters when `opentelemetry-api` is installed |
+| `request_state_secret` | `str \| bytes \| None` | `None` | HMAC key (at least 32 bytes; `str` is UTF-8 encoded) signing `requestState` for `2026-07-28` input-required results. `None` generates a random key per router and logs a warning on the first input-required result; set it for multi-worker and Lambda deployments |
 
 **Raises:**
 - `ValueError` if `stateful=True` and `session_store` is `None`
 - `ValueError` if `sampling_enabled=True` and `stateful` is `False`
+- `ValueError` if `request_state_secret` is shorter than 32 bytes
 
 ### Methods
 
@@ -227,6 +230,7 @@ create_mcp_router(
     legacy_sse: bool = False,
     enable_telemetry: bool = True,
     shutdown_event: asyncio.Event | None = None,
+    request_state_secret: str | bytes | None = None,
 ) -> APIRouter
 ```
 
@@ -251,6 +255,7 @@ create_mcp_router(
 | `legacy_sse` | `bool` | `False` | Register GET endpoint for legacy SSE transport |
 | `enable_telemetry` | `bool` | `True` | Emit OTel spans and counters when `opentelemetry-api` is installed |
 | `shutdown_event` | `asyncio.Event \| None` | `None` | Signaled to gracefully close active SSE streams (set via `MCPRouter.shutdown()`) |
+| `request_state_secret` | `str \| bytes \| None` | `None` | HMAC key (at least 32 bytes) signing `requestState`; see `MCPRouter` |
 
 **Returns:** `APIRouter` — mount with `app.include_router(router, prefix="/mcp")`.
 
@@ -757,10 +762,12 @@ Returns raw, unshaped prompt definitions in registration order. Enables callers 
 async PromptRegistry.get_prompt(
     name: str,
     arguments: dict | None = None,
+    *,
+    context: ToolContext | None = None,
 ) -> list[dict]
 ```
 
-Validates required arguments, calls handler, returns message list.
+Validates required arguments, calls handler, returns message list. A handler parameter annotated `ToolContext` (or `ToolContext | None`) receives `context`, or a detached `ToolContext()` when none is given; it is excluded from the prompt's arguments. On stateless `2026-07-28` `prompts/get`, the router binds a context whose `elicit()`, `sample()`, and `list_roots()` return an input-required result.
 
 **Raises:**
 - `MCPError(-32602)` — prompt not found or missing required argument
@@ -1033,10 +1040,13 @@ Per-request handle injected into tools that declare a `ToolContext` parameter. E
 |--------|-------------|
 | `await report_progress(current, total, message=None)` | Emit a progress notification; no-op when unbound |
 | `await log(level, data, logger=None)` | Send a log message; raises `MCPError` (-32602) for an invalid level |
-| `await sample(messages, *, max_tokens, system_prompt=None, temperature=None, stop_sequences=None, model_preferences=None)` | Request an LLM completion; returns the raw `CreateMessageResult` dict. `None` options are omitted |
-| `await elicit(message, requested_schema)` | Request user input; returns a dict with `action` and `content` |
+| `await sample(messages, *, max_tokens, system_prompt=None, temperature=None, stop_sequences=None, model_preferences=None, key=None)` | Request an LLM completion; returns the raw `CreateMessageResult` dict. `None` options are omitted |
+| `await elicit(message, requested_schema, *, key=None)` | Request user input; returns a dict with `action` and `content` |
+| `await list_roots(*, key=None)` | Request the client's roots; returns a dict with a `roots` list. Only bound on stateless `2026-07-28` requests |
 
-`sample()` and `elicit()` raise `MCPError` (-32601) when unavailable, and raise `MCPError` with the client's code when the client replies with a JSON-RPC error.
+`sample()` and `elicit()` raise `MCPError` (-32601) when unavailable, and raise `MCPError` with the client's code when the client replies with a JSON-RPC error. `list_roots()` raises `MCPError` (-32601) when unbound.
+
+`key` must be a non-empty `str` (otherwise `ValueError`). On a stateless `2026-07-28` request it names the request in `inputRequests`/`inputResponses`; the default is `"<method>#<n>"`, counted from 1 per method per run. When the answer is not yet available the router returns an `input_required` result with a signed `requestState` and the handler re-runs on retry. Legacy session calls accept and ignore `key`.
 
 ---
 

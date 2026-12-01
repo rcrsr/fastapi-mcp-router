@@ -806,7 +806,7 @@ async def test_undeclared_sampling_is_missing_capability_error_with_http_400(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_declared_elicitation_is_method_not_found_and_no_request_frame_is_written(
+async def test_declared_elicitation_is_input_required_and_no_request_frame_is_written(
     context_client: httpx.AsyncClient,
 ) -> None:
     meta: dict[str, object] = {META_CAPS: {"elicitation": {}}, META_TOKEN: "tok"}
@@ -817,7 +817,8 @@ async def test_declared_elicitation_is_method_not_found_and_no_request_frame_is_
         _frames(response) if "text/event-stream" in response.headers["content-type"] else [response.json()]
     )
     assert not any(str(f.get("method", "")).endswith("/create") for f in frames)
-    assert frames[-1]["error"]["code"] == -32601
+    assert frames[-1]["result"]["resultType"] == "input_required"
+    assert frames[-1]["result"]["inputRequests"]["elicitation/create#1"]["method"] == "elicitation/create"
 
 
 @pytest.mark.integration

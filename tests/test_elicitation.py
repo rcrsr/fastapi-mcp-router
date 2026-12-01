@@ -739,6 +739,18 @@ async def test_elicitation_rejects_action_outside_allowed_set(action: object) ->
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["text", None, ["accept"], 42])
+async def test_elicitation_rejects_non_object_response(value: object) -> None:
+    """A response that is not an object raises -32602."""
+    with pytest.raises(MCPError) as exc_info:
+        await _elicit_with_response({"type": "object", "properties": {}}, cast("dict", value))
+
+    assert exc_info.value.code == -32602
+    assert exc_info.value.message == "Elicitation response must be an object"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["accept", "decline", "cancel"])
 async def test_elicitation_allowed_actions_pass_without_required_fields(action: str) -> None:
     """Positive control: each allowed action succeeds when the schema requires nothing."""
@@ -810,3 +822,70 @@ async def test_elicitation_reply_from_other_session_is_ignored() -> None:
 
     manager.handle_response(request_id, {"action": "decline"}, session_id=session.session_id)
     assert await task == {"action": "decline", "content": None}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_legacy_session_non_object_elicitation_reply_raises_invalid_params_in_tool() -> None:
+    """A non-object elicitation reply raises -32602 in the tool (not a cancel); the reply POST is 202."""
+    store = InMemorySessionStore()
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def ask(ctx: ToolContext) -> str:
+        """Ask the user and surface any protocol error."""
+        try:
+            await ctx.elicit("Please confirm", {"type": "object", "properties": {}})
+        except MCPError as e:
+            return f"{e.code}:{e.message}"
+        return "no error"
+
+    app = _make_stateful_app(registry, store)
+    transport = httpx.ASGITransport(app=app)
+    reply_statuses: list[int] = []
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        init = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "method": "initialize",
+                "id": 1,
+                "params": {"capabilities": {"elicitation": {}}},
+            },
+            headers=_HEADERS,
+        )
+        session_id = init.headers["mcp-session-id"]
+        headers = {**_HEADERS, "Mcp-Session-Id": session_id}
+
+        async def reply_with_non_object() -> None:
+            """Poll for elicitation/create, then POST a string result."""
+            for _ in range(100):
+                await asyncio.sleep(0.02)
+                msgs = await store.dequeue_messages(session_id)
+                elicit_req = next((m for m in msgs if m.get("method") == "elicitation/create"), None)
+                if elicit_req is None:
+                    continue
+                reply = await client.post(
+                    "/mcp",
+                    json={"jsonrpc": "2.0", "id": elicit_req["id"], "result": "text"},
+                    headers=headers,
+                )
+                reply_statuses.append(reply.status_code)
+                return
+
+        reply_task = asyncio.create_task(reply_with_non_object())
+        resp = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "ask", "arguments": {}},
+            },
+            headers=headers,
+        )
+        await reply_task
+
+    assert reply_statuses == [202]
+    assert resp.status_code == 200
+    assert resp.json()["result"]["content"][0]["text"] == "-32602:Elicitation response must be an object"

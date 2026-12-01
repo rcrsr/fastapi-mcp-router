@@ -10,9 +10,12 @@ import json
 
 import pytest
 
+from fastapi_mcp_router import protocol
 from fastapi_mcp_router.protocol import (
     decode_cursor,
+    decode_request_state,
     encode_cursor,
+    encode_request_state,
     json_rpc_error,
     json_rpc_response,
     paginate,
@@ -613,3 +616,78 @@ def test_json_rpc_error_status_code_override_keeps_body_shape():
     assert response.status_code == 400
     assert default.status_code == 200
     assert json.loads(response.body) == json.loads(default.body)
+
+
+# ============================================================================
+# Tests for encode_request_state() / decode_request_state()
+# ============================================================================
+
+_SECRET = b"s" * 32
+
+
+def _split(token: str) -> list[str]:
+    return token.split(".")
+
+
+@pytest.mark.unit
+def test_request_state_round_trip():
+    payload = {"v": 1, "answers": {"k": {"action": "accept"}}}
+
+    token = encode_request_state(payload, _SECRET)
+
+    assert token.startswith("v1.")
+    assert "=" not in token
+    assert decode_request_state(token, _SECRET) == payload
+
+
+@pytest.mark.unit
+def test_request_state_flipped_payload_byte_rejected():
+    token = encode_request_state({"a": "b"}, _SECRET)
+    prefix, body, mac = _split(token)
+    raw = bytearray(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+    raw[2] ^= 0x01
+    forged_body = base64.urlsafe_b64encode(bytes(raw)).rstrip(b"=").decode()
+
+    with pytest.raises(ValueError):
+        decode_request_state(f"{prefix}.{forged_body}.{mac}", _SECRET)
+
+
+@pytest.mark.unit
+def test_request_state_wrong_secret_rejected():
+    token = encode_request_state({"a": "b"}, _SECRET)
+
+    with pytest.raises(ValueError):
+        decode_request_state(token, b"t" * 32)
+
+
+@pytest.mark.unit
+def test_request_state_bad_prefix_rejected():
+    token = encode_request_state({"a": "b"}, _SECRET)
+
+    with pytest.raises(ValueError):
+        decode_request_state("v2." + token[3:], _SECRET)
+
+
+@pytest.mark.unit
+def test_request_state_trailing_junk_rejected():
+    token = encode_request_state({"a": "b"}, _SECRET)
+
+    with pytest.raises(ValueError):
+        decode_request_state(token + "-TAMPERED", _SECRET)
+
+
+@pytest.mark.unit
+def test_request_state_mac_checked_before_json_parse(monkeypatch: pytest.MonkeyPatch):
+    class Sentinel(Exception):
+        pass
+
+    def boom(*_args: object, **_kwargs: object) -> object:
+        raise Sentinel
+
+    token = encode_request_state({"a": "b"}, _SECRET)
+    monkeypatch.setattr(protocol.json, "loads", boom)
+
+    with pytest.raises(ValueError) as exc_info:
+        decode_request_state(token, b"t" * 32)
+
+    assert not isinstance(exc_info.value, Sentinel)
