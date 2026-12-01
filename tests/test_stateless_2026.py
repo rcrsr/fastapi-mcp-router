@@ -884,3 +884,103 @@ async def test_disconnect_mid_call_cancels_the_tool_without_running_later_steps(
     assert frames[0]["method"] == "notifications/progress"
     assert outcome == {"cancelled": True, "post_gate": False}
     assert not any("result" in f or "error" in f for f in frames)
+
+
+# --- review follow-ups ------------------------------------------------------
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["tools/list", "tools/call", "server/discover"])
+async def test_stateless_request_without_credentials_is_401(tool_registry: MCPToolRegistry, method: str) -> None:
+    params = _params(name="echo", arguments={"message": "hi"}) if method == "tools/call" else _params()
+    name = "echo" if method == "tools/call" else None
+    transport = httpx.ASGITransport(app=_build_app(tool_registry))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post("/mcp", json=_body(method, params), headers=_headers(method, name))
+
+    assert response.status_code == 401
+    assert "result" not in response.json()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["tools/list", "tools/call", "server/discover"])
+async def test_stateless_request_rejected_by_auth_validator_is_401(tool_registry: MCPToolRegistry, method: str) -> None:
+    async def reject(api_key: str | None, bearer_token: str | None) -> bool:
+        return False
+
+    app = FastAPI()
+    app.include_router(create_mcp_router(tool_registry, auth_validator=reject), prefix="/mcp")
+    params = _params(name="echo", arguments={"message": "hi"}) if method == "tools/call" else _params()
+    name = "echo" if method == "tools/call" else None
+    async with _client(app) as client:
+        response = await _post(client, method, params, name=name)
+
+    assert response.status_code == 401
+    assert "result" not in response.json()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_unroutable_method_is_counted_under_a_fixed_label(tool_registry: MCPToolRegistry) -> None:
+    from unittest.mock import MagicMock, patch
+
+    counter = MagicMock()
+    meter = MagicMock()
+    meter.create_counter = MagicMock(return_value=counter)
+    with (
+        patch("fastapi_mcp_router.router.get_tracer", return_value=None),
+        patch("fastapi_mcp_router.router.get_meter", return_value=meter),
+    ):
+        app = FastAPI()
+        app.include_router(create_mcp_router(tool_registry, enable_telemetry=True), prefix="/mcp")
+        async with _client(app) as client:
+            unroutable = await _post(client, "attacker/chosen-1")
+            routable = await _post(client, "tools/list")
+
+    assert unroutable.status_code == 404
+    assert routable.status_code == 200
+    labels = [call.args[1]["rpc.method"] for call in counter.add.call_args_list]
+    assert labels == ["unknown", "tools/list"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_unexpected_error_does_not_echo_exception_text(tool_registry: MCPToolRegistry) -> None:
+    from unittest.mock import patch
+
+    app = _build_app(tool_registry)
+    with patch.object(tool_registry, "call_tool", side_effect=RuntimeError("db password=hunter2")):
+        async with _client(app) as client:
+            response = await _post(client, "tools/call", _params(name="echo", arguments={"message": "x"}), name="echo")
+
+    error = response.json()["error"]
+    assert error["code"] == -32603
+    assert error["message"] == "Internal error"
+    assert "hunter2" not in response.text
+
+
+@pytest.mark.unit
+def test_non_ascii_digit_version_is_not_stateless() -> None:
+    from fastapi_mcp_router.router import _is_stateless_request
+
+    fullwidth = "-".join("".join(chr(0xFF10 + int(d)) for d in part) for part in VERSION.split("-"))
+    assert _is_stateless_request(fullwidth, None) is False
+    assert _is_stateless_request(VERSION, None) is True
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_debug_header_log_redacts_mcp_param_values(
+    stateless_client: httpx.AsyncClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("DEBUG", logger="fastapi_mcp_router.router")
+    params = _params(name="regional", arguments={"region": "zz-secret"})
+    headers = _headers("tools/call", "regional", **{"Mcp-Param-Region": "zz-secret"})
+    response = await _post(stateless_client, "tools/call", params, headers=headers)
+
+    assert response.status_code == 200
+    header_logs = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Request headers")]
+    assert header_logs
+    assert all("zz-secret" not in message for message in header_logs)

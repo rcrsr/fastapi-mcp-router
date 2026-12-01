@@ -160,7 +160,7 @@ _STATELESS_CACHEABLE_METHODS = frozenset(
 # Methods whose params name the target; the value must match the Mcp-Name header.
 _MCP_NAME_PARAM: dict[str, str] = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri"}
 
-_DATE_SHAPE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_DATE_SHAPE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _BASE64_HEADER_PREFIX = "=?base64?"
 _BASE64_HEADER_SUFFIX = "?="
 
@@ -1346,7 +1346,10 @@ def create_mcp_router(
             Dictionary with sensitive values redacted
         """
         sensitive = {"authorization", "x-api-key", "cookie", "x-csrf-token"}
-        return {k: "[REDACTED]" if k.lower() in sensitive else v for k, v in headers.items()}
+        return {
+            k: "[REDACTED]" if k.lower() in sensitive or k.lower().startswith("mcp-param-") else v
+            for k, v in headers.items()
+        }
 
     def _method_not_allowed() -> JSONResponse:
         """Build the 405 answer to GET/DELETE on a stateless protocol version.
@@ -2750,7 +2753,7 @@ def create_mcp_router(
             except Exception as e:
                 logger.error("Internal error: %s", e, exc_info=True)
                 final = json.loads(
-                    _response_text(json_rpc_error(request_id=request_id, code=-32603, message=f"Internal error: {e}"))
+                    _response_text(json_rpc_error(request_id=request_id, code=-32603, message="Internal error"))
                 )
             if final is not None and not await stream.send(final):
                 _warn_response_dropped()
@@ -2894,7 +2897,7 @@ def create_mcp_router(
             return json_rpc_error(request_id, e.code, e.message, e.data, status_code=status)
         except Exception as e:
             logger.error("Internal error: %s", e, exc_info=True)
-            return json_rpc_error(request_id, -32603, f"Internal error: {e}")
+            return json_rpc_error(request_id, -32603, "Internal error")
         if isinstance(dispatched, Response):
             return dispatched
         return json_rpc_response(request_id, _stamp_stateless_result("tools/call", dispatched))
@@ -2912,8 +2915,11 @@ def create_mcp_router(
         JSON-only clients run the call inline. Clients that accept SSE run it
         as a task: the first notification commits the response to SSE (HTTP
         200); a call that finishes before any notification gets a plain JSON
-        response with its mapped status. If the client disconnects before the
-        final frame the task is cancelled and nothing is flushed.
+        response with its mapped status. If the client disconnects after the
+        response commits to SSE and before the final frame, the task is
+        cancelled and nothing is flushed. A disconnect before the first
+        notification is not observed; the call runs to completion and its
+        result is discarded.
 
         Args:
             request: FastAPI Request object.
@@ -3011,11 +3017,13 @@ def create_mcp_router(
             return json_rpc_error(request_id, code, message, data, status_code=400)
 
         logger.info("Processing stateless method: %s (id: %.80r)", method, request_id)
+        routable = method in _stateless_routable_methods()
         if _request_counter is not None:
             with contextlib.suppress(Exception):  # Meter failure must not break request handling
-                _request_counter.add(1, {"rpc.method": method})
+                # Unroutable names are client-chosen; a fixed label keeps metric cardinality bounded.
+                _request_counter.add(1, {"rpc.method": method if routable else "unknown"})
 
-        if method not in _stateless_routable_methods():
+        if not routable:
             return json_rpc_error(request_id, -32601, f"Method not found: {method}", status_code=404)
 
         stateless_version = request.headers["MCP-Protocol-Version"].strip()
@@ -3314,7 +3322,7 @@ def create_mcp_router(
             return json_rpc_error(
                 request_id=body.get("id") if body and isinstance(body, dict) else None,
                 code=-32603,
-                message=f"Internal error: {e}",
+                message="Internal error",
             )
         except asyncio.CancelledError:
             # A cancelled call gets no JSON-RPC reply; a real server-task cancellation propagates.
@@ -3342,7 +3350,7 @@ def create_mcp_router(
             return json_rpc_error(
                 request_id=body.get("id") if body and isinstance(body, dict) else None,
                 code=-32603,
-                message=f"Internal error: {e}",
+                message="Internal error",
             )
 
     return router

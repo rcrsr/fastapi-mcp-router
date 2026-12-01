@@ -590,8 +590,8 @@ async def test_call_tool_wraps_other_exceptions():
         await registry.call_tool("raises_generic", {})
 
     assert exc_info.value.code == -32603
-    assert "Tool execution failed" in exc_info.value.message
-    assert "Something went wrong" in exc_info.value.message
+    assert exc_info.value.message == "Tool execution failed"
+    assert "Something went wrong" not in exc_info.value.message
 
 
 # Additional integration tests
@@ -1608,11 +1608,31 @@ def test_mcp_header_map_empty_without_annotations():
         {"a": {"type": "string", "x-mcp-header": "Bad:Name"}},
         {"a": {"type": "string", "x-mcp-header": "Bad Name"}},
         {"a": {"type": "string", "x-mcp-header": "Région"}},
+        {"a": {"type": "string", "x-mcp-header": "Bad/Name"}},
+        {"a": {"type": "string", "x-mcp-header": "Bad(Name)"}},
+        {"a": {"type": "string", "x-mcp-header": 'Bad"Name'}},
+        {"a": {"type": "string", "x-mcp-header": "Bad@Name"}},
+        {"a": {"type": "string", "x-mcp-header": "Bad,Name"}},
+        {"a": {"type": "string", "x-mcp-header": "Bad;Name"}},
         {"a": {"type": "string", "x-mcp-header": "Region"}, "b": {"type": "string", "x-mcp-header": "region"}},
         {"a": {"type": "object", "x-mcp-header": "Obj"}},
         {"a": {"type": "array", "x-mcp-header": "Arr"}},
     ],
-    ids=["empty", "colon", "space", "non-ascii", "duplicate-ignoring-case", "object", "array"],
+    ids=[
+        "empty",
+        "colon",
+        "space",
+        "non-ascii",
+        "slash",
+        "parens",
+        "quote",
+        "at",
+        "comma",
+        "semicolon",
+        "duplicate-ignoring-case",
+        "object",
+        "array",
+    ],
 )
 def test_mcp_header_invalid_raises_value_error_at_decoration(properties):
     """Invalid x-mcp-header declarations raise ValueError when decorating."""

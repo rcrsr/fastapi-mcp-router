@@ -28,7 +28,7 @@ uv run python -m build
 # Lint, format, type check (same commands CI runs)
 uv run ruff check . && uv run ruff format --check . && uv run ty check .
 
-# MCP conformance suite, spec 2025-11-25 and 2025-06-18 (needs Node.js)
+# MCP conformance suite: spec 2025-11-25 and 2025-06-18, plus the 2026-07-28 requirements run (needs Node.js)
 bash conformance/run.sh
 
 # Install git hooks (once per clone)
@@ -92,4 +92,4 @@ session.py, resources.py, prompts.py
 - Tests use `@pytest.mark.unit` and `@pytest.mark.integration` markers.
 - Async test functions use explicit `@pytest.mark.asyncio` decorator (`asyncio_mode = "auto"` is NOT configured).
 - Key test files: `test_streamable_http.py` (Streamable HTTP transport), `test_telemetry.py` (OTel), `test_sse_streaming.py` (legacy SSE).
-- `conformance/` runs the official MCP conformance suite against a public-API fixture server. `conformance/baseline.yml` lists known-failing scenarios with the library gap behind each; remove an entry when the gap closes or the suite fails.
+- `conformance/` runs the official MCP conformance suite against a public-API fixture server. `conformance/baseline.yml` (spec runs) and `conformance/baseline.2026-07-28.yml` (requirements run) list known-failing scenarios with the library gap behind each; remove an entry when the gap closes or the suite fails.

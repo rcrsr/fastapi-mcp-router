@@ -260,9 +260,9 @@ async def query(
     return {"region": region}
 ```
 
-Or set it in an explicit `input_schema`: `{"type": "object", "properties": {"region": {"type": "string", "x-mcp-header": "Region"}}, "required": ["region"]}`. The header name must be a non-empty ASCII string without spaces, colons, or control characters, unique per tool ignoring case, and the property must be a `string`, `integer`, `number`, or `boolean`. An invalid annotation raises `ValueError` at registration.
+Or set it in an explicit `input_schema`: `{"type": "object", "properties": {"region": {"type": "string", "x-mcp-header": "Region"}}, "required": ["region"]}`. The header name must be a valid HTTP token (letters, digits and ``!#$%&'*+-.^_`|~``), unique per tool ignoring case, and the property must be a `string`, `integer`, `number`, or `boolean`. An invalid annotation raises `ValueError` at registration.
 
-For a call like `{"region": "eu"}` the client sends `Mcp-Param-Region: eu`. The router returns HTTP 400 with `-32020` when the header differs from the body value, is missing while the body has a value, is present while the body has none, or carries a malformed `=?base64?...?=` value. Non-string values compare as JSON text. See the [reference](reference.md#x-mcp-header-rules) for the full rules.
+For a call like `{"region": "eu"}` the client sends `Mcp-Param-Region: eu`. Mirrored values are visible to proxies and intermediaries, so do not mirror secrets; the router redacts `Mcp-Param-*` from its own debug logs. The router returns HTTP 400 with `-32020` when the header differs from the body value, is missing while the body has a value, is present while the body has none, or carries a malformed `=?base64?...?=` value. Non-string values compare as JSON text. See the [reference](reference.md#x-mcp-header-rules) for the full rules.
 
 ## Resources
 
@@ -449,7 +449,7 @@ On `2026-07-28` requests there is no session, so `ToolContext` is bound from the
 - **Progress** (`ctx.report_progress()` and injected `ProgressCallback`) is bound only when the client accepts `text/event-stream` and `_meta` carries a `progressToken`. Each call emits `notifications/progress` on the POST's own SSE stream. Otherwise it is a no-op.
 - **Log** (`ctx.log()`) is bound only when the client accepts `text/event-stream` and `_meta["io.modelcontextprotocol/logLevel"]` is a valid level. Messages at or above that level are emitted on the same stream; without a `logLevel` it is a no-op.
 - **Sample and elicit** (`ctx.sample()`, `ctx.elicit()`) never send a server-to-client request. If the capability is not declared in `_meta` `clientCapabilities`, the call raises `MCPError` `-32021` with `data.requiredCapabilities` (for example `{"sampling": {}}`), returned as HTTP 400 when no SSE frame has been sent yet. If the capability is declared, the call raises `-32601`.
-- **Cancellation:** if the client disconnects before the final response, the running tool is cancelled and nothing is flushed. JSON-only clients run the tool inline.
+- **Cancellation:** once a progress or log frame has been sent, a client disconnect before the final response cancels the running tool and nothing is flushed. A disconnect before the first frame is not observed: the tool runs to completion and its result is discarded. JSON-only clients run the tool inline.
 
 The first progress or log message commits the response to SSE (HTTP 200); a call that finishes before any message gets a plain JSON response.
 

@@ -10,6 +10,8 @@ Classes:
 """
 
 import json
+import logging
+import re
 import types
 from collections.abc import AsyncGenerator, Callable
 from inspect import Parameter, Signature, iscoroutinefunction, signature
@@ -20,6 +22,8 @@ from pydantic import BaseModel, TypeAdapter
 from fastapi_mcp_router.exceptions import MCPError, ToolError
 
 F = TypeVar("F", bound=types.FunctionType)
+
+logger = logging.getLogger(__name__)
 
 
 def _is_type_or_contains_type(annotation: object, target_type: type, type_name: str) -> bool:
@@ -168,6 +172,8 @@ def _is_tool_context_annotation(annotation: object) -> bool:
 
 _MCP_HEADER_KEY = "x-mcp-header"
 _MCP_HEADER_TYPES = ("string", "integer", "number", "boolean")
+# RFC 9110 token: the characters a header field name may contain.
+_HTTP_TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 
 
 def _collect_mcp_headers(tool_name: str, schema: dict[str, object]) -> dict[str, str]:
@@ -181,8 +187,8 @@ def _collect_mcp_headers(tool_name: str, schema: dict[str, object]) -> dict[str,
         Mapping of property name to header name; empty when none are declared.
 
     Raises:
-        ValueError: If a header value is not a non-empty string, contains a
-            space, colon, non-ASCII or control character, duplicates another
+        ValueError: If a header value is not a non-empty string, is not a
+            valid HTTP token (RFC 9110 tchar set), duplicates another
             header ignoring case, or annotates a property whose type is not
             string, integer, number or boolean.
     """
@@ -199,10 +205,10 @@ def _collect_mcp_headers(tool_name: str, schema: dict[str, object]) -> dict[str,
         header = prop_schema[_MCP_HEADER_KEY]
         if not isinstance(header, str) or not header:
             raise ValueError(f"{where}: {_MCP_HEADER_KEY} must be a non-empty string")
-        if any(ch == " " or ch == ":" or not ch.isascii() or ord(ch) < 32 or ord(ch) == 127 for ch in header):
+        if not _HTTP_TOKEN.fullmatch(header):
             raise ValueError(
-                f"{where}: {_MCP_HEADER_KEY} {header!r} must not contain spaces, colons, "
-                "non-ASCII or control characters"
+                f"{where}: {_MCP_HEADER_KEY} {header!r} must be a valid HTTP token "
+                "(letters, digits and !#$%&'*+-.^_`|~ only)"
             )
         if prop_schema.get("type") not in _MCP_HEADER_TYPES:
             raise ValueError(f"{where}: {_MCP_HEADER_KEY} requires a string, integer, number or boolean property")
@@ -662,7 +668,8 @@ class MCPToolRegistry:
 
         Returns list of tool definitions in MCP format with name, description,
         inputSchema, and optional title/annotations/outputSchema/icons fields.
-        Used by MCP protocol to expose available tools to clients.
+        Used by MCP protocol to expose available tools to clients. Order is
+        deterministic: tools appear in registration order on every call.
 
         Args:
             protocol_version: Negotiated MCP protocol version string (e.g.
@@ -963,8 +970,9 @@ class MCPToolRegistry:
             if "missing" in error_msg or "unexpected" in error_msg or "argument" in error_msg:
                 raise MCPError(code=-32602, message=f"Invalid arguments: {e}") from e
             else:
-                # Internal type error during execution
-                raise MCPError(code=-32603, message=f"Tool execution failed: {e}") from e
+                # Internal type error during execution; detail stays server-side
+                logger.error("Tool %r execution failed: %s", name, e, exc_info=True)
+                raise MCPError(code=-32603, message="Tool execution failed") from e
         except ToolError:
             # Re-raise ToolError without wrapping
             # Let router handler convert to isError: true response
@@ -973,7 +981,8 @@ class MCPToolRegistry:
             # Re-raise MCPError without wrapping
             raise
         except Exception as e:
-            raise MCPError(code=-32603, message=f"Tool execution failed: {e}") from e
+            logger.error("Tool %r execution failed: %s", name, e, exc_info=True)
+            raise MCPError(code=-32603, message="Tool execution failed") from e
 
     async def _inject_parameters(
         self,

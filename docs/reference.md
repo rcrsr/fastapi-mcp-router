@@ -391,7 +391,7 @@ A tool input property annotated with `x-mcp-header` is mirrored by the client in
 
 Registration fails with `ValueError` when:
 
-- the value is not a non-empty string, or contains a space, a colon, a non-ASCII character, or a control character;
+- the value is not a non-empty string, or is not a valid HTTP token (only letters, digits and ``!#$%&'*+-.^_`|~``);
 - two properties on the same tool use the same name (compared ignoring case);
 - the property type is not `string`, `integer`, `number`, or `boolean`.
 
