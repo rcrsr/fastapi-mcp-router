@@ -673,3 +673,61 @@ async def test_find_subscribers_redis_failure_raises_mcp_error():
         await store.find_subscribers("file:///a.txt")
 
     assert exc_info.value.code == -32603
+
+
+# ---------------------------------------------------------------------------
+# Session owner persistence
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_serialize_includes_owner():
+    """_serialize writes the owner key with the session's owner value."""
+    store, _ = _make_store()
+    session = _make_session()
+    session.owner = "x"
+
+    data = json.loads(store._serialize(session))
+
+    assert data["owner"] == "x"
+
+
+@pytest.mark.unit
+def test_deserialize_record_without_owner_gives_none():
+    """_deserialize loads records lacking the owner key with owner None."""
+    store, _ = _make_store()
+    data = json.loads(store._serialize(_make_session()))
+    del data["owner"]
+
+    session = store._deserialize(json.dumps(data))
+
+    assert session.owner is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_resaves_session_with_owner_kept():
+    """get() re-persists the session without erasing its owner."""
+    store, redis_mock = _make_store()
+    session = _make_session()
+    session.owner = "x"
+    redis_mock.get = AsyncMock(return_value=store._serialize(session).encode())
+
+    loaded = await store.get(session.session_id)
+
+    assert loaded is not None
+    assert loaded.owner == "x"
+    assert json.loads(redis_mock.set.call_args[0][1])["owner"] == "x"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_saves_owner():
+    """update() persists the session owner."""
+    store, redis_mock = _make_store()
+    session = _make_session()
+    session.owner = "x"
+
+    await store.update(session)
+
+    assert json.loads(redis_mock.set.call_args[0][1])["owner"] == "x"

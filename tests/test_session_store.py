@@ -1,16 +1,20 @@
 """Tests for SessionStore ABC, InMemorySessionStore, DELETE endpoint, and router validation."""
 
 import asyncio
+import dataclasses
 import inspect
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 
 from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, SessionStore, create_mcp_router
+from fastapi_mcp_router.session import Session
 from fastapi_mcp_router.types import McpSessionData
+from tests.conftest import SseCapture
 
 # ---------------------------------------------------------------------------
 # AC-16: SessionStore ABC has 6 abstract methods
@@ -89,7 +93,7 @@ async def test_delete_valid_session_returns_204() -> None:
         session_id = init_resp.headers.get("Mcp-Session-Id")
         assert session_id is not None, "initialize must return Mcp-Session-Id header"
 
-        del_resp = await client.delete("/mcp", headers={"Mcp-Session-Id": session_id})
+        del_resp = await client.delete("/mcp", headers={"Mcp-Session-Id": session_id, "X-API-Key": "test-key"})
         assert del_resp.status_code == 204
 
 
@@ -193,7 +197,9 @@ async def test_delete_unknown_session_returns_404() -> None:
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.delete("/mcp", headers={"Mcp-Session-Id": "nonexistent-session-id"})
+        resp = await client.delete(
+            "/mcp", headers={"Mcp-Session-Id": "nonexistent-session-id", "X-API-Key": "test-key"}
+        )
         assert resp.status_code == 404
 
 
@@ -209,7 +215,7 @@ async def test_delete_without_session_store_returns_404() -> None:
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.delete("/mcp", headers={"Mcp-Session-Id": "any-id"})
+        resp = await client.delete("/mcp", headers={"Mcp-Session-Id": "any-id", "X-API-Key": "test-key"})
         assert resp.status_code == 404
 
 
@@ -484,7 +490,7 @@ async def test_post_after_delete_session_returns_404(accept: str) -> None:
         session_id = init_resp.headers.get("Mcp-Session-Id")
         assert session_id is not None
 
-        del_resp = await client.delete("/mcp", headers={"Mcp-Session-Id": session_id})
+        del_resp = await client.delete("/mcp", headers={"Mcp-Session-Id": session_id, "X-API-Key": "test-key"})
         assert del_resp.status_code == 204
 
         response = await client.post(
@@ -514,3 +520,454 @@ async def test_get_unknown_session_with_legacy_sse_returns_404() -> None:
         )
         assert response.status_code == 404
         assert response.json()["error"] == "session_not_found"
+
+
+# ---------------------------------------------------------------------------
+# Sessions are bound to the caller that initialized them
+# ---------------------------------------------------------------------------
+
+_INIT_BODY = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {"protocolVersion": "2025-06-18", "clientInfo": {}, "capabilities": {}},
+}
+_LIST_BODY = {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+
+
+def _build_owner_app(
+    store: InMemorySessionStore,
+    *,
+    use_tenant_header: bool = False,
+    allow_anonymous: bool = False,
+    legacy_sse: bool = False,
+) -> FastAPI:
+    """Build a session_store app accepting key-a and key-b.
+
+    Args:
+        store: Session store backing the router.
+        use_tenant_header: Set request.state.connection_id from X-Tenant.
+        allow_anonymous: Let requests without credentials authenticate.
+        legacy_sse: Register the GET endpoint.
+
+    Returns:
+        Configured FastAPI app.
+    """
+    registry = MCPToolRegistry()
+
+    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+        """Accept key-a and key-b, and optionally anonymous callers."""
+        if allow_anonymous and api_key is None and bearer_token is None:
+            return True
+        return api_key in {"key-a", "key-b"}
+
+    router = create_mcp_router(
+        registry,
+        session_store=store,
+        auth_validator=auth_validator,
+        legacy_sse=legacy_sse,
+    )
+    app = FastAPI()
+
+    if use_tenant_header:
+
+        @app.middleware("http")
+        async def set_connection_id(request: Request, call_next):
+            """Set connection_id from the X-Tenant header, as a UUID."""
+            tenant = request.headers.get("x-tenant")
+            if tenant is not None:
+                request.state.connection_id = UUID(int=int(tenant))
+            return await call_next(request)
+
+    app.include_router(router, prefix="/mcp")
+    return app
+
+
+def _client(app: Callable[..., Awaitable[None]]) -> httpx.AsyncClient:
+    """Build an in-process client for an ASGI app."""
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+
+
+async def _init(client: httpx.AsyncClient, headers: dict[str, str]) -> str:
+    """Initialize a session and return its id."""
+    resp = await client.post("/mcp", json=_INIT_BODY, headers=headers)
+    assert resp.status_code == 200
+    return resp.headers["Mcp-Session-Id"]
+
+
+async def _list(client: httpx.AsyncClient, sid: str, headers: dict[str, str]) -> httpx.Response:
+    """POST tools/list on a session."""
+    return await client.post(
+        "/mcp",
+        json=_LIST_BODY,
+        headers={**headers, "Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-06-18"},
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_delete_by_other_caller_returns_unknown_body_and_keeps_session() -> None:
+    """A mismatched DELETE looks like an unknown id and does not delete."""
+    async with _client(_build_owner_app(InMemorySessionStore())) as client:
+        sid = await _init(client, {"X-API-Key": "key-a"})
+
+        other = await client.delete("/mcp", headers={"X-API-Key": "key-b", "Mcp-Session-Id": sid})
+        unknown = await client.delete("/mcp", headers={"X-API-Key": "key-b", "Mcp-Session-Id": "no-such-id"})
+        assert other.status_code == 404
+        assert other.json() == unknown.json()
+
+        still_alive = await _list(client, sid, {"X-API-Key": "key-a"})
+        assert still_alive.status_code == 200
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_delete_by_owner_returns_204() -> None:
+    """The owner can delete its own session."""
+    async with _client(_build_owner_app(InMemorySessionStore())) as client:
+        sid = await _init(client, {"X-API-Key": "key-a"})
+        resp = await client.delete("/mcp", headers={"X-API-Key": "key-a", "Mcp-Session-Id": sid})
+        assert resp.status_code == 204
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_post_by_other_caller_returns_session_expired() -> None:
+    """POST on another caller's session gets the standard not-found body."""
+    async with _client(_build_owner_app(InMemorySessionStore())) as client:
+        sid = await _init(client, {"X-API-Key": "key-a"})
+        resp = await _list(client, sid, {"X-API-Key": "key-b"})
+        assert resp.status_code == 404
+        assert resp.json() == {
+            "error": "session_expired",
+            "error_description": f"Session {sid} not found or expired",
+            "action": "reconnect",
+        }
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_get_by_other_caller_returns_session_not_found() -> None:
+    """GET resume by another caller returns 404; the owner's GET streams."""
+    app = _build_owner_app(InMemorySessionStore(), legacy_sse=True)
+    async with _client(app) as client:
+        sid = await _init(client, {"X-API-Key": "key-a"})
+        other = await client.get("/mcp", headers={"X-API-Key": "key-b", "Mcp-Session-Id": sid})
+        assert other.status_code == 404
+        assert other.json()["error"] == "session_not_found"
+
+    capture = SseCapture(app)
+    async with _client(capture) as owner_client:
+        task = asyncio.create_task(owner_client.get("/mcp", headers={"X-API-Key": "key-a", "Mcp-Session-Id": sid}))
+        try:
+            await asyncio.wait_for(capture.headers_received.wait(), timeout=5)
+            assert capture.status_code == 200
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_stored_owner_is_hashed_and_hides_credential() -> None:
+    """The stored owner is a sha256 digest and never the raw key."""
+    store = InMemorySessionStore()
+    async with _client(_build_owner_app(store)) as client:
+        sid = await _init(client, {"X-API-Key": "key-a"})
+    session = await store.get(sid)
+    assert session is not None
+    assert session.owner is not None
+    assert session.owner.startswith("sha256:")
+    assert "key-a" not in session.owner
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_connection_id_takes_priority_over_api_key() -> None:
+    """Same tenant with different keys is allowed; other tenant with the same key is not."""
+    async with _client(_build_owner_app(InMemorySessionStore(), use_tenant_header=True)) as client:
+        sid = await _init(client, {"X-API-Key": "key-a", "X-Tenant": "1"})
+
+        same_tenant = await _list(client, sid, {"X-API-Key": "key-b", "X-Tenant": "1"})
+        assert same_tenant.status_code == 200
+
+        other_tenant = await _list(client, sid, {"X-API-Key": "key-a", "X-Tenant": "2"})
+        assert other_tenant.status_code == 404
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_unowned_session_can_be_deleted_by_any_authenticated_caller() -> None:
+    """A session created directly in the store has no owner."""
+    store = InMemorySessionStore()
+    session = await store.create(protocol_version="2025-06-18", client_info={}, capabilities={})
+    assert session.owner is None
+    async with _client(_build_owner_app(store)) as client:
+        resp = await client.delete("/mcp", headers={"X-API-Key": "key-b", "Mcp-Session-Id": session.session_id})
+        assert resp.status_code == 204
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_anonymous_caller_session_stays_unbound() -> None:
+    """With no credentials, initialize and later requests succeed."""
+    store = InMemorySessionStore()
+    async with _client(_build_owner_app(store, allow_anonymous=True)) as client:
+        sid = await _init(client, {})
+        resp = await _list(client, sid, {})
+        assert resp.status_code == 200
+    session = await store.get(sid)
+    assert session is not None
+    assert session.owner is None
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_bound_session_used_by_anonymous_caller_returns_404() -> None:
+    """An anonymous caller cannot use a session bound to a credential."""
+    async with _client(_build_owner_app(InMemorySessionStore(), allow_anonymous=True)) as client:
+        sid = await _init(client, {"X-API-Key": "key-a"})
+        resp = await _list(client, sid, {})
+        assert resp.status_code == 404
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_create_receives_only_the_original_three_arguments() -> None:
+    """The router calls create() with exactly protocol_version, client_info, capabilities."""
+
+    class SpyStore(InMemorySessionStore):
+        """Records the keyword arguments passed to create()."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.create_kwargs: list[dict] = []
+
+        async def create(self, protocol_version: str, client_info: dict, capabilities: dict) -> Session:
+            """Record arguments, then delegate."""
+            self.create_kwargs.append(
+                {"protocol_version": protocol_version, "client_info": client_info, "capabilities": capabilities}
+            )
+            return await super().create(protocol_version, client_info, capabilities)
+
+    store = SpyStore()
+    async with _client(_build_owner_app(store)) as client:
+        await _init(client, {"X-API-Key": "key-a"})
+    assert len(store.create_kwargs) == 1
+    assert set(store.create_kwargs[0]) == {"protocol_version", "client_info", "capabilities"}
+
+
+# ---------------------------------------------------------------------------
+# Caller identity namespaces, owner persistence, callback-path ownership
+# ---------------------------------------------------------------------------
+
+
+def _identity_request(**state: object) -> Request:
+    """Build a request whose state carries the given attributes."""
+    request = Request({"type": "http", "headers": [], "state": {}})
+    for key, value in state.items():
+        setattr(request.state, key, value)
+    return request
+
+
+@pytest.mark.unit
+def test_caller_identity_namespaces_state_ids_and_digests() -> None:
+    """Identity strings carry oauth:, conn:, and sha256: prefixes."""
+    from fastapi_mcp_router.router import _caller_identity
+
+    assert _caller_identity(_identity_request(oauth_client_id="abc"), None, None) == "oauth:abc"
+    assert _caller_identity(_identity_request(connection_id="abc"), None, None) == "conn:abc"
+    assert str(_caller_identity(_identity_request(), None, "tok")).startswith("sha256:")
+    assert str(_caller_identity(_identity_request(), "key", None)).startswith("sha256:")
+    assert _caller_identity(_identity_request(), None, None) is None
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_initialize_without_caller_identity_logs_warning(caplog: pytest.LogCaptureFixture) -> None:
+    """An unbound session_store session logs a warning that omits credentials."""
+    with caplog.at_level("WARNING", logger="fastapi_mcp_router.router"):
+        async with _client(_build_owner_app(InMemorySessionStore(), allow_anonymous=True)) as client:
+            await _init(client, {})
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("is unbound" in message for message in messages)
+    assert not any("key-a" in message for message in messages)
+
+
+class _OwnerDroppingStore(InMemorySessionStore):
+    """Store whose update() loses the owner."""
+
+    async def get(self, session_id: str) -> Session | None:
+        """Return the session with its owner stripped."""
+        session = await super().get(session_id)
+        if session is None:
+            return None
+        return dataclasses.replace(session, owner=None)
+
+
+class _FailingUpdateStore(InMemorySessionStore):
+    """Store whose update() raises."""
+
+    async def update(self, session: Session) -> None:
+        """Always fail."""
+        raise RuntimeError("update failed")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_initialize_fails_and_deletes_session_when_owner_does_not_round_trip() -> None:
+    """A store that drops the owner makes initialize return -32603 and removes the session."""
+    store = _OwnerDroppingStore()
+    async with _client(_build_owner_app(store)) as client:
+        resp = await client.post("/mcp", json=_INIT_BODY, headers={"X-API-Key": "key-a"})
+    assert resp.json()["error"]["code"] == -32603
+    assert "Mcp-Session-Id" not in resp.headers
+    assert store._sessions == {}  # type: ignore[attr-defined]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_initialize_deletes_session_when_update_raises() -> None:
+    """A failing update() deletes the new session and surfaces an internal error."""
+    store = _FailingUpdateStore()
+    async with _client(_build_owner_app(store)) as client:
+        resp = await client.post("/mcp", json=_INIT_BODY, headers={"X-API-Key": "key-a"})
+    assert resp.json()["error"]["code"] == -32603
+    assert store._sessions == {}  # type: ignore[attr-defined]
+
+
+def _build_callback_app(sessions: dict[str, McpSessionData], set_owner: bool = True) -> FastAPI:
+    """Build a callback-session app that records the creator's identity as owner."""
+    registry = MCPToolRegistry()
+
+    async def getter(session_id: str) -> McpSessionData | None:
+        """Look up a session."""
+        return sessions.get(session_id)
+
+    async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
+        """Create a session owned by the oauth client."""
+        sid = f"s-{uuid4()}"
+        sessions[sid] = McpSessionData(
+            session_id=sid,
+            oauth_client_id=oauth_client_id,
+            connection_id=connection_id,
+            last_event_id=0,
+            created_at=datetime.now(),
+            owner=f"oauth:{oauth_client_id}" if set_owner else None,
+        )
+        return sid
+
+    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+        """Accept tok-a and tok-b."""
+        return bearer_token in {"tok-a", "tok-b"}
+
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def set_client(request: Request, call_next):
+        """Give each token its own OAuth client id."""
+        token = request.headers.get("authorization", "")[len("Bearer ") :]
+        request.state.oauth_client_id = UUID(int=1 if token == "tok-a" else 2)
+        return await call_next(request)
+
+    app.include_router(
+        create_mcp_router(
+            registry, auth_validator=auth_validator, session_getter=getter, session_creator=creator, legacy_sse=True
+        ),
+        prefix="/mcp",
+    )
+    return app
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_callback_session_rejects_other_caller_on_post_and_get() -> None:
+    """A callback session owned by one caller returns 404 to another on POST and GET."""
+    app = _build_callback_app({})
+    async with _client(app) as client:
+        init = await client.post("/mcp", json=_INIT_BODY, headers={"Authorization": "Bearer tok-a"})
+        sid = init.headers["Mcp-Session-Id"]
+
+        owner = await _list(client, sid, {"Authorization": "Bearer tok-a"})
+        other = await _list(client, sid, {"Authorization": "Bearer tok-b"})
+        other_get = await client.get("/mcp", headers={"Authorization": "Bearer tok-b", "Mcp-Session-Id": sid})
+
+    assert owner.status_code == 200
+    assert other.status_code == 404
+    assert other.json()["error"] == "session_expired"
+    assert other_get.status_code == 404
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_reply_from_non_owner_is_ignored_with_202() -> None:
+    """A reply from a different caller is not correlated; the owner's reply is."""
+    from unittest.mock import patch
+
+    from fastapi_mcp_router.session import SamplingManager
+
+    reply = {"jsonrpc": "2.0", "id": "r1", "result": {}}
+    async with _client(_build_owner_app(InMemorySessionStore())) as client:
+        sid = await _init(client, {"X-API-Key": "key-a"})
+        with patch.object(SamplingManager, "handle_response") as handle:
+            other = await client.post("/mcp", json=reply, headers={"X-API-Key": "key-b", "Mcp-Session-Id": sid})
+            assert other.status_code == 202
+            handle.assert_not_called()
+            owner = await client.post("/mcp", json=reply, headers={"X-API-Key": "key-a", "Mcp-Session-Id": sid})
+            assert owner.status_code == 202
+            handle.assert_called_once()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_callback_session_without_owner_logs_warning(caplog: pytest.LogCaptureFixture) -> None:
+    """A creator that does not persist the owner triggers a warning; one that does is silent."""
+    async with _client(_build_callback_app({}, set_owner=True)) as client:
+        with caplog.at_level("WARNING", logger="fastapi_mcp_router.router"):
+            await client.post("/mcp", json=_INIT_BODY, headers={"Authorization": "Bearer tok-a"})
+    assert not any("not bound to its creator" in r.getMessage() for r in caplog.records)
+
+    caplog.clear()
+    async with _client(_build_callback_app({}, set_owner=False)) as client:
+        with caplog.at_level("WARNING", logger="fastapi_mcp_router.router"):
+            await client.post("/mcp", json=_INIT_BODY, headers={"Authorization": "Bearer tok-a"})
+    assert any("not bound to its creator" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_callback_client_reply_from_non_owner_is_ignored_with_202() -> None:
+    """A callback-session reply from another caller is not correlated."""
+    from unittest.mock import patch
+
+    from fastapi_mcp_router.session import SamplingManager
+
+    reply = {"jsonrpc": "2.0", "id": "r1", "result": {}}
+    sessions: dict[str, McpSessionData] = {}
+    async with _client(_build_callback_app(sessions)) as client:
+        init = await client.post("/mcp", json=_INIT_BODY, headers={"Authorization": "Bearer tok-a"})
+        sid = init.headers["Mcp-Session-Id"]
+        with patch.object(SamplingManager, "handle_response") as handle:
+            other = await client.post(
+                "/mcp", json=reply, headers={"Authorization": "Bearer tok-b", "Mcp-Session-Id": sid}
+            )
+            assert other.status_code == 202
+            handle.assert_not_called()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_failed_rollback_delete_does_not_mask_original_error() -> None:
+    """A delete() failure during rollback is logged and the -32603 still surfaces."""
+
+    class BrokenStore(_FailingUpdateStore):
+        """Fails both update() and delete()."""
+
+        async def delete(self, session_id: str) -> None:
+            """Always fail."""
+            raise RuntimeError("delete failed")
+
+    async with _client(_build_owner_app(BrokenStore())) as client:
+        resp = await client.post("/mcp", json=_INIT_BODY, headers={"X-API-Key": "key-a"})
+    assert resp.json()["error"]["code"] == -32603

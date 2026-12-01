@@ -105,6 +105,59 @@ def test_auth_validator_works_for_get_endpoint(registry: MCPToolRegistry):
     assert response.status_code == 200
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize("with_metadata", [False, True])
+def test_delete_without_credentials_matches_post_401(registry: MCPToolRegistry, with_metadata: bool):
+    """DELETE with no credentials returns the same 401 as POST on the same app."""
+    metadata = (
+        {"resource": "https://api.example.com/mcp", "authorization_servers": ["https://auth.example.com"]}
+        if with_metadata
+        else None
+    )
+    app = FastAPI()
+    mcp_router = create_mcp_router(registry, oauth_resource_metadata=metadata)
+    app.include_router(mcp_router, prefix="/mcp")
+    client = TestClient(app)
+
+    post_response = client.post("/mcp", json=make_jsonrpc_request("ping"))
+    delete_response = client.delete("/mcp")
+
+    assert delete_response.status_code == 401
+    assert delete_response.json() == post_response.json()
+    assert delete_response.headers["WWW-Authenticate"] == post_response.headers["WWW-Authenticate"]
+    assert ("resource_metadata" in delete_response.json()) is with_metadata
+
+
+@pytest.mark.integration
+def test_delete_with_falsy_validator_returns_401(registry: MCPToolRegistry):
+    """DELETE where the auth validator returns a falsy value is rejected with 401."""
+
+    async def reject_all(api_key: str | None, bearer_token: str | None) -> bool:
+        return False
+
+    app = FastAPI()
+    mcp_router = create_mcp_router(registry, auth_validator=reject_all)
+    app.include_router(mcp_router, prefix="/mcp")
+    client = TestClient(app)
+
+    response = client.delete("/mcp", headers={"X-API-Key": "anything", "Mcp-Session-Id": "abc"})
+
+    assert response.status_code == 401
+
+
+@pytest.mark.integration
+def test_delete_without_session_store_and_credentials_returns_401_not_404(registry: MCPToolRegistry):
+    """Authentication is checked before the missing-session-store 404."""
+    app = FastAPI()
+    mcp_router = create_mcp_router(registry)
+    app.include_router(mcp_router, prefix="/mcp")
+    client = TestClient(app)
+
+    response = client.delete("/mcp", headers={"Mcp-Session-Id": "abc"})
+
+    assert response.status_code == 401
+
+
 # Rate limiting tests
 
 
