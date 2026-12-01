@@ -379,7 +379,7 @@ Stateful mode adds HTTP endpoints at the mounted prefix:
 | Method | Path | Purpose |
 |--------|------|---------|
 | POST | `/mcp` | Streamable HTTP: JSON or SSE response based on `Accept` header |
-| DELETE | `/mcp` | Session termination (204 on success) |
+| DELETE | `/mcp` | Session termination (204 on success; requires authentication) |
 | GET | `/mcp` | Legacy SSE stream (only when `legacy_sse=True`) |
 
 The `Mcp-Session-Id` header tracks sessions across requests. Clients requesting `Accept: text/event-stream` on POST receive a `StreamingResponse` with the JSON-RPC result as an SSE data event. Without that header (or with `Accept: application/json`), POST returns a standard `JSONResponse`.
@@ -400,7 +400,7 @@ store = RedisSessionStore(redis_client=client, ttl_seconds=7200)
 
 Keys follow the pattern `mcp:session:{id}` (JSON) and `mcp:queue:{id}` (list). Requires the `redis` package.
 
-**Custom SessionStore** — implement the `SessionStore` ABC with 6 async methods: `create`, `get`, `update`, `delete`, `enqueue_message`, `dequeue_messages`.
+**Custom SessionStore** — implement the `SessionStore` ABC with its 8 abstract async methods: `create`, `get`, `update`, `delete`, `enqueue_message`, `dequeue_messages`, `list_sessions`, `find_subscribers`. `update()` must persist `Session.owner`; a store that drops it leaves sessions unbound and removes the ownership check.
 
 ### Session Lifecycle
 
@@ -409,8 +409,23 @@ Keys follow the pattern `mcp:session:{id}` (JSON) and `mcp:queue:{id}` (list). R
 3. Client sends requests via POST with `Mcp-Session-Id`
 4. For SSE streaming: client POSTs with `Accept: text/event-stream` to receive SSE responses
 5. With `legacy_sse=True`: client may also open GET SSE stream for server-push events
-6. Client sends DELETE to terminate, or session expires after TTL
+6. Client sends an authenticated DELETE to terminate, or session expires after TTL
 7. A request with a terminated, expired, or unknown session ID returns HTTP 404; the client re-initializes to get a new session
+
+### Session Ownership
+
+A session is bound at `initialize` to the identity of the caller that created it (`Session.owner`). POST, GET, and DELETE that carry the session ID must come from the same caller. A different caller receives HTTP 404, the same as an unknown session, so session IDs cannot be probed. DELETE without valid credentials returns 401 before any session lookup.
+
+The identity is the first available of:
+
+1. `request.state.oauth_client_id`
+2. `request.state.connection_id`
+3. a SHA-256 digest of the Bearer token
+4. a SHA-256 digest of the `X-API-Key` value
+
+Raw credentials are never stored. Sessions created with no identity (no auth configured) are unbound and any caller may use them.
+
+Set `request.state.connection_id` in your `auth_validator` to a stable per-user value (for example the token's `sub` claim). Without it, a client that refreshes its Bearer token mid-session gets a new digest, receives 404, and must re-initialize.
 
 ### Message Queue
 
@@ -540,6 +555,8 @@ async def my_tool(request: Request) -> str:
 
 When no `auth_validator` is configured, `request.state.auth_context` is not set.
 
+Authentication applies to POST, GET, and DELETE on the MCP endpoint.
+
 When authentication fails, the endpoint returns HTTP 401 with a `WWW-Authenticate` header. If a PRM (Protected Resource Metadata) URL is configured, the header references that URL; otherwise the header is `WWW-Authenticate: Bearer realm="mcp"`.
 
 ### Tool Filtering
@@ -560,6 +577,8 @@ mcp = MCPRouter(tool_filter=my_filter)
 ```
 
 The callback receives `is_oauth` (True when the client authenticated with a Bearer token) and returns a list of tool names to exclude, or `None` to include all.
+
+The filter is enforced on `tools/call` as well as `tools/list`. Calling an excluded tool is rejected exactly like an unknown tool (HTTP 200, JSON-RPC `-32601`) in every mode, and on 2026-07-28 it skips `Mcp-Param-*` header validation. The callback may run more than once per request, so keep it pure and free of side effects.
 
 ### OAuth Protected Resource Metadata
 

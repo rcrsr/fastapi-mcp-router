@@ -90,6 +90,8 @@ class Session:
         capabilities: Client capabilities from the initialize request.
         message_queue: Queued server-to-client messages, max 1000.
         subscriptions: Resource URIs with active subscriptions, max 100.
+        owner: Opaque caller identity recorded at initialize. None means the
+            session is not bound: an older session or an anonymous caller.
     """
 
     session_id: str
@@ -100,6 +102,7 @@ class Session:
     capabilities: dict
     message_queue: list[dict] = field(default_factory=list)
     subscriptions: set[str] = field(default_factory=set)
+    owner: str | None = None
 
 
 class SessionStore(ABC):
@@ -436,6 +439,7 @@ class RedisSessionStore(SessionStore):
                 "client_info": session.client_info,
                 "capabilities": session.capabilities,
                 "subscriptions": list(session.subscriptions),
+                "owner": session.owner,
             }
         )
 
@@ -449,6 +453,7 @@ class RedisSessionStore(SessionStore):
             client_info=data["client_info"],
             capabilities=data["capabilities"],
             subscriptions=set(data.get("subscriptions", [])),
+            owner=data.get("owner"),
         )
 
     async def create(

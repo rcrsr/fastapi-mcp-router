@@ -34,11 +34,13 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import hashlib
+import hmac
 import json
 import logging
 import re
 import sys
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
 from typing import Any, cast
 from uuid import UUID, uuid4
 
@@ -231,6 +233,7 @@ def _stateless_rejection(
     method: str,
     params: object,
     registry: MCPToolRegistry,
+    excluded_tools: Collection[str] | None = None,
 ) -> tuple[int, str, dict[str, object] | None] | None:
     """Validate a stateless request, in the order the protocol defines.
 
@@ -245,6 +248,9 @@ def _stateless_rejection(
         method: JSON-RPC method from the body.
         params: Parsed JSON-RPC params (any JSON value).
         registry: Tool registry, used to find x-mcp-header mappings.
+        excluded_tools: Tool names hidden from this connection. An excluded
+            tool is treated like an unregistered one, so its Mcp-Param-*
+            headers are not checked.
 
     Returns:
         None when valid, otherwise (error code, message, error data); the
@@ -292,7 +298,7 @@ def _stateless_rejection(
             )
 
     if method == "tools/call":
-        mismatch = _param_header_mismatch(headers, params, registry)
+        mismatch = _param_header_mismatch(headers, params, registry, excluded_tools)
         if mismatch is not None:
             return _HEADER_MISMATCH, mismatch, None
 
@@ -304,13 +310,20 @@ def _stateless_rejection(
     return None
 
 
-def _param_header_mismatch(headers: Mapping[str, str], params: dict, registry: MCPToolRegistry) -> str | None:
+def _param_header_mismatch(
+    headers: Mapping[str, str],
+    params: dict,
+    registry: MCPToolRegistry,
+    excluded_tools: Collection[str] | None = None,
+) -> str | None:
     """Compare Mcp-Param-* headers to the tool arguments they mirror.
 
     Args:
         headers: Request headers (case-insensitive lookup).
         params: tools/call params.
         registry: Tool registry holding the x-mcp-header mappings.
+        excluded_tools: Tool names hidden from this connection; an excluded
+            name is treated as an unregistered tool (no mismatch reported).
 
     Returns:
         A mismatch description, or None when every mapped header agrees with
@@ -319,7 +332,7 @@ def _param_header_mismatch(headers: Mapping[str, str], params: dict, registry: M
     """
     name = params.get("name")
     tool = registry.get_tool(name) if isinstance(name, str) else None
-    if tool is None or not tool.mcp_headers:
+    if tool is None or not tool.mcp_headers or (excluded_tools and name in excluded_tools):
         return None
     arguments = params.get("arguments")
     arguments = arguments if isinstance(arguments, dict) else {}
@@ -1041,6 +1054,51 @@ def _validate_elicitation_content(content: object, schema: dict) -> None:
             )
 
 
+def _caller_identity(request: Request, api_key: str | None, bearer_token: str | None) -> str | None:
+    """Derive an opaque identity for the authenticated caller.
+
+    Preference order: ``request.state.oauth_client_id``, then
+    ``request.state.connection_id``, then a SHA-256 digest of the bearer
+    token, then a SHA-256 digest of the API key. Call only after
+    ``_check_authentication`` so validators and middleware have set state.
+
+    Args:
+        request: FastAPI Request object.
+        api_key: Value from the X-API-Key header, or None.
+        bearer_token: Bearer token from the Authorization header, or None.
+
+    Returns:
+        Identity string, or None for an anonymous caller. Never a raw credential.
+    """
+    for attr in ("oauth_client_id", "connection_id"):
+        value = getattr(request.state, attr, None)
+        if value is not None:
+            return str(value)
+    if bearer_token:
+        return "sha256:" + hashlib.sha256(f"bearer:{bearer_token}".encode()).hexdigest()
+    if api_key:
+        return "sha256:" + hashlib.sha256(f"api_key:{api_key}".encode()).hexdigest()
+    return None
+
+
+def _session_owner_mismatch(session: object, caller: str | None) -> bool:
+    """Report whether a session is bound to a different caller.
+
+    Args:
+        session: Stored session object; an absent or None ``owner`` means unbound.
+        caller: Identity from ``_caller_identity``, or None for anonymous.
+
+    Returns:
+        True when the session has an owner and the caller is not that owner.
+    """
+    stored = getattr(session, "owner", None)
+    if stored is None:
+        return False
+    if caller is None:
+        return True
+    return not hmac.compare_digest(str(stored).encode(), caller.encode())
+
+
 async def _check_authentication(
     request: Request,
     auth_validator: AuthValidator | None = None,
@@ -1192,6 +1250,8 @@ def create_mcp_router(
             Takes is_oauth (bool) and returns list of tool names to exclude,
             or None to include all tools. Used to hide tools from specific
             connection types (e.g., hide connection_info from OAuth connections).
+            Excluded tools are hidden from tools/list and rejected on tools/call
+            with -32601 "Tool not found", exactly like an unregistered tool.
         server_info: Optional server metadata for MCP initialize response.
             If provided, merges with default server info (name, version).
             Supports fields like title, description, icons, and websiteUrl
@@ -1335,6 +1395,27 @@ def create_mcp_router(
         # Use Starlette's built-in base_url property as fallback
         return str(request.base_url).rstrip("/")
 
+    def _unauthenticated_response(request: Request) -> JSONResponse:
+        """Build the 401 response for missing or invalid credentials.
+
+        Args:
+            request: FastAPI Request object (used to derive the base URL).
+
+        Returns:
+            401 JSONResponse with a WWW-Authenticate challenge, pointing at the
+            protected resource metadata when oauth_resource_metadata is configured.
+        """
+        headers: dict[str, str] = {"WWW-Authenticate": 'Bearer realm="mcp"'}
+        content: dict[str, object] = {
+            "error": "Authentication required",
+            "error_description": "Bearer token missing or invalid. Re-authenticate.",
+        }
+        if oauth_resource_metadata is not None:
+            resource_metadata_url = f"{_get_base_url(request)}/.well-known/oauth-protected-resource"
+            headers["WWW-Authenticate"] = f'Bearer resource_metadata="{resource_metadata_url}"'
+            content["resource_metadata"] = resource_metadata_url
+        return JSONResponse(status_code=401, headers=headers, content=content)
+
     def _sanitize_headers(headers: dict[str, str]) -> dict[str, str]:
         """
         Redact sensitive headers for safe logging.
@@ -1410,21 +1491,7 @@ def create_mcp_router(
             # Require authentication: either X-API-Key or Authorization Bearer token
             if not is_valid:
                 logger.warning("Unauthenticated GET request to MCP endpoint")
-                response_headers: dict[str, str] = {"WWW-Authenticate": 'Bearer realm="mcp"'}
-                response_content: dict[str, object] = {
-                    "error": "Authentication required",
-                    "error_description": "Bearer token missing or invalid. Re-authenticate.",
-                }
-                if oauth_resource_metadata is not None:
-                    base_url_str = _get_base_url(request)
-                    resource_metadata_url = f"{base_url_str}/.well-known/oauth-protected-resource"
-                    response_headers["WWW-Authenticate"] = f'Bearer resource_metadata="{resource_metadata_url}"'
-                    response_content["resource_metadata"] = resource_metadata_url
-                return JSONResponse(
-                    status_code=401,
-                    headers=response_headers,
-                    content=response_content,
-                )
+                return _unauthenticated_response(request)
 
             # session_store path: require Mcp-Session-Id header, resume existing session
             if session_store is not None:
@@ -1440,6 +1507,11 @@ def create_mcp_router(
                         },
                     )
                 store_session = await session_store.get(session_id_hdr)
+                if store_session is not None and _session_owner_mismatch(
+                    store_session, _caller_identity(request, _api_key, bearer_token)
+                ):
+                    logger.warning("Session owner mismatch on GET: %s", session_id_hdr)
+                    store_session = None
                 if store_session is None:
                     logger.warning("Session not found in store: %s", session_id_hdr)
                     return JSONResponse(
@@ -1772,15 +1844,23 @@ def create_mcp_router(
             204 No Content on successful deletion.
             404 Not Found when session_store absent or session not found.
             405 Method Not Allowed (Allow: POST) on a stateless protocol version.
+            401 Unauthorized when authentication is missing or invalid.
         """
         if _is_stateless_request(request.headers.get("MCP-Protocol-Version"), None):
             return _method_not_allowed()
+        _api_key, _bearer_token, is_valid = await _check_authentication(request, auth_validator)
+        if not is_valid:
+            logger.warning("Unauthenticated DELETE request to MCP endpoint")
+            return _unauthenticated_response(request)
         if session_store is None:
             return JSONResponse(status_code=404, content={"error": "session_not_found"})
         session_id_hdr = request.headers.get("Mcp-Session-Id")
         if not session_id_hdr:
             return JSONResponse(status_code=404, content={"error": "session_not_found"})
         found = await session_store.get(session_id_hdr)
+        if found is not None and _session_owner_mismatch(found, _caller_identity(request, _api_key, _bearer_token)):
+            logger.warning("Session owner mismatch on DELETE: %s", session_id_hdr)
+            found = None
         if found is None:
             return JSONResponse(status_code=404, content={"error": "session_not_found"})
         await session_store.delete(session_id_hdr)
@@ -1900,6 +1980,7 @@ def create_mcp_router(
         lookup: Callable[[str], Awaitable[object | None]],
         context: str,
         missing_description: str,
+        caller: str | None = None,
     ) -> tuple[str, str | None] | JSONResponse:
         """Validate Mcp-Session-Id header and resolve session.
 
@@ -1909,6 +1990,8 @@ def create_mcp_router(
             lookup: Async callable to look up session data by session ID.
             context: Context label for log messages (e.g. "session_store").
             missing_description: Human-readable description when header is missing.
+            caller: Caller identity; a session bound to a different owner is
+                treated as not found.
 
         Returns:
             Tuple of (validated session ID, session's stored protocol_version
@@ -1927,6 +2010,9 @@ def create_mcp_router(
             )
         logger.info("Validating session for %s: %s", context, sid)
         data = await lookup(sid)
+        if data is not None and _session_owner_mismatch(data, caller):
+            logger.warning("Session owner mismatch for %s: %s", context, sid)
+            data = None
         if data is None:
             logger.warning("Session not found or expired for %s: %s", context, sid)
             return JSONResponse(
@@ -1946,6 +2032,7 @@ def create_mcp_router(
         is_oauth_connection: bool,
         body: dict,
         protocol_version: str,
+        caller: str | None = None,
     ) -> tuple[str | None, str | None, str] | JSONResponse:
         """Resolve session state across 3 mutually exclusive paths.
 
@@ -1984,6 +2071,9 @@ def create_mcp_router(
                 creating a new session so the stored value matches what was
                 actually negotiated, and as the fallback effective version
                 when no session (or no stored version) is available.
+            caller: Caller identity from ``_caller_identity``. Recorded as the
+                session owner on initialize (session_store path) and checked
+                on later requests. Not used by the callback-based path.
 
         Returns:
             Tuple (active_session_id, session_id_to_return,
@@ -2019,6 +2109,9 @@ def create_mcp_router(
                     client_info=client_info,
                     capabilities=capabilities_req,
                 )
+                if caller is not None:
+                    store_new.owner = caller
+                    await session_store.update(store_new)
                 session_id_to_return = store_new.session_id
                 active_session_id = store_new.session_id
                 logger.info("session_store: new session created via initialize: %s", session_id_to_return)
@@ -2029,6 +2122,7 @@ def create_mcp_router(
                 session_store.get,
                 "session_store",
                 "Mcp-Session-Id header required. Call initialize first.",
+                caller,
             )
             if isinstance(result, JSONResponse):
                 return result
@@ -2394,6 +2488,7 @@ def create_mcp_router(
         if method == "tools/call":
             logger.info("Handling tools/call request: %s", params.get("name"))
             tool_name = params.get("name") if params else None
+            excluded = tool_filter(is_oauth_connection) if tool_filter else None
 
             # create OTel span for tools/call when tracer is available.
             # span creation failure must not break request handling.
@@ -2435,6 +2530,7 @@ def create_mcp_router(
                         sampling_manager=None,
                         negotiated_version=protocol_version,
                         tool_context=stateless_context,
+                        excluded_tools=excluded,
                     )
 
                 sender: MessageSender | None = None
@@ -2502,6 +2598,7 @@ def create_mcp_router(
                     sampling_manager=_sampling_manager,
                     negotiated_version=protocol_version,
                     tool_context=tool_context,
+                    excluded_tools=excluded,
                 )
             except Exception as _tools_call_exc:
                 if _span is not None:
@@ -3010,7 +3107,8 @@ def create_mcp_router(
         if method is None or "id" not in body:
             return _accepted_response()
 
-        rejection = _stateless_rejection(request.headers, method, params, registry)
+        excluded = tool_filter(is_oauth_connection) if tool_filter and method == "tools/call" else None
+        rejection = _stateless_rejection(request.headers, method, params, registry, excluded)
         if rejection is not None:
             code, message, data = rejection
             logger.warning("Rejected stateless request: %s (code: %s)", message, code)
@@ -3224,21 +3322,7 @@ def create_mcp_router(
             _api_key, _bearer_token, is_valid = await _check_authentication(request, auth_validator)
             if not is_valid:
                 logger.warning("Unauthenticated POST request to MCP endpoint")
-                post_401_headers: dict[str, str] = {"WWW-Authenticate": 'Bearer realm="mcp"'}
-                post_401_content: dict[str, object] = {
-                    "error": "Authentication required",
-                    "error_description": "Bearer token missing or invalid. Re-authenticate.",
-                }
-                if oauth_resource_metadata is not None:
-                    post_base_url = _get_base_url(request)
-                    post_rm_url = f"{post_base_url}/.well-known/oauth-protected-resource"
-                    post_401_headers["WWW-Authenticate"] = f'Bearer resource_metadata="{post_rm_url}"'
-                    post_401_content["resource_metadata"] = post_rm_url
-                return JSONResponse(
-                    status_code=401,
-                    headers=post_401_headers,
-                    content=post_401_content,
-                )
+                return _unauthenticated_response(request)
 
             # 2. Parse
             raw_body = await request.body()
@@ -3281,7 +3365,10 @@ def create_mcp_router(
 
             # 5. Session
             is_oauth_connection = _bearer_token is not None
-            session_result = await _resolve_session(method, request, is_oauth_connection, body, protocol_version)
+            caller = _caller_identity(request, _api_key, _bearer_token)
+            session_result = await _resolve_session(
+                method, request, is_oauth_connection, body, protocol_version, caller
+            )
             if isinstance(session_result, Response):
                 return session_result
             active_session_id, session_id_to_return, effective_protocol_version = session_result
@@ -3418,7 +3505,8 @@ class MCPRouter(APIRouter):
             session_getter: Optional legacy callback to retrieve session data.
             session_creator: Optional legacy callback to create a new session.
             event_subscriber: Optional SSE event source callable.
-            tool_filter: Optional per-connection tool filtering callback.
+            tool_filter: Optional per-connection tool filtering callback. Excluded
+                tools are hidden from tools/list and not callable (-32601).
             server_info: Optional server metadata for MCP initialize response.
             base_url: Optional base URL to prevent host header injection.
             oauth_resource_metadata: Optional RFC 9728 PRM fields.
@@ -4030,6 +4118,7 @@ async def handle_tools_call(
     sampling_manager: object | None = None,
     negotiated_version: str = _SUPPORTED_PROTOCOL_VERSIONS[-1],
     tool_context: object | None = None,
+    excluded_tools: list[str] | None = None,
 ) -> dict[str, object]:
     """
     Handle tools/call request.
@@ -4076,6 +4165,9 @@ async def handle_tools_call(
             gating) when not explicitly provided.
         tool_context: Optional ToolContext injected into tools that declare a
             ``ToolContext`` parameter. A detached context is used when None.
+        excluded_tools: Optional list of tool names hidden from this
+            connection. Calling one raises the same error as an unregistered
+            tool, and the handler is never invoked.
 
     Returns:
         Dictionary containing:
@@ -4104,6 +4196,8 @@ async def handle_tools_call(
 
     Raises:
         MCPError: If tool name is missing (-32602 Invalid params)
+        MCPError: If arguments is not an object (-32602 Invalid params)
+        MCPError: If the tool is in excluded_tools (-32601 Tool not found)
         MCPError: Propagated from registry.call_tool for protocol errors
 
     Example:
@@ -4148,6 +4242,9 @@ async def handle_tools_call(
 
     if not isinstance(arguments, dict):
         raise MCPError(code=-32602, message="Invalid arguments: must be an object")
+
+    if excluded_tools and tool_name in excluded_tools:
+        raise MCPError(code=-32601, message=f"Tool not found: {tool_name}")
 
     # Type narrowing for ty - after isinstance check, arguments is dict[str, object]
     tool_arguments = cast(dict[str, object], arguments)

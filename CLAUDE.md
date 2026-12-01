@@ -82,6 +82,7 @@ session.py, resources.py, prompts.py
 - Auth validation uses `auth_validator` callback passed to `create_mcp_router()`.
 - Protocol versions supported: `2026-07-28` (stateless core), `2025-11-25`, `2025-06-18`, `2025-03-26`. Legacy requests clamp to the highest legacy version <= the request; stateless versions (>= 2026-07-28, or non-date version with `_meta` protocolVersion) are never clamped and unsupported ones return -32022.
 - Stateless 2026-07-28 core: no `initialize` or session; classified per request in `_is_stateless_request`, validated by `_stateless_rejection` (400 for validation errors, 404 `-32601` for unroutable methods, -32021 is 400 before any SSE frame, other errors 200), `server/discover` branch in `_dispatch_method`, results stamped with `resultType` (plus `ttlMs`/`cacheScope` on cacheable methods), GET/DELETE return 405, `x-mcp-header` validated at registration and checked against `Mcp-Param-*` headers. `ToolContext` is bound per request (progress/log on the POST's SSE stream, sample/elicit raise -32021/-32601). MRTR, subscriptions, tasks are out of scope.
+- Sessions are bound to the caller that initialized them (`Session.owner`); a different caller gets 404, and legacy DELETE requires authentication (401 otherwise).
 - Public API is defined in `__init__.py` via `__all__`.
 - OTel tracing is optional: `enable_telemetry=True` (default) emits spans when `opentelemetry-api` is installed. Install via `pip install fastapi-mcp-router[otel]`.
 

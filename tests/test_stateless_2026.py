@@ -518,7 +518,12 @@ async def test_legacy_delete_still_returns_204(tool_registry: MCPToolRegistry) -
 
     async with _client(app) as client:
         response = await client.delete(
-            "/mcp", headers={"MCP-Protocol-Version": "2025-06-18", "Mcp-Session-Id": session.session_id}
+            "/mcp",
+            headers={
+                "MCP-Protocol-Version": "2025-06-18",
+                "Mcp-Session-Id": session.session_id,
+                "X-API-Key": "test-key",
+            },
         )
 
     assert response.status_code == 204

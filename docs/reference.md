@@ -337,7 +337,7 @@ The negotiated version is never the raw client string unless it exactly matches 
 
 Stateless versions are never clamped. The only stateless version is `2026-07-28`; any other stateless-classified version (for example `2026-09-01`, or `draft` with the `_meta` key) is rejected with HTTP 400, code `-32022`, and `data` of `{"supported": [...], "requested": "<version>"}`. `supported` lists every version the server speaks, newest first: `2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26`.
 
-There is no `initialize` handshake and no `Mcp-Session-Id`: the session store is never read or written, and no session header is returned. The version, client capabilities, and routing headers travel with every request. `initialize`, `ping`, `logging/setLevel`, and resource subscriptions are not routable on a stateless version. GET and DELETE on the MCP endpoint (with a stateless `MCP-Protocol-Version` header) return HTTP 405 with `Allow: POST`, without authenticating. On POST, authentication runs first, exactly as for legacy requests.
+There is no `initialize` handshake and no `Mcp-Session-Id`: the session store is never read or written, and no session header is returned. The version, client capabilities, and routing headers travel with every request. `initialize`, `ping`, `logging/setLevel`, and resource subscriptions are not routable on a stateless version. GET and DELETE on the MCP endpoint (with a stateless `MCP-Protocol-Version` header) return HTTP 405 with `Allow: POST`, without authenticating. A legacy DELETE does authenticate: missing or invalid credentials return 401, and a session owned by a different caller returns 404. On POST, authentication runs first, exactly as for legacy requests.
 
 #### Stateless request validation and errors
 
@@ -353,7 +353,7 @@ Validation runs before dispatch, in this order; the first failure wins. Requests
 | 6 | Version not supported | 400 | `-32022`, `data.supported` and `data.requested` |
 | 7 | `Mcp-Method` header missing or different from the body `method` | 400 | `-32020` |
 | 8 | `Mcp-Name` header missing or different from `params.name` (`tools/call`, `prompts/get`) or `params.uri` (`resources/read`) | 400 | `-32020` |
-| 9 | `Mcp-Param-*` header disagrees with its `x-mcp-header` argument (`tools/call` only) | 400 | `-32020` |
+| 9 | `Mcp-Param-*` header disagrees with its `x-mcp-header` argument (`tools/call` only; skipped for tools excluded by `tool_filter`, which fall through to step 13) | 400 | `-32020` |
 | 10 | `_meta["io.modelcontextprotocol/logLevel"]` present but not a valid level | 400 | `-32602` |
 | 11 | Method not routable (unknown, `initialize`, `ping`, `logging/setLevel`, or a feature that is not configured) | 404 | `-32601` |
 | 12 | Tool needs a client capability that `clientCapabilities` did not declare (raised by `ctx.sample()` / `ctx.elicit()`) | 400 if no SSE frame has been sent yet, otherwise carried in the SSE stream | `-32021`, `data.requiredCapabilities` |
@@ -1205,6 +1205,8 @@ ToolFilter = Callable[[bool], list[str] | None]
 #                     is_oauth -> excluded_tool_names or None
 ```
 
+The filter applies to `tools/list` and `tools/call`. An excluded tool is rejected on `tools/call` like an unknown tool (200, `-32601`). The callback may run more than once per request and must be pure.
+
 ---
 
 ## Internal Types (not in \_\_all\_\_)
@@ -1229,6 +1231,7 @@ Dataclass tracking a single MCP session.
 | `capabilities` | `dict` | Client capabilities |
 | `message_queue` | `list[dict]` | Queued messages (max 1000) |
 | `subscriptions` | `set[str]` | Resource URIs (max 100) |
+| `owner` | `str \| None` | Opaque identity of the caller that initialized the session; `None` means unbound. Custom stores must persist it in `update()` |
 
 ### RedisSessionStore
 
