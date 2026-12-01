@@ -56,7 +56,7 @@ That's it. Your FastAPI app now speaks MCP over Streamable HTTP.
 
 ## What You Get
 
-- **MCP `2025-11-25` (primary), with `2025-06-18` and `2025-03-26` as accepted fallbacks** — tools, resources, prompts, sampling, logging, completions, elicitation. The router negotiates protocol version per request: it clamps the client's requested version down to the highest version in that three-way whitelist that is `<=` requested, rather than echoing an unrecognized version back.
+- **MCP `2026-07-28` (stateless core), `2025-11-25`, `2025-06-18`, and `2025-03-26`** — tools, resources, prompts, sampling, logging, completions, elicitation. Requests naming `2026-07-28` or later are served statelessly: no `initialize` or `Mcp-Session-Id`, per-request `_meta` and `Mcp-Method`/`Mcp-Name` headers, `server/discover`, and `x-mcp-header` tool headers; unsupported stateless versions are rejected with -32022, never clamped. The three 2025 versions keep their existing behavior, where the router clamps the requested version down to the highest legacy version that is `<=` requested.
 - **Pagination** — `tools/list`, `resources/list`, `resources/templates/list`, and `prompts/list` accept an opaque `cursor` and return `nextCursor` when more items remain.
 - **`resources/templates/list`** — resource templates are discoverable as their own paginated method, not only nested inside `resources/list`.
 - **Notifications** — `MCPRouter.notify_tools_list_changed()`, `notify_resources_list_changed()`, `notify_prompts_list_changed()`, and `notify_resource_updated(uri)` push list-changed and resource-update notifications to live sessions (stateful mode).

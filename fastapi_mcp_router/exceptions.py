@@ -18,6 +18,10 @@ Guidelines:
 - Use standard JSON-RPC error codes when applicable
 """
 
+_HEADER_MISMATCH = -32020
+_MISSING_REQUIRED_CLIENT_CAPABILITY = -32021
+_UNSUPPORTED_PROTOCOL_VERSION = -32022
+
 
 class MCPError(Exception):
     """MCP protocol error for JSON-RPC level failures.
@@ -32,7 +36,9 @@ class MCPError(Exception):
     - -32601: Method not found
     - -32602: Invalid params
     - -32603: Internal error
-    - -32000 to -32099: Server-defined errors
+    - -32020 to -32099: Reserved for protocol-defined errors (header mismatch,
+      missing client capability, unsupported protocol version)
+    - -32000 to -32019: Server-defined errors
 
     Attributes:
         code: JSON-RPC error code (integer)

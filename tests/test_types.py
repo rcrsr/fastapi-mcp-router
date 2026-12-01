@@ -5,6 +5,7 @@ Covers TextContent, ToolResponse, ServerIcon, ServerInfo, McpSessionData.
 """
 
 import base64
+import json
 from datetime import datetime
 from typing import cast
 from uuid import UUID
@@ -12,9 +13,10 @@ from uuid import UUID
 import pytest
 from pydantic import ValidationError
 
+import fastapi_mcp_router
 from fastapi_mcp_router import MCPToolRegistry, ServerIcon, ServerInfo, TextContent, ToolResponse, create_mcp_router
 from fastapi_mcp_router.exceptions import MCPError
-from fastapi_mcp_router.router import handle_initialize
+from fastapi_mcp_router.router import handle_initialize, handle_server_discover
 from fastapi_mcp_router.types import (
     AudioContent,
     Icon,
@@ -580,3 +582,40 @@ def test_embedded_resource_in_public_all_but_contents_is_not() -> None:
 
     assert "EmbeddedResource" in fastapi_mcp_router.__all__
     assert "EmbeddedResourceContents" not in fastapi_mcp_router.__all__
+
+
+@pytest.mark.unit
+def test_handle_server_discover_rejects_invalid_server_icon() -> None:
+    server_info = cast("ServerInfo", {"name": "s", "icons": [{"src": "javascript:alert(1)"}]})
+    with pytest.raises(MCPError, match="Invalid server_info icon") as exc_info:
+        handle_server_discover({}, server_info)
+    assert exc_info.value.code == -32602
+
+
+@pytest.mark.unit
+def test_initialize_and_discover_share_merged_server_info() -> None:
+    server_info: ServerInfo = {"name": "my", "title": "T"}
+    meta_key = "io.modelcontextprotocol/serverInfo"
+
+    init_info = handle_initialize({}, "2025-06-18", server_info)["serverInfo"]
+    discover_meta = cast("dict[str, object]", handle_server_discover({}, server_info)["_meta"])
+
+    assert init_info == discover_meta[meta_key]
+    default_init = handle_initialize({}, "2025-06-18", None)["serverInfo"]
+    default_discover = cast("dict[str, object]", handle_server_discover({}, None)["_meta"])[meta_key]
+    expected = {"name": "fastapi-mcp-router", "version": fastapi_mcp_router.__version__}
+    assert default_init == expected
+    assert default_discover == expected
+
+
+@pytest.mark.unit
+def test_handle_initialize_output_shape_unchanged() -> None:
+    result = handle_initialize({}, "2025-06-18", {"name": "my", "title": "T"})
+
+    assert list(result) == ["protocolVersion", "capabilities", "serverInfo"]
+    assert list(cast("dict[str, object]", result["serverInfo"])) == ["name", "version", "title"]
+    expected = (
+        '{"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, '
+        f'"serverInfo": {{"name": "my", "version": "{fastapi_mcp_router.__version__}", "title": "T"}}}}'
+    )
+    assert json.dumps(result) == expected

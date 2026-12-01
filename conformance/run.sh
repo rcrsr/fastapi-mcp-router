@@ -5,12 +5,18 @@
 #   bash conformance/run.sh                            # active suite, every spec version below
 #   bash conformance/run.sh --scenario tools-list      # forward extra flags to the suite
 #   bash conformance/run.sh --spec-version 2025-06-18  # one spec version only
+#   bash conformance/run.sh --requirements 2026-07-28  # one requirements revision only
 #
 # Env:
 #   CONFORMANCE_PORT           port for the fixture server (default 3001)
 #   CONFORMANCE_VERSION        pinned @modelcontextprotocol/conformance version (default 0.1.16)
 #   CONFORMANCE_RESULTS        results dir (default conformance/results)
-#   CONFORMANCE_SPEC_VERSIONS  space-separated spec revisions to run (default "2025-11-25 2025-06-18")
+#   CONFORMANCE_SPEC_VERSIONS  space-separated spec revisions to run (default "2025-11-25 2025-06-18";
+#                              set it empty to skip them)
+#   CONFORMANCE_REQUIREMENTS   space-separated requirements revisions to run (default "2026-07-28";
+#                              set it empty to skip them)
+#   CONFORMANCE_REQUIREMENTS_VERSION  pinned conformance version for the requirements run
+#                              (default 0.2.0-alpha.12; the spec-version runs stay on CONFORMANCE_VERSION)
 #
 # 2025-03-26 is deliberately absent: conformance 0.1.16 ships zero server
 # scenarios for it, so a run would exit 0 having tested nothing.
@@ -21,7 +27,9 @@ cd "$(dirname "$0")/.."
 PORT="${CONFORMANCE_PORT:-3001}"
 VERSION="${CONFORMANCE_VERSION:-0.1.16}"
 RESULTS="${CONFORMANCE_RESULTS:-conformance/results}"
-SPEC_VERSIONS="${CONFORMANCE_SPEC_VERSIONS:-2025-11-25 2025-06-18}"
+SPEC_VERSIONS="${CONFORMANCE_SPEC_VERSIONS-2025-11-25 2025-06-18}"
+REQUIREMENTS="${CONFORMANCE_REQUIREMENTS-2026-07-28}"
+REQUIREMENTS_VERSION="${CONFORMANCE_REQUIREMENTS_VERSION:-0.2.0-alpha.12}"
 URL="http://127.0.0.1:${PORT}/mcp"
 BASELINE="conformance/baseline.yml"
 
@@ -58,14 +66,41 @@ run_suite() {
     "$@"
 }
 
-# An explicit --spec-version wins over the default loop.
+# Run the requirements suite for one revision; extra flags are forwarded.
+run_requirements() {
+  local rev="$1"
+  shift
+  npx -y "@modelcontextprotocol/conformance@${REQUIREMENTS_VERSION}" server \
+    --url "$URL" \
+    --requirements "$rev" \
+    --expected-failures "conformance/baseline.${rev}.yml" \
+    "$@"
+}
+
+# An explicit --spec-version or --requirements wins over the default loops.
 case " $* " in
   *" --spec-version "*) run_suite --output-dir "$RESULTS" "$@"; exit $? ;;
+  *" --requirements "*)
+    args=("$@")
+    for i in "${!args[@]}"; do
+      if [ "${args[$i]}" = "--requirements" ]; then
+        rev="${args[$((i + 1))]:?--requirements needs a revision}"
+        unset "args[$i]" "args[$((i + 1))]"
+        break
+      fi
+    done
+    run_requirements "$rev" --output-dir "$RESULTS" "${args[@]}"
+    exit $?
+    ;;
 esac
 
 status=0
 for spec in $SPEC_VERSIONS; do
   echo "=== conformance: spec-version $spec ==="
   run_suite --spec-version "$spec" --output-dir "$RESULTS/$spec" "$@" || status=1
+done
+for rev in $REQUIREMENTS; do
+  echo "=== conformance: requirements $rev ==="
+  run_requirements "$rev" --output-dir "$RESULTS/requirements-$rev" "$@" || status=1
 done
 exit $status

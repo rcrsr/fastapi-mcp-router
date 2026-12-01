@@ -9,10 +9,19 @@ down to the highest whitelisted version that is less than or equal to it
 (rejecting with a protocol error if none qualifies), rather than accepting
 a single version strictly.
 
+Requests that name protocol version `2026-07-28` or later are served
+statelessly instead: the version, client capabilities, and routing headers
+(`Mcp-Method`, `Mcp-Name`, `Mcp-Param-*`) arrive with every request, no
+`initialize` handshake or `Mcp-Session-Id` exists, and an unsupported version
+is rejected with -32022 rather than clamped. `server/discover` reports the
+supported versions and capabilities. All other requests run the whitelist
+negotiation described above, unchanged.
+
 Key features:
 - JSON-RPC 2.0 request/response handling
 - MCP protocol version negotiation across 2025-11-25, 2025-06-18, and
   2025-03-26, with clamping to the highest mutually supported version
+- Stateless 2026-07-28 serving with per-request validation and server/discover
 - Tool registration via MCPToolRegistry
 - Comprehensive error handling for protocol and business logic errors
 
@@ -22,12 +31,14 @@ flows through this single endpoint using JSON-RPC method routing.
 """
 
 import asyncio
+import base64
+import binascii
 import contextlib
 import json
 import logging
 import re
 import sys
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from typing import Any, cast
 from uuid import UUID, uuid4
 
@@ -38,7 +49,13 @@ from starlette.requests import ClientDisconnect
 from starlette.responses import Response
 from starlette.types import Receive, Scope, Send
 
-from fastapi_mcp_router.exceptions import MCPError, ToolError
+from fastapi_mcp_router.exceptions import (
+    _HEADER_MISMATCH,
+    _MISSING_REQUIRED_CLIENT_CAPABILITY,
+    _UNSUPPORTED_PROTOCOL_VERSION,
+    MCPError,
+    ToolError,
+)
 from fastapi_mcp_router.prompts import PromptRegistry
 from fastapi_mcp_router.protocol import json_rpc_error, json_rpc_response, paginate
 from fastapi_mcp_router.registry import MCPToolRegistry
@@ -52,7 +69,11 @@ from fastapi_mcp_router.session import (
     SamplingManager,
     SessionStore,
     ToolContext,
+    _build_log_notification,
+    _build_progress_notification,
     _client_error_to_mcp_error,
+    _log_level_enabled,
+    _normalise_log_level,
 )
 from fastapi_mcp_router.telemetry import get_meter, get_tracer
 from fastapi_mcp_router.types import (
@@ -101,7 +122,223 @@ _MAX_CONCURRENT_ENQUEUES = 50
 # Whitelist of protocol versions this server negotiates, newest first.
 _SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-11-25", "2025-06-18", "2025-03-26")
 
+# Protocol versions served statelessly: per-request _meta and headers, no
+# initialize handshake, no session. Never clamped.
+_STATELESS_PROTOCOL_VERSIONS: tuple[str, ...] = ("2026-07-28",)
+
+# Every version this server speaks, newest first (reported by server/discover).
+_ALL_PROTOCOL_VERSIONS: tuple[str, ...] = _STATELESS_PROTOCOL_VERSIONS + _SUPPORTED_PROTOCOL_VERSIONS
+
+_META_PREFIX = "io.modelcontextprotocol/"
+_META_PROTOCOL_VERSION = f"{_META_PREFIX}protocolVersion"
+_META_CLIENT_CAPABILITIES = f"{_META_PREFIX}clientCapabilities"
+_META_LOG_LEVEL = f"{_META_PREFIX}logLevel"
+_META_SERVER_INFO = f"{_META_PREFIX}serverInfo"
+
+# Capability name -> stateless methods it makes routable. The single source for
+# both the routable method set and the server/discover capabilities.
+_STATELESS_FEATURE_METHODS: dict[str, tuple[str, ...]] = {
+    "tools": ("tools/list", "tools/call"),
+    "resources": ("resources/list", "resources/templates/list", "resources/read"),
+    "prompts": ("prompts/list", "prompts/get"),
+    "completions": ("completion/complete",),
+    "logging": (),
+}
+
+# Stateless methods whose results are cacheable (get ttlMs / cacheScope).
+_STATELESS_CACHEABLE_METHODS = frozenset(
+    {
+        "server/discover",
+        "tools/list",
+        "prompts/list",
+        "resources/list",
+        "resources/templates/list",
+        "resources/read",
+    }
+)
+
+# Methods whose params name the target; the value must match the Mcp-Name header.
+_MCP_NAME_PARAM: dict[str, str] = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri"}
+
+_DATE_SHAPE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_BASE64_HEADER_PREFIX = "=?base64?"
+_BASE64_HEADER_SUFFIX = "?="
+
 _DEFAULT_PAGE_SIZE = 100
+
+
+def _is_stateless_request(header_version: str | None, params: object) -> bool:
+    """Decide whether a request is served statelessly (2026-07-28 and later).
+
+    The requested version is the trimmed MCP-Protocol-Version header, else
+    the protocolVersion in params._meta. A date-shaped version is stateless
+    when it is at or above the first stateless version. A version that is not
+    date-shaped is stateless only when params._meta carries a protocolVersion
+    key. A request that names no version is legacy.
+
+    Args:
+        header_version: Raw MCP-Protocol-Version header value, or None.
+        params: Parsed JSON-RPC params (any JSON value).
+
+    Returns:
+        True when the request must take the stateless path.
+    """
+    meta = params.get("_meta") if isinstance(params, dict) else None
+    meta_has_version = isinstance(meta, dict) and _META_PROTOCOL_VERSION in meta
+    requested: object = header_version.strip() if header_version else ""
+    if not requested and isinstance(meta, dict) and meta_has_version:
+        requested = meta[_META_PROTOCOL_VERSION]
+    if requested is None or requested == "":
+        return False
+    if isinstance(requested, str) and _DATE_SHAPE.fullmatch(requested):
+        return requested >= _STATELESS_PROTOCOL_VERSIONS[0]
+    return meta_has_version
+
+
+def _decode_param_header(value: str) -> str | None:
+    """Decode an Mcp-Param-* header value, unwrapping the base64 form.
+
+    Args:
+        value: Trimmed header value.
+
+    Returns:
+        The decoded text, or None when a base64 wrapper is malformed (bad
+        characters, bad padding, or non-UTF-8 content).
+    """
+    if not (value.startswith(_BASE64_HEADER_PREFIX) and value.endswith(_BASE64_HEADER_SUFFIX)):
+        return value
+    encoded = value[len(_BASE64_HEADER_PREFIX) : len(value) - len(_BASE64_HEADER_SUFFIX)]
+    try:
+        return base64.b64decode(encoded, validate=True).decode("utf-8")
+    except (binascii.Error, UnicodeDecodeError, ValueError):
+        return None
+
+
+def _param_header_text(value: object) -> str:
+    """Render a tool argument the way a client mirrors it into a header.
+
+    Args:
+        value: Argument value from the request body.
+
+    Returns:
+        The raw string for strings, otherwise the JSON text of the value.
+    """
+    return value if isinstance(value, str) else json.dumps(value)
+
+
+def _stateless_rejection(
+    headers: Mapping[str, str],
+    method: str,
+    params: object,
+    registry: MCPToolRegistry,
+) -> tuple[int, str, dict[str, object] | None] | None:
+    """Validate a stateless request, in the order the protocol defines.
+
+    Checks, first failure wins: protocol version header present; params._meta
+    well formed; header matches _meta version; version supported; Mcp-Method
+    matches the body; Mcp-Name matches the body; Mcp-Param-* match the
+    arguments; _meta log level valid. Header names are case-insensitive and
+    values are trimmed.
+
+    Args:
+        headers: Request headers (case-insensitive lookup).
+        method: JSON-RPC method from the body.
+        params: Parsed JSON-RPC params (any JSON value).
+        registry: Tool registry, used to find x-mcp-header mappings.
+
+    Returns:
+        None when valid, otherwise (error code, message, error data); the
+        caller answers with HTTP 400.
+    """
+    header_version = (headers.get("MCP-Protocol-Version") or "").strip()
+    if not header_version:
+        return _HEADER_MISMATCH, "Missing MCP-Protocol-Version header", None
+
+    if not isinstance(params, dict) or not isinstance(params.get("_meta"), dict):
+        return -32602, "Invalid params: _meta is required", None
+    meta = params["_meta"]
+    meta_version = meta.get(_META_PROTOCOL_VERSION)
+    if not isinstance(meta_version, str) or not meta_version:
+        return -32602, f"Invalid params: _meta {_META_PROTOCOL_VERSION} is required", None
+    if not isinstance(meta.get(_META_CLIENT_CAPABILITIES), dict):
+        return -32602, f"Invalid params: _meta {_META_CLIENT_CAPABILITIES} is required", None
+
+    if header_version != meta_version:
+        return (
+            _HEADER_MISMATCH,
+            f"MCP-Protocol-Version header {header_version!r} does not match _meta protocolVersion {meta_version!r}",
+            None,
+        )
+    if header_version not in _STATELESS_PROTOCOL_VERSIONS:
+        return (
+            _UNSUPPORTED_PROTOCOL_VERSION,
+            f"Unsupported protocol version: {header_version}",
+            {"supported": list(_ALL_PROTOCOL_VERSIONS), "requested": header_version},
+        )
+
+    method_header = (headers.get("Mcp-Method") or "").strip()
+    if method_header != method:
+        return _HEADER_MISMATCH, f"Mcp-Method header {method_header!r} does not match method {method!r}", None
+
+    name_key = _MCP_NAME_PARAM.get(method)
+    expected_name = params.get(name_key) if name_key is not None else None
+    if isinstance(expected_name, str):
+        name_header = (headers.get("Mcp-Name") or "").strip()
+        if name_header != expected_name:
+            return (
+                _HEADER_MISMATCH,
+                f"Mcp-Name header {name_header!r} does not match {name_key} {expected_name!r}",
+                None,
+            )
+
+    if method == "tools/call":
+        mismatch = _param_header_mismatch(headers, params, registry)
+        if mismatch is not None:
+            return _HEADER_MISMATCH, mismatch, None
+
+    if _META_LOG_LEVEL in meta:
+        try:
+            _normalise_log_level(meta[_META_LOG_LEVEL])
+        except MCPError as e:
+            return -32602, e.message, None
+    return None
+
+
+def _param_header_mismatch(headers: Mapping[str, str], params: dict, registry: MCPToolRegistry) -> str | None:
+    """Compare Mcp-Param-* headers to the tool arguments they mirror.
+
+    Args:
+        headers: Request headers (case-insensitive lookup).
+        params: tools/call params.
+        registry: Tool registry holding the x-mcp-header mappings.
+
+    Returns:
+        A mismatch description, or None when every mapped header agrees with
+        the body. A header omitted while the body has a value, or sent while
+        the body has none, is a mismatch.
+    """
+    name = params.get("name")
+    tool = registry.get_tool(name) if isinstance(name, str) else None
+    if tool is None or not tool.mcp_headers:
+        return None
+    arguments = params.get("arguments")
+    arguments = arguments if isinstance(arguments, dict) else {}
+    for prop, header_name in tool.mcp_headers.items():
+        full_name = f"Mcp-Param-{header_name}"
+        raw = headers.get(full_name)
+        body_value = arguments.get(prop)
+        if body_value is None:
+            if raw is not None:
+                return f"{full_name} header is present but argument {prop!r} has no value"
+            continue
+        if raw is None:
+            return f"{full_name} header is missing for argument {prop!r}"
+        decoded = _decode_param_header(raw.strip())
+        if decoded is None:
+            return f"{full_name} header has a malformed base64 value"
+        if decoded != _param_header_text(body_value):
+            return f"{full_name} header does not match argument {prop!r}"
+    return None
 
 
 def _shape_resource(resource: Resource, protocol_version: str | None = None) -> dict[str, object]:
@@ -206,8 +443,11 @@ def _negotiate_protocol_version(requested: str) -> str:
         MCPError: If the requested version does not match the `YYYY-MM-DD`
             shape, or is below all supported versions.
 
+    Requests naming 2026-07-28 or later never reach this function: they are
+    classified as stateless first and are validated, not clamped.
+
     Example:
-        >>> _negotiate_protocol_version("2026-07-28")
+        >>> _negotiate_protocol_version("2026-01-01")
         '2025-11-25'
         >>> _negotiate_protocol_version("2025-08-01")
         '2025-06-18'
@@ -671,6 +911,38 @@ class _RequestStream:
         return pending
 
 
+class _CommitStream(_RequestStream):
+    """Request stream that records when the first notification is queued.
+
+    A stateless tools/call stays undecided between JSON and SSE until a
+    notification exists; the first one commits the response to SSE.
+    """
+
+    def __init__(self) -> None:
+        """Create an open stream that has not yet committed to SSE."""
+        super().__init__()
+        self.first_message = asyncio.Event()
+
+    @property
+    def committed(self) -> bool:
+        """Whether a notification has been queued."""
+        return self.first_message.is_set()
+
+    async def send(self, message: dict | None, *, timeout: float | None = None) -> bool:
+        """Queue a message, marking the stream committed when it is a notification.
+
+        Args:
+            message: JSON-RPC message, or None to end the stream.
+            timeout: Seconds to wait on a full queue; see ``_RequestStream.send``.
+
+        Returns:
+            True if queued, False if the stream closed or the wait timed out.
+        """
+        if message is not None and "method" in message:
+            self.first_message.set()
+        return await super().send(message, timeout=timeout)
+
+
 def _validate_elicitation_content(content: object, schema: dict) -> None:
     """Validate elicitation content against a JSON Schema (limited checks).
 
@@ -823,7 +1095,7 @@ def _validate_icons(icons: Sequence[object]) -> None:
     """Validate a sequence of icon dicts against the Icon scheme/MIME allowlist.
 
     Shared by `create_mcp_router` (construction-time `server_info` check)
-    and `handle_initialize` (per-request `server_info` check); each caller
+    and `_merged_server_info` (per-request `server_info` check); each caller
     catches `ValidationError` and re-raises as its own exception type.
 
     Args:
@@ -835,6 +1107,31 @@ def _validate_icons(icons: Sequence[object]) -> None:
     """
     for icon in icons:
         Icon.model_validate(icon)
+
+
+def _merged_server_info(server_info: ServerInfo | None) -> dict[str, object]:
+    """Merge caller-supplied server info over the default name and version.
+
+    Args:
+        server_info: Optional custom server metadata; never mutated.
+
+    Returns:
+        New dict with default keys first, then extra keys in caller order.
+
+    Raises:
+        MCPError: Code -32602 if any icon in ``server_info`` fails validation.
+    """
+    icons = (server_info or {}).get("icons")
+    if icons:
+        try:
+            _validate_icons(icons)
+        except ValidationError as e:
+            raise MCPError(code=-32602, message=f"Invalid server_info icon: {e}") from e
+
+    from fastapi_mcp_router import __version__  # deferred to avoid circular import
+
+    default_info: dict[str, object] = {"name": "fastapi-mcp-router", "version": __version__}
+    return {**default_info, **(server_info or {})}
 
 
 def create_mcp_router(
@@ -1006,7 +1303,7 @@ def create_mcp_router(
 
     # Create ProgressTracker for stateful mode; None in stateless mode
     # Strong references keep streaming tools/call tasks alive until they finish.
-    _running_calls: set[asyncio.Task[None]] = set()
+    _running_calls: set[asyncio.Task[Any]] = set()
 
     _progress_tracker = ProgressTracker(session_store=session_store) if session_store is not None else None
 
@@ -1049,7 +1346,22 @@ def create_mcp_router(
             Dictionary with sensitive values redacted
         """
         sensitive = {"authorization", "x-api-key", "cookie", "x-csrf-token"}
-        return {k: "[REDACTED]" if k.lower() in sensitive else v for k, v in headers.items()}
+        return {
+            k: "[REDACTED]" if k.lower() in sensitive or k.lower().startswith("mcp-param-") else v
+            for k, v in headers.items()
+        }
+
+    def _method_not_allowed() -> JSONResponse:
+        """Build the 405 answer to GET/DELETE on a stateless protocol version.
+
+        Returns:
+            JSONResponse with status 405 and ``Allow: POST``.
+        """
+        return JSONResponse(
+            status_code=405,
+            headers={"Allow": "POST"},
+            content={"error": "method_not_allowed"},
+        )
 
     # Build dependencies list for endpoints
     dependencies = []
@@ -1088,6 +1400,9 @@ def create_mcp_router(
                 500 Internal Server Error when session creation fails
             """
             logger.info("Received GET request to MCP endpoint")
+
+            if _is_stateless_request(request.headers.get("MCP-Protocol-Version"), None):
+                return _method_not_allowed()
 
             # Check authentication using helper function
             _api_key, bearer_token, is_valid = await _check_authentication(request, auth_validator)
@@ -1456,7 +1771,10 @@ def create_mcp_router(
         Returns:
             204 No Content on successful deletion.
             404 Not Found when session_store absent or session not found.
+            405 Method Not Allowed (Allow: POST) on a stateless protocol version.
         """
+        if _is_stateless_request(request.headers.get("MCP-Protocol-Version"), None):
+            return _method_not_allowed()
         if session_store is None:
             return JSONResponse(status_code=404, content={"error": "session_not_found"})
         session_id_hdr = request.headers.get("Mcp-Session-Id")
@@ -1866,6 +2184,122 @@ def create_mcp_router(
             elicit=_elicit,
         )
 
+    def _build_stateless_tool_context(
+        params: dict,
+        stream: _RequestStream | None,
+        tool_name: str,
+    ) -> tuple[ToolContext, object | None]:
+        """Bind a ToolContext to one stateless tools/call request.
+
+        Progress and log are bound only when the call has an SSE stream (the
+        client accepts text/event-stream) and the request carries what they
+        need: a progressToken for progress, a logLevel for log. Both emit onto
+        this POST's own stream. Sampling and elicitation never send a
+        server-to-client request: they raise -32021 when the client did not
+        declare the capability and -32601 when it did.
+
+        Args:
+            params: Validated tools/call params, including _meta.
+            stream: This POST's SSE stream, or None for JSON-only clients.
+            tool_name: Tool name, used as the default log logger name.
+
+        Returns:
+            The bound ToolContext and the progress callable also injected into
+            ProgressCallback parameters (None when progress is unbound).
+        """
+        meta = cast(dict[str, object], params["_meta"])
+        client_caps = cast(dict[str, object], meta[_META_CLIENT_CAPABILITIES])
+
+        async def _emit(message: dict) -> None:
+            if stream is not None and not await stream.send(message, timeout=_STREAM_SEND_TIMEOUT):
+                logger.warning("Stream closed or full; dropped %s for tools/call %s", message["method"], tool_name)
+
+        progress_cb: Callable[[int, int, str | None], Awaitable[None]] | None = None
+        raw_token = meta.get("progressToken")
+        if stream is not None and _is_wire_id(raw_token):
+            token = cast("str | int", raw_token)
+
+            async def _progress(current: int, total: int, message: str | None = None) -> None:
+                await _emit(_build_progress_notification(token, current, total, message))
+
+            progress_cb = _progress
+
+        log_cb: Callable[[str, object, str | None], Awaitable[None]] | None = None
+        if stream is not None and _META_LOG_LEVEL in meta:
+            min_level = _normalise_log_level(meta[_META_LOG_LEVEL])
+
+            async def _log(level: str, data: object, logger_name: str | None) -> None:
+                if _log_level_enabled(level, min_level):
+                    await _emit(_build_log_notification(level, logger_name or tool_name, data))
+
+            log_cb = _log
+
+        def _unavailable(capability: str) -> MCPError:
+            if capability not in client_caps:
+                return MCPError(
+                    code=_MISSING_REQUIRED_CLIENT_CAPABILITY,
+                    message=f"Client did not declare the {capability} capability",
+                    data={"requiredCapabilities": {capability: {}}},
+                )
+            return MCPError(code=-32601, message=f"{capability} is not available on this protocol version")
+
+        async def _sample(messages: list[dict], **_options: object) -> dict:
+            raise _unavailable("sampling")
+
+        async def _elicit(message: str, requested_schema: dict) -> dict:
+            raise _unavailable("elicitation")
+
+        context = ToolContext(progress=progress_cb, log=log_cb, sample=_sample, elicit=_elicit)
+        return context, progress_cb
+
+    def _stateless_features() -> dict[str, tuple[str, ...]]:
+        """Return the features this server offers statelessly, with their methods.
+
+        The single source for both the routable method set and the
+        server/discover capabilities, so the two cannot drift.
+
+        Returns:
+            Mapping of capability name to the methods it makes routable.
+        """
+        offered = {
+            "tools": True,
+            "logging": True,
+            "resources": resource_registry is not None and resource_registry.has_resources(),
+            "prompts": prompt_registry is not None and prompt_registry.has_prompts(),
+            "completions": completion_handler is not None,
+        }
+        return {cap: methods for cap, methods in _STATELESS_FEATURE_METHODS.items() if offered[cap]}
+
+    def _stateless_capabilities() -> dict[str, object]:
+        """Return the capabilities advertised by server/discover."""
+        return {cap: {} for cap in _stateless_features()}
+
+    def _stateless_routable_methods() -> frozenset[str]:
+        """Return every method a stateless request may be routed to."""
+        return frozenset(
+            {"server/discover"} | {method for methods in _stateless_features().values() for method in methods}
+        )
+
+    def _stamp_stateless_result(method: str, result: dict) -> dict:
+        """Add resultType, and ttlMs/cacheScope for cacheable methods, to a stateless result.
+
+        Every stateless result is built through here. Values the handler
+        already set are kept.
+
+        Args:
+            method: JSON-RPC method the result answers.
+            result: Result dict returned by the handler.
+
+        Returns:
+            A copy of the result with the stateless fields filled in.
+        """
+        stamped = dict(result)
+        stamped.setdefault("resultType", "complete")
+        if method in _STATELESS_CACHEABLE_METHODS:
+            stamped.setdefault("ttlMs", 0)
+            stamped.setdefault("cacheScope", "private")
+        return stamped
+
     async def _dispatch_method(
         method: str | None,
         params: dict,
@@ -1942,6 +2376,10 @@ def create_mcp_router(
                 capabilities["logging"] = {}
             return {**result, "capabilities": capabilities}
 
+        if method == "server/discover" and protocol_version in _STATELESS_PROTOCOL_VERSIONS:
+            logger.info("Handling server/discover request")
+            return handle_server_discover(_stateless_capabilities(), server_info)
+
         if method == "tools/list":
             logger.info("Handling tools/list request")
             excluded = tool_filter(is_oauth_connection) if tool_filter else None
@@ -1979,6 +2417,26 @@ def create_mcp_router(
             # pass None in stateless mode (registry injects no-op)
             cancel_key: str | None = None
             try:
+                if protocol_version in _STATELESS_PROTOCOL_VERSIONS:
+                    # No session: the store, sampling manager and cancellation
+                    # tracker are never touched. A stream is present only for
+                    # clients that accept SSE.
+                    stateless_context, stateless_progress = _build_stateless_tool_context(
+                        params, stream, str(tool_name)
+                    )
+                    return await handle_tools_call(
+                        registry,
+                        params,
+                        request,
+                        background_tasks,
+                        session_store=None,
+                        session_id=None,
+                        progress_callback=stateless_progress,
+                        sampling_manager=None,
+                        negotiated_version=protocol_version,
+                        tool_context=stateless_context,
+                    )
+
                 sender: MessageSender | None = None
                 if session_store is not None and active_session_id is not None:
                     store_ref = session_store
@@ -2295,7 +2753,7 @@ def create_mcp_router(
             except Exception as e:
                 logger.error("Internal error: %s", e, exc_info=True)
                 final = json.loads(
-                    _response_text(json_rpc_error(request_id=request_id, code=-32603, message=f"Internal error: {e}"))
+                    _response_text(json_rpc_error(request_id=request_id, code=-32603, message="Internal error"))
                 )
             if final is not None and not await stream.send(final):
                 _warn_response_dropped()
@@ -2395,6 +2853,199 @@ def create_mcp_router(
 
         return response
 
+    async def _stateless_call_outcome(
+        request: Request,
+        background_tasks: BackgroundTasks,
+        params: dict,
+        request_id: object,
+        is_oauth_connection: bool,
+        protocol_version: str,
+        stream: _RequestStream | None,
+    ) -> Response:
+        """Run a stateless tools/call and return its final JSON-RPC response.
+
+        Missing client capability (-32021) maps to HTTP 400; every other
+        JSON-RPC error stays HTTP 200. Cancellation propagates.
+
+        Args:
+            request: FastAPI Request object.
+            background_tasks: FastAPI BackgroundTasks for async operations.
+            params: Validated tools/call params.
+            request_id: JSON-RPC request ID.
+            is_oauth_connection: True when the connection uses Bearer auth.
+            protocol_version: Requested stateless protocol version.
+            stream: This POST's SSE stream, or None for JSON-only clients.
+
+        Returns:
+            The stamped result or error as a JSON response.
+        """
+        try:
+            dispatched = await _dispatch_method(
+                "tools/call",
+                params,
+                request_id,
+                request,
+                background_tasks,
+                is_oauth_connection,
+                None,
+                protocol_version,
+                stream,
+            )
+        except MCPError as e:
+            logger.warning("MCP protocol error: %s (code: %s)", e.message, e.code)
+            status = 400 if e.code == _MISSING_REQUIRED_CLIENT_CAPABILITY else 200
+            return json_rpc_error(request_id, e.code, e.message, e.data, status_code=status)
+        except Exception as e:
+            logger.error("Internal error: %s", e, exc_info=True)
+            return json_rpc_error(request_id, -32603, "Internal error")
+        if isinstance(dispatched, Response):
+            return dispatched
+        return json_rpc_response(request_id, _stamp_stateless_result("tools/call", dispatched))
+
+    async def _serve_stateless_tools_call(
+        request: Request,
+        background_tasks: BackgroundTasks,
+        params: dict,
+        request_id: object,
+        is_oauth_connection: bool,
+        protocol_version: str,
+    ) -> Response:
+        """Serve a stateless tools/call as JSON or SSE.
+
+        JSON-only clients run the call inline. Clients that accept SSE run it
+        as a task: the first notification commits the response to SSE (HTTP
+        200); a call that finishes before any notification gets a plain JSON
+        response with its mapped status. If the client disconnects after the
+        response commits to SSE and before the final frame, the task is
+        cancelled and nothing is flushed. A disconnect before the first
+        notification is not observed; the call runs to completion and its
+        result is discarded.
+
+        Args:
+            request: FastAPI Request object.
+            background_tasks: FastAPI BackgroundTasks for async operations.
+            params: Validated tools/call params.
+            request_id: JSON-RPC request ID.
+            is_oauth_connection: True when the connection uses Bearer auth.
+            protocol_version: Requested stateless protocol version.
+
+        Returns:
+            A JSONResponse, or a StreamingResponse once a notification exists.
+        """
+        if "text/event-stream" not in request.headers.get("Accept", ""):
+            return await _stateless_call_outcome(
+                request, background_tasks, params, request_id, is_oauth_connection, protocol_version, None
+            )
+
+        stream = _CommitStream()
+
+        async def _call() -> Response:
+            outcome = await _stateless_call_outcome(
+                request, background_tasks, params, request_id, is_oauth_connection, protocol_version, stream
+            )
+            if stream.committed:
+                if not await stream.send(json.loads(_response_text(outcome))):
+                    logger.warning(
+                        "Client disconnected; response for request %.80r dropped before delivery", request_id
+                    )
+                await stream.send(None)
+            return outcome
+
+        task = asyncio.ensure_future(_call())
+        _running_calls.add(task)
+        task.add_done_callback(_running_calls.discard)
+
+        committed = asyncio.ensure_future(stream.first_message.wait())
+        try:
+            await asyncio.wait({task, committed}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+        finally:
+            committed.cancel()
+        if not stream.committed:
+            return task.result()
+
+        class _CancellingStreamingResponse(StreamingResponse):
+            """Cancels the call when the response ends before the call does."""
+
+            async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+                try:
+                    await super().__call__(scope, receive, send)
+                finally:
+                    stream.close()
+                    if not task.done():
+                        task.cancel()
+
+        return _CancellingStreamingResponse(stream.frames(), media_type="text/event-stream", headers=_sse_headers(None))
+
+    async def _handle_stateless(
+        request: Request,
+        background_tasks: BackgroundTasks,
+        body: dict,
+        method: str | None,
+        request_id: object,
+        params: dict,
+        is_oauth_connection: bool,
+    ) -> Response:
+        """Serve one stateless (2026-07-28 and later) request.
+
+        Never reads or creates a session and never returns Mcp-Session-Id.
+        Validation failures are HTTP 400; a method outside the routable set
+        is HTTP 404 with -32601.
+
+        Args:
+            request: FastAPI Request object.
+            background_tasks: FastAPI BackgroundTasks for async operations.
+            body: Parsed JSON-RPC body.
+            method: JSON-RPC method, or None for a client reply.
+            request_id: JSON-RPC request ID, echoed in every error.
+            params: Parsed params from the body.
+            is_oauth_connection: True when the connection uses Bearer auth.
+
+        Returns:
+            The 202 accepted response for replies and notifications, a JSON-RPC
+            error response, or the stamped result in the negotiated transport.
+        """
+        if method is None or "id" not in body:
+            return _accepted_response()
+
+        rejection = _stateless_rejection(request.headers, method, params, registry)
+        if rejection is not None:
+            code, message, data = rejection
+            logger.warning("Rejected stateless request: %s (code: %s)", message, code)
+            return json_rpc_error(request_id, code, message, data, status_code=400)
+
+        logger.info("Processing stateless method: %s (id: %.80r)", method, request_id)
+        routable = method in _stateless_routable_methods()
+        if _request_counter is not None:
+            with contextlib.suppress(Exception):  # Meter failure must not break request handling
+                # Unroutable names are client-chosen; a fixed label keeps metric cardinality bounded.
+                _request_counter.add(1, {"rpc.method": method if routable else "unknown"})
+
+        if not routable:
+            return json_rpc_error(request_id, -32601, f"Method not found: {method}", status_code=404)
+
+        stateless_version = request.headers["MCP-Protocol-Version"].strip()
+        if method == "tools/call":
+            return await _serve_stateless_tools_call(
+                request, background_tasks, params, request_id, is_oauth_connection, stateless_version
+            )
+
+        dispatch_result = await _dispatch_method(
+            method,
+            params,
+            request_id,
+            request,
+            background_tasks,
+            is_oauth_connection,
+            None,
+            stateless_version,
+        )
+        if isinstance(dispatch_result, Response):
+            return dispatch_result
+        return _format_response(_stamp_stateless_result(method, dispatch_result), request_id, request, None)
+
     def _validate_protocol_version(
         protocol_version: str | None,
     ) -> str:
@@ -2444,6 +3095,11 @@ def create_mcp_router(
         - tools/call: Execute tool with arguments
         - ping: Health check
 
+        Requests naming protocol version 2026-07-28 or later are served
+        statelessly (see Stateless Requests below) and support server/discover,
+        tools/list, tools/call, and the resources, prompts, and completion
+        methods the server has configured.
+
         Args:
             request: FastAPI Request object containing headers and body
 
@@ -2466,6 +3122,29 @@ def create_mcp_router(
             - 401: Authentication required or identity not found
             - 404: Session terminated, expired, or unknown (stateful mode)
             - 500: Internal server error (session creation failures)
+
+        Stateless Requests (2026-07-28 and later):
+            - Classified after the body is parsed: a date-shaped version at or
+              above 2026-07-28 in MCP-Protocol-Version (else
+              params._meta["io.modelcontextprotocol/protocolVersion"]), or a
+              non-date version when that _meta key is present
+            - No session is read or created and Mcp-Session-Id is ignored and
+              never returned
+            - Every failure below is HTTP 400 and echoes the request id, in
+              this order: missing MCP-Protocol-Version (-32020); missing or
+              malformed params._meta, protocolVersion, or clientCapabilities
+              (-32602); header differs from _meta version (-32020);
+              unsupported version (-32022, data supported/requested);
+              missing or different Mcp-Method (-32020); missing or different
+              Mcp-Name for tools/call, prompts/get, resources/read (-32020);
+              Mcp-Param-* disagreeing with x-mcp-header arguments (-32020);
+              invalid _meta logLevel (-32602)
+            - A method outside the routable set (initialize, ping,
+              logging/setLevel, subscriptions, unconfigured features) is
+              HTTP 404 with -32601; notifications are 202
+            - Results carry resultType, and cacheable ones ttlMs and cacheScope
+            - GET and DELETE with such a version header are HTTP 405 with
+              ``Allow: POST``
 
         Authentication:
             - Requires X-API-Key or Authorization: Bearer token
@@ -2568,7 +3247,19 @@ def create_mcp_router(
                 return parsed
             body, method, request_id, params = parsed
 
-            # 3. Protocol version
+            # 3. Stateless protocol versions are served without a session
+            if _is_stateless_request(request.headers.get("MCP-Protocol-Version"), params):
+                return await _handle_stateless(
+                    request,
+                    background_tasks,
+                    body,
+                    method,
+                    request_id,
+                    params,
+                    _bearer_token is not None,
+                )
+
+            # 3b. Protocol version
             protocol_version = _validate_protocol_version(request.headers.get("MCP-Protocol-Version"))
 
             # Client replies are matched against the session that issued the request.
@@ -2631,7 +3322,7 @@ def create_mcp_router(
             return json_rpc_error(
                 request_id=body.get("id") if body and isinstance(body, dict) else None,
                 code=-32603,
-                message=f"Internal error: {e}",
+                message="Internal error",
             )
         except asyncio.CancelledError:
             # A cancelled call gets no JSON-RPC reply; a real server-task cancellation propagates.
@@ -2659,7 +3350,7 @@ def create_mcp_router(
             return json_rpc_error(
                 request_id=body.get("id") if body and isinstance(body, dict) else None,
                 code=-32603,
-                message=f"Internal error: {e}",
+                message="Internal error",
             )
 
     return router
@@ -3224,22 +3915,41 @@ def handle_initialize(
         >>> result["serverInfo"]["title"]
         'My Server'
     """
-    server_info_icons = (server_info or {}).get("icons")
-    if server_info_icons:
-        try:
-            _validate_icons(server_info_icons)
-        except ValidationError as e:
-            raise MCPError(code=-32602, message=f"Invalid server_info icon: {e}") from e
-
-    from fastapi_mcp_router import __version__  # deferred to avoid circular import
-
-    default_info: dict[str, object] = {"name": "fastapi-mcp-router", "version": __version__}
     return {
         "protocolVersion": protocol_version,
         "capabilities": {"tools": {}},
-        "serverInfo": {**default_info, **(server_info or {})},
+        "serverInfo": _merged_server_info(server_info),
         # Optional: include sessionId for stateful sessions
         # "sessionId": str(uuid.uuid4())
+    }
+
+
+def handle_server_discover(
+    capabilities: dict[str, object],
+    server_info: ServerInfo | None = None,
+) -> dict[str, object]:
+    """Handle a stateless server/discover request.
+
+    Args:
+        capabilities: Capabilities the server advertises.
+        server_info: Optional custom server metadata merged over the defaults.
+
+    Returns:
+        Dictionary with supportedVersions (newest first), capabilities, and
+        the merged server info under ``_meta``.
+
+    Raises:
+        MCPError: Code -32602 if an icon in ``server_info`` fails validation.
+
+    Example:
+        >>> result = handle_server_discover({"tools": {}})
+        >>> result["supportedVersions"][0]
+        '2026-07-28'
+    """
+    return {
+        "supportedVersions": list(_ALL_PROTOCOL_VERSIONS),
+        "capabilities": capabilities,
+        "_meta": {_META_SERVER_INFO: _merged_server_info(server_info)},
     }
 
 

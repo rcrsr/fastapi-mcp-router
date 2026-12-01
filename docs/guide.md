@@ -241,6 +241,29 @@ async def send(message: str, db=Depends(get_db)) -> dict:
     return {"sent": True}
 ```
 
+### x-mcp-header Tools
+
+On `2026-07-28`, a client mirrors selected tool arguments into `Mcp-Param-<Name>` request headers so gateways can route on them without parsing the body. Mark a property with `x-mcp-header`:
+
+```python
+from typing import Annotated
+
+from pydantic import Field
+
+
+@mcp.tool()
+async def query(
+    sql: str,
+    region: Annotated[str, Field(json_schema_extra={"x-mcp-header": "Region"})],
+) -> dict:
+    """Run a query in a region."""
+    return {"region": region}
+```
+
+Or set it in an explicit `input_schema`: `{"type": "object", "properties": {"region": {"type": "string", "x-mcp-header": "Region"}}, "required": ["region"]}`. The header name must be a valid HTTP token (letters, digits and ``!#$%&'*+-.^_`|~``), unique per tool ignoring case, and the property must be a `string`, `integer`, `number`, or `boolean`. An invalid annotation raises `ValueError` at registration.
+
+For a call like `{"region": "eu"}` the client sends `Mcp-Param-Region: eu`. Mirrored values are visible to proxies and intermediaries, so do not mirror secrets; the router redacts `Mcp-Param-*` from its own debug logs. The router returns HTTP 400 with `-32020` when the header differs from the body value, is missing while the body has a value, is present while the body has none, or carries a malformed `=?base64?...?=` value. Non-string values compare as JSON text. See the [reference](reference.md#x-mcp-header-rules) for the full rules.
+
 ## Resources
 
 ### Decorator-Based Resources
@@ -417,7 +440,18 @@ async def train_model(dataset: str, progress: ProgressCallback) -> dict:
 | `total` | `int` | Total units |
 | `message` | `str \| None` | Optional status text |
 
-In stateful mode, each call emits a `notifications/progress` SSE event only when the client supplied a `progressToken` in the request `_meta`; otherwise the call is a no-op. In stateless mode, progress calls are silently dropped (a no-op callback is injected). Tools without `progress` in their signature are unaffected.
+On `2026-07-28` requests, see [ToolContext on 2026-07-28](#toolcontext-on-2026-07-28). In stateful mode on earlier versions, each call emits a `notifications/progress` SSE event only when the client supplied a `progressToken` in the request `_meta`; otherwise the call is a no-op. In stateless mode (no session store) on earlier versions, progress calls are silently dropped (a no-op callback is injected). Tools without `progress` in their signature are unaffected.
+
+## ToolContext on 2026-07-28
+
+On `2026-07-28` requests there is no session, so `ToolContext` is bound from the request itself (the class is the same):
+
+- **Progress** (`ctx.report_progress()` and injected `ProgressCallback`) is bound only when the client accepts `text/event-stream` and `_meta` carries a `progressToken`. Each call emits `notifications/progress` on the POST's own SSE stream. Otherwise it is a no-op.
+- **Log** (`ctx.log()`) is bound only when the client accepts `text/event-stream` and `_meta["io.modelcontextprotocol/logLevel"]` is a valid level. Messages at or above that level are emitted on the same stream; without a `logLevel` it is a no-op.
+- **Sample and elicit** (`ctx.sample()`, `ctx.elicit()`) never send a server-to-client request. If the capability is not declared in `_meta` `clientCapabilities`, the call raises `MCPError` `-32021` with `data.requiredCapabilities` (for example `{"sampling": {}}`), returned as HTTP 400 when no SSE frame has been sent yet. If the capability is declared, the call raises `-32601`.
+- **Cancellation:** once a progress or log frame has been sent, a client disconnect before the final response cancels the running tool and nothing is flushed. A disconnect before the first frame is not observed: the tool runs to completion and its result is discarded. JSON-only clients run the tool inline.
+
+The first progress or log message commits the response to SSE (HTTP 200); a call that finishes before any message gets a plain JSON response.
 
 ## SSE Event Delivery
 
@@ -770,9 +804,9 @@ Without `opentelemetry-api` installed, all tracing is a silent no-op. The librar
 
 ## Protocol Details
 
-- **Protocol versions**: 2025-11-25 (primary), 2025-06-18 and 2025-03-26 accepted; requested versions clamp to the highest supported version <= the request
+- **Protocol versions**: 2026-07-28 (stateless: per-request `_meta` and headers, `server/discover`, never clamped), 2025-11-25, 2025-06-18, and 2025-03-26 (legacy; requested versions clamp to the highest supported version <= the request)
 - **Transport**: Streamable HTTP (POST with JSON or SSE response). Legacy SSE GET via `legacy_sse=True`.
 - **Header**: `MCP-Protocol-Version` required on every POST request
-- **Responses**: All JSON-RPC responses use HTTP 200 (errors are at protocol level)
+- **Responses**: Legacy versions answer all JSON-RPC responses with HTTP 200. On 2026-07-28, validation errors are HTTP 400, an unroutable method is 404, and other JSON-RPC errors stay 200 (see the reference)
 - **Notifications and client responses**: Return HTTP 202 Accepted with an empty body
 - **Observability**: Optional OTel spans and counters via `fastapi-mcp-router[otel]`

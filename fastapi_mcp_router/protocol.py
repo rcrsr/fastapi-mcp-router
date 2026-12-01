@@ -178,13 +178,15 @@ def json_rpc_error(
     code: int,
     message: str,
     data: dict[str, object] | None = None,
+    status_code: int = 200,
 ) -> JSONResponse:
     """
     Create JSON-RPC 2.0 error response.
 
     Formats an error response according to the JSON-RPC 2.0 specification.
-    The response uses HTTP 200 status code because the error is at the
-    JSON-RPC protocol level, not the HTTP transport level.
+    The response uses HTTP 200 status code by default because the error is at
+    the JSON-RPC protocol level, not the HTTP transport level. Callers may
+    override the status for transport-level rejections.
 
     Args:
         request_id: Request identifier from original JSON-RPC request. Can be
@@ -195,13 +197,15 @@ def json_rpc_error(
             -32601: Method not found
             -32602: Invalid params
             -32603: Internal error
-            -32000 to -32099: Server error (implementation defined)
+            -32020 to -32099: Reserved for protocol-defined errors
+            -32000 to -32019: Server error (implementation defined)
         message: Human-readable error description string.
         data: Optional additional error information. Only included in response
             if not None. Can contain debug details, stack traces, etc.
+        status_code: HTTP status code for the response (default 200).
 
     Returns:
-        FastAPI JSONResponse with status 200 and JSON-RPC formatted error body.
+        FastAPI JSONResponse with the given status (default 200) and JSON-RPC formatted error body.
 
     Examples:
         >>> response = json_rpc_error("req-123", -32601, "Method not found")
@@ -240,7 +244,7 @@ def json_rpc_error(
         error["data"] = data
 
     return JSONResponse(
-        status_code=200,
+        status_code=status_code,
         content={
             "jsonrpc": "2.0",
             "id": request_id,

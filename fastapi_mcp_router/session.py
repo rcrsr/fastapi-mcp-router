@@ -757,18 +757,7 @@ class ProgressTracker:
         Returns:
             None
         """
-        params: dict[str, object] = {
-            "progressToken": request_id,
-            "progress": current,
-            "total": total,
-        }
-        if message is not None:
-            params["message"] = message
-        notification: dict[str, object] = {
-            "jsonrpc": "2.0",
-            "method": "notifications/progress",
-            "params": params,
-        }
+        notification = _build_progress_notification(request_id, current, total, message)
         try:
             if send is not None:
                 await send(notification)
@@ -881,6 +870,72 @@ def _normalise_log_level(level: object) -> str:
             message=f"Invalid log level: {level!r}. Valid levels: {valid}",
         )
     return normalised
+
+
+def _log_level_enabled(level: str, min_level: str) -> bool:
+    """Return True when a normalised level is at or above the minimum level.
+
+    Args:
+        level: Normalised (lowercase) level of the message.
+        min_level: Normalised (lowercase) minimum level threshold.
+
+    Returns:
+        True if the message should be emitted.
+    """
+    return _LOG_LEVEL_PRIORITY[level] >= _LOG_LEVEL_PRIORITY[min_level]
+
+
+def _build_progress_notification(
+    progress_token: str | int,
+    current: int,
+    total: int,
+    message: str | None = None,
+) -> dict[str, object]:
+    """Build a notifications/progress JSON-RPC notification.
+
+    Args:
+        progress_token: Progress token emitted unchanged.
+        current: Units of work completed.
+        total: Total units of work expected.
+        message: Optional status message; omitted when None.
+
+    Returns:
+        JSON-RPC notification dict.
+    """
+    params: dict[str, object] = {
+        "progressToken": progress_token,
+        "progress": current,
+        "total": total,
+    }
+    if message is not None:
+        params["message"] = message
+    return {
+        "jsonrpc": "2.0",
+        "method": "notifications/progress",
+        "params": params,
+    }
+
+
+def _build_log_notification(level: str, logger_name: str, data: object) -> dict[str, object]:
+    """Build a notifications/message JSON-RPC notification.
+
+    Args:
+        level: Normalised log level string.
+        logger_name: Logger name identifying the source component.
+        data: Serialisable log payload.
+
+    Returns:
+        JSON-RPC notification dict.
+    """
+    return {
+        "jsonrpc": "2.0",
+        "method": "notifications/message",
+        "params": {
+            "level": level,
+            "logger": logger_name,
+            "data": data,
+        },
+    }
 
 
 _CLIENT_ERROR_MESSAGE_LIMIT = 200
@@ -1166,17 +1221,9 @@ class MCPLoggingHandler:
         """
         normalised = _normalise_log_level(level)
         min_level = self._levels.get(session_id, self._DEFAULT_LEVEL)
-        if _LOG_LEVEL_PRIORITY[normalised] < _LOG_LEVEL_PRIORITY[min_level]:
+        if not _log_level_enabled(normalised, min_level):
             return
-        notification: dict[str, object] = {
-            "jsonrpc": "2.0",
-            "method": "notifications/message",
-            "params": {
-                "level": normalised,
-                "logger": logger,
-                "data": data,
-            },
-        }
+        notification = _build_log_notification(normalised, logger, data)
         try:
             if send is not None:
                 await send(notification)

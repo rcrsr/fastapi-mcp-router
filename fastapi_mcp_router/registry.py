@@ -10,6 +10,8 @@ Classes:
 """
 
 import json
+import logging
+import re
 import types
 from collections.abc import AsyncGenerator, Callable
 from inspect import Parameter, Signature, iscoroutinefunction, signature
@@ -20,6 +22,8 @@ from pydantic import BaseModel, TypeAdapter
 from fastapi_mcp_router.exceptions import MCPError, ToolError
 
 F = TypeVar("F", bound=types.FunctionType)
+
+logger = logging.getLogger(__name__)
 
 
 def _is_type_or_contains_type(annotation: object, target_type: type, type_name: str) -> bool:
@@ -166,6 +170,56 @@ def _is_tool_context_annotation(annotation: object) -> bool:
     return _is_type_or_contains_type(annotation, ToolContext, "ToolContext")
 
 
+_MCP_HEADER_KEY = "x-mcp-header"
+_MCP_HEADER_TYPES = ("string", "integer", "number", "boolean")
+# RFC 9110 token: the characters a header field name may contain.
+_HTTP_TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+
+
+def _collect_mcp_headers(tool_name: str, schema: dict[str, object]) -> dict[str, str]:
+    """Collect and validate x-mcp-header annotations from a tool input schema.
+
+    Args:
+        tool_name: Tool name, used in error messages.
+        schema: JSON schema for the tool input.
+
+    Returns:
+        Mapping of property name to header name; empty when none are declared.
+
+    Raises:
+        ValueError: If a header value is not a non-empty string, is not a
+            valid HTTP token (RFC 9110 tchar set), duplicates another
+            header ignoring case, or annotates a property whose type is not
+            string, integer, number or boolean.
+    """
+    properties = schema.get("properties")
+    if not isinstance(properties, dict):
+        return {}
+
+    headers: dict[str, str] = {}
+    seen: dict[str, str] = {}
+    for prop_name, prop_schema in properties.items():
+        if not isinstance(prop_schema, dict) or _MCP_HEADER_KEY not in prop_schema:
+            continue
+        where = f"Tool {tool_name!r} property {prop_name!r}"
+        header = prop_schema[_MCP_HEADER_KEY]
+        if not isinstance(header, str) or not header:
+            raise ValueError(f"{where}: {_MCP_HEADER_KEY} must be a non-empty string")
+        if not _HTTP_TOKEN.fullmatch(header):
+            raise ValueError(
+                f"{where}: {_MCP_HEADER_KEY} {header!r} must be a valid HTTP token "
+                "(letters, digits and !#$%&'*+-.^_`|~ only)"
+            )
+        if prop_schema.get("type") not in _MCP_HEADER_TYPES:
+            raise ValueError(f"{where}: {_MCP_HEADER_KEY} requires a string, integer, number or boolean property")
+        folded = header.lower()
+        if folded in seen:
+            raise ValueError(f"{where}: duplicate {_MCP_HEADER_KEY} {header!r} (also used by {seen[folded]!r})")
+        seen[folded] = prop_name
+        headers[prop_name] = header
+    return headers
+
+
 class ToolDefinition:
     """Internal storage for tool metadata.
 
@@ -185,6 +239,7 @@ class ToolDefinition:
             against Icon at registration time in MCPToolRegistry.tool(),
             then stored here verbatim (not the validated model dump) so
             vendor-specific keys survive unmodified.
+        mcp_headers: Mapping of input property name to its x-mcp-header name
     """
 
     name: str
@@ -196,6 +251,7 @@ class ToolDefinition:
     output_schema: dict[str, object] | None
     title: str | None
     icons: list[dict[str, object]] | None
+    mcp_headers: dict[str, str]
 
     def __init__(
         self,
@@ -208,6 +264,7 @@ class ToolDefinition:
         output_schema: dict[str, object] | None = None,
         title: str | None = None,
         icons: list[dict[str, object]] | None = None,
+        mcp_headers: dict[str, str] | None = None,
     ) -> None:
         """Initialize tool definition.
 
@@ -221,6 +278,7 @@ class ToolDefinition:
             output_schema: Optional JSON schema describing structured tool output
             title: Optional human-readable display label, distinct from name
             icons: Optional list of icon descriptors, verbatim dicts
+            mcp_headers: Mapping of input property name to x-mcp-header name
         """
         self.name = name
         self.description = description
@@ -231,6 +289,7 @@ class ToolDefinition:
         self.output_schema = output_schema
         self.title = title
         self.icons = icons
+        self.mcp_headers = mcp_headers or {}
 
 
 class MCPToolRegistry:
@@ -418,6 +477,7 @@ class MCPToolRegistry:
                 schema = self._generate_schema(func)
             else:
                 schema = input_schema
+            mcp_headers = _collect_mcp_headers(tool_name, schema)
 
             # Detect AsyncGenerator[dict, None] return annotation
             try:
@@ -455,6 +515,7 @@ class MCPToolRegistry:
                 output_schema=output_schema,
                 title=title,
                 icons=icons,
+                mcp_headers=mcp_headers,
             )
 
             return func
@@ -607,7 +668,8 @@ class MCPToolRegistry:
 
         Returns list of tool definitions in MCP format with name, description,
         inputSchema, and optional title/annotations/outputSchema/icons fields.
-        Used by MCP protocol to expose available tools to clients.
+        Used by MCP protocol to expose available tools to clients. Order is
+        deterministic: tools appear in registration order on every call.
 
         Args:
             protocol_version: Negotiated MCP protocol version string (e.g.
@@ -720,6 +782,22 @@ class MCPToolRegistry:
             'greet'
         """
         return list(self._tools.values())
+
+    def get_tool(self, name: str) -> ToolDefinition | None:
+        """Return the registered tool definition by name.
+
+        Args:
+            name: Tool name to look up.
+
+        Returns:
+            The stored ToolDefinition (not a copy), or None if not registered.
+
+        Example:
+            >>> tools = MCPToolRegistry()
+            >>> tools.get_tool("missing") is None
+            True
+        """
+        return self._tools.get(name)
 
     async def call_tool(
         self,
@@ -892,8 +970,9 @@ class MCPToolRegistry:
             if "missing" in error_msg or "unexpected" in error_msg or "argument" in error_msg:
                 raise MCPError(code=-32602, message=f"Invalid arguments: {e}") from e
             else:
-                # Internal type error during execution
-                raise MCPError(code=-32603, message=f"Tool execution failed: {e}") from e
+                # Internal type error during execution; detail stays server-side
+                logger.error("Tool %r execution failed: %s", name, e, exc_info=True)
+                raise MCPError(code=-32603, message="Tool execution failed") from e
         except ToolError:
             # Re-raise ToolError without wrapping
             # Let router handler convert to isError: true response
@@ -902,7 +981,8 @@ class MCPToolRegistry:
             # Re-raise MCPError without wrapping
             raise
         except Exception as e:
-            raise MCPError(code=-32603, message=f"Tool execution failed: {e}") from e
+            logger.error("Tool %r execution failed: %s", name, e, exc_info=True)
+            raise MCPError(code=-32603, message="Tool execution failed") from e
 
     async def _inject_parameters(
         self,

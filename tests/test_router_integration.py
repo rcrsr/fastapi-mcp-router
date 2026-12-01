@@ -697,8 +697,8 @@ def test_protocol_version_malformed_header_returns_json_rpc_error(client: TestCl
 
 
 @pytest.mark.integration
-def test_protocol_version_above_max_clamps_to_newest_supported(client: TestClient):
-    """Test a requested version above the max supported clamps to the newest."""
+def test_stateless_protocol_version_without_meta_is_rejected(client: TestClient):
+    """Test a 2026-07-28 header with no _meta is a 400 invalid-params error."""
     request = make_jsonrpc_request(
         method="initialize",
         params={"protocolVersion": "2026-07-28"},
@@ -706,6 +706,23 @@ def test_protocol_version_above_max_clamps_to_newest_supported(client: TestClien
     )
 
     response = post_mcp(client, request, protocol_version="2026-07-28")
+
+    assert response.status_code == 400
+    data = response.json()
+    assert data["error"]["code"] == -32602
+    assert data["id"] == 1
+
+
+@pytest.mark.integration
+def test_protocol_version_above_max_clamps_to_newest_supported(client: TestClient):
+    """Test a requested legacy-era version above the max supported clamps to the newest."""
+    request = make_jsonrpc_request(
+        method="initialize",
+        params={"protocolVersion": "2026-01-01"},
+        request_id=1,
+    )
+
+    response = post_mcp(client, request, protocol_version="2026-01-01")
 
     assert response.status_code == 200
     data = response.json()
