@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Dependency sweep:** Bumped dev pins (httpx 0.29.0, pytest 9.2.0, pytest-asyncio 1.5.0, ruff 0.17.6, ty 0.0.115, uvicorn 0.55.0, lefthook 2.2.4, build 1.6.1) and SHA-pinned GitHub Actions (setup-uv v10.4.0, setup-python v7.1.0, setup-node v7.1.0, upload-artifact v7.0.2, pypi-publish v1.14.3). Runtime floors unchanged; verified against fastapi 0.165.0 and pydantic 2.14.4.
+- **Dependency sweep:** Bumped dev pins (httpx 0.29.0, pytest 9.2.0, pytest-asyncio 1.5.0, ruff 0.17.6, ty 0.0.115, uvicorn 0.55.0, lefthook 2.2.4, build 1.6.1) and SHA-pinned GitHub Actions (setup-uv v10.4.0, setup-python v7.1.0, setup-node v7.1.0, upload-artifact v7.0.2, pypi-publish v1.14.3). Runtime floors unchanged; verified against fastapi 0.165.0 and pydantic 2.14.4. ([#23](https://github.com/rcrsr/fastapi-mcp-router/pull/23))
 
 ## [0.4.0] - 2026-09-08
 
