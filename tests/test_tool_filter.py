@@ -243,3 +243,31 @@ async def test_handle_tools_call_rejects_excluded_tool_without_invoking_handler(
     assert exc_info.value.code == -32601
     assert exc_info.value.message == "Tool not found: hidden"
     assert counter.calls == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sse", [False, True], ids=["json", "sse"])
+async def test_stateless_tools_call_runs_tool_filter_once(sse: bool, counter: _Fixture) -> None:
+    """tool_filter is evaluated a single time per stateless tools/call."""
+    filter_calls: list[bool] = []
+
+    def tool_filter(is_oauth: bool) -> list[str] | None:
+        filter_calls.append(is_oauth)
+        return ["hidden"]
+
+    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+        return True
+
+    app = FastAPI()
+    app.include_router(
+        create_mcp_router(counter.registry, auth_validator=auth_validator, tool_filter=tool_filter), prefix="/mcp"
+    )
+    transport = _Transport("stateless", stateless=True, store=False, sse=sse)
+    headers, body = _call_request(transport, BEARER, "visible")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/mcp", json=body, headers=headers)
+
+    assert response.status_code == 200
+    assert _decode(response)["result"]["content"][0]["text"] == "visible"
+    assert filter_calls == [True]

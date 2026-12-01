@@ -587,6 +587,9 @@ class McpSessionData:
         connection_id: UUID of associated connection (for API key auth), None for OAuth auth
         last_event_id: Last event sequence number delivered to this session
         created_at: Timestamp when the session was created
+        owner: Identity of the caller that created the session, or None for an
+            unbound session. Callback stores must persist it and return it from
+            ``session_getter``; the router rejects other callers' requests.
     """
 
     session_id: str
@@ -594,3 +597,4 @@ class McpSessionData:
     connection_id: UUID | None
     last_event_id: int
     created_at: datetime
+    owner: str | None = None
