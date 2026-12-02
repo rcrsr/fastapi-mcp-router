@@ -978,3 +978,181 @@ async def test_start_task_after_shutdown_is_refused():
         response = await _call(client, "work")
 
     assert _error(response)["code"] == -32603
+
+
+_Event = tuple[str, str, dict[str, object], object, object]
+
+
+def _recording_manager() -> tuple[_TaskManager, list[_Event]]:
+    events: list[_Event] = []
+
+    def record_event(record: tasks_module._TaskRecord) -> None:
+        events.append((record.status, record.last_updated_at, dict(record.input_requests), record.result, record.error))
+
+    return _TaskManager(on_change=record_event), events
+
+
+_REQUEST: dict[str, object] = {"method": "m", "params": {}}
+
+
+@pytest.mark.unit
+def test_on_change_is_not_called_on_create():
+    manager, events = _recording_manager()
+
+    manager.create("a")
+
+    assert events == []
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_on_change_fires_once_per_input_request_and_answer():
+    manager, events = _recording_manager()
+    record = manager.create("a")
+
+    first = asyncio.create_task(manager.await_input(record, "k1", _REQUEST))
+    await asyncio.sleep(0)
+    assert [(e[0], set(e[2])) for e in events] == [("input_required", {"k1"})]
+
+    second = asyncio.create_task(manager.await_input(record, "k2", _REQUEST))
+    await asyncio.sleep(0)
+    assert len(events) == 2
+    assert events[1][0] == "input_required"
+    assert set(events[1][2]) == {"k1", "k2"}
+
+    manager.update(record.task_id, "a", {"k1": "x"})
+    await asyncio.sleep(0)
+    assert len(events) == 3
+    assert events[2][0] == "input_required"
+    assert set(events[2][2]) == {"k2"}
+
+    manager.update(record.task_id, "a", {"k2": "y"})
+    await asyncio.sleep(0)
+    assert len(events) == 4
+    assert events[3][0] == "working"
+    assert events[3][2] == {}
+    assert first.result() == "x"
+    assert second.result() == "y"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_on_change_fires_working_once_when_a_parked_waiter_is_cancelled():
+    manager, events = _recording_manager()
+    record = manager.create("a")
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(manager.await_input(record, "k", _REQUEST), timeout=0.01)
+
+    assert [e[0] for e in events] == ["input_required", "working"]
+    assert set(events[0][2]) == {"k"}
+    assert events[1][2] == {}
+
+
+@pytest.mark.unit
+def test_on_change_fires_one_terminal_event_for_complete_fail_and_cancel():
+    manager, events = _recording_manager()
+    completed = manager.create("a")
+    failed = manager.create("a")
+    cancelled = manager.create("a")
+
+    manager.complete(completed, {"content": []})
+    manager.fail(failed, -32603, "Internal error")
+    manager.cancel(cancelled.task_id, "a")
+
+    assert [e[0] for e in events] == ["completed", "failed", "cancelled"]
+    assert events[0][3] == {"content": []}
+    assert events[0][4] is None
+    assert events[1][3] is None
+    assert events[1][4] == {"code": -32603, "message": "Internal error"}
+    assert events[2][2] == {}
+    assert events[2][3] is None
+    assert events[2][4] is None
+
+
+@pytest.mark.unit
+def test_on_change_is_not_called_on_no_op_terminal_paths():
+    manager, events = _recording_manager()
+    record = manager.create("a")
+    manager.complete(record, {"content": []})
+    assert len(events) == 1
+
+    manager.complete(record, {})
+    manager.fail(record, -1, "x")
+    manager.mark_cancelled(record)
+    manager.cancel(record.task_id, "a")
+    manager.update(record.task_id, "a", {"k": 1})
+
+    assert len(events) == 1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_on_change_is_not_called_when_update_answers_nothing():
+    manager, events = _recording_manager()
+    record = manager.create("a")
+    waiter = asyncio.create_task(manager.await_input(record, "k", _REQUEST))
+    await asyncio.sleep(0)
+
+    manager.update(record.task_id, "a", {"other": 1})
+
+    assert len(events) == 1
+    waiter.cancel()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_on_change_fires_cancelled_for_expired_non_terminal_record_only(monkeypatch):
+    manager, events = _recording_manager()
+    live = manager.create("a")
+    done = manager.create("a")
+    manager.complete(done, {"content": []})
+    events.clear()
+    monkeypatch.setattr(tasks_module, "_TASK_TTL_MS", 0)
+
+    with pytest.raises(MCPError):
+        manager.get(live.task_id, "a")
+
+    assert [e[0] for e in events] == ["cancelled"]
+    assert events[0][1] == live.last_updated_at
+    assert events[0][2] == {}
+    assert events[0][3] is None
+    assert events[0][4] is None
+
+
+@pytest.mark.unit
+def test_on_change_fires_per_non_terminal_record_on_cancel_all():
+    manager, events = _recording_manager()
+    first = manager.create("a")
+    second = manager.create("b")
+    done = manager.create("a")
+    manager.complete(done, {"content": []})
+    events.clear()
+
+    manager.cancel_all()
+
+    assert [e[0] for e in events] == ["cancelled", "cancelled"]
+    assert {e[1] for e in events} == {first.last_updated_at, second.last_updated_at}
+    assert all(e[2] == {} and e[3] is None and e[4] is None for e in events)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_on_change_sees_the_last_updated_at_the_record_holds_at_call_time(monkeypatch):
+    counter = iter(range(1, 100))
+    monkeypatch.setattr(tasks_module, "_now_iso", lambda: f"stamp-{next(counter)}")
+    manager, events = _recording_manager()
+    record = manager.create("a")
+    created_at = record.last_updated_at
+
+    waiter = asyncio.create_task(manager.await_input(record, "k", _REQUEST))
+    await asyncio.sleep(0)
+    manager.update(record.task_id, "a", {"k": "x"})
+    await waiter
+    manager.complete(record, {"content": []})
+
+    stamps = [e[1] for e in events]
+    assert [e[0] for e in events] == ["input_required", "working", "completed"]
+    assert len({created_at, *stamps}) == 4
+    assert stamps == sorted(stamps, key=lambda stamp: int(stamp.removeprefix("stamp-")))
+    assert stamps[-1] == record.last_updated_at

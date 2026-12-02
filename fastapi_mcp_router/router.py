@@ -212,6 +212,7 @@ _MCP_NAME_PARAM: dict[str, str] = {
 
 # Extension key that enables the tasks methods when present in ``extensions``.
 _TASKS_EXTENSION = "io.modelcontextprotocol/tasks"
+_TASKS_NOTIFICATION_METHOD = "notifications/tasks"
 _TASK_METHODS = ("tasks/get", "tasks/update", "tasks/cancel")
 
 _DATE_SHAPE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
@@ -1697,7 +1698,48 @@ def create_mcp_router(
             raise ValueError(f"Invalid server_info icon: {e}") from e
 
     extensions_snapshot = _snapshot_extensions(extensions)
-    _task_manager = _TaskManager(max_tasks_per_caller) if _TASKS_EXTENSION in extensions_snapshot else None
+    # Per-stream task notification feeds, keyed by task id. In-process only: task state is per-process too.
+    task_feeds: dict[str, list[list[dict]]] = {}
+
+    def _task_notification(record: _TaskRecord) -> dict | None:
+        """Build the notifications/tasks message for a record, or None when it is not strict JSON."""
+        params = {key: value for key, value in _task_manager_ref().detailed(record).items() if key != "resultType"}
+        message = {"jsonrpc": "2.0", "method": _TASKS_NOTIFICATION_METHOD, "params": params}
+        try:
+            json.dumps(message, allow_nan=False)
+        except (TypeError, ValueError):
+            logger.error("Task %s notification is not serializable; skipping", record.task_id)
+            return None
+        return message
+
+    def _push_to_feed(feed: list[dict], message: dict, task_id: str) -> None:
+        if len(feed) >= _QUEUE_MAX:
+            logger.warning("Task notification feed full for task %s; dropping notification", task_id)
+            return
+        feed.append(message)
+
+    def _on_task_change(record: _TaskRecord) -> None:
+        # Runs synchronously inside the manager; it must never raise.
+        try:
+            feeds = task_feeds.get(record.task_id)
+            if not feeds:
+                return
+            message = _task_notification(record)
+            if message is None:
+                return
+            for feed in feeds:
+                _push_to_feed(feed, message, record.task_id)
+        except Exception:
+            logger.exception("Failed to queue task notification for task %s", record.task_id)
+
+    def _task_manager_ref() -> _TaskManager:
+        return cast(_TaskManager, _task_manager)
+
+    _task_manager = (
+        _TaskManager(max_tasks_per_caller, on_change=_on_task_change)
+        if _TASKS_EXTENSION in extensions_snapshot
+        else None
+    )
     _shutdown_watcher: asyncio.Task[None] | None = None
 
     _tracer: Any = get_tracer(enable_telemetry)
@@ -3872,6 +3914,14 @@ def create_mcp_router(
         queue until the server shuts down, the client disconnects, or the
         session expires.
 
+        When the tasks extension is enabled, ``notifications.taskIds`` opts in
+        to ``notifications/tasks`` for the listed tasks: the ack echoes the
+        agreed ids (owned, unexpired; others are silently omitted), a current
+        state notification follows per agreed task, then one per status change.
+        Task notifications travel an in-process per-stream feed, not the session
+        store, so they are per-process; delivery is best-effort and a full feed
+        drops the newest notification.
+
         Args:
             request: FastAPI Request object.
             params: Parsed params from the body.
@@ -3905,6 +3955,18 @@ def create_mcp_router(
                 )
             if len(uris) > _SUBSCRIPTIONS_MAX:
                 return json_rpc_error(request_id, -32602, f"Subscription limit exceeded (max {_SUBSCRIPTIONS_MAX})")
+        requested_task_ids: list[str] = []
+        if _task_manager is not None and "taskIds" in notifications:
+            try:
+                _require_tasks_declared(params)
+            except MCPError as e:
+                return json_rpc_error(request_id, e.code, e.message, e.data, status_code=400)
+            raw_task_ids = notifications["taskIds"]
+            if not isinstance(raw_task_ids, list) or not all(isinstance(task_id, str) for task_id in raw_task_ids):
+                return json_rpc_error(request_id, -32602, "Invalid params: taskIds must be an array of strings")
+            if len(raw_task_ids) > _SUBSCRIPTIONS_MAX:
+                return json_rpc_error(request_id, -32602, f"Subscription limit exceeded (max {_SUBSCRIPTIONS_MAX})")
+            requested_task_ids = list(dict.fromkeys(raw_task_ids))
         if "text/event-stream" not in request.headers.get("Accept", ""):
             return json_rpc_error(
                 request_id, -32600, "subscriptions/listen requires Accept: text/event-stream", status_code=400
@@ -3946,7 +4008,19 @@ def create_mcp_router(
             else:
                 open_listen_streams.pop(caller, None)
 
+        def _unregister_feed() -> None:
+            for task_id in agreed_task_ids:
+                feeds = task_feeds.get(task_id)
+                if feeds is None:
+                    continue
+                # Identity, not equality: idle feeds on the same task compare equal.
+                feeds[:] = [feed for feed in feeds if feed is not task_feed]
+                if not feeds:
+                    del task_feeds[task_id]
+
         created_id: str | None = None
+        task_feed: list[dict] = []
+        agreed_task_ids: list[str] = []
         try:
             listen_session = await store.create(
                 protocol_version=request.headers["MCP-Protocol-Version"].strip(),
@@ -3957,13 +4031,26 @@ def create_mcp_router(
             listen_session.owner = caller
             listen_session.subscriptions = set(watched_uris)
             await store.update(listen_session)
+            # No await from here to the first yield: agreement, registration and snapshots are atomic.
+            for task_id in requested_task_ids:
+                try:
+                    record = _task_manager_ref().get(task_id, caller)
+                except MCPError:
+                    continue
+                agreed_task_ids.append(task_id)
+                task_feeds.setdefault(task_id, []).append(task_feed)
+                snapshot = _task_notification(record)
+                if snapshot is not None:
+                    _push_to_feed(task_feed, snapshot, task_id)
         except MCPError as e:
+            _unregister_feed()
             _release_slot()
             if created_id is not None:
                 await _discard_listen_session(created_id)
             logger.warning("MCP protocol error: %s (code: %s)", e.message, e.code)
             return json_rpc_error(request_id, e.code, e.message, e.data)
         except BaseException:
+            _unregister_feed()
             _release_slot()
             if created_id is not None:
                 await _discard_listen_session(created_id)
@@ -3988,7 +4075,14 @@ def create_mcp_router(
             if method == "notifications/resources/updated":
                 message_params = message.get("params")
                 return isinstance(message_params, dict) and message_params.get("uri") in watched_uris
+            if method == _TASKS_NOTIFICATION_METHOD:
+                message_params = message.get("params")
+                return isinstance(message_params, dict) and message_params.get("taskId") in agreed_task_set
             return method in wanted_methods
+
+        agreed_task_set = frozenset(agreed_task_ids)
+        if agreed_task_ids:
+            honored["taskIds"] = list(agreed_task_ids)
 
         async def _frames() -> AsyncGenerator[str]:
             yield _frame(
@@ -4004,6 +4098,11 @@ def create_mcp_router(
                 refresh_seconds = min(refresh_seconds, store_ttl / 2)
             try:
                 while shutdown_event is None or not shutdown_event.is_set():
+                    pending_tasks = task_feed[:]
+                    del task_feed[:]
+                    for message in pending_tasks:
+                        if _deliverable(message):
+                            yield _frame(_with_subscription_id(message))
                     for message in await store.dequeue_messages(listen_id):
                         if _deliverable(message):
                             yield _frame(_with_subscription_id(message))
@@ -4036,6 +4135,7 @@ def create_mcp_router(
                     await super().__call__(scope, receive, send)
                 finally:
                     # If the response is never invoked, the slot and session leak; the store TTL bounds the session.
+                    _unregister_feed()
                     _release_slot()
                     cleanup = asyncio.ensure_future(_cleanup())
                     _running_calls.add(cleanup)
@@ -4606,7 +4706,9 @@ class MCPRouter(APIRouter):
         Sets the internal shutdown event, causing all SSE generator loops to
         exit. Legacy SSE streams yield a ``: server-shutdown`` comment before
         returning; ``subscriptions/listen`` streams end with a ``complete``
-        result frame. Running tasks of the tasks extension are cancelled.
+        result frame. Running tasks of the tasks extension are cancelled;
+        the resulting ``notifications/tasks`` updates are best-effort because
+        the streams are ending.
 
         Typical usage inside a FastAPI lifespan handler::
 

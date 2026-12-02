@@ -55,12 +55,20 @@ class _TaskRecord:
 class _TaskManager:
     """Stores task records and applies the tasks/* operations to them."""
 
-    def __init__(self, max_tasks_per_caller: int | None = None) -> None:
+    def __init__(
+        self,
+        max_tasks_per_caller: int | None = None,
+        *,
+        on_change: Callable[[_TaskRecord], None] | None = None,
+    ) -> None:
         """Initialize an empty manager.
 
         Args:
             max_tasks_per_caller: Most non-terminal tasks one owner may hold; None is unlimited
+            on_change: Called synchronously after each status change once its wire-visible
+                fields are written; not called on create or no-op paths. It must not raise.
         """
+        self._on_change = on_change
         self._tasks: dict[str, _TaskRecord] = {}
         self._max_tasks_per_caller = max_tasks_per_caller
 
@@ -149,6 +157,7 @@ class _TaskManager:
         if record.status == "input_required" and not record.pending:
             record.status = "working"
         record.last_updated_at = _now_iso()
+        self._notify_change(record)
 
     def cancel(self, task_id: str, owner: str | None) -> None:
         """Cancel a task; a no-op when it is already terminal.
@@ -197,6 +206,7 @@ class _TaskManager:
         record.input_requests[key] = request
         record.status = "input_required"
         record.last_updated_at = _now_iso()
+        self._notify_change(record)
         try:
             return await future
         finally:
@@ -207,6 +217,7 @@ class _TaskManager:
                 if record.status == "input_required" and not record.pending:
                     record.status = "working"
                     record.last_updated_at = _now_iso()
+                    self._notify_change(record)
 
     def complete(self, record: _TaskRecord, result: dict[str, object]) -> bool:
         """Mark the task completed with the stamped tools/call result.
@@ -311,6 +322,12 @@ class _TaskManager:
             future.cancel()
         record.pending.clear()
         record.validators.clear()
+        self._notify_change(record)
+
+    def _notify_change(self, record: _TaskRecord) -> None:
+        """Report a completed state change to the ``on_change`` hook, if one is set."""
+        if self._on_change is not None:
+            self._on_change(record)
 
     def cancel_all(self) -> None:
         """Cancel every non-terminal task and its runner, for router shutdown."""

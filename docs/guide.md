@@ -520,7 +520,7 @@ With a `session_store`, a `2026-07-28` client opens `subscriptions/listen` to re
 
 ## Tasks (2026-07-28)
 
-The tasks extension (`io.modelcontextprotocol/tasks`) lets a tool turn a long-running call into a task that the client polls instead of holding the POST open.
+The tasks extension (`io.modelcontextprotocol/tasks`) lets a tool turn a long-running call into a task that the client polls or subscribes to instead of holding the POST open.
 
 ### Enabling tasks
 
@@ -567,7 +567,7 @@ A handler becomes a task only by calling `await ctx.start_task()`. A handler tha
 - **Task cap:** Each caller may hold `max_tasks_per_caller` non-terminal tasks (default 100, per process; `None` is unlimited). Past the cap `ctx.start_task()` raises `MCPError` `-32000` "Too many active tasks", which fails that `tools/call`. Finished tasks do not count.
 - **Caller binding:** A task is bound to the caller that created it (the same identity rules as [Session Ownership](#session-ownership)). An unknown, expired, or other caller's `taskId` returns `-32602` "Unknown task". Anonymous callers (no resolvable identity) share one namespace, so their tasks are isolated only by the unguessable task id, as with unbound sessions.
 - **Shutdown:** `MCPRouter.shutdown()` cancels running task handlers.
-- **No notifications:** The server sends no task status notifications, and `tasks/result` and `tasks/list` return `-32601`. Clients poll `tasks/get`.
+- **Notifications:** `tasks/result` and `tasks/list` return `-32601`. Clients poll `tasks/get`, or pass `notifications.taskIds` to `subscriptions/listen` to receive `notifications/tasks` pushes. Pushes need a `session_store`, come from the process that holds the task, and are best effort at shutdown. Frame order, not `lastUpdatedAt`, is authoritative.
 
 ## SSE Event Delivery
 

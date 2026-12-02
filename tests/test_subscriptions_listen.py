@@ -8,16 +8,19 @@ request validation, and regressions on the legacy and stateless paths.
 import asyncio
 import hashlib
 import json
+import time
 from collections.abc import AsyncGenerator, Callable, MutableMapping
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import cast
 
 import httpx
 import pytest
 from fastapi import FastAPI
 
-from fastapi_mcp_router import InMemorySessionStore, MCPError, MCPRouter
+from fastapi_mcp_router import InMemorySessionStore, MCPError, MCPRouter, ToolContext
 from fastapi_mcp_router.session import Session
+from fastapi_mcp_router.tasks import _TASK_TTL_MS
 
 AUTH = {"X-API-Key": "test-key"}
 VERSION = "2026-07-28"
@@ -26,6 +29,11 @@ META_CAPS = "io.modelcontextprotocol/clientCapabilities"
 META_SUBSCRIPTION_ID = "io.modelcontextprotocol/subscriptionId"
 SSE_ACCEPT = "text/event-stream"
 ACK_METHOD = "notifications/subscriptions/acknowledged"
+TASKS_KEY = "io.modelcontextprotocol/tasks"
+TASKS_METHOD = "notifications/tasks"
+DECLARED_CAPS: dict[str, object] = {"extensions": {TASKS_KEY: {}}, "elicitation": {}}
+NAME_SCHEMA: dict[str, object] = {"type": "object", "properties": {"name": {"type": "string"}}}
+ANSWER = {"action": "accept", "content": {"name": "Ada"}}
 CALLER = "sha256:" + hashlib.sha256(b"api_key:test-key").hexdigest()
 WAIT_SECONDS = 5.0
 
@@ -76,20 +84,22 @@ def _result(frame: dict[str, object]) -> dict[str, object]:
     return _as_dict(frame["result"])
 
 
-def _meta() -> dict[str, object]:
-    return {META_VERSION: VERSION, META_CAPS: {}}
+def _meta(caps: dict[str, object] | None = None) -> dict[str, object]:
+    return {META_VERSION: VERSION, META_CAPS: {} if caps is None else caps}
 
 
 def _headers(method: str, **extra: str) -> dict[str, str]:
     return {"MCP-Protocol-Version": VERSION, "Mcp-Method": method, **extra}
 
 
-def _listen_body(notifications: object, request_id: object = 1) -> dict[str, object]:
+def _listen_body(
+    notifications: object, request_id: object = 1, caps: dict[str, object] | None = None
+) -> dict[str, object]:
     return {
         "jsonrpc": "2.0",
         "id": request_id,
         "method": "subscriptions/listen",
-        "params": {"_meta": _meta(), "notifications": notifications},
+        "params": {"_meta": _meta(caps), "notifications": notifications},
     }
 
 
@@ -137,6 +147,8 @@ def _build(
     custom_store: InMemorySessionStore | None = None,
     resources: bool = True,
     max_streams: int | None = 10,
+    tasks: bool = False,
+    gates: dict[str, asyncio.Event] | None = None,
 ) -> tuple[MCPRouter, FastAPI, InMemorySessionStore | None]:
     session_store = custom_store if custom_store is not None else InMemorySessionStore() if store else None
 
@@ -147,12 +159,32 @@ def _build(
         session_store=session_store,
         completion_handler=complete if completion else None,
         max_listen_streams_per_caller=max_streams,
+        extensions={TASKS_KEY: {}} if tasks else None,
     )
 
     @mcp.tool()
     async def echo(message: str) -> str:
         """Echo a message."""
         return message
+
+    if tasks:
+        task_gates = gates if gates is not None else {}
+
+        @mcp.tool(task_support="optional")
+        async def work(ctx: ToolContext, name: str) -> str:
+            """Become a task, emit progress and a log, then wait for its gate."""
+            await ctx.start_task()
+            await ctx.report_progress(1, 2)
+            await ctx.log("info", "working")
+            await task_gates[name].wait()
+            return f"done-{name}"
+
+        @mcp.tool(task_support="optional")
+        async def ask(ctx: ToolContext) -> str:
+            """Become a task, then ask the client for a name."""
+            await ctx.start_task()
+            answer = await ctx.elicit("name?", NAME_SCHEMA, key="name")
+            return f"hello-{answer['content']['name']}"
 
     if resources:
 
@@ -176,11 +208,16 @@ def _client(app: FastAPI) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test", headers=AUTH)
 
 
-async def _post_listen(app: FastAPI, notifications: object, headers: dict[str, str] | None = None) -> httpx.Response:
+async def _post_listen(
+    app: FastAPI,
+    notifications: object,
+    headers: dict[str, str] | None = None,
+    caps: dict[str, object] | None = None,
+) -> httpx.Response:
     async with _client(app) as client:
         return await client.post(
             "/mcp",
-            json=_listen_body(notifications),
+            json=_listen_body(notifications, caps=caps),
             headers=headers if headers is not None else _headers("subscriptions/listen", Accept=SSE_ACCEPT),
         )
 
@@ -234,10 +271,10 @@ def _start_stream(app: FastAPI, body: dict[str, object]) -> _Stream:
 
 @asynccontextmanager
 async def _listening(
-    mcp: MCPRouter, app: FastAPI, notifications: object, request_id: object = 1
+    mcp: MCPRouter, app: FastAPI, notifications: object, request_id: object = 1, caps: dict[str, object] | None = None
 ) -> AsyncGenerator[_Stream]:
     """Open a listen stream, wait for its ack, and end it via shutdown on exit."""
-    stream = _start_stream(app, _listen_body(notifications, request_id))
+    stream = _start_stream(app, _listen_body(notifications, request_id, caps))
     try:
         await stream.wait_frames(1)
         yield stream
@@ -860,3 +897,316 @@ async def test_stateless_get_is_still_405() -> None:
         response = await client.get("/mcp", headers={"MCP-Protocol-Version": VERSION})
 
     assert response.status_code == 405
+
+
+# --- task notifications -------------------------------------------------------
+
+
+async def _task_rpc(
+    client: httpx.AsyncClient,
+    method: str,
+    params: dict[str, object],
+    name: str,
+    api_key: str = "test-key",
+) -> httpx.Response:
+    body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": {**params, "_meta": _meta(DECLARED_CAPS)}}
+    headers = {"MCP-Protocol-Version": VERSION, "Mcp-Method": method, "Mcp-Name": name, "X-API-Key": api_key}
+    return await client.post("/mcp", json=body, headers=headers)
+
+
+async def _create_task(
+    client: httpx.AsyncClient, tool: str, arguments: dict[str, object] | None = None, api_key: str = "test-key"
+) -> str:
+    response = await _task_rpc(client, "tools/call", {"name": tool, "arguments": arguments or {}}, tool, api_key)
+    return response.json()["result"]["taskId"]
+
+
+async def _get_task(client: httpx.AsyncClient, task_id: str) -> dict[str, object]:
+    return (await _task_rpc(client, "tasks/get", {"taskId": task_id}, task_id)).json()["result"]
+
+
+async def _wait_for_status(client: httpx.AsyncClient, task_id: str, status: str) -> None:
+    async def _until() -> None:
+        while (await _get_task(client, task_id))["status"] != status:
+            await asyncio.sleep(0.005)
+
+    await asyncio.wait_for(_until(), timeout=WAIT_SECONDS)
+
+
+def _task_frames(stream: _Stream) -> list[dict[str, object]]:
+    return [frame for frame in stream.frames if frame.get("method") == TASKS_METHOD]
+
+
+def _statuses(stream: _Stream) -> list[object]:
+    return [_params(frame)["status"] for frame in _task_frames(stream)]
+
+
+def _ack_task_ids(stream: _Stream) -> object:
+    return _as_dict(_params(stream.frames[0])["notifications"]).get("taskIds")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_task_listener_gets_ack_snapshot_and_live_completion() -> None:
+    gates = {"a": asyncio.Event()}
+    mcp, app, _ = _build(tasks=True, gates=gates)
+
+    async with _client(app) as client:
+        task_id = await _create_task(client, "work", {"name": "a"})
+        async with _listening(mcp, app, {"taskIds": [task_id]}, caps=DECLARED_CAPS) as stream:
+            await stream.wait_frames(2)
+            gates["a"].set()
+            await stream.wait_frames(3)
+            detail = await _get_task(client, task_id)
+
+    assert _ack_task_ids(stream) == [task_id]
+    assert _statuses(stream) == ["working", "completed"]
+    expected = {key: value for key, value in detail.items() if key != "resultType"}
+    assert _params(stream.frames[2]) == {**expected, "_meta": {META_SUBSCRIPTION_ID: 1}}
+    for frame in stream.frames[:3]:
+        assert _as_dict(_params(frame)["_meta"])[META_SUBSCRIPTION_ID] == 1
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_task_listener_sees_the_input_round_trip_in_order() -> None:
+    mcp, app, _ = _build(tasks=True)
+
+    async with _client(app) as client:
+        task_id = await _create_task(client, "ask")
+        await _wait_for_status(client, task_id, "input_required")
+        async with _listening(mcp, app, {"taskIds": [task_id]}, caps=DECLARED_CAPS) as stream:
+            await stream.wait_frames(2)
+            await _task_rpc(client, "tasks/update", {"taskId": task_id, "inputResponses": {"name": ANSWER}}, task_id)
+            await _eventually(lambda: "completed" in _statuses(stream))
+
+    stamps = [str(_params(frame)["lastUpdatedAt"]) for frame in _task_frames(stream)]
+    assert _statuses(stream) == ["input_required", "working", "completed"]
+    assert "name" in _as_dict(_params(_task_frames(stream)[0])["inputRequests"])
+    assert stamps == sorted(stamps)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_task_stream_carries_only_ack_and_task_notifications() -> None:
+    gates = {"a": asyncio.Event()}
+    mcp, app, _ = _build(tasks=True, gates=gates)
+
+    async with _client(app) as client:
+        task_id = await _create_task(client, "work", {"name": "a"})
+        async with _listening(mcp, app, {"taskIds": [task_id]}, caps=DECLARED_CAPS) as stream:
+            await stream.wait_frames(2)
+            gates["a"].set()
+            await _eventually(lambda: "completed" in _statuses(stream))
+            await _settle()
+
+    notifications = [frame for frame in stream.frames if "result" not in frame]
+    assert {frame["method"] for frame in notifications} == {ACK_METHOD, TASKS_METHOD}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_task_notification_reaches_only_the_streams_that_agreed_to_the_task() -> None:
+    gates = {"a": asyncio.Event(), "b": asyncio.Event()}
+    mcp, app, _ = _build(tasks=True, gates=gates)
+
+    async with _client(app) as client:
+        task_id = await _create_task(client, "work", {"name": "a"})
+        other_id = await _create_task(client, "work", {"name": "b"})
+        async with (
+            _listening(mcp, app, {"taskIds": [task_id]}, 1, DECLARED_CAPS) as stream_a,
+            _listening(mcp, app, {"toolsListChanged": True}, 2) as stream_b,
+            _listening(mcp, app, {"taskIds": [other_id]}, 3, DECLARED_CAPS) as stream_c,
+        ):
+            await stream_a.wait_frames(2)
+            await stream_c.wait_frames(2)
+            gates["a"].set()
+            await _eventually(lambda: "completed" in _statuses(stream_a))
+            await _settle()
+
+    assert _statuses(stream_a) == ["working", "completed"]
+    assert _task_frames(stream_b) == []
+    assert _statuses(stream_c) == ["working"]
+    assert {_params(frame)["taskId"] for frame in _task_frames(stream_c)} == {other_id}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_ack_lists_only_owned_task_ids_once() -> None:
+    gates = {"a": asyncio.Event()}
+    mcp, app, _ = _build(tasks=True, gates=gates)
+
+    async with _client(app) as client:
+        task_id = await _create_task(client, "work", {"name": "a"})
+        foreign_id = await _create_task(client, "work", {"name": "a"}, api_key="other-key")
+        requested = ["unknown", foreign_id, task_id, task_id]
+        async with _listening(mcp, app, {"taskIds": requested}, caps=DECLARED_CAPS) as stream:
+            await stream.wait_frames(2)
+            await _settle()
+
+    assert _ack_task_ids(stream) == [task_id]
+    assert [_params(frame)["taskId"] for frame in _task_frames(stream)] == [task_id]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_no_agreed_task_ids_means_no_key_in_ack_and_no_task_frame() -> None:
+    mcp, app, _ = _build(tasks=True)
+
+    async with _listening(mcp, app, {"taskIds": ["unknown"]}, caps=DECLARED_CAPS) as stream:
+        await _settle()
+
+    assert _ack_task_ids(stream) is None
+    assert _task_frames(stream) == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_expired_task_id_is_omitted_from_the_ack(monkeypatch: pytest.MonkeyPatch) -> None:
+    gates = {"a": asyncio.Event()}
+    mcp, app, _ = _build(tasks=True, gates=gates)
+
+    offset = {"s": 0.0}
+    fake_time = SimpleNamespace(monotonic=lambda: time.monotonic() + offset["s"])
+    monkeypatch.setattr("fastapi_mcp_router.tasks.time", fake_time)
+
+    async with _client(app) as client:
+        expired_id = await _create_task(client, "work", {"name": "a"})
+        offset["s"] = 60.0
+        task_id = await _create_task(client, "work", {"name": "a"})
+        assert (await _get_task(client, expired_id))["status"] == "working"
+        assert (await _get_task(client, task_id))["status"] == "working"
+        offset["s"] = _TASK_TTL_MS / 1000
+        requested = {"taskIds": [expired_id, task_id, task_id]}
+        async with _listening(mcp, app, requested, caps=DECLARED_CAPS) as stream:
+            await stream.wait_frames(2)
+            await _settle()
+
+    assert _ack_task_ids(stream) == [task_id]
+    assert [_params(frame)["taskId"] for frame in _task_frames(stream)] == [task_id]
+    assert _statuses(stream) == ["working"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_already_completed_task_yields_exactly_one_completed_snapshot() -> None:
+    gates = {"a": asyncio.Event()}
+    gates["a"].set()
+    mcp, app, _ = _build(tasks=True, gates=gates)
+
+    async with _client(app) as client:
+        task_id = await _create_task(client, "work", {"name": "a"})
+        await _wait_for_status(client, task_id, "completed")
+        async with _listening(mcp, app, {"taskIds": [task_id]}, caps=DECLARED_CAPS) as stream:
+            await stream.wait_frames(2)
+            await _settle()
+
+    assert _ack_task_ids(stream) == [task_id]
+    assert _statuses(stream) == ["completed"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_undeclared_extension_is_a_400_missing_capability_error() -> None:
+    _, app, store = _build(tasks=True)
+    assert store is not None
+
+    response = await _post_listen(app, {"taskIds": ["x"]})
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == -32021
+    assert error["data"]["requiredCapabilities"] == {"extensions": {TASKS_KEY: {}}}
+    assert await store.list_sessions() == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("task_ids", ["abc", {"a": 1}, [1], ["a", 2], None])
+async def test_malformed_task_ids_are_invalid_params(task_ids: object) -> None:
+    _, app, store = _build(tasks=True)
+    assert store is not None
+
+    response = await _post_listen(app, {"taskIds": task_ids}, caps=DECLARED_CAPS)
+
+    assert response.status_code == 200
+    assert response.json()["error"]["code"] == -32602
+    assert await store.list_sessions() == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_101_task_ids_are_rejected() -> None:
+    _, app, store = _build(tasks=True)
+    assert store is not None
+
+    response = await _post_listen(app, {"taskIds": [f"t-{i}" for i in range(101)]}, caps=DECLARED_CAPS)
+
+    assert response.status_code == 200
+    error = response.json()["error"]
+    assert error["code"] == -32602
+    assert error["message"] == "Subscription limit exceeded (max 100)"
+    assert await store.list_sessions() == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_exactly_100_task_ids_are_accepted() -> None:
+    mcp, app, _ = _build(tasks=True)
+
+    async with _listening(mcp, app, {"taskIds": [f"t-{i}" for i in range(100)]}, caps=DECLARED_CAPS) as stream:
+        ack = stream.frames[0]
+
+    assert ack["method"] == ACK_METHOD
+    assert _ack_task_ids(stream) is None
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_empty_task_ids_with_the_declaration_are_accepted() -> None:
+    mcp, app, _ = _build(tasks=True)
+
+    async with _listening(mcp, app, {"taskIds": []}, caps=DECLARED_CAPS) as stream:
+        await _settle()
+
+    assert stream.status == 200
+    assert _ack_task_ids(stream) is None
+    assert [frame["method"] for frame in stream.frames if "result" not in frame] == [ACK_METHOD]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_task_ids_are_ignored_when_tasks_are_disabled() -> None:
+    mcp, app, _ = _build()
+
+    async with _listening(mcp, app, {"taskIds": ["x"], "toolsListChanged": True}) as stream:
+        await _settle()
+
+    assert stream.status == 200
+    assert _ack_task_ids(stream) is None
+    assert [frame["method"] for frame in stream.frames if "result" not in frame] == [ACK_METHOD]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_disconnected_stream_unsubscribes_without_disturbing_another(caplog: pytest.LogCaptureFixture) -> None:
+    gates = {"a": asyncio.Event()}
+    mcp, app, _ = _build(tasks=True, gates=gates)
+
+    async with _client(app) as client:
+        task_id = await _create_task(client, "work", {"name": "a"})
+        async with (
+            _listening(mcp, app, {"taskIds": [task_id]}, 1, DECLARED_CAPS) as stream_a,
+            _listening(mcp, app, {"taskIds": [task_id]}, 2, DECLARED_CAPS) as stream_b,
+        ):
+            await stream_b.wait_frames(2)
+            stream_a.disconnect.set()
+            await stream_a.wait_done()
+            with caplog.at_level("WARNING", logger="fastapi_mcp_router"):
+                gates["a"].set()
+                await _eventually(lambda: "completed" in _statuses(stream_b))
+                await _settle()
+            warnings = [record for record in caplog.records if record.levelname in {"WARNING", "ERROR"}]
+
+    assert _statuses(stream_b).count("completed") == 1
+    assert warnings == []
