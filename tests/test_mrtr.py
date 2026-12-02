@@ -44,6 +44,8 @@ NAME_SCHEMA: dict[str, object] = {
     "properties": {"name": {"type": "string"}},
     "required": ["name"],
 }
+PAY_URL = "https://example.com/pay?order=1"
+PAY_MESSAGE = "Complete the payment"
 SAMPLE_MESSAGES = [{"role": "user", "content": {"type": "text", "text": "hi"}}]
 
 
@@ -111,6 +113,27 @@ def _register_tools(registry: MCPToolRegistry) -> None:
         except Exception:
             return "swallowed"
         return f"hello {answer['content']['name']}"
+
+    @registry.tool()
+    async def pay(ctx: ToolContext) -> str:
+        """Send the user to a payment page."""
+        answer = await ctx.elicit_url(PAY_MESSAGE, PAY_URL, key="pay")
+        return json.dumps(answer, sort_keys=True)
+
+    @registry.tool()
+    async def form_and_url(ctx: ToolContext) -> str:
+        """Ask a form question and a URL question in one round."""
+        form, url = await asyncio.gather(
+            ctx.elicit("Your name?", NAME_SCHEMA, key="name"), ctx.elicit_url(PAY_MESSAGE, PAY_URL, key="pay")
+        )
+        return f"{form['content']['name']}:{url['action']}"
+
+    @registry.tool()
+    async def progress_then_pay(ctx: ToolContext) -> str:
+        """Report progress before sending the user to a URL."""
+        await ctx.report_progress(1, 2, "working")
+        answer = await ctx.elicit_url(PAY_MESSAGE, PAY_URL, key="pay")
+        return answer["action"]
 
     @registry.tool()
     async def progress_then_ask(ctx: ToolContext) -> str:
@@ -658,6 +681,14 @@ async def test_request_state_that_is_not_a_string_is_invalid_params(client: http
             id="elicit",
         ),
         pytest.param("ask", "name", "text", "Elicitation response must be an object", id="elicit-non-object"),
+        pytest.param(
+            "pay",
+            "pay",
+            {"action": "bogus"},
+            "Elicitation action must be one of: accept, decline, cancel",
+            id="elicit-url",
+        ),
+        pytest.param("pay", "pay", "text", "Elicitation response must be an object", id="elicit-url-non-object"),
         pytest.param("sample", "sample", "text", "Sampling response must be an object", id="sample"),
         pytest.param("roots", "roots", {"nope": 1}, "Roots response must be an object with a roots list", id="roots"),
     ],
@@ -665,7 +696,9 @@ async def test_request_state_that_is_not_a_string_is_invalid_params(client: http
 async def test_invalid_consumed_answer_is_invalid_params(
     client: httpx.AsyncClient, tool: str, key: str, answer: object, message: str
 ) -> None:
-    response = await _call(client, tool, responses={key: answer})
+    caps = {**ALL_CAPS, "elicitation": {"form": {}, "url": {}}}
+
+    response = await _call(client, tool, responses={key: answer}, caps=caps)
 
     assert response.json()["error"] == {"code": -32602, "message": message}
 
@@ -897,3 +930,176 @@ async def test_principal_hash_is_keyed_not_a_plain_digest(client: httpx.AsyncCli
     caller = "sha256:" + hashlib.sha256(f"api_key:{API_KEY}".encode()).hexdigest()
     assert payload["principalHash"] == hmac.new(SECRET, caller.encode(), hashlib.sha256).hexdigest()
     assert payload["principalHash"] != hashlib.sha256(caller.encode()).hexdigest()
+
+
+# --- URL-mode elicitation ----------------------------------------------------
+
+URL_CAPS: dict[str, object] = {"elicitation": {"url": {}}}
+FORM_CAPS: dict[str, object] = {"elicitation": {"form": {}}}
+URL_REQUEST = {
+    "method": "elicitation/create",
+    "params": {"mode": "url", "url": PAY_URL, "message": PAY_MESSAGE},
+}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_url_elicitation_input_request_has_exact_url_params(client: httpx.AsyncClient) -> None:
+    result = _result(await _call(client, "pay", caps=URL_CAPS))
+
+    assert result["resultType"] == "input_required"
+    assert result["inputRequests"] == {"pay": URL_REQUEST}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["accept", "decline", "cancel"])
+async def test_url_elicitation_handler_sees_only_the_action(client: httpx.AsyncClient, action: str) -> None:
+    first = _result(await _call(client, "pay", caps=URL_CAPS))
+
+    retry = _result(
+        await _call(
+            client,
+            "pay",
+            caps=URL_CAPS,
+            responses={"pay": {"action": action, "content": {"secret": "x"}}},
+            state=first["requestState"],
+        )
+    )
+
+    assert retry["resultType"] == "complete"
+    assert json.loads(_text(retry)) == {"action": action}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caps", [{}, {"elicitation": {}}, FORM_CAPS], ids=["none", "empty", "form-only"])
+async def test_url_elicitation_requires_url_capability(client: httpx.AsyncClient, caps: dict[str, object]) -> None:
+    response = await _call(client, "pay", caps=caps)
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == -32021
+    assert error["data"] == {"requiredCapabilities": {"elicitation": {"url": {}}}}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_form_elicitation_requires_form_capability_when_only_url_declared(client: httpx.AsyncClient) -> None:
+    response = await _call(client, "ask", caps=URL_CAPS)
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == -32021
+    assert error["data"] == {"requiredCapabilities": {"elicitation": {"form": {}}}}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_form_and_url_capabilities_serve_both_modes(client: httpx.AsyncClient) -> None:
+    caps: dict[str, object] = {"elicitation": {"form": {}, "url": {}}}
+
+    result = _result(await _call(client, "form_and_url", caps=caps))
+
+    assert result["resultType"] == "input_required"
+    assert result["inputRequests"]["pay"] == URL_REQUEST
+    assert result["inputRequests"]["name"]["params"]["requestedSchema"] == NAME_SCHEMA
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_same_key_for_form_and_url_elicitation_is_invalid_params() -> None:
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def mixed(ctx: ToolContext) -> str:
+        """Reuse one key for a form and a URL request."""
+        with contextlib.suppress(BaseException):
+            await ctx.elicit("x?", NAME_SCHEMA, key="k")
+        await ctx.elicit_url(PAY_MESSAGE, PAY_URL, key="k")
+        return "unreachable"
+
+    async with _client(_build_app(registry=registry)) as client:
+        body = (await _call(client, "mixed", caps={"elicitation": {"form": {}, "url": {}}})).json()
+
+    assert body["error"]["code"] == -32602
+    assert "two different requests" in body["error"]["message"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_changed_url_invalidates_the_carried_answer() -> None:
+    registry = MCPToolRegistry()
+    target = {"url": "https://example.com/a"}
+
+    @registry.tool()
+    async def moving(ctx: ToolContext) -> str:
+        """Send the user to a URL that the test can change."""
+        answer = await ctx.elicit_url(PAY_MESSAGE, target["url"], key="pay")
+        return answer["action"]
+
+    async with _client(_build_app(registry=registry)) as client:
+        first = _result(await _call(client, "moving", caps=URL_CAPS))
+        target["url"] = "https://example.com/b"
+        retry = _result(
+            await _call(
+                client, "moving", caps=URL_CAPS, responses={"pay": {"action": "accept"}}, state=first["requestState"]
+            )
+        )
+
+    assert first["inputRequests"]["pay"]["params"]["url"] == "https://example.com/a"
+    assert retry["resultType"] == "input_required"
+    assert retry["inputRequests"]["pay"]["params"]["url"] == "https://example.com/b"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_url_elicitation_over_sse_sends_no_completion_or_request_frames(client: httpx.AsyncClient) -> None:
+    response = await _call(client, "progress_then_pay", caps=URL_CAPS, accept=SSE_ACCEPT, meta={"progressToken": "tok"})
+
+    frames = _frames(response)
+    assert frames[0]["method"] == "notifications/progress"
+    assert all(frame.get("method") != "notifications/elicitation/complete" for frame in frames)
+    assert all(frame.get("method") != "elicitation/create" for frame in frames)
+    assert frames[-1]["result"]["resultType"] == "input_required"
+    assert frames[-1]["result"]["inputRequests"]["pay"] == URL_REQUEST
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_legacy_session_elicit_url_is_method_not_found_and_sends_no_frame() -> None:
+    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+        return api_key == API_KEY
+
+    registry = MCPToolRegistry()
+    _register_tools(registry)
+    router = create_mcp_router(
+        registry, session_store=InMemorySessionStore(), stateful=True, auth_validator=auth_validator
+    )
+    app = FastAPI()
+    app.include_router(router, prefix="/mcp")
+    auth = {"X-API-Key": API_KEY}
+    async with _client(app) as client:
+        init = await client.post(
+            "/mcp",
+            headers=auth,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-11-25", "capabilities": {"elicitation": {"form": {}, "url": {}}}},
+            },
+        )
+        call_body: dict[str, object] = {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": "pay", "arguments": {}},
+        }
+        call = _start_sse_call(app, init.headers["mcp-session-id"], call_body)
+        await call.wait_finished()
+
+    assert all(frame.get("method") != "elicitation/create" for frame in call.frames)
+    error = call.frames[-1]["error"]
+    assert error["code"] == -32601
+    assert error["message"] == "URL elicitation requires a 2026-07-28 request"
