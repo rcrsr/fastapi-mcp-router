@@ -93,7 +93,7 @@ from fastapi_mcp_router.session import (
     _normalise_log_level,
     _sampling_params,
 )
-from fastapi_mcp_router.tasks import _TaskManager, _TaskRecord
+from fastapi_mcp_router.tasks import _TERMINAL_STATUSES, _TaskManager, _TaskRecord
 from fastapi_mcp_router.telemetry import get_meter, get_tracer, trace_context_from_meta
 from fastapi_mcp_router.types import (
     AudioContent,
@@ -172,6 +172,8 @@ _LISTEN_LIST_CHANGED_KEYS: dict[str, str] = {
 _LISTEN_ACK_METHOD = "notifications/subscriptions/acknowledged"
 _META_SUBSCRIPTION_ID = f"{_META_PREFIX}subscriptionId"
 _LISTEN_POLL_SECONDS = 1.0
+# Attribute on the router from create_mcp_router() holding the callable that cancels running tasks.
+_CANCEL_TASKS_ATTR = "_mcp_cancel_tasks"
 """Seconds between listen-session queue polls; module-level so tests can shorten it."""
 _LISTEN_KEEPALIVE_SECONDS = 30.0
 """Seconds between listen keepalive comments, which also refresh the session TTL."""
@@ -1210,6 +1212,11 @@ def _request_hash(method: str, params: dict[str, object]) -> str:
     return _sha256_hex(json.dumps({"method": method, "params": params}, sort_keys=True, separators=(",", ":")))
 
 
+def _task_log_tag(task_id: str) -> str:
+    """Return a short non-reversible tag for a task id, so logs never carry the id that isolates callers."""
+    return _sha256_hex(task_id)[:8]
+
+
 def _principal_hash(caller: str | None, secret: bytes) -> str | None:
     """Return the keyed HMAC-SHA256 of the caller identity, so low-entropy ids cannot be confirmed by guessing."""
     if caller is None:
@@ -1708,14 +1715,24 @@ def create_mcp_router(
         try:
             json.dumps(message, allow_nan=False)
         except (TypeError, ValueError):
-            logger.error("Task %s notification is not serializable; skipping", record.task_id)
+            logger.error("Task %s notification is not serializable; skipping", _task_log_tag(record.task_id))
             return None
         return message
 
     def _push_to_feed(feed: list[dict], message: dict, task_id: str) -> None:
+        # A terminal status must never be lost: a full feed sheds its oldest non-terminal message instead.
         if len(feed) >= _QUEUE_MAX:
-            logger.warning("Task notification feed full for task %s; dropping notification", task_id)
-            return
+            victim = next(
+                (i for i, queued in enumerate(feed) if queued["params"]["status"] not in _TERMINAL_STATUSES), None
+            )
+            if victim is None and message["params"]["status"] not in _TERMINAL_STATUSES:
+                logger.warning("Task notification feed full for task %s; dropping notification", _task_log_tag(task_id))
+                return
+            if victim is not None:
+                logger.warning(
+                    "Task notification feed full for task %s; dropping oldest update", _task_log_tag(task_id)
+                )
+                del feed[victim]
         feed.append(message)
 
     def _on_task_change(record: _TaskRecord) -> None:
@@ -1730,7 +1747,7 @@ def create_mcp_router(
             for feed in feeds:
                 _push_to_feed(feed, message, record.task_id)
         except Exception:
-            logger.exception("Failed to queue task notification for task %s", record.task_id)
+            logger.exception("Failed to queue task notification for task %s", _task_log_tag(record.task_id))
 
     def _task_manager_ref() -> _TaskManager:
         return cast(_TaskManager, _task_manager)
@@ -2838,7 +2855,9 @@ def create_mcp_router(
                 if shutdown_event is not None and shutdown_event.is_set():
                     raise MCPError(code=-32603, message="Server is shutting down")
                 run.record = run.manager.create(run.owner)
-                if _shutdown_watcher is None and shutdown_event is not None:
+                # The event binds to the first loop that waits on it, so the watcher serves one loop only;
+                # MCPRouter.shutdown() cancels tasks directly and works on any loop.
+                if shutdown_event is not None and (_shutdown_watcher is None or _shutdown_watcher.done()):
                     _shutdown_watcher = asyncio.ensure_future(_cancel_tasks_on_shutdown(run.manager, shutdown_event))
                 run.record.runner = run.runner
                 run.escalated.set()
@@ -2950,12 +2969,19 @@ def create_mcp_router(
             try:
                 manager.complete(record, _stamp_stateless_result("tools/call", runner.result()))
             except Exception as e:
-                logger.error("Task %s result could not be recorded: %s", record.task_id, e, exc_info=e)
+                logger.error(
+                    "Task %s result could not be recorded: %s",
+                    _task_log_tag(record.task_id),
+                    type(e).__name__,
+                    exc_info=e,
+                )
                 manager.fail(record, -32603, "Internal error")
         elif isinstance(error, MCPError):
             manager.fail(record, error.code, error.message, error.data)
         else:
-            logger.error("Task %s handler failed: %s", record.task_id, error, exc_info=error)
+            logger.error(
+                "Task %s handler failed: %s", _task_log_tag(record.task_id), type(error).__name__, exc_info=error
+            )
             manager.fail(record, -32603, "Internal error")
 
     def _settle_if_escalated(task_run: _TaskRun) -> Callable[[asyncio.Task[dict[str, object]]], None]:
@@ -3081,7 +3107,8 @@ def create_mcp_router(
         else:
             # A handler that swallowed the signal (e.g. gather(return_exceptions=True))
             # still leaves its requests pending; they must reach the client.
-            if not input_round.pending:
+            # A task already created must be reported to the client, or it is orphaned.
+            if not input_round.pending or (task_run is not None and task_run.record is not None):
                 return result
         if _secret_warning_pending:
             _secret_warning_pending = False
@@ -4536,6 +4563,8 @@ def create_mcp_router(
                 message="Internal error",
             )
 
+    if _task_manager is not None:
+        setattr(router, _CANCEL_TASKS_ATTR, _task_manager.cancel_all)
     return router
 
 
@@ -4699,6 +4728,7 @@ class MCPRouter(APIRouter):
         # The user-supplied prefix (e.g. prefix="/mcp") is applied later by
         # app.include_router(mcp, prefix="/mcp") as expected.
         self.routes.extend(inner.routes)
+        self._cancel_tasks: Callable[[], None] | None = getattr(inner, _CANCEL_TASKS_ATTR, None)
 
     async def shutdown(self) -> None:
         """Signal active SSE streams to close gracefully.
@@ -4706,9 +4736,11 @@ class MCPRouter(APIRouter):
         Sets the internal shutdown event, causing all SSE generator loops to
         exit. Legacy SSE streams yield a ``: server-shutdown`` comment before
         returning; ``subscriptions/listen`` streams end with a ``complete``
-        result frame. Running tasks of the tasks extension are cancelled;
-        the resulting ``notifications/tasks`` updates are best-effort because
-        the streams are ending.
+        result frame. Running tasks of the tasks extension are cancelled
+        synchronously before this returns, so each handler receives
+        ``CancelledError`` on its next event-loop turn; the resulting
+        ``notifications/tasks`` updates are best-effort because the streams
+        are ending. This works from any event loop.
 
         Typical usage inside a FastAPI lifespan handler::
 
@@ -4718,6 +4750,8 @@ class MCPRouter(APIRouter):
                 await mcp.shutdown()
         """
         self._shutdown_event.set()
+        if self._cancel_tasks is not None:
+            self._cancel_tasks()
 
     async def notify_tools_list_changed(self) -> None:
         """Notify all live sessions that the tool list has changed.
@@ -4912,7 +4946,13 @@ class MCPRouter(APIRouter):
                 (default), "optional", or "required". Advertised as
                 execution.taskSupport in tools/list only on stateless versions
                 with the tasks extension enabled. Anything but "forbidden"
-                needs a ToolContext parameter.
+                needs a ToolContext parameter. "required" is enforced only by
+                the client-declaration check (-32021 when the client has not
+                declared the tasks extension) on a stateless request with the
+                extension enabled. It does not force the handler to call
+                start_task(): a handler that never does returns a plain
+                result, and with the extension disabled or on a legacy
+                protocol version the tool runs synchronously.
 
         Returns:
             Decorator that returns the original function unchanged

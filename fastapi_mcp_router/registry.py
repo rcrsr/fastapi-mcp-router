@@ -486,6 +486,12 @@ class MCPToolRegistry:
                 ToolContext parameter, since the handler becomes a task by calling
                 ToolContext.start_task(). Emitted as execution.taskSupport in
                 tools/list only when the router has the tasks extension enabled.
+                "required" is enforced only by the client-declaration check
+                (-32021 when the client has not declared the tasks extension) on
+                a stateless request with the extension enabled. It does not force
+                the handler to call start_task(): a handler that never does
+                returns a plain result, and with the extension disabled or on a
+                legacy protocol version the tool runs synchronously.
 
         Returns:
             Decorator function that returns original function unchanged

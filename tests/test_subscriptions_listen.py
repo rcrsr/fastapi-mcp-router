@@ -1107,6 +1107,26 @@ async def test_already_completed_task_yields_exactly_one_completed_snapshot() ->
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_full_task_feed_drops_old_non_terminal_updates_so_the_terminal_one_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("fastapi_mcp_router.router._QUEUE_MAX", 1)
+    monkeypatch.setattr("fastapi_mcp_router.router._LISTEN_POLL_SECONDS", 0.3)
+    mcp, app, _ = _build(tasks=True)
+
+    async with _client(app) as client:
+        task_id = await _create_task(client, "ask")
+        await _wait_for_status(client, task_id, "input_required")
+        async with _listening(mcp, app, {"taskIds": [task_id]}, caps=DECLARED_CAPS) as stream:
+            await stream.wait_frames(2)
+            await _task_rpc(client, "tasks/update", {"taskId": task_id, "inputResponses": {"name": ANSWER}}, task_id)
+            await _eventually(lambda: "completed" in _statuses(stream))
+
+    assert _statuses(stream)[-1] == "completed"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_undeclared_extension_is_a_400_missing_capability_error() -> None:
     _, app, store = _build(tasks=True)
     assert store is not None

@@ -62,7 +62,7 @@ All parameters are keyword-only.
 | `request_state_secret` | `str \| bytes \| None` | `None` | HMAC key (at least 32 bytes; `str` is UTF-8 encoded) signing `requestState` for `2026-07-28` input-required results. `None` generates a random key per router and logs a warning on the first input-required result; set it for multi-worker and Lambda deployments |
 | `request_state_ttl_seconds` | `int` | `300` | Seconds a `requestState` stays valid. Tokens are signed, not encrypted (elicited content is readable by anyone who sees the token) and not single-use, so handlers must treat replayed answers as possibly stale |
 | `max_listen_streams_per_caller` | `int \| None` | `10` | Maximum open `subscriptions/listen` streams per caller (anonymous callers share one count); `None` is unlimited. Over the limit the request fails with `-32000` at HTTP 429. Counted per process (per worker), not across workers |
-| `max_tasks_per_caller` | `int \| None` | `100` | Maximum non-terminal tasks one caller may hold when the tasks extension is enabled (anonymous callers share one count); `None` is unlimited. Over the limit `ctx.start_task()` raises `MCPError` `-32000`. Counted per process |
+| `max_tasks_per_caller` | `int \| None` | `100` | Maximum non-terminal tasks one caller may hold when the tasks extension is enabled (anonymous callers share one count); `None` is unlimited. Over the limit `ctx.start_task()` raises `MCPError` `-32000`. Each caller also retains at most twice this many records (finished ones are evicted oldest first, and only active tasks cause rejection). Counted per process |
 | `extensions` | `dict[str, dict[str, object]] \| None` | `None` | Extension settings keyed by extension identifier, advertised as `capabilities.extensions` in `server/discover` and in `initialize` (except the tasks key, which `initialize` omits). Deep-copied at construction. `None` or `{}` omits `capabilities.extensions` entirely |
 
 **Raises:**
@@ -102,7 +102,7 @@ Decorator. Registers an async function as an MCP tool. Delegates to internal `MC
 | `output_schema` | `None` | JSON Schema for the structured result; enables `structuredContent` |
 | `title` | `None` | Human-readable tool title |
 | `icons` | `None` | List of icon dicts (`src`, `mimeType`, `sizes`, and optional `theme` of `"light"` or `"dark"`); see [Icon](#icon) |
-| `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`. See [Tasks extension](#tasks-extension-iomodelcontextprotocoltasks) |
+| `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`; `"required"` only checks the client declaration and does not force `start_task()`. See [Tasks extension](#tasks-extension-iomodelcontextprotocoltasks) |
 
 **Raises:** `TypeError` if the function is not async. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter.
 
@@ -465,12 +465,12 @@ Any rejection is HTTP 400 with `-32020`.
 
 Enabled only when `"io.modelcontextprotocol/tasks"` is a key of `extensions`, and only on stateless versions. It is never advertised as `capabilities.tasks`, and legacy `initialize` omits the key. A client declares it with `_meta` `clientCapabilities.extensions` containing the key.
 
-- **`task_support`:** see `MCPRouter.tool()`. `tools/list` emits `execution: {"taskSupport": value}` only on stateless versions, with tasks enabled, for values other than `"forbidden"`; with tasks disabled the output is unchanged. `MCPToolRegistry.shape_tool(tool, protocol_version, tasks_enabled=False)` and `handle_tools_list(..., tasks_enabled=False)` take the flag.
+- **`task_support`:** see `MCPRouter.tool()`. `"required"` is enforced only by the client-declaration check (`-32021`); it does not force the handler to call `start_task()`, and a handler that never calls it returns a plain result. With the extension disabled or on a legacy version the tool runs synchronously. `tools/list` emits `execution: {"taskSupport": value}` only on stateless versions, with tasks enabled, for values other than `"forbidden"`; with tasks disabled the output is unchanged. `MCPToolRegistry.shape_tool(tool, protocol_version, tasks_enabled=False)` and `handle_tools_list(..., tasks_enabled=False)` take the flag.
 - **`ToolContext.start_task()`:** `await ctx.start_task()` turns the call into a task and returns nothing. It is a no-op when unbound (tasks disabled, client did not declare, `"forbidden"` tool) or already called. The `tools/call` response is then `{resultType: "task", taskId, status: "working", createdAt, lastUpdatedAt, ttlMs}`. Code before the call re-runs on multi round-trip retries.
 - **`tasks/get`:** result `{resultType: "complete", taskId, status, createdAt, lastUpdatedAt, ttlMs}` plus `inputRequests` (`input_required`), `result` (`completed`), or `error` (`failed`: `code`, `message`, optional `data`). Timestamps are UTC ISO-8601 with milliseconds and a `Z` suffix.
-- **`tasks/update`:** `params.inputResponses` (object). Result `{resultType: "complete"}`. Unknown or answered keys are ignored; no-op on a finished task.
+- **`tasks/update`:** `params.inputResponses` (object). Result `{resultType: "complete"}`. Unknown or answered keys are ignored; no-op on a finished task. An answer that fails validation for its request is rejected with `-32602` and the task stays `input_required`.
 - **`tasks/cancel`:** Result `{resultType: "complete"}`; no-op on a finished task.
-- **Lifetime and scope:** `ttlMs` is `3600000` (not configurable). Tasks live in process memory, are bound to the creating caller, and are lost on restart; multi-worker deployments need sticky routing. A `subscriptions/listen` stream that agreed `taskIds` receives `notifications/tasks` frames whose `params` equal the `tasks/get` result without `resultType`, one per status change (including `input_required` and terminal states). Pushes need a `session_store`, are delivered only by the process that holds the task, and are best effort at shutdown. Frame order, not `lastUpdatedAt`, is authoritative.
+- **Lifetime and scope:** `ttlMs` is `3600000` (not configurable). Tasks live in process memory, are bound to the creating caller, and are lost on restart; each caller retains at most twice `max_tasks_per_caller` records in total, evicting its oldest finished records first when a new task would exceed that; multi-worker deployments need sticky routing. A `subscriptions/listen` stream that agreed `taskIds` receives `notifications/tasks` frames whose `params` equal the `tasks/get` result without `resultType`, one per status change (including `input_required` and terminal states). Pushes need a `session_store`, are delivered only by the process that holds the task, and are best effort at shutdown. Frame order, not `lastUpdatedAt`, is authoritative.
 
 | Condition | HTTP | Code |
 |---|---|---|
@@ -481,7 +481,7 @@ Enabled only when `"io.modelcontextprotocol/tasks"` is a key of `extensions`, an
 | `taskId` missing, not a string, or empty; `inputResponses` not an object | 200 | `-32602` |
 | Unknown, expired, or another caller's task | 200 | `-32602` "Unknown task" |
 
-A task failure appears inside `tasks/get` as `error`: `MCPError` from the handler keeps its code, message, and data; an unexpected exception becomes `-32603` "Internal error"; an answer that fails validation becomes `-32602`. `ToolError`, invalid arguments, and non-strict-JSON results complete the task with `result.isError` true.
+A task failure appears inside `tasks/get` as `error`: `MCPError` from the handler keeps its code, message, and data; an unexpected exception becomes `-32603` "Internal error". `ToolError`, invalid arguments, and non-strict-JSON results complete the task with `result.isError` true.
 
 ## create_prm_router()
 
@@ -585,7 +585,7 @@ Decorator. Registers an async function as an MCP tool.
 | `output_schema` | `None` | JSON Schema for structured results, passed through unchanged (never generated from return annotations). `structuredContent` may be any JSON value only on `2026-07-28` and later; earlier versions require an object, so an `outputSchema` whose top-level `type` is not `object` is omitted from `tools/list` (a schema without `type` is kept) and a non-object structured result is returned as text content only |
 | `title` | `None` | Human-readable display label for the tool. Distinct from `name`; never defaults to it. Omitted from `tools/list` when not provided |
 | `icons` | `None` | List of icon descriptor dicts (see `Icon`). Each entry is validated via `Icon.model_validate()` at registration time, then stored and re-emitted verbatim. Only emitted in `tools/list` for clients negotiating a protocol version of `2025-11-25` or later |
-| `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`. See [Tasks extension](#tasks-extension-iomodelcontextprotocoltasks) |
+| `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`; `"required"` only checks the client declaration and does not force `start_task()`. See [Tasks extension](#tasks-extension-iomodelcontextprotocoltasks) |
 
 **Raises:** `TypeError` if the function is not async. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter.
 

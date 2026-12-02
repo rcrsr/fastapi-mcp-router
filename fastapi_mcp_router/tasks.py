@@ -5,6 +5,9 @@ live in memory, are bound to the caller that created them, and expire after
 ``_TASK_TTL_MS``; every operation first sweeps expired records. There are no
 awaits between a status check and the matching write, so the first terminal
 write (complete, fail, cancel) wins.
+
+With a per-caller cap, one owner retains at most ``_RETENTION_FACTOR`` times that
+cap in records; finished records beyond it are evicted oldest first.
 """
 
 import asyncio
@@ -20,6 +23,7 @@ from fastapi_mcp_router.exceptions import MCPError
 TaskStatus = Literal["working", "input_required", "completed", "failed", "cancelled"]
 
 _TASK_TTL_MS = 3_600_000
+_RETENTION_FACTOR = 2
 _TERMINAL_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled"})
 _UNKNOWN_TASK_MESSAGE = "Unknown task"
 
@@ -45,6 +49,7 @@ class _TaskRecord:
     result: dict[str, object] | None = None
     error: dict[str, object] | None = None
     runner: asyncio.Task[dict[str, object]] | None = None
+    finished_seq: int = 0
 
     @property
     def is_terminal(self) -> bool:
@@ -64,18 +69,25 @@ class _TaskManager:
         """Initialize an empty manager.
 
         Args:
-            max_tasks_per_caller: Most non-terminal tasks one owner may hold; None is unlimited
+            max_tasks_per_caller: Most non-terminal tasks one owner may hold; None is unlimited.
+                One owner also retains at most twice this many records in total, so finished
+                records are evicted oldest first when a create would exceed that bound.
             on_change: Called synchronously after each status change once its wire-visible
                 fields are written; not called on create or no-op paths. It must not raise.
         """
         self._on_change = on_change
         self._tasks: dict[str, _TaskRecord] = {}
+        self._by_owner: dict[str | None, dict[str, _TaskRecord]] = {}
+        self._active: dict[str | None, int] = {}
+        self._finish_count = 0
         self._max_tasks_per_caller = max_tasks_per_caller
 
     def create(self, owner: str | None) -> _TaskRecord:
         """Create and store a working task before returning it.
 
-        Expired records are swept first so they do not count against the cap.
+        Expired records are swept first so they do not count against the cap. When the
+        owner already retains the maximum number of records, its oldest finished records
+        are evicted to make room.
 
         Args:
             owner: Caller identity the task is bound to
@@ -87,10 +99,15 @@ class _TaskManager:
             MCPError: -32000 when the owner already holds the maximum number of non-terminal tasks
         """
         self._sweep()
+        owned = self._by_owner.get(owner, {})
         if self._max_tasks_per_caller is not None:
-            active = sum(1 for r in self._tasks.values() if r.owner == owner and not r.is_terminal)
-            if active >= self._max_tasks_per_caller:
+            if self._active.get(owner, 0) >= self._max_tasks_per_caller:
                 raise MCPError(code=-32000, message="Too many active tasks")
+            retained_max = self._max_tasks_per_caller * _RETENTION_FACTOR
+            if len(owned) >= retained_max:
+                finished = sorted((r for r in owned.values() if r.is_terminal), key=lambda r: r.finished_seq)
+                for old in finished[: len(owned) - retained_max + 1]:
+                    self._drop(old)
         now = _now_iso()
         record = _TaskRecord(
             task_id=str(uuid.uuid4()),
@@ -100,6 +117,8 @@ class _TaskManager:
             created_monotonic=time.monotonic(),
         )
         self._tasks[record.task_id] = record
+        self._by_owner.setdefault(owner, {})[record.task_id] = record
+        self._active[owner] = self._active.get(owner, 0) + 1
         return record
 
     def get(self, task_id: str, owner: str | None) -> _TaskRecord:
@@ -315,6 +334,9 @@ class _TaskManager:
 
     def _finish(self, record: _TaskRecord, status: TaskStatus) -> None:
         """Apply a terminal status and release any parked input requests."""
+        self._active[record.owner] -= 1
+        self._finish_count += 1
+        record.finished_seq = self._finish_count
         record.status = status
         record.last_updated_at = _now_iso()
         record.input_requests.clear()
@@ -337,9 +359,12 @@ class _TaskManager:
     def _sweep(self) -> None:
         """Expire every record past its lifetime, cancelling live runners."""
         now = time.monotonic()
-        for record in list(self._tasks.values()):
+        expired: list[_TaskRecord] = []
+        for record in self._tasks.values():
             if (now - record.created_monotonic) * 1000 < _TASK_TTL_MS:
                 break
+            expired.append(record)
+        for record in expired:
             self._expire(record)
 
     def _cancel_record(self, record: _TaskRecord) -> None:
@@ -352,4 +377,15 @@ class _TaskManager:
     def _expire(self, record: _TaskRecord) -> None:
         """Cancel the runner of an expired task and drop its record."""
         self._cancel_record(record)
+        self._drop(record)
+
+    def _drop(self, record: _TaskRecord) -> None:
+        """Remove a terminal record from the store and its owner's index."""
         self._tasks.pop(record.task_id, None)
+        owned = self._by_owner.get(record.owner)
+        if owned is None:
+            return
+        owned.pop(record.task_id, None)
+        if not owned:
+            del self._by_owner[record.owner]
+            self._active.pop(record.owner, None)

@@ -440,6 +440,22 @@ def _escalating_registry(
     return registry
 
 
+def _cancel_recording_registry(gate: asyncio.Event, cancelled: asyncio.Event) -> MCPToolRegistry:
+    registry = MCPToolRegistry()
+
+    @registry.tool(task_support="optional")
+    async def work(ctx: ToolContext) -> str:
+        await ctx.start_task()
+        try:
+            await gate.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return "done"
+
+    return registry
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_optional_tool_without_extension_runs_synchronously():
@@ -549,6 +565,10 @@ async def test_unexpected_exception_after_escalation_is_logged_and_fails_with_in
 
     assert failed["error"] == {"code": -32603, "message": "Internal error"}
     assert any(record.exc_info is not None for record in caplog.records)
+    handler_logs = [r.getMessage() for r in caplog.records if "handler failed" in r.getMessage()]
+    assert handler_logs
+    assert all(created["taskId"] not in message and "boom" not in message for message in handler_logs)
+    assert all("RuntimeError" in message for message in handler_logs)
 
 
 @pytest.mark.integration
@@ -556,10 +576,12 @@ async def test_unexpected_exception_after_escalation_is_logged_and_fails_with_in
 async def test_caller_cancellation_before_escalation_cancels_the_handler():
     started = asyncio.Event()
     cancelled = asyncio.Event()
+    handler_tasks: list[asyncio.Task[Any] | None] = []
     registry = MCPToolRegistry()
 
     @registry.tool(task_support="optional")
     async def work(ctx: ToolContext) -> str:
+        handler_tasks.append(asyncio.current_task())
         started.set()
         try:
             await asyncio.Event().wait()
@@ -576,22 +598,23 @@ async def test_caller_cancellation_before_escalation_cancels_the_handler():
             await post
         await asyncio.wait_for(cancelled.wait(), timeout=2)
         await asyncio.sleep(0.05)
-        leftover = [t for t in asyncio.all_tasks() if t is not asyncio.current_task() and "work" in repr(t.get_coro())]
 
     assert cancelled.is_set()
-    assert not leftover
+    assert len(handler_tasks) == 1
+    assert handler_tasks[0] is not None
+    assert handler_tasks[0].done()
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_cancel_while_running_marks_cancelled_and_is_idempotent():
     gate = asyncio.Event()
-    async with _tool_client(_escalating_registry(gate), {_TASKS_KEY: {}}) as client:
+    cancelled = asyncio.Event()
+    async with _tool_client(_cancel_recording_registry(gate, cancelled), {_TASKS_KEY: {}}) as client:
         created = (await _call(client, "work")).json()["result"]
         task_id = created["taskId"]
         first = await _rpc(client, "tasks/cancel", {"taskId": task_id}, name=task_id)
-        gate.set()
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(cancelled.wait(), timeout=2)
         second = await _rpc(client, "tasks/cancel", {"taskId": task_id}, name=task_id)
         detail = await _get_task(client, task_id)
 
@@ -599,6 +622,7 @@ async def test_cancel_while_running_marks_cancelled_and_is_idempotent():
     assert second.json()["result"] == {"resultType": "complete"}
     assert detail["status"] == "cancelled"
     assert set(detail) == _BASE_KEYS
+    assert cancelled.is_set()
 
 
 def _elicit_registry() -> MCPToolRegistry:
@@ -672,14 +696,43 @@ async def test_invalid_answer_after_escalation_is_rejected_and_task_stays_answer
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_router_shutdown_requests_handler_cancellation_before_returning():
+    gate = asyncio.Event()
+    handler_tasks: list[asyncio.Task[Any] | None] = []
+    mcp = MCPRouter(extensions={_TASKS_KEY: {}})
+
+    @mcp.tool(task_support="optional")
+    async def work(ctx: ToolContext) -> str:
+        handler_tasks.append(asyncio.current_task())
+        await ctx.start_task()
+        await gate.wait()
+        return "done"
+
+    app = FastAPI()
+    app.include_router(mcp, prefix="/mcp")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        await _call(client, "work")
+        await mcp.shutdown()
+
+    assert handler_tasks[0] is not None
+    assert handler_tasks[0].cancelling() > 0
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_router_shutdown_cancels_running_task_handlers():
     gate = asyncio.Event()
+    cancelled = asyncio.Event()
     mcp = MCPRouter(extensions={_TASKS_KEY: {}})
 
     @mcp.tool(task_support="optional")
     async def work(ctx: ToolContext) -> str:
         await ctx.start_task()
-        await gate.wait()
+        try:
+            await gate.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
         return "done"
 
     app = FastAPI()
@@ -688,8 +741,10 @@ async def test_router_shutdown_cancels_running_task_handlers():
         task_id = (await _call(client, "work")).json()["result"]["taskId"]
         await mcp.shutdown()
         detail = await _wait_for_status(client, task_id, "cancelled")
+        await asyncio.wait_for(cancelled.wait(), timeout=2)
 
     assert detail["status"] == "cancelled"
+    assert cancelled.is_set()
 
 
 @pytest.mark.integration
@@ -842,6 +897,76 @@ def test_create_rejects_past_the_per_caller_cap_and_frees_slots_when_terminal():
     capped.create("a")
 
     assert exc.value.code == -32000
+
+
+@pytest.mark.unit
+def test_create_evicts_the_oldest_finished_records_past_the_retention_bound():
+    capped = _TaskManager(max_tasks_per_caller=2)
+    finished = [capped.create("a") for _ in range(2)]
+    for record in finished:
+        capped.complete(record, {})
+    live = [capped.create("a") for _ in range(2)]
+    capped.create("b")
+    capped.mark_cancelled(live[0])
+
+    newest = capped.create("a")
+
+    with pytest.raises(MCPError):
+        capped.get(finished[0].task_id, "a")
+    assert capped.get(finished[1].task_id, "a") is finished[1]
+    assert capped.get(live[0].task_id, "a") is live[0]
+    assert capped.get(newest.task_id, "a") is newest
+
+
+@pytest.mark.unit
+def test_eviction_follows_finish_order_not_creation_order():
+    capped = _TaskManager(max_tasks_per_caller=2)
+    first = capped.create("a")
+    second = capped.create("a")
+    capped.complete(second, {})
+    capped.complete(first, {})
+    for _ in range(2):
+        capped.complete(capped.create("a"), {})
+
+    capped.create("a")
+
+    with pytest.raises(MCPError):
+        capped.get(second.task_id, "a")
+    assert capped.get(first.task_id, "a") is first
+
+
+@pytest.mark.unit
+def test_create_rejects_when_active_tasks_hit_the_cap_even_with_finished_records():
+    capped = _TaskManager(max_tasks_per_caller=1)
+    done = capped.create("a")
+    capped.complete(done, {})
+    capped.create("a")
+
+    with pytest.raises(MCPError) as exc:
+        capped.create("a")
+
+    assert exc.value.code == -32000
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_handler_that_swallows_the_input_signal_before_start_task_still_returns_the_task():
+    gate = asyncio.Event()
+    registry = MCPToolRegistry()
+
+    @registry.tool(task_support="optional")
+    async def work(ctx: ToolContext) -> str:
+        await asyncio.gather(ctx.elicit("name?", _NAME_SCHEMA), return_exceptions=True)
+        await ctx.start_task()
+        await gate.wait()
+        return "done"
+
+    async with _tool_client(registry, {_TASKS_KEY: {}}) as client:
+        result = (await _call(client, "work", caps=_FULL_CAPS)).json()["result"]
+        gate.set()
+        await _wait_for_status(client, result["taskId"], "completed", caps=_FULL_CAPS)
+
+    assert result["resultType"] == "task"
 
 
 @pytest.mark.unit
