@@ -4,7 +4,7 @@ Covers:
 - sampling/createMessage sends request to client via SSE
 - Client sampling response correlated by request ID
 - 60s sampling timeout produces MCPError -32603
-- Sampling requires stateful=True + sampling_enabled=True
+- Sampling requires session_store + sampling_enabled=True
 - Timeout test variant: a short-timeout patch also yields MCPError -32603
 - Sampling without stateful mode (no session_store) → MCPError -32601
 - Sampling without sampling_enabled=True → MCPError -32601
@@ -56,7 +56,6 @@ def _make_sampling_app(
     router = create_mcp_router(
         registry,
         session_store=store,
-        stateful=True,
         sampling_enabled=True,
         auth_validator=auth_validator,
     )
@@ -319,7 +318,7 @@ def test_sampling_manager_requires_session_store() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Sampling requires stateful=True + sampling_enabled=True (integration)
+# Sampling requires session_store + sampling_enabled=True (integration)
 # ---------------------------------------------------------------------------
 
 
@@ -380,7 +379,6 @@ async def test_sampling_tool_with_sampling_disabled_raises_mcp_error() -> None:
     router = create_mcp_router(
         registry,
         session_store=store,
-        stateful=True,
         sampling_enabled=False,
         auth_validator=auth_validator,
     )
@@ -443,7 +441,6 @@ async def test_sampling_full_roundtrip_via_http() -> None:
     router = create_mcp_router(
         registry,
         session_store=store,
-        stateful=True,
         sampling_enabled=True,
         auth_validator=auth_validator,
     )

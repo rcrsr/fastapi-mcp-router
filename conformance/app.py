@@ -99,7 +99,6 @@ mcp = MCPRouter(
     auth_validator=_allow_all,
     server_info=ServerInfo(name="fastapi-mcp-router-conformance", version="0.0.0"),
     session_store=InMemorySessionStore(),
-    stateful=True,
     sampling_enabled=True,
     completion_handler=_complete,
     request_state_secret=_REQUEST_STATE_SECRET,

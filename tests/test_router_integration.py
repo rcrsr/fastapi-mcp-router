@@ -1554,9 +1554,7 @@ async def test_sampling_reply_post_returns_202_empty_and_resolves_waiting_call()
 
     app = FastAPI()
     app.include_router(
-        create_mcp_router(
-            registry, session_store=store, stateful=True, sampling_enabled=True, auth_validator=auth_validator
-        ),
+        create_mcp_router(registry, session_store=store, sampling_enabled=True, auth_validator=auth_validator),
         prefix="/mcp",
     )
 
@@ -1629,7 +1627,7 @@ def test_tools_call_without_id_is_accepted_and_tool_not_executed() -> None:
 def _make_stateful_client(store: InMemorySessionStore) -> TestClient:
     """Create a stateful test client backed by the given session store."""
     app = FastAPI()
-    app.include_router(create_mcp_router(MCPToolRegistry(), session_store=store, stateful=True), prefix="/mcp")
+    app.include_router(create_mcp_router(MCPToolRegistry(), session_store=store), prefix="/mcp")
     return TestClient(app)
 
 

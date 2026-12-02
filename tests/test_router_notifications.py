@@ -27,7 +27,7 @@ from tests.conftest import SseCapture
 async def test_notify_tools_list_changed_enqueues_for_all_sessions() -> None:
     """notify_tools_list_changed enqueues the snake_case method for every live session."""
     store = InMemorySessionStore()
-    mcp = MCPRouter(session_store=store, stateful=True)
+    mcp = MCPRouter(session_store=store)
     session_a = await store.create(protocol_version="2025-06-18", client_info={}, capabilities={})
     session_b = await store.create(protocol_version="2025-06-18", client_info={}, capabilities={})
 
@@ -43,7 +43,7 @@ async def test_notify_tools_list_changed_enqueues_for_all_sessions() -> None:
 async def test_notify_resources_and_prompts_list_changed_use_snake_case_methods() -> None:
     """notify_resources_list_changed and notify_prompts_list_changed enqueue snake_case methods."""
     store = InMemorySessionStore()
-    mcp = MCPRouter(session_store=store, stateful=True)
+    mcp = MCPRouter(session_store=store)
     session = await store.create(protocol_version="2025-06-18", client_info={}, capabilities={})
 
     await mcp.notify_resources_list_changed()
@@ -61,7 +61,7 @@ async def test_notify_resources_and_prompts_list_changed_use_snake_case_methods(
 async def test_notify_resource_updated_only_reaches_subscribers() -> None:
     """notify_resource_updated(uri) enqueues notifications/resources/updated only to subscribers."""
     store = InMemorySessionStore()
-    mcp = MCPRouter(session_store=store, stateful=True)
+    mcp = MCPRouter(session_store=store)
     subscriber = await store.create(protocol_version="2025-06-18", client_info={}, capabilities={})
     non_subscriber = await store.create(protocol_version="2025-06-18", client_info={}, capabilities={})
     subscriber.subscriptions.add("file:///doc.txt")
@@ -114,7 +114,7 @@ async def test_broadcast_list_changed_continues_after_one_session_enqueue_fails(
     session_a = await store.create(protocol_version="2025-06-18", client_info={}, capabilities={})
     store._failing_session_id = session_a.session_id
     session_b = await store.create(protocol_version="2025-06-18", client_info={}, capabilities={})
-    mcp = MCPRouter(session_store=store, stateful=True)
+    mcp = MCPRouter(session_store=store)
 
     await mcp.notify_tools_list_changed()
 
@@ -145,7 +145,7 @@ class _ConcurrencyTrackingSessionStore(InMemorySessionStore):
 async def test_broadcast_list_changed_fans_out_concurrently_to_all_sessions() -> None:
     """_broadcast_list_changed enqueues to every session concurrently, not strictly sequentially."""
     store = _ConcurrencyTrackingSessionStore()
-    mcp = MCPRouter(session_store=store, stateful=True)
+    mcp = MCPRouter(session_store=store)
     sessions = [await store.create(protocol_version="2025-06-18", client_info={}, capabilities={}) for _ in range(10)]
 
     await mcp.notify_tools_list_changed()
@@ -161,7 +161,7 @@ async def test_broadcast_list_changed_fans_out_concurrently_to_all_sessions() ->
 async def test_notify_resource_updated_fans_out_concurrently_to_all_subscribers() -> None:
     """notify_resource_updated enqueues to every subscriber concurrently, not strictly sequentially."""
     store = _ConcurrencyTrackingSessionStore()
-    mcp = MCPRouter(session_store=store, stateful=True)
+    mcp = MCPRouter(session_store=store)
     subscribers = []
     for _ in range(10):
         session = await store.create(protocol_version="2025-06-18", client_info={}, capabilities={})
@@ -184,7 +184,7 @@ async def test_broadcast_list_changed_bounds_concurrency_by_semaphore() -> None:
     from fastapi_mcp_router.router import _MAX_CONCURRENT_ENQUEUES
 
     store = _ConcurrencyTrackingSessionStore()
-    mcp = MCPRouter(session_store=store, stateful=True)
+    mcp = MCPRouter(session_store=store)
     session_count = _MAX_CONCURRENT_ENQUEUES + 20
     for _ in range(session_count):
         await store.create(protocol_version="2025-06-18", client_info={}, capabilities={})
@@ -204,7 +204,7 @@ async def test_notify_drops_silently_at_thousand_message_queue_cap_with_concurre
     must not let any single session's queue exceed _QUEUE_MAX.
     """
     store = InMemorySessionStore()
-    mcp = MCPRouter(session_store=store, stateful=True)
+    mcp = MCPRouter(session_store=store)
     full_session = await store.create(protocol_version="2025-06-18", client_info={}, capabilities={})
     full_session.message_queue.extend({"jsonrpc": "2.0", "method": "filler"} for _ in range(1000))
     await store.update(full_session)
@@ -233,7 +233,7 @@ async def test_notify_resource_updated_continues_after_one_subscriber_enqueue_fa
     healthy_subscriber.subscriptions.add("file:///doc.txt")
     await store.update(failing_subscriber)
     await store.update(healthy_subscriber)
-    mcp = MCPRouter(session_store=store, stateful=True)
+    mcp = MCPRouter(session_store=store)
 
     await mcp.notify_resource_updated("file:///doc.txt")
 
@@ -257,7 +257,7 @@ async def test_notify_resource_updated_continues_after_one_subscriber_enqueue_fa
 async def test_all_four_notification_methods_use_snake_case_wire_names() -> None:
     """Each notify_* method enqueues its exact snake_case wire method name."""
     store = InMemorySessionStore()
-    mcp = MCPRouter(session_store=store, stateful=True)
+    mcp = MCPRouter(session_store=store)
     session = await store.create(protocol_version="2025-06-18", client_info={}, capabilities={})
     session.subscriptions.add("file:///doc.txt")
     await store.update(session)
@@ -286,7 +286,7 @@ async def test_initialize_capability_flags_stay_camel_case() -> None:
     different, non-convergent casing conventions by design.
     """
     store = InMemorySessionStore()
-    mcp = MCPRouter(session_store=store, stateful=True)
+    mcp = MCPRouter(session_store=store)
     app = FastAPI()
     app.include_router(mcp, prefix="/mcp")
 
@@ -319,7 +319,7 @@ async def test_initialize_capability_flags_stay_camel_case() -> None:
 async def test_notify_drops_silently_at_thousand_message_queue_cap() -> None:
     """Enqueueing beyond the 1000-message cap drops the notification with no exception."""
     store = InMemorySessionStore()
-    mcp = MCPRouter(session_store=store, stateful=True)
+    mcp = MCPRouter(session_store=store)
     session = await store.create(protocol_version="2025-06-18", client_info={}, capabilities={})
     session.message_queue.extend({"jsonrpc": "2.0", "method": "filler"} for _ in range(1000))
     await store.update(session)
@@ -353,7 +353,6 @@ async def test_notification_reaches_active_sse_stream_within_one_dequeue_cycle()
     store = InMemorySessionStore()
     mcp = MCPRouter(
         session_store=store,
-        stateful=True,
         legacy_sse=True,
         auth_validator=auth_validator,
     )

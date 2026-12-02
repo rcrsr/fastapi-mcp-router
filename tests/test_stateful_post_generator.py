@@ -42,7 +42,6 @@ def _make_stateful_app(registry: MCPToolRegistry) -> FastAPI:
     router = create_mcp_router(
         registry,
         session_store=store,
-        stateful=True,
         auth_validator=auth_validator,
     )
     app.include_router(router, prefix="/mcp")

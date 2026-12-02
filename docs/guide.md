@@ -363,14 +363,13 @@ Both sync and async handlers are supported. The handler must return `list[dict]`
 
 ### Enabling Stateful Mode
 
-Pass a `SessionStore` and set `stateful=True`:
+Pass a `SessionStore`:
 
 ```python
 from fastapi_mcp_router import MCPRouter, InMemorySessionStore
 
 mcp = MCPRouter(
     session_store=InMemorySessionStore(ttl_seconds=3600),
-    stateful=True,
 )
 ```
 
@@ -606,7 +605,6 @@ async def my_events(session_id: str, last_event_id: int | None):
 
 mcp = MCPRouter(
     session_store=InMemorySessionStore(),
-    stateful=True,
     event_subscriber=my_events,
 )
 ```
@@ -802,12 +800,11 @@ async def ask_llm(question: str, ctx: ToolContext) -> dict:
 
 `ctx.sample()` returns the raw `CreateMessageResult` dict. Optional parameters (`system_prompt`, `temperature`, `stop_sequences`, `model_preferences`) that are `None` are omitted from the request. A JSON-RPC error reply from the client is raised as `MCPError` in the tool.
 
-Sampling requires `stateful=True` and `sampling_enabled=True`:
+Sampling requires a `session_store` and `sampling_enabled=True`:
 
 ```python
 mcp = MCPRouter(
     session_store=InMemorySessionStore(),
-    stateful=True,
     sampling_enabled=True,
 )
 ```

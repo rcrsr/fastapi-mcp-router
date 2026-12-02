@@ -945,7 +945,6 @@ def _stream_app(registry: MCPToolRegistry, store: InMemorySessionStore, sampling
     router = create_mcp_router(
         registry,
         session_store=store,
-        stateful=True,
         sampling_enabled=sampling,
         auth_validator=auth_validator,
     )

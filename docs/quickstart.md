@@ -117,7 +117,6 @@ from fastapi_mcp_router import MCPRouter, InMemorySessionStore
 
 mcp = MCPRouter(
     session_store=InMemorySessionStore(ttl_seconds=3600),
-    stateful=True,
 )
 ```
 

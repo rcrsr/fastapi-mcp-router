@@ -25,7 +25,6 @@ async def _allow_all(_api_key: str | None, _bearer: str | None) -> bool:
 mcp = MCPRouter(
     server_info=ServerInfo(name="example-server", version="0.1.0"),
     session_store=InMemorySessionStore(),
-    stateful=True,
     auth_validator=_allow_all,
 )
 

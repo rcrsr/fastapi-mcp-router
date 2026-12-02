@@ -427,17 +427,66 @@ def test_session_store_and_getter_raises_value_error() -> None:
 
 
 # ---------------------------------------------------------------------------
-# EC-13: stateful=True without session_store → ValueError
+# Removed stateful kwarg, sampling gate, and keyword-only options
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
-def test_stateful_without_session_store_raises_value_error() -> None:
-    """EC-13: create_mcp_router raises ValueError when stateful=True but session_store is None."""
+def test_create_mcp_router_stateful_kwarg_raises_type_error() -> None:
+    """create_mcp_router rejects the removed stateful kwarg with TypeError."""
     registry = MCPToolRegistry()
 
-    with pytest.raises(ValueError):
-        create_mcp_router(registry, stateful=True)
+    with pytest.raises(TypeError, match="stateful"):
+        create_mcp_router(registry, stateful=True)  # ty: ignore[unknown-argument]
+
+
+@pytest.mark.unit
+def test_create_mcp_router_sampling_enabled_without_session_store_raises_value_error() -> None:
+    """create_mcp_router raises ValueError when sampling_enabled=True but session_store is None."""
+    registry = MCPToolRegistry()
+
+    with pytest.raises(ValueError, match="sampling_enabled=True requires session_store"):
+        create_mcp_router(registry, sampling_enabled=True)
+
+
+@pytest.mark.unit
+def test_create_mcp_router_positional_option_raises_type_error() -> None:
+    """Options after registry are keyword-only, so a second positional argument raises TypeError."""
+    with pytest.raises(TypeError):
+        create_mcp_router(MCPToolRegistry(), None)  # ty: ignore[too-many-positional-arguments]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_initialize_with_session_store_only_returns_session_id() -> None:
+    """Passing only session_store selects stateful mode: initialize returns a stored session."""
+    store = InMemorySessionStore()
+
+    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+        """Accept requests with X-API-Key: test-key."""
+        return api_key == "test-key"
+
+    router = create_mcp_router(MCPToolRegistry(), session_store=store, auth_validator=auth_validator)
+    app = FastAPI()
+    app.include_router(router, prefix="/mcp")
+
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18", "clientInfo": {}, "capabilities": {}},
+            },
+            headers={"X-API-Key": "test-key"},
+        )
+
+    assert response.status_code == 200
+    session_id = response.headers.get("Mcp-Session-Id")
+    assert session_id is not None
+    assert await store.get(session_id) is not None
 
 
 # ---------------------------------------------------------------------------
