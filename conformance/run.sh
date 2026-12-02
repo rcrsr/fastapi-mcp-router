@@ -95,6 +95,13 @@ check_tasks_gate() {
   fi
 }
 
+# The tasks gate needs the full scenario set, so it is skipped when a scenario
+# selection flag narrows the run.
+GATE=1
+case " $* " in
+  *" --scenario "* | *" --scenario="* | *" --filter "* | *" --filter="*) GATE=0 ;;
+esac
+
 # An explicit --spec-version or --requirements wins over the default loops.
 case " $* " in
   *" --spec-version "*) run_suite --output-dir "$RESULTS" "$@"; exit $? ;;
@@ -109,7 +116,7 @@ case " $* " in
     done
     rc=0
     run_requirements "$rev" --output-dir "$RESULTS" "${args[@]}" || rc=1
-    check_tasks_gate "$RESULTS" || rc=1
+    if [ "$GATE" -eq 1 ]; then check_tasks_gate "$RESULTS" || rc=1; fi
     exit $rc
     ;;
 esac
@@ -122,6 +129,6 @@ done
 for rev in $REQUIREMENTS; do
   echo "=== conformance: requirements $rev ==="
   run_requirements "$rev" --output-dir "$RESULTS/requirements-$rev" "$@" || status=1
-  check_tasks_gate "$RESULTS/requirements-$rev" || status=1
+  if [ "$GATE" -eq 1 ]; then check_tasks_gate "$RESULTS/requirements-$rev" || status=1; fi
 done
 exit $status

@@ -555,16 +555,18 @@ A handler becomes a task only by calling `await ctx.start_task()`. A handler tha
 ### Polling and ending a task
 
 - **`tasks/get`** returns `taskId`, `status` (`working`, `input_required`, `completed`, `failed`, `cancelled`), `createdAt`, `lastUpdatedAt`, `ttlMs`, plus `inputRequests` (`input_required`), `result` (`completed`, the normal `tools/call` result), or `error` (`failed`, with `code`, `message`, and optional `data`). It has no side effects.
-- **`tasks/update`** takes `inputResponses` keyed like `inputRequests`. Unknown or already-answered keys are ignored; a partial answer keeps the task in `input_required` until every key is answered. An answer that fails validation fails the task with `-32602`.
+- **`tasks/update`** takes `inputResponses` keyed like `inputRequests`. Unknown or already-answered keys are ignored; a partial answer keeps the task in `input_required` until every key is answered. An answer that fails validation for its request (for example an elicitation action that is not `accept`, `decline`, or `cancel`) is rejected with `-32602`, and every request stays pending so the client can answer again.
 - **`tasks/cancel`** cancels the handler. On a finished task both calls succeed and change nothing. Both return `{"resultType": "complete"}`.
-- **Outcomes:** `MCPError` from the handler fails the task with that error. `ToolError`, invalid arguments, or a result that is not strict JSON complete the task with `result.isError` true. Any other exception is logged and fails the task with `-32603` "Internal error". The first terminal state wins, so a cancel that races completion leaves the task cancelled.
+- **Outcomes:** `MCPError` from the handler fails the task with that error. `ToolError`, invalid arguments, or a result that is not strict JSON complete the task with `result.isError` true. Any other exception is logged and fails the task with `-32603` "Internal error". The first terminal write wins: whichever of completion, failure, or cancellation is recorded first is the final state.
 - **Headers:** `tasks/get`, `tasks/update`, and `tasks/cancel` need `Mcp-Name` equal to `taskId`, otherwise `-32020` (HTTP 400).
 
 ### Limits
 
-- **Lifetime:** A task lives one hour (`ttlMs` is `3600000`; there is no setting). After that it is cancelled if still running and dropped, and the id becomes unknown.
+- **Lifetime:** A task lives one hour (`ttlMs` is `3600000`; there is no setting). After that it is cancelled if still running and dropped, and the id becomes unknown. Expired tasks are swept on every `tools/call` escalation and every `tasks/*` call, so an idle router holds them until the next task request arrives.
 - **Per process:** Tasks are stored in process memory, with no session store or Redis. With several workers or Lambda containers, route every `tasks/*` call to the process that created the task (sticky routing); otherwise it returns `-32602` "Unknown task". A restart loses all tasks.
-- **Caller binding:** A task is bound to the caller that created it. An unknown, expired, or other caller's `taskId` returns `-32602` "Unknown task".
+- **Task cap:** Each caller may hold `max_tasks_per_caller` non-terminal tasks (default 100, per process; `None` is unlimited). Past the cap `ctx.start_task()` raises `MCPError` `-32000` "Too many active tasks", which fails that `tools/call`. Finished tasks do not count.
+- **Caller binding:** A task is bound to the caller that created it (the same identity rules as [Session Ownership](#session-ownership)). An unknown, expired, or other caller's `taskId` returns `-32602` "Unknown task". Anonymous callers (no resolvable identity) share one namespace, so their tasks are isolated only by the unguessable task id, as with unbound sessions.
+- **Shutdown:** `MCPRouter.shutdown()` cancels running task handlers.
 - **No notifications:** The server sends no task status notifications, and `tasks/result` and `tasks/list` return `-32601`. Clients poll `tasks/get`.
 
 ## SSE Event Delivery

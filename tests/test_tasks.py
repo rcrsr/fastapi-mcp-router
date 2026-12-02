@@ -8,7 +8,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from fastapi_mcp_router import MCPError, MCPToolRegistry, ToolContext, ToolError, create_mcp_router
+from fastapi_mcp_router import MCPError, MCPRouter, MCPToolRegistry, ToolContext, ToolError, create_mcp_router
 from fastapi_mcp_router import tasks as tasks_module
 from fastapi_mcp_router.tasks import _TaskManager
 
@@ -642,20 +642,54 @@ async def test_elicit_after_escalation_parks_task_until_updates_answer_it():
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_invalid_answer_after_escalation_fails_the_task():
+async def test_invalid_answer_after_escalation_is_rejected_and_task_stays_answerable():
     async with _tool_client(_elicit_registry(), {_TASKS_KEY: {}}) as client:
         task_id = (await _call(client, "ask", caps=_FULL_CAPS)).json()["result"]["taskId"]
         await _wait_for_status(client, task_id, "input_required", caps=_FULL_CAPS)
-        await _rpc(
+        rejected = await _rpc(
             client,
             "tasks/update",
             {"taskId": task_id, "inputResponses": {"a": {"action": "bogus"}}},
             name=task_id,
             caps=_FULL_CAPS,
         )
-        failed = await _wait_for_status(client, task_id, "failed", caps=_FULL_CAPS)
+        still_waiting = await _get_task(client, task_id, caps=_FULL_CAPS)
+        for key in ("a", "b"):
+            await _rpc(
+                client,
+                "tasks/update",
+                {"taskId": task_id, "inputResponses": {key: _ANSWER}},
+                name=task_id,
+                caps=_FULL_CAPS,
+            )
+        done = await _wait_for_status(client, task_id, "completed", caps=_FULL_CAPS)
 
-    assert failed["error"]["code"] == -32602
+    assert _error(rejected)["code"] == -32602
+    assert still_waiting["status"] == "input_required"
+    assert set(still_waiting["inputRequests"]) == {"a", "b"}
+    assert done["result"]["content"][0]["text"] == "Ada-Ada"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_router_shutdown_cancels_running_task_handlers():
+    gate = asyncio.Event()
+    mcp = MCPRouter(extensions={_TASKS_KEY: {}})
+
+    @mcp.tool(task_support="optional")
+    async def work(ctx: ToolContext) -> str:
+        await ctx.start_task()
+        await gate.wait()
+        return "done"
+
+    app = FastAPI()
+    app.include_router(mcp, prefix="/mcp")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        task_id = (await _call(client, "work")).json()["result"]["taskId"]
+        await mcp.shutdown()
+        detail = await _wait_for_status(client, task_id, "cancelled")
+
+    assert detail["status"] == "cancelled"
 
 
 @pytest.mark.integration
@@ -779,3 +813,168 @@ async def test_caller_cancelled_in_the_escalation_turn_leaves_the_task_running_t
 
     assert done["result"]["content"][0]["text"] == "done"
     assert not handler_cancelled.is_set()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_sweeps_expired_records_and_cancels_their_runners(manager, monkeypatch):
+    stale = manager.create("a")
+    stale.runner = asyncio.create_task(asyncio.sleep(60))
+    monkeypatch.setattr(tasks_module, "_TASK_TTL_MS", 0)
+
+    manager.create("b")
+    await asyncio.sleep(0)
+
+    assert stale.task_id not in manager._tasks
+    assert stale.runner.cancelled()
+
+
+@pytest.mark.unit
+def test_create_rejects_past_the_per_caller_cap_and_frees_slots_when_terminal():
+    capped = _TaskManager(max_tasks_per_caller=2)
+    first = capped.create("a")
+    capped.create("a")
+
+    with pytest.raises(MCPError) as exc:
+        capped.create("a")
+    capped.create("b")
+    capped.mark_cancelled(first)
+    capped.create("a")
+
+    assert exc.value.code == -32000
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("value", [0, -1, True, "5"])
+def test_invalid_max_tasks_per_caller_is_rejected(value):
+    with pytest.raises(ValueError, match="max_tasks_per_caller"):
+        create_mcp_router(MCPToolRegistry(), max_tasks_per_caller=value)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_duplicate_pending_key_is_rejected_and_first_waiter_survives(manager):
+    record = manager.create("a")
+    waiter = asyncio.create_task(manager.await_input(record, "k", {"method": "m", "params": {}}))
+    await asyncio.sleep(0)
+
+    with pytest.raises(MCPError) as exc:
+        await manager.await_input(record, "k", {"method": "m", "params": {}})
+    manager.update(record.task_id, "a", {"k": "answer"})
+    await asyncio.sleep(0)
+
+    assert exc.value.code == -32602
+    assert waiter.result() == "answer"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_rejects_invalid_answer_and_leaves_every_request_pending(manager):
+    def require_str(answer: object) -> object:
+        if not isinstance(answer, str):
+            raise MCPError(code=-32602, message="bad answer")
+        return answer.upper()
+
+    record = manager.create("a")
+    first = asyncio.create_task(manager.await_input(record, "k1", {"method": "m", "params": {}}, require_str))
+    second = asyncio.create_task(manager.await_input(record, "k2", {"method": "m", "params": {}}, require_str))
+    await asyncio.sleep(0)
+
+    with pytest.raises(MCPError) as exc:
+        manager.update(record.task_id, "a", {"k1": "fine", "k2": 5})
+    assert exc.value.code == -32602
+    assert record.status == "input_required"
+    assert set(record.pending) == {"k1", "k2"}
+    assert not first.done()
+
+    manager.update(record.task_id, "a", {"k1": "fine", "k2": "ok"})
+    await asyncio.sleep(0)
+
+    assert first.result() == "FINE"
+    assert second.result() == "OK"
+    assert record.status == "working"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_cancelled_waiter_releases_its_key_so_a_retry_can_park(manager):
+    record = manager.create("a")
+    request: dict[str, object] = {"method": "m", "params": {}}
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(manager.await_input(record, "k", request), timeout=0.01)
+    assert record.status == "working"
+    assert not record.pending
+    retry = asyncio.create_task(manager.await_input(record, "k", request))
+    await asyncio.sleep(0)
+    manager.update(record.task_id, "a", {"k": "again"})
+    await asyncio.sleep(0)
+
+    assert retry.result() == "again"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_sweeps_other_expired_records(manager, monkeypatch):
+    stale = manager.create("a")
+    stale.runner = asyncio.create_task(asyncio.sleep(60))
+    fresh = manager.create("b")
+    monkeypatch.setattr(tasks_module, "_TASK_TTL_MS", 0)
+
+    with pytest.raises(MCPError):
+        manager.get(fresh.task_id, "b")
+    await asyncio.sleep(0)
+
+    assert not manager._tasks
+    assert stale.runner.cancelled()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_failure_recording_the_result_fails_the_task_with_internal_error(monkeypatch):
+    def broken_complete(self, record, result):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(_TaskManager, "complete", broken_complete)
+    gate = asyncio.Event()
+    gate.set()
+    async with _tool_client(_escalating_registry(gate), {_TASKS_KEY: {}}) as client:
+        task_id = (await _call(client, "work")).json()["result"]["taskId"]
+        failed = await _wait_for_status(client, task_id, "failed")
+
+    assert failed["error"] == {"code": -32603, "message": "Internal error"}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_start_task_over_the_cap_fails_the_call_with_the_cap_error():
+    gate = asyncio.Event()
+    router = create_mcp_router(_escalating_registry(gate), extensions={_TASKS_KEY: {}}, max_tasks_per_caller=1)
+    app = FastAPI()
+    app.include_router(router, prefix="/mcp")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        first = await _call(client, "work")
+        second = await _call(client, "work")
+        gate.set()
+
+    assert first.json()["result"]["resultType"] == "task"
+    assert _error(second)["code"] == -32000
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_start_task_after_shutdown_is_refused():
+    mcp = MCPRouter(extensions={_TASKS_KEY: {}})
+
+    @mcp.tool(task_support="optional")
+    async def work(ctx: ToolContext) -> str:
+        await ctx.start_task()
+        return "done"
+
+    app = FastAPI()
+    app.include_router(mcp, prefix="/mcp")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        await mcp.shutdown()
+        response = await _call(client, "work")
+
+    assert _error(response)["code"] == -32603

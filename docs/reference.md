@@ -33,6 +33,7 @@ MCPRouter(
     request_state_secret: str | bytes | None = None,
     request_state_ttl_seconds: int = 300,
     max_listen_streams_per_caller: int | None = 10,
+    max_tasks_per_caller: int | None = 100,
     extensions: dict[str, dict[str, object]] | None = None,
 )
 ```
@@ -61,7 +62,8 @@ All parameters are keyword-only.
 | `request_state_secret` | `str \| bytes \| None` | `None` | HMAC key (at least 32 bytes; `str` is UTF-8 encoded) signing `requestState` for `2026-07-28` input-required results. `None` generates a random key per router and logs a warning on the first input-required result; set it for multi-worker and Lambda deployments |
 | `request_state_ttl_seconds` | `int` | `300` | Seconds a `requestState` stays valid. Tokens are signed, not encrypted (elicited content is readable by anyone who sees the token) and not single-use, so handlers must treat replayed answers as possibly stale |
 | `max_listen_streams_per_caller` | `int \| None` | `10` | Maximum open `subscriptions/listen` streams per caller (anonymous callers share one count); `None` is unlimited. Over the limit the request fails with `-32000` at HTTP 429. Counted per process (per worker), not across workers |
-| `extensions` | `dict[str, dict[str, object]] \| None` | `None` | Extension settings keyed by extension identifier, advertised as `capabilities.extensions` in `initialize` and `server/discover`. Deep-copied at construction. `None` or `{}` omits `capabilities.extensions` entirely |
+| `max_tasks_per_caller` | `int \| None` | `100` | Maximum non-terminal tasks one caller may hold when the tasks extension is enabled (anonymous callers share one count); `None` is unlimited. Over the limit `ctx.start_task()` raises `MCPError` `-32000`. Counted per process |
+| `extensions` | `dict[str, dict[str, object]] \| None` | `None` | Extension settings keyed by extension identifier, advertised as `capabilities.extensions` in `server/discover` and in `initialize` (except the tasks key, which `initialize` omits). Deep-copied at construction. `None` or `{}` omits `capabilities.extensions` entirely |
 
 **Raises:**
 - `ValueError` if `stateful=True` and `session_store` is `None`
@@ -69,6 +71,7 @@ All parameters are keyword-only.
 - `ValueError` if `request_state_secret` is shorter than 32 bytes
 - `ValueError` if `request_state_ttl_seconds` is not greater than 0
 - `ValueError` if `max_listen_streams_per_caller` is not a positive int or `None`
+- `ValueError` if `max_tasks_per_caller` is not a positive int or `None`
 - `ValueError` if `extensions` is not a dict or `None`, a key is not a non-empty string, a value is not a dict, or the mapping is not JSON-serializable
 
 ### Methods
@@ -254,6 +257,7 @@ create_mcp_router(
     request_state_secret: str | bytes | None = None,
     request_state_ttl_seconds: int = 300,
     max_listen_streams_per_caller: int | None = 10,
+    max_tasks_per_caller: int | None = 100,
     extensions: dict[str, dict[str, object]] | None = None,
 ) -> APIRouter
 ```
@@ -284,6 +288,7 @@ create_mcp_router(
 | `request_state_secret` | `str \| bytes \| None` | `None` | HMAC key (at least 32 bytes) signing `requestState`; see `MCPRouter` |
 | `request_state_ttl_seconds` | `int` | `300` | Seconds a `requestState` stays valid; see `MCPRouter` |
 | `max_listen_streams_per_caller` | `int \| None` | `10` | Open `subscriptions/listen` streams allowed per caller, per process; see `MCPRouter` |
+| `max_tasks_per_caller` | `int \| None` | `100` | Non-terminal tasks allowed per caller, per process; see `MCPRouter` |
 | `extensions` | `dict[str, dict[str, object]] \| None` | `None` | Extension capabilities; see `MCPRouter`. Raises `ValueError` for the same invalid inputs |
 
 **Returns:** `APIRouter` — mount with `app.include_router(router, prefix="/mcp")`.

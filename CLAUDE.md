@@ -50,7 +50,7 @@ protocol.py   types.py
     ↓
 telemetry.py (leaf, zero internal imports)
     ↓
-session.py, resources.py, prompts.py
+session.py, resources.py, prompts.py, tasks.py
 ```
 
 **router.py** — `create_mcp_router()` factory and `MCPRouter` class. Dispatches inbound MCP methods (plus outbound `sampling/createMessage` and `elicitation/create`). Streamable HTTP POST returns `JSONResponse` or `StreamingResponse` based on `Accept` header. `legacy_sse=True` registers GET endpoint for backward compatibility. OTel instrumentation via `telemetry.py`.
@@ -64,6 +64,8 @@ session.py, resources.py, prompts.py
 **types.py** — Pydantic models: `TextContent`, `ImageContent`, `AudioContent`, `ResourceLinkContent`, `EmbeddedResource`, `ToolResponse`, `ServerInfo`, `ServerIcon`, `McpSessionData`.
 
 **exceptions.py** — `MCPError` (protocol-level, JSON-RPC error codes -32700 to -32603) vs `ToolError` (business logic, returns `isError: true` so LLM can recover).
+
+**tasks.py** — `_TaskManager`: in-process records for the tasks extension, bound to the caller, swept for expiry on every operation, capped by `max_tasks_per_caller`.
 
 **session.py** — `SessionStore` ABC, `InMemorySessionStore`, `RedisSessionStore`, `SamplingManager`, `ToolContext` (injected per-request handle for progress, log, sample, elicit).
 
@@ -87,7 +89,7 @@ session.py, resources.py, prompts.py
 - Sessions are bound to the caller that initialized them (`Session.owner`); a different caller gets 404, and legacy DELETE requires authentication (401 otherwise).
 - Public API is defined in `__init__.py` via `__all__`.
 - OTel tracing is optional: `enable_telemetry=True` (default) emits spans when `opentelemetry-api` is installed. Install via `pip install fastapi-mcp-router[otel]`. `tools/call` extracts inbound `traceparent`/`tracestate` from `params._meta` as the span's parent context (`extract_trace_context=False` disables; `baggage` only with `extract_baggage=True`). Non-object `outputSchema`/`structuredContent` are emitted only on 2026-07-28+; legacy versions omit an `outputSchema` whose top-level `type` is not `object` (typeless schemas are kept) and return text-only results for non-object values.
-- `extensions` kwarg (`create_mcp_router()`/`MCPRouter`) advertises `capabilities.extensions` in `initialize` and `server/discover`; validated and deep-copied at construction (`ValueError` on bad input).
+- `extensions` kwarg (`create_mcp_router()`/`MCPRouter`) advertises `capabilities.extensions` in `server/discover` and in `initialize` (the tasks key is omitted from `initialize`); validated and deep-copied at construction (`ValueError` on bad input).
 
 ## Testing
 

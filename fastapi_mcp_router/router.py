@@ -176,6 +176,7 @@ _LISTEN_POLL_SECONDS = 1.0
 _LISTEN_KEEPALIVE_SECONDS = 30.0
 """Seconds between listen keepalive comments, which also refresh the session TTL."""
 _DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER = 10
+_DEFAULT_MAX_TASKS_PER_CALLER = 100
 
 # Capability name -> stateless methods it makes routable. The single source for
 # both the routable method set and the server/discover capabilities.
@@ -1497,6 +1498,7 @@ def create_mcp_router(
     request_state_secret: str | bytes | None = None,
     request_state_ttl_seconds: int = _DEFAULT_REQUEST_STATE_TTL_SECONDS,
     max_listen_streams_per_caller: int | None = _DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER,
+    max_tasks_per_caller: int | None = _DEFAULT_MAX_TASKS_PER_CALLER,
 ) -> APIRouter:
     """
     Create FastAPI router for MCP protocol.
@@ -1592,6 +1594,11 @@ def create_mcp_router(
             unlimited. Anonymous callers share one count. Over the limit the
             request fails with -32000 at HTTP 429. The count is per process
             (per worker), not shared across workers.
+        max_tasks_per_caller: Maximum non-terminal tasks one caller may hold
+            when the tasks extension is enabled (default 100); None means
+            unlimited. Anonymous callers share one count. Over the limit
+            ``ctx.start_task()`` raises MCPError -32000, which fails the call.
+            The count is per process (per worker).
 
     Returns:
         Configured APIRouter with POST endpoint at route "". When included
@@ -1606,6 +1613,7 @@ def create_mcp_router(
         ValueError: If request_state_secret is shorter than 32 bytes.
         ValueError: If request_state_ttl_seconds is not greater than 0.
         ValueError: If max_listen_streams_per_caller is not a positive int or None.
+        ValueError: If max_tasks_per_caller is not a positive int or None.
 
     Example:
         >>> from fastapi import FastAPI, HTTPException
@@ -1669,6 +1677,10 @@ def create_mcp_router(
         or max_listen_streams_per_caller <= 0
     ):
         raise ValueError("max_listen_streams_per_caller must be a positive int or None.")
+    if max_tasks_per_caller is not None and (
+        isinstance(max_tasks_per_caller, bool) or not isinstance(max_tasks_per_caller, int) or max_tasks_per_caller <= 0
+    ):
+        raise ValueError("max_tasks_per_caller must be a positive int or None.")
     # Open listen streams per caller key; in-process only, so the cap applies per worker.
     open_listen_streams: dict[str | None, int] = {}
 
@@ -1685,7 +1697,8 @@ def create_mcp_router(
             raise ValueError(f"Invalid server_info icon: {e}") from e
 
     extensions_snapshot = _snapshot_extensions(extensions)
-    _task_manager = _TaskManager() if _TASKS_EXTENSION in extensions_snapshot else None
+    _task_manager = _TaskManager(max_tasks_per_caller) if _TASKS_EXTENSION in extensions_snapshot else None
+    _shutdown_watcher: asyncio.Task[None] | None = None
 
     _tracer: Any = get_tracer(enable_telemetry)
     _meter: Any = get_meter(enable_telemetry)
@@ -2720,9 +2733,9 @@ def create_mcp_router(
             resolved = key if key is not None else input_round.default_key(method)
             if task_run is not None and task_run.record is not None:
                 answer = await task_run.manager.await_input(
-                    task_run.record, resolved, {"method": method, "params": request_params}
+                    task_run.record, resolved, {"method": method, "params": request_params}, validate
                 )
-                return validate(answer)
+                return cast(dict[str, object], answer)
             request_hash = _request_hash(method, request_params)
             if input_round.asked.setdefault(resolved, request_hash) != request_hash:
                 raise MCPError(
@@ -2777,9 +2790,14 @@ def create_mcp_router(
             run = task_run
 
             async def _start_task() -> None:
+                nonlocal _shutdown_watcher
                 if run.record is not None:
                     return
+                if shutdown_event is not None and shutdown_event.is_set():
+                    raise MCPError(code=-32603, message="Server is shutting down")
                 run.record = run.manager.create(run.owner)
+                if _shutdown_watcher is None and shutdown_event is not None:
+                    _shutdown_watcher = asyncio.ensure_future(_cancel_tasks_on_shutdown(run.manager, shutdown_event))
                 run.record.runner = run.runner
                 run.escalated.set()
 
@@ -2869,6 +2887,11 @@ def create_mcp_router(
             stamped.setdefault("cacheScope", "private")
         return stamped
 
+    async def _cancel_tasks_on_shutdown(manager: _TaskManager, event: asyncio.Event) -> None:
+        """Cancel every live task runner once the router's shutdown event is set."""
+        await event.wait()
+        manager.cancel_all()
+
     def _settle_task(record: _TaskRecord, runner: asyncio.Task[dict[str, object]]) -> None:
         """Map the finished handler of an escalated task to its terminal status.
 
@@ -2882,7 +2905,11 @@ def create_mcp_router(
             return
         error = runner.exception()
         if error is None:
-            manager.complete(record, _stamp_stateless_result("tools/call", runner.result()))
+            try:
+                manager.complete(record, _stamp_stateless_result("tools/call", runner.result()))
+            except Exception as e:
+                logger.error("Task %s result could not be recorded: %s", record.task_id, e, exc_info=e)
+                manager.fail(record, -32603, "Internal error")
         elif isinstance(error, MCPError):
             manager.fail(record, error.code, error.message, error.data)
         else:
@@ -4467,6 +4494,7 @@ class MCPRouter(APIRouter):
         request_state_ttl_seconds: int = _DEFAULT_REQUEST_STATE_TTL_SECONDS,
         completion_handler: Callable[..., Awaitable[object]] | None = None,
         max_listen_streams_per_caller: int | None = _DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER,
+        max_tasks_per_caller: int | None = _DEFAULT_MAX_TASKS_PER_CALLER,
     ) -> None:
         """Initialize MCPRouter with MCP configuration.
 
@@ -4510,6 +4538,9 @@ class MCPRouter(APIRouter):
             max_listen_streams_per_caller: Maximum concurrently open
                 subscriptions/listen streams per caller (default 10, None for
                 unlimited); per process, not shared across workers.
+            max_tasks_per_caller: Maximum non-terminal tasks one caller may hold
+                (default 100, None for unlimited); per process. Over the limit
+                ``ctx.start_task()`` raises MCPError -32000.
 
         Raises:
             ValueError: If stateful=True and session_store is None.
@@ -4517,6 +4548,7 @@ class MCPRouter(APIRouter):
             ValueError: If request_state_secret is shorter than 32 bytes.
             ValueError: If request_state_ttl_seconds is not greater than 0.
             ValueError: If max_listen_streams_per_caller is not a positive int or None.
+            ValueError: If max_tasks_per_caller is not a positive int or None.
         """
         if stateful and session_store is None:
             raise ValueError("stateful=True requires session_store to be provided.")
@@ -4559,6 +4591,7 @@ class MCPRouter(APIRouter):
             request_state_ttl_seconds=request_state_ttl_seconds,
             completion_handler=completion_handler,
             max_listen_streams_per_caller=max_listen_streams_per_caller,
+            max_tasks_per_caller=max_tasks_per_caller,
         )
         # FastAPI blocks include_router when both prefix and route path are
         # empty strings. Since create_mcp_router() registers routes at ""
@@ -4573,7 +4606,7 @@ class MCPRouter(APIRouter):
         Sets the internal shutdown event, causing all SSE generator loops to
         exit. Legacy SSE streams yield a ``: server-shutdown`` comment before
         returning; ``subscriptions/listen`` streams end with a ``complete``
-        result frame.
+        result frame. Running tasks of the tasks extension are cancelled.
 
         Typical usage inside a FastAPI lifespan handler::
 

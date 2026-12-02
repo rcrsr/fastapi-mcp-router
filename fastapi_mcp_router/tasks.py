@@ -1,14 +1,16 @@
 """In-process task manager for the MCP tasks extension.
 
 Tracks long-running tool calls that a handler escalated into tasks. Records
-live in memory, are bound to the caller that created them, and expire lazily
-after ``_TASK_TTL_MS``. There are no awaits between a status check and the
-matching write, so the first terminal write (complete, fail, cancel) wins.
+live in memory, are bound to the caller that created them, and expire after
+``_TASK_TTL_MS``; every operation first sweeps expired records. There are no
+awaits between a status check and the matching write, so the first terminal
+write (complete, fail, cancel) wins.
 """
 
 import asyncio
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Literal
@@ -39,6 +41,7 @@ class _TaskRecord:
     status: TaskStatus = "working"
     input_requests: dict[str, dict[str, object]] = field(default_factory=dict)
     pending: dict[str, asyncio.Future[object]] = field(default_factory=dict)
+    validators: dict[str, Callable[[object], object]] = field(default_factory=dict)
     result: dict[str, object] | None = None
     error: dict[str, object] | None = None
     runner: asyncio.Task[dict[str, object]] | None = None
@@ -52,19 +55,34 @@ class _TaskRecord:
 class _TaskManager:
     """Stores task records and applies the tasks/* operations to them."""
 
-    def __init__(self) -> None:
-        """Initialize an empty manager."""
+    def __init__(self, max_tasks_per_caller: int | None = None) -> None:
+        """Initialize an empty manager.
+
+        Args:
+            max_tasks_per_caller: Most non-terminal tasks one owner may hold; None is unlimited
+        """
         self._tasks: dict[str, _TaskRecord] = {}
+        self._max_tasks_per_caller = max_tasks_per_caller
 
     def create(self, owner: str | None) -> _TaskRecord:
         """Create and store a working task before returning it.
+
+        Expired records are swept first so they do not count against the cap.
 
         Args:
             owner: Caller identity the task is bound to
 
         Returns:
             The stored record, fetchable via ``get`` immediately
+
+        Raises:
+            MCPError: -32000 when the owner already holds the maximum number of non-terminal tasks
         """
+        self._sweep()
+        if self._max_tasks_per_caller is not None:
+            active = sum(1 for r in self._tasks.values() if r.owner == owner and not r.is_terminal)
+            if active >= self._max_tasks_per_caller:
+                raise MCPError(code=-32000, message="Too many active tasks")
         now = _now_iso()
         record = _TaskRecord(
             task_id=str(uuid.uuid4()),
@@ -77,7 +95,7 @@ class _TaskManager:
         return record
 
     def get(self, task_id: str, owner: str | None) -> _TaskRecord:
-        """Look up a task for its owner, expiring it lazily.
+        """Look up a task for its owner after sweeping expired records.
 
         Args:
             task_id: Task identifier
@@ -89,11 +107,9 @@ class _TaskManager:
         Raises:
             MCPError: -32602 when the task is unknown, expired, or owned by another caller
         """
+        self._sweep()
         record = self._tasks.get(task_id)
         if record is None or record.owner != owner:
-            raise MCPError(code=-32602, message=_UNKNOWN_TASK_MESSAGE)
-        if (time.monotonic() - record.created_monotonic) * 1000 >= _TASK_TTL_MS:
-            self._expire(record)
             raise MCPError(code=-32602, message=_UNKNOWN_TASK_MESSAGE)
         return record
 
@@ -101,7 +117,8 @@ class _TaskManager:
         """Deliver answers to parked input requests.
 
         Unknown or already-answered keys are ignored, and terminal tasks are left untouched.
-        When no request remains pending the task returns to working.
+        Every answer is validated first; one invalid answer rejects the whole call and
+        leaves all requests pending. When no request remains pending the task returns to working.
 
         Args:
             task_id: Task identifier
@@ -109,18 +126,23 @@ class _TaskManager:
             input_responses: Answers keyed by input request key
 
         Raises:
-            MCPError: -32602 when the task is unknown, expired, or foreign
+            MCPError: -32602 when the task is unknown, expired, or foreign, or an answer is invalid
         """
         record = self.get(task_id, owner)
         if record.is_terminal:
             return
-        answered = False
+        validated: dict[str, object] = {}
         for key, answer in input_responses.items():
-            future = record.pending.pop(key, None)
+            future = record.pending.get(key)
             if future is None or future.done():
                 continue
+            validated[key] = record.validators[key](answer)
+        answered = False
+        for key, value in validated.items():
+            future = record.pending.pop(key)
+            record.validators.pop(key, None)
             record.input_requests.pop(key, None)
-            future.set_result(answer)
+            future.set_result(value)
             answered = True
         if not answered:
             return
@@ -141,31 +163,50 @@ class _TaskManager:
         record = self.get(task_id, owner)
         self._cancel_record(record)
 
-    async def await_input(self, record: _TaskRecord, key: str, request: dict[str, object]) -> object:
+    async def await_input(
+        self,
+        record: _TaskRecord,
+        key: str,
+        request: dict[str, object],
+        validate: Callable[[object], object] | None = None,
+    ) -> object:
         """Park the task in input_required until ``update`` answers ``key``.
 
         Args:
             record: Task whose handler needs input
             key: Input request key
             request: Request object ({method, params}) shown under inputRequests
+            validate: Validates and normalises the answer in ``update``; it must raise
+                MCPError -32602 for a bad answer. Defaults to accepting any answer.
 
         Returns:
-            The client's answer for ``key``
+            The client's validated answer for ``key``
 
         Raises:
+            MCPError: -32602 when ``key`` already has a pending request
             asyncio.CancelledError: When the task is cancelled or expires while waiting
         """
         if record.is_terminal:
             raise asyncio.CancelledError
-        stale = record.pending.pop(key, None)
-        if stale is not None:
-            stale.cancel()
+        existing = record.pending.get(key)
+        if existing is not None and not existing.done():
+            raise MCPError(code=-32602, message=f"Input request key {key!r} is already pending")
         future: asyncio.Future[object] = asyncio.get_running_loop().create_future()
         record.pending[key] = future
+        record.validators[key] = validate if validate is not None else (lambda answer: answer)
         record.input_requests[key] = request
         record.status = "input_required"
         record.last_updated_at = _now_iso()
-        return await future
+        try:
+            return await future
+        finally:
+            if record.pending.get(key) is future:
+                del record.pending[key]
+                record.validators.pop(key, None)
+                record.input_requests.pop(key, None)
+                if record.status == "input_required" and not record.pending:
+                    record.status = "working"
+                    record.last_updated_at = _now_iso()
 
     def complete(self, record: _TaskRecord, result: dict[str, object]) -> bool:
         """Mark the task completed with the stamped tools/call result.
@@ -269,6 +310,20 @@ class _TaskManager:
         for future in record.pending.values():
             future.cancel()
         record.pending.clear()
+        record.validators.clear()
+
+    def cancel_all(self) -> None:
+        """Cancel every non-terminal task and its runner, for router shutdown."""
+        for record in list(self._tasks.values()):
+            self._cancel_record(record)
+
+    def _sweep(self) -> None:
+        """Expire every record past its lifetime, cancelling live runners."""
+        now = time.monotonic()
+        for record in list(self._tasks.values()):
+            if (now - record.created_monotonic) * 1000 < _TASK_TTL_MS:
+                break
+            self._expire(record)
 
     def _cancel_record(self, record: _TaskRecord) -> None:
         """Mark a non-terminal record cancelled and cancel its runner."""
