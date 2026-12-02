@@ -974,15 +974,14 @@ async def test_task_support_tool_without_extension_warns_on_legacy_call(caplog: 
                 response = await client.post("/mcp", json=body, headers=headers)
                 assert response.json()["result"]["content"][0]["text"] == "one"
 
-            warnings = _task_support_warnings(caplog)
+            warnings = [w for w in _task_support_warnings(caplog) if "first" in w]
             assert len(warnings) == 1
-            assert "first" in warnings[0] and _TASKS_KEY in warnings[0]
+            assert _TASKS_KEY in warnings[0]
 
             await _call(client, "first")
 
-    warnings = _task_support_warnings(caplog)
+    warnings = [w for w in _task_support_warnings(caplog) if "first" in w]
     assert len(warnings) == 1
-    assert "first" in warnings[0]
 
 
 @pytest.mark.integration
@@ -1007,6 +1006,49 @@ async def test_task_support_tool_registered_after_router_creation_warns_on_first
     warnings = _task_support_warnings(caplog)
     assert len(warnings) == 1
     assert "late" in warnings[0]
+
+
+@pytest.mark.unit
+def test_create_router_warns_at_construction_for_registered_task_support_tool(caplog: pytest.LogCaptureFixture):
+    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
+        create_mcp_router(_two_tool_registry())
+
+    warnings = _task_support_warnings(caplog)
+    assert len(warnings) == 2
+    assert sum("first" in w for w in warnings) == 1
+    assert sum("second" in w for w in warnings) == 1
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_construction_warning_not_repeated_on_tools_call(caplog: pytest.LogCaptureFixture):
+    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
+        async with _tool_client(_two_tool_registry(), None) as client:
+            await _call(client, "first")
+            await _call(client, "first")
+
+    warnings = _task_support_warnings(caplog)
+    assert sum("first" in w for w in warnings) == 1
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_tools_call_non_string_name_does_not_warn(caplog: pytest.LogCaptureFixture):
+    registry = MCPToolRegistry()
+    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
+        async with _tool_client(registry, None) as client:
+            # Registered after construction, so only the tools/call path could warn for it.
+            @registry.tool(name="123", task_support="optional")
+            async def numeric(ctx: ToolContext) -> str:
+                return "n"
+
+            response = await _rpc(client, "tools/call", {"name": 123, "arguments": {}}, name="x")
+
+    assert response.status_code == 200
+    error = response.json()["error"]
+    assert error["code"] == -32602
+    assert error["message"] == "Missing required parameter: name"
+    assert _task_support_warnings(caplog) == []
 
 
 @pytest.mark.integration

@@ -484,7 +484,7 @@ On `2026-07-28` requests there is no session, so `ToolContext` is bound from the
 
 The first progress or log message commits the response to SSE (HTTP 200); a call that finishes before any message gets a plain JSON response.
 
-- **Re-run detection:** `ToolContext` has no `ctx.is_retry` or `ctx.round`; the handler cannot tell which run it is on. Code before an ask re-runs on every round. To keep side effects from repeating, either call `ctx.start_task()` before the side effects, or put the side effects after the last ask. `task_support="required"` does not escalate automatically.
+- **Re-run detection:** `ToolContext` has no `ctx.is_retry` or `ctx.round`; the handler cannot tell which run it is on. Code before an ask re-runs on every round. To keep side effects from repeating, put them after the last ask. Calling `ctx.start_task()` before the side effects also works, but only when tasks are enabled, the tool is not `task_support="forbidden"`, and the client declared the extension; otherwise it does nothing. FastAPI `Depends()` dependencies also re-run on every round. `task_support="required"` does not escalate automatically.
 
 ### Asking the client for input (2026-07-28)
 
@@ -561,7 +561,7 @@ async def build_report(ctx: ToolContext, topic: str) -> str:
 - **`task_support`:** `"forbidden"` (default), `"optional"`, or `"required"`. Any other value, or a non-`"forbidden"` value on a tool without a `ToolContext` parameter, raises `ValueError` at registration. `tools/list` shows `execution: {"taskSupport": ...}` only on `2026-07-28` requests, with tasks enabled, for tools that are not `"forbidden"`.
 - **`"required"` is a client-declaration check only:** It does not force the handler to call `start_task()`. A `"required"` handler that never calls it returns a plain result, and on a legacy protocol version the tool runs synchronously.
 - **Misconfiguration fails early:** `MCPRouter.tool` raises `ValueError` when `task_support` is not `"forbidden"` and `TASKS_EXTENSION` is not in `extensions`.
-- **Factory warning:** `create_mcp_router` cannot reject a registry it did not build, so it logs one warning per tool per router on that tool's first `tools/call` when the tool's `task_support` is not `"forbidden"` and the extension is not enabled.
+- **Factory warning:** `create_mcp_router` cannot reject a registry it did not build, so when the extension is not enabled it logs one warning per tool per router for every tool with a `task_support` other than `"forbidden"`. Tools already registered warn at construction (including tools `tool_filter` hides, since the filter depends on the connection); tools registered later warn on their first `tools/call`.
 - **`"required"` does not auto-escalate:** Code before `start_task()` can use multi round-trip retries (`sample()`, `elicit()`), so the router cannot know up front that a call should become a task; the handler decides by calling `start_task()`.
 - **Client declaration:** The client declares support with `_meta` `clientCapabilities.extensions` containing `TASKS_EXTENSION` (`io.modelcontextprotocol/tasks`). Calling a `"required"` tool without it returns `-32021` (HTTP 400) with `data.requiredCapabilities`; `tasks/*` calls without it do the same.
 - **Not advertised as `capabilities.tasks`:** The extension appears only under `capabilities.extensions`; the legacy `initialize` result omits it. `tasks/get`, `tasks/update`, and `tasks/cancel` exist only on stateless versions and only when the key is in `extensions`; otherwise they return `-32601` (HTTP 404).

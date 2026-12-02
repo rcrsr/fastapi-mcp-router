@@ -37,7 +37,7 @@ paths:
 
 ## Tasks extension (`io.modelcontextprotocol/tasks`)
 
-- Enabled by `TASKS_EXTENSION` as a key in `extensions`. `MCPRouter.tool` raises `ValueError` for a non-`forbidden` `task_support` without it; `create_mcp_router` logs one warning per tool per router on that tool's first `tools/call`. `required` does not auto-escalate. A tool with `task_support` other than `forbidden` becomes a task when its handler calls `await ctx.start_task()`.
+- Enabled by `TASKS_EXTENSION` as a key in `extensions`. `MCPRouter.tool` raises `ValueError` for a non-`forbidden` `task_support` without it; `create_mcp_router` logs one warning per tool per router, at construction for tools already registered and on the first `tools/call` for tools registered later. `required` does not auto-escalate. A tool with `task_support` other than `forbidden` becomes a task when its handler calls `await ctx.start_task()`.
 - `tasks/get`, `tasks/update`, `tasks/cancel` are routable only when enabled; `tasks/result` and `tasks/list` return `-32601`.
 - `extensions` is advertised in `server/discover` and `initialize` (the tasks key is omitted from `initialize`); validated and deep-copied at construction (`ValueError` on bad input).
 - `task_store` requires the tasks key in `extensions` (`ValueError` otherwise). `max_tasks_per_caller` is counted per store.

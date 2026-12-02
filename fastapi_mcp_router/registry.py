@@ -493,8 +493,9 @@ class MCPToolRegistry:
                 the handler to call start_task(): a handler that never does
                 returns a plain result, and on a legacy protocol version the tool
                 runs synchronously. A router built from this registry by
-                create_mcp_router logs one warning per tool on its first
-                tools/call when the tasks extension is not enabled.
+                create_mcp_router logs one warning per tool when the tasks
+                extension is not enabled: at construction for tools already
+                registered, on the first tools/call for tools registered later.
 
         Returns:
             Decorator function that returns original function unchanged

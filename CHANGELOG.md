@@ -28,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **`MCPRouter.tool` rejects `task_support` without the tasks extension:** `MCPRouter.tool` raises `ValueError` when `task_support` is not `"forbidden"` and `TASKS_EXTENSION` is not in `extensions`. Migration (pre-1.0): add `TASKS_EXTENSION` to `extensions`, or use `task_support="forbidden"`. `create_mcp_router` instead logs one warning per tool per router on that tool's first `tools/call`. ([#55](https://github.com/rcrsr/fastapi-mcp-router/pull/55))
+- **BREAKING: `MCPRouter.tool` rejects `task_support` without the tasks extension:** `MCPRouter.tool` raises `ValueError` when `task_support` is not `"forbidden"` and `TASKS_EXTENSION` is not in `extensions`. Migration (pre-1.0): add `TASKS_EXTENSION` to `extensions`, or use `task_support="forbidden"`. `create_mcp_router` instead logs one warning per tool per router, at construction for tools already registered and on the first `tools/call` for tools registered later. ([#55](https://github.com/rcrsr/fastapi-mcp-router/pull/55))
 - **OpenTelemetry floor:** The `otel` extra requires `opentelemetry-api>=1.16`; releases 1.0 to 1.15 import `pkg_resources`. ([#46](https://github.com/rcrsr/fastapi-mcp-router/pull/46))
 - **Dev tests use httpx2:** The test suite runs on `httpx2` instead of httpx. ([#46](https://github.com/rcrsr/fastapi-mcp-router/pull/46))
 - **Subscriber idle ticks no longer close SSE streams:** A legacy SSE `event_subscriber` that stays idle for a few ticks now keeps its generator and delivers later events; previously the first idle timeout cancelled it and the stream closed. Both streams poll at the same tick. ([#45](https://github.com/rcrsr/fastapi-mcp-router/pull/45))

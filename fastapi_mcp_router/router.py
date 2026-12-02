@@ -1455,8 +1455,9 @@ def create_mcp_router(
             enables tasks/get, tasks/update, and tasks/cancel on stateless
             versions; it is never advertised as capabilities.tasks, and legacy
             versions answer those methods with -32601. A registry tool whose
-            task_support is not "forbidden" logs one warning per tool on its
-            first tools/call when TASKS_EXTENSION is absent.
+            task_support is not "forbidden" logs one warning per tool when
+            TASKS_EXTENSION is absent: at construction for tools already
+            registered, and on the first `tools/call` for tools registered later.
         event_subscriber: Optional callable that returns an async generator
             yielding (event_id, json_rpc_notification) tuples for a session.
             Takes (session_id, last_event_id) and returns AsyncGenerator. If
@@ -1673,6 +1674,17 @@ def create_mcp_router(
         if TASKS_EXTENSION in extensions_snapshot
         else None
     )
+
+    def _warn_task_support_mismatch(tool_name: str, task_support: str) -> None:
+        problem = _task_support_extension_problem(tool_name, task_support, _task_supervisor is not None)
+        if problem is not None and tool_name not in _task_support_warned:
+            _task_support_warned.add(tool_name)
+            logger.warning("%s; this tool runs synchronously", problem)
+
+    # tool_filter depends on the connection, so it cannot be applied here: every tool already registered
+    # is checked, excluded or not. Tools registered later are checked on their first tools/call.
+    for registered in registry.get_raw_tools():
+        _warn_task_support_mismatch(registered.name, registered.task_support)
 
     _tracer: Any = get_tracer(enable_telemetry)
     _meter: Any = get_meter(enable_telemetry)
@@ -3312,14 +3324,9 @@ def create_mcp_router(
             # pass None in stateless mode (registry injects no-op)
             cancel_key: str | None = None
             try:
-                called_tool = registry.get_tool(str(tool_name))
+                called_tool = registry.get_tool(tool_name) if isinstance(tool_name, str) else None
                 if called_tool is not None and tool_name not in (excluded or ()):
-                    problem = _task_support_extension_problem(
-                        called_tool.name, called_tool.task_support, _task_supervisor is not None
-                    )
-                    if problem is not None and called_tool.name not in _task_support_warned:
-                        _task_support_warned.add(called_tool.name)
-                        logger.warning("%s; this tool runs synchronously", problem)
+                    _warn_task_support_mismatch(called_tool.name, called_tool.task_support)
                 if protocol_version in _STATELESS_PROTOCOL_VERSIONS:
                     # No session: the store, sampling manager and cancellation
                     # tracker are never touched. A stream is present only for
@@ -4726,7 +4733,6 @@ class MCPRouter(APIRouter):
         self._prompt_registry = PromptRegistry()
         self._shutdown_event: asyncio.Event = asyncio.Event()
         self._session_store = session_store
-        self._tasks_enabled = TASKS_EXTENSION in _snapshot_extensions(extensions)
 
         inner = create_mcp_router(
             registry=self._tool_registry,
@@ -4763,6 +4769,8 @@ class MCPRouter(APIRouter):
         # app.include_router(mcp, prefix="/mcp") as expected.
         self.routes.extend(inner.routes)
         self._cancel_tasks: Callable[[], Awaitable[None]] | None = getattr(inner, _CANCEL_TASKS_ATTR, None)
+        # The inner router sets the cancel hook only when the tasks extension is enabled.
+        self._tasks_enabled = self._cancel_tasks is not None
 
     async def shutdown(self) -> None:
         """Signal active SSE streams to close gracefully.
@@ -4987,9 +4995,9 @@ class MCPRouter(APIRouter):
                 declared the tasks extension) on a stateless request with the
                 extension enabled. It does not force the handler to call
                 start_task(): a handler that never does returns a plain
-                result, and with the extension disabled or on a legacy
-                protocol version the tool runs synchronously. "required" does
-                not escalate a plain call to a task; the handler decides.
+                result, and on a legacy protocol version the tool runs
+                synchronously. "required" does not escalate a plain call to a
+                task; the handler decides.
                 Anything but "forbidden" also needs TASKS_EXTENSION in the
                 router's extensions; otherwise registration fails.
 
