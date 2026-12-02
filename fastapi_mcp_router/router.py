@@ -944,14 +944,14 @@ class _RequestStream:
         self._closed.set()
 
     async def frames(self) -> AsyncGenerator[str]:
-        """Yield SSE data frames until the end-of-stream marker.
+        r"""Yield SSE data frames until the end-of-stream marker.
 
         The message behind the last yielded frame stays recorded as in flight
         until the consumer asks for the next one, so a frame whose send failed
         or was cancelled can still be recovered by ``drain``.
 
         Yields:
-            ``data: <json>\\n\\n`` frames.
+            ``data: <json>\n\n`` frames.
         """
         while True:
             self._in_flight = None
@@ -1474,6 +1474,14 @@ def create_mcp_router(
         completion_handler: Optional async callable for completion/complete requests.
             Takes (ref, argument) and returns a dict with a "values" key (list).
             If None, completion/complete returns -32601 Method not found.
+        resource_registry: Optional ResourceRegistry serving resources/list,
+            resources/read, and resources/templates/list.
+        prompt_registry: Optional PromptRegistry serving prompts/list and prompts/get.
+        sampling_enabled: If True, enables server-to-client sampling. Requires
+            stateful=True.
+        legacy_sse: If True, also registers the legacy SSE GET endpoint.
+        enable_telemetry: If True (default), emits OpenTelemetry spans and metrics
+            when opentelemetry-api is installed.
         extract_trace_context: If True (default), `traceparent` and `tracestate`
             in a tools/call `params._meta` become the parent of the tool span.
             Client-controlled; set False when clients are untrusted.
@@ -1857,7 +1865,7 @@ def create_mcp_router(
                 store_sid = store_session.session_id
 
                 async def store_event_stream() -> AsyncGenerator[str]:
-                    """
+                    r"""
                     Generate SSE events merging event_subscriber and dequeue_messages.
 
                     Polls session_store.dequeue_messages() every tick (``_SSE_POLL_SECONDS``) and
@@ -1865,8 +1873,8 @@ def create_mcp_router(
                     keepalive comment every 30s when no events arrive.
 
                     Yields:
-                        SSE-formatted strings: events as ``id: N\\nevent: message\\n
-                        data: ...\\n\\n``, keepalives as ``: keepalive\\n\\n``.
+                        SSE-formatted strings: events as ``id: N\nevent: message\n
+                        data: ...\n\n``, keepalives as ``: keepalive\n\n``.
                     """
                     logger.info("SSE stream established for session_store session: %s", store_sid)
                     yield ": SSE stream established\n\n"
@@ -2099,7 +2107,7 @@ def create_mcp_router(
 
             # Create SSE event stream generator
             async def event_stream() -> AsyncGenerator[str]:
-                """
+                r"""
                 Generate SSE events for the client.
 
                 Delivers application events from event_subscriber alongside
@@ -2108,8 +2116,8 @@ def create_mcp_router(
 
                 Yields:
                     SSE-formatted strings: application events as
-                    ``id: N\\nevent: message\\ndata: ...\\n\\n``, or keepalive
-                    comments as ``: keepalive\\n\\n``.
+                    ``id: N\nevent: message\ndata: ...\n\n``, or keepalive
+                    comments as ``: keepalive\n\n``.
                 """
                 logger.info("SSE stream established for session: %s", session_label)
                 yield ": SSE stream established\n\n"
@@ -4314,6 +4322,8 @@ def create_mcp_router(
 
         Args:
             request: FastAPI Request object containing headers and body
+            background_tasks: FastAPI BackgroundTasks injected into tool handlers
+                that declare a BackgroundTasks parameter.
 
         Returns:
             A Response: a JSONResponse with the JSON-RPC result or error, a

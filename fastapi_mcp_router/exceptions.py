@@ -103,7 +103,7 @@ class _InvalidToolArguments(MCPError):
 
 
 class ToolError(Exception):
-    """Tool execution error for business logic failures.
+    r"""Tool execution error for business logic failures.
 
     This exception represents recoverable business logic errors during tool
     execution. When raised, the tool returns a result with isError: true,
@@ -136,7 +136,7 @@ class ToolError(Exception):
         >>> # Validation failure
         >>> raise ToolError(
         ...     message="Invalid email format: not-an-email",
-        ...     details={"field": "email", "value": "not-an-email", "pattern": r"^[\\w\\.-]+@[\\w\\.-]+\\.\\w+$"}
+        ...     details={"field": "email", "value": "not-an-email", "pattern": r"^[\w\.-]+@[\w\.-]+\.\w+$"}
         ... )
 
         >>> # External service error
