@@ -5,11 +5,12 @@ schema generation, tool listing, and tool execution across various scenarios.
 """
 
 import base64
+from enum import Enum
 from typing import Annotated, Literal, cast
 
 import pytest
 from fastapi import Depends
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 from fastapi_mcp_router import MCPError, MCPToolRegistry, ToolError
 from fastapi_mcp_router.registry import ToolDefinition
@@ -475,13 +476,13 @@ def test_list_tools_correct_format():
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_call_tool_not_found():
-    """Test calling tool that doesn't exist raises MCPError -32601."""
+    """Test calling tool that doesn't exist raises MCPError -32602."""
     registry = MCPToolRegistry()
 
     with pytest.raises(MCPError) as exc_info:
         await registry.call_tool("nonexistent", {})
 
-    assert exc_info.value.code == -32601
+    assert exc_info.value.code == -32602
     assert "Tool not found" in exc_info.value.message
     assert "nonexistent" in exc_info.value.message
 
@@ -1090,10 +1091,10 @@ async def test_call_tool_progress_callback_ignored_without_progress_param():
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_call_tool_raises_mcp_error_on_non_argument_type_error():
-    """Test call_tool raises MCPError(-32603) for TypeError unrelated to arguments.
+    """Test call_tool raises MCPError(-32603) for a TypeError raised in the tool body.
 
-    Line 625 fires when a TypeError message does not contain 'missing',
-    'unexpected', or 'argument', indicating an internal type error.
+    Arguments are checked by sig.bind before the handler runs, so a TypeError
+    from the body is an internal error, not an invalid-arguments error.
     """
     registry = MCPToolRegistry()
 
@@ -1667,3 +1668,638 @@ def test_get_tool_unknown_name_returns_none():
     registry = MCPToolRegistry()
 
     assert registry.get_tool("missing") is None
+
+
+# $defs handling in generated input schemas
+
+
+class _Address(BaseModel):
+    street: str
+
+
+class _Color(Enum):
+    RED = "red"
+    BLUE = "blue"
+
+
+class _Node(BaseModel):
+    name: str
+    children: list["_Node"] = []
+
+
+def _collect_refs(node: object) -> list[str]:
+    """Return every $ref string found anywhere in a JSON-like structure."""
+    if isinstance(node, dict):
+        refs = [v for k, v in node.items() if k == "$ref" and isinstance(v, str)]
+        for value in node.values():
+            refs.extend(_collect_refs(value))
+        return refs
+    if isinstance(node, list):
+        return [ref for item in node for ref in _collect_refs(item)]
+    return []
+
+
+def _assert_refs_resolve(schema: dict[str, object]) -> list[str]:
+    defs = cast(dict[str, object], schema["$defs"])
+    refs = _collect_refs(schema)
+    assert refs
+    for ref in refs:
+        assert ref.startswith("#/$defs/")
+        assert ref.removeprefix("#/$defs/") in defs
+    return refs
+
+
+@pytest.mark.unit
+def test_nested_model_parameter_emits_resolvable_defs():
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def move(address: _Address) -> str:
+        return "ok"
+
+    schema = registry.get_tool("move").input_schema
+    assert "_Address" in cast(dict[str, object], schema["$defs"])
+    _assert_refs_resolve(schema)
+
+
+@pytest.mark.unit
+def test_enum_parameter_emits_resolvable_defs():
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def paint(color: _Color) -> str:
+        return "ok"
+
+    schema = registry.get_tool("paint").input_schema
+    assert "_Color" in cast(dict[str, object], schema["$defs"])
+    _assert_refs_resolve(schema)
+
+
+@pytest.mark.unit
+def test_optional_model_parameter_is_anyof_ref_and_null():
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def move(address: _Address | None = None) -> str:
+        return "ok"
+
+    schema = registry.get_tool("move").input_schema
+    prop = cast(dict[str, object], schema["properties"])["address"]
+    any_of = cast(dict[str, list[dict[str, object]]], prop)["anyOf"]
+    assert {"$ref": "#/$defs/_Address"} in any_of
+    assert {"type": "null"} in any_of
+    _assert_refs_resolve(schema)
+
+
+@pytest.mark.unit
+def test_recursive_model_parameter_ref_resolves():
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def walk(root: _Node) -> str:
+        return "ok"
+
+    schema = registry.get_tool("walk").input_schema
+    _assert_refs_resolve(schema)
+
+
+@pytest.mark.unit
+def test_tuple_parameter_uses_prefix_items_without_array_items():
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def pair(value: tuple[int, str]) -> str:
+        return "ok"
+
+    schema = registry.get_tool("pair").input_schema
+    prop = cast(dict[str, object], cast(dict[str, object], schema["properties"])["value"])
+    assert "prefixItems" in prop
+    assert not isinstance(prop.get("items"), list)
+
+
+@pytest.mark.unit
+def test_scalar_tool_schema_has_only_root_keys():
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def greet(name: str) -> str:
+        return name
+
+    schema = registry.get_tool("greet").input_schema
+    assert set(schema) == {"type", "properties", "required"}
+
+
+@pytest.mark.unit
+def test_explicit_json_schema_2020_12_input_schema_is_listed_unchanged():
+    explicit: dict[str, object] = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "$defs": {
+            "address": {
+                "$anchor": "addressDef",
+                "type": "object",
+                "properties": {"street": {"type": "string"}, "city": {"type": "string"}},
+            }
+        },
+        "properties": {
+            "name": {"type": "string"},
+            "address": {"$ref": "#/$defs/address"},
+            "contactMethod": {"type": "string", "enum": ["phone", "email"]},
+            "phone": {"type": "string"},
+            "email": {"type": "string"},
+        },
+        "allOf": [{"anyOf": [{"required": ["phone"]}, {"required": ["email"]}]}],
+        "if": {"properties": {"contactMethod": {"const": "phone"}}, "required": ["contactMethod"]},
+        "then": {"required": ["phone"]},
+        "else": {"required": ["email"]},
+        "additionalProperties": False,
+    }
+    registry = MCPToolRegistry()
+
+    @registry.tool(input_schema=explicit)
+    async def contact(name: str) -> str:
+        return name
+
+    tools = registry.list_tools()
+    assert tools[0]["inputSchema"] == explicit
+
+
+# Argument validation against the generated params model
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_passes_model_instance_for_model_param():
+    registry = MCPToolRegistry()
+    received: list[object] = []
+
+    @registry.tool()
+    async def move(address: _Address) -> str:
+        received.append(address)
+        return "ok"
+
+    await registry.call_tool("move", {"address": {"street": "Main"}})
+
+    assert isinstance(received[0], _Address)
+    assert cast(_Address, received[0]).street == "Main"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_passes_enum_member_for_enum_param():
+    registry = MCPToolRegistry()
+    received: list[object] = []
+
+    @registry.tool()
+    async def paint(color: _Color) -> str:
+        received.append(color)
+        return "ok"
+
+    await registry.call_tool("paint", {"color": "red"})
+
+    assert received == [_Color.RED]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_validates_recursive_model_into_nested_instances():
+    registry = MCPToolRegistry()
+    received: list[object] = []
+
+    @registry.tool()
+    async def walk(root: _Node) -> str:
+        received.append(root)
+        return "ok"
+
+    await registry.call_tool("walk", {"root": {"name": "a", "children": [{"name": "b"}]}})
+
+    root = cast(_Node, received[0])
+    assert isinstance(root.children[0], _Node)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_coerces_scalar_in_lax_mode():
+    registry = MCPToolRegistry()
+    received: list[object] = []
+
+    @registry.tool()
+    async def count(a: int) -> int:
+        received.append(a)
+        return a
+
+    await registry.call_tool("count", {"a": "5"})
+
+    assert received == [5]
+    assert type(received[0]) is int
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_invalid_scalar_raises_invalid_arguments_without_running_handler():
+    from fastapi_mcp_router.exceptions import _InvalidToolArguments
+
+    registry = MCPToolRegistry()
+    called: list[bool] = []
+
+    @registry.tool()
+    async def count(a: int) -> int:
+        called.append(True)
+        return a
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.call_tool("count", {"a": "abc"})
+
+    assert exc_info.value.code == -32602
+    assert isinstance(exc_info.value, _InvalidToolArguments)
+    assert exc_info.value.message.startswith("Invalid arguments: ")
+    assert "a: " in exc_info.value.message
+    assert "abc" not in exc_info.value.message
+    assert called == []
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_nested_error_location_is_dot_joined():
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def move(address: _Address) -> str:
+        return "ok"
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.call_tool("move", {"address": {"street": 5.5}})
+
+    assert exc_info.value.code == -32602
+    assert "address.street: " in exc_info.value.message
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_rejects_unknown_key_without_var_keyword():
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def echo(a: int) -> int:
+        return a
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.call_tool("echo", {"a": 1, "bogus": 2})
+
+    assert exc_info.value.code == -32602
+    assert "bogus: Extra inputs are not permitted" in exc_info.value.message
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_passes_unknown_key_raw_with_var_keyword():
+    registry = MCPToolRegistry()
+    received: list[dict[str, object]] = []
+
+    @registry.tool()
+    async def echo(a: int, **kwargs: object) -> int:
+        received.append(kwargs)
+        return a
+
+    await registry.call_tool("echo", {"a": "1", "extra": {"k": "v"}})
+
+    assert received == [{"extra": {"k": "v"}}]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_omitted_optional_param_receives_handler_default_object():
+    registry = MCPToolRegistry()
+    default = _Address(street="Default")
+    received: list[object] = []
+
+    @registry.tool()
+    async def move(address: _Address = default) -> str:
+        received.append(address)
+        return "ok"
+
+    await registry.call_tool("move", {})
+
+    assert received[0] is default
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_does_not_mutate_arguments():
+    import copy
+
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def move(address: _Address, n: int = 0) -> str:
+        return "ok"
+
+    arguments: dict[str, object] = {"address": {"street": "Main"}, "n": "3"}
+    snapshot = copy.deepcopy(arguments)
+
+    await registry.call_tool("move", arguments)
+
+    assert arguments == snapshot
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_input_schema_tool_is_not_validated():
+    registry = MCPToolRegistry()
+    received: list[object] = []
+
+    @registry.tool(input_schema={"type": "object", "properties": {"address": {"type": "object"}}})
+    async def move(address: _Address) -> str:
+        received.append(address)
+        return "ok"
+
+    await registry.call_tool("move", {"address": {"street": "Main"}})
+
+    assert received == [{"street": "Main"}]
+    assert registry.get_tool("move").arguments_model is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_input_schema_tool_with_var_keyword_receives_raw_values():
+    registry = MCPToolRegistry()
+    received: list[dict[str, object]] = []
+
+    @registry.tool(input_schema={"type": "object", "properties": {}})
+    async def anything(**kwargs: object) -> str:
+        received.append(kwargs)
+        return "ok"
+
+    await registry.call_tool("anything", {"a": "1", "b": [1]})
+
+    assert received == [{"a": "1", "b": [1]}]
+
+
+@pytest.mark.unit
+def test_generated_schema_tools_store_arguments_model_including_no_param_tools():
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def noargs() -> str:
+        return "ok"
+
+    assert registry.get_tool("noargs").arguments_model is not None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_still_injects_tool_context_and_depends():
+    from fastapi_mcp_router.session import ToolContext
+
+    registry = MCPToolRegistry()
+    received: list[object] = []
+
+    def get_dep() -> str:
+        return "dep"
+
+    @registry.tool()
+    async def mixed(a: int, ctx: ToolContext, dep: str = Depends(get_dep)) -> str:
+        received.extend([a, ctx, dep])
+        return "ok"
+
+    await registry.call_tool("mixed", {"a": "2"})
+
+    assert received[0] == 2
+    assert isinstance(received[1], ToolContext)
+    assert received[2] == "dep"
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.call_tool("mixed", {"a": 1, "ctx": "x"})
+    assert exc_info.value.code == -32602
+    assert "ctx: Extra inputs are not permitted" in exc_info.value.message
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_handler_body_validation_error_stays_internal_error():
+    from pydantic import ValidationError
+
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def boom(a: int) -> int:
+        _Address.model_validate({})
+        return a
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.call_tool("boom", {"a": 1})
+
+    assert exc_info.value.code == -32603
+    assert isinstance(exc_info.value.__cause__, ValidationError)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_generator_validates_before_iterating():
+    from collections.abc import AsyncGenerator
+
+    registry = MCPToolRegistry()
+    started: list[bool] = []
+
+    @registry.tool()
+    async def stream(n: int) -> AsyncGenerator[dict, None]:
+        started.append(True)
+        yield {"n": n}
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.call_tool("stream", {"n": "abc"}, stateful=True)
+
+    assert exc_info.value.code == -32602
+    assert started == []
+
+
+_SIMPLE_SCHEMA: dict[str, object] = {
+    "type": "object",
+    "properties": {"x": {"type": "string"}},
+    "required": ["x"],
+}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message",
+    [
+        "helper() missing 1 required positional argument: 'y'",
+        "got an unexpected keyword argument 'z'",
+        "argument must be str",
+    ],
+)
+async def test_call_tool_body_type_error_is_internal_error(message: str) -> None:
+    from fastapi_mcp_router.exceptions import _InvalidToolArguments
+
+    registry = MCPToolRegistry()
+
+    @registry.tool(input_schema=_SIMPLE_SCHEMA)
+    async def bad_tool(x: str) -> str:
+        raise TypeError(message)
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.call_tool("bad_tool", {"x": "a"})
+
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == "Tool execution failed"
+    assert not isinstance(exc_info.value, _InvalidToolArguments)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", [{}, {"x": "a", "extra": 1}], ids=["missing", "unexpected"])
+async def test_call_tool_input_schema_argument_mismatch_skips_handler(arguments: dict[str, object]) -> None:
+    from fastapi_mcp_router.exceptions import _InvalidToolArguments
+
+    registry = MCPToolRegistry()
+    calls: list[str] = []
+
+    @registry.tool(input_schema=_SIMPLE_SCHEMA)
+    async def schema_tool(x: str) -> str:
+        calls.append(x)
+        return x
+
+    with pytest.raises(_InvalidToolArguments) as exc_info:
+        await registry.call_tool("schema_tool", arguments)
+
+    assert exc_info.value.code == -32602
+    assert calls == []
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_input_schema_kwargs_handler_accepts_extra_keys() -> None:
+    registry = MCPToolRegistry()
+
+    @registry.tool(input_schema=_SIMPLE_SCHEMA)
+    async def kwargs_tool(x: str, **extra: object) -> dict[str, object]:
+        return {"x": x, "extra": extra}
+
+    result = await registry.call_tool("kwargs_tool", {"x": "a", "more": 1})
+
+    assert result == {"x": "a", "extra": {"more": 1}}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stateful", [False, True])
+async def test_call_tool_input_schema_generator_missing_arg_raises_before_start(stateful: bool) -> None:
+    from collections.abc import AsyncGenerator
+
+    from fastapi_mcp_router.exceptions import _InvalidToolArguments
+
+    registry = MCPToolRegistry()
+
+    @registry.tool(input_schema=_SIMPLE_SCHEMA)
+    async def gen_tool(x: str) -> AsyncGenerator[dict[str, object], None]:
+        yield {"x": x}
+
+    with pytest.raises(_InvalidToolArguments) as exc_info:
+        await registry.call_tool("gen_tool", {}, stateful=stateful)
+
+    assert exc_info.value.code == -32602
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_input_schema_with_context_missing_user_arg() -> None:
+    from fastapi_mcp_router import ToolContext
+    from fastapi_mcp_router.exceptions import _InvalidToolArguments
+
+    registry = MCPToolRegistry()
+
+    @registry.tool(input_schema=_SIMPLE_SCHEMA)
+    async def ctx_tool(x: str, ctx: ToolContext) -> str:
+        return x
+
+    with pytest.raises(_InvalidToolArguments) as exc_info:
+        await registry.call_tool("ctx_tool", {})
+
+    assert exc_info.value.code == -32602
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_invalid_arguments_message_caps_entries_at_ten() -> None:
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def count(a: int) -> int:
+        return a
+
+    arguments: dict[str, object] = {"a": "abc", **{f"extra_{i:02d}": i for i in range(14)}}
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.call_tool("count", arguments)
+
+    message = exc_info.value.message
+    assert message.count("Extra inputs are not permitted") == 9
+    assert message.endswith("... and 5 more")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_invalid_arguments_message_truncates_long_entries() -> None:
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def count(a: int) -> int:
+        return a
+
+    long_key = "k" * 1000
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.call_tool("count", {"a": 1, long_key: 1})
+
+    message = exc_info.value.message
+    assert long_key not in message
+    assert len(message) < 300
+    assert message.endswith("...")
+
+
+@pytest.mark.unit
+def test_list_tools_omits_non_object_output_schema_before_stateless_version() -> None:
+    registry = MCPToolRegistry()
+    array_schema: dict[str, object] = {"type": "array", "items": {"type": "integer"}}
+    object_schema: dict[str, object] = {"type": "object"}
+
+    @registry.tool(output_schema=array_schema)
+    async def numbers() -> list[int]:
+        return [1]
+
+    @registry.tool(output_schema=object_schema)
+    async def record() -> dict[str, int]:
+        return {}
+
+    legacy = {t["name"]: t for t in registry.list_tools("2025-11-25")}
+    stateless = {t["name"]: t for t in registry.list_tools("2026-07-28")}
+
+    assert "outputSchema" not in legacy["numbers"]
+    assert legacy["record"]["outputSchema"] == object_schema
+    assert stateless["numbers"]["outputSchema"] == array_schema
+    assert stateless["record"]["outputSchema"] == object_schema
+
+
+@pytest.mark.unit
+def test_list_tools_keeps_typeless_output_schema_on_legacy_version() -> None:
+    registry = MCPToolRegistry()
+    ref_schema: dict[str, object] = {
+        "$ref": "#/$defs/Item",
+        "$defs": {"Item": {"type": "object", "properties": {"id": {"type": "integer"}}}},
+    }
+    one_of_schema: dict[str, object] = {"oneOf": [{"type": "object"}, {"type": "object", "title": "b"}]}
+
+    @registry.tool(output_schema=ref_schema)
+    async def by_ref() -> dict[str, int]:
+        return {"id": 1}
+
+    @registry.tool(output_schema=one_of_schema)
+    async def either() -> dict[str, int]:
+        return {}
+
+    legacy = {t["name"]: t for t in registry.list_tools("2025-06-18")}
+
+    assert legacy["by_ref"]["outputSchema"] == ref_schema
+    assert legacy["either"]["outputSchema"] == one_of_schema

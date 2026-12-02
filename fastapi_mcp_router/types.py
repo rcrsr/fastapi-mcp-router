@@ -350,6 +350,36 @@ def icons_supported(protocol_version: str | None) -> bool:
     return protocol_version is not None and protocol_version >= _ICONS_MIN_PROTOCOL_VERSION
 
 
+_ANY_JSON_OUTPUT_MIN_PROTOCOL_VERSION = "2026-07-28"
+
+
+def any_json_output_supported(protocol_version: str | None) -> bool:
+    """
+    Return whether the negotiated version allows non-object structured output.
+
+    Specs before "2026-07-28" type ``structuredContent`` as an object and
+    ``outputSchema`` as ``type: "object"``. From "2026-07-28" on, both may be
+    any JSON value.
+
+    Args:
+        protocol_version: Negotiated MCP protocol version string, or None when
+            no version has been negotiated.
+
+    Returns:
+        True if protocol_version is not None and is greater than or equal to
+        "2026-07-28".
+
+    Example:
+        >>> any_json_output_supported("2026-07-28")
+        True
+        >>> any_json_output_supported("2025-11-25")
+        False
+        >>> any_json_output_supported(None)
+        False
+    """
+    return protocol_version is not None and protocol_version >= _ANY_JSON_OUTPUT_MIN_PROTOCOL_VERSION
+
+
 class ImageContent(_ContentBlockBase):
     """
     Image content in MCP response.

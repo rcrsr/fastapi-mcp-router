@@ -17,13 +17,70 @@ from collections.abc import AsyncGenerator, Callable
 from inspect import Parameter, Signature, iscoroutinefunction, signature
 from typing import TypeVar, get_args, get_origin, get_type_hints
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from fastapi_mcp_router.exceptions import MCPError, ToolError
+from fastapi_mcp_router.exceptions import MCPError, ToolError, _InvalidToolArguments
 
 F = TypeVar("F", bound=types.FunctionType)
 
 logger = logging.getLogger(__name__)
+
+
+def _unknown_tool_error(name: str) -> MCPError:
+    """Build the protocol error for an unknown or filtered-out tool.
+
+    Args:
+        name: The requested tool name.
+
+    Returns:
+        MCPError with code -32602 (Invalid params) and "Tool not found: {name}".
+    """
+    return MCPError(code=-32602, message=f"Tool not found: {name}")
+
+
+_MAX_ERROR_ENTRIES = 10
+_MAX_ERROR_ENTRY_CHARS = 200
+
+
+def _truncate(text: str, limit: int) -> str:
+    """Return text cut to limit characters, ending in "..." when shortened."""
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _json_text(value: object) -> str:
+    """Return a string unchanged, else its strict JSON encoding.
+
+    Args:
+        value: The value to render as text.
+
+    Returns:
+        The value itself when it is a str, otherwise its JSON encoding.
+
+    Raises:
+        ToolError: If the value is not JSON-serializable (including NaN/Infinity).
+    """
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, allow_nan=False)
+    except (TypeError, ValueError) as e:
+        raise ToolError(f"Tool result is not JSON-serializable: {e}") from e
+
+
+def _structured_result(value: object) -> dict[str, object]:
+    """Wrap an output_schema tool result as structuredContent plus text content.
+
+    Args:
+        value: The tool's return value (or collected generator yields).
+
+    Returns:
+        Dict with the value unchanged under "structuredContent" and one text
+        block under "content" (the string itself, else its JSON encoding).
+
+    Raises:
+        ToolError: If the value is not JSON-serializable (including NaN/Infinity).
+    """
+    return {"structuredContent": value, "content": [{"type": "text", "text": _json_text(value)}]}
 
 
 def _is_type_or_contains_type(annotation: object, target_type: type, type_name: str) -> bool:
@@ -240,6 +297,10 @@ class ToolDefinition:
             then stored here verbatim (not the validated model dump) so
             vendor-specific keys survive unmodified.
         mcp_headers: Mapping of input property name to its x-mcp-header name
+        arguments_model: Internal Pydantic model built from the handler
+            signature that call_tool validates arguments against. Non-None for
+            every generated-schema tool (including tools without parameters),
+            None for tools registered with a user-supplied input_schema.
     """
 
     name: str
@@ -252,6 +313,7 @@ class ToolDefinition:
     title: str | None
     icons: list[dict[str, object]] | None
     mcp_headers: dict[str, str]
+    arguments_model: type[BaseModel] | None
 
     def __init__(
         self,
@@ -265,6 +327,7 @@ class ToolDefinition:
         title: str | None = None,
         icons: list[dict[str, object]] | None = None,
         mcp_headers: dict[str, str] | None = None,
+        arguments_model: type[BaseModel] | None = None,
     ) -> None:
         """Initialize tool definition.
 
@@ -279,6 +342,7 @@ class ToolDefinition:
             title: Optional human-readable display label, distinct from name
             icons: Optional list of icon descriptors, verbatim dicts
             mcp_headers: Mapping of input property name to x-mcp-header name
+            arguments_model: Internal params model used to validate call arguments
         """
         self.name = name
         self.description = description
@@ -290,6 +354,7 @@ class ToolDefinition:
         self.title = title
         self.icons = icons
         self.mcp_headers = mcp_headers or {}
+        self.arguments_model = arguments_model
 
 
 class MCPToolRegistry:
@@ -398,6 +463,9 @@ class MCPToolRegistry:
             output_schema: JSON schema describing structured tool output. When set,
                 outputSchema is included in tools/list and call_tool returns
                 structuredContent alongside the backward-compatible text content.
+                The schema may describe any JSON value (object, array, string,
+                number, boolean, null), and structuredContent is the tool's
+                return value unchanged.
             title: Human-readable display label for the tool. Distinct from name;
                 never defaults to it. Omitted from tools/list when not provided.
             icons: Optional list of icon descriptor dicts. Each entry is
@@ -473,8 +541,10 @@ class MCPToolRegistry:
             tool_description = description or (func.__doc__ or "").strip()
 
             # Auto-generate input schema from function signature
+            arguments_model: type[BaseModel] | None = None
             if input_schema is None:
-                schema = self._generate_schema(func)
+                arguments_model = self._build_arguments_model(func)
+                schema = self._schema_from_model(arguments_model)
             else:
                 schema = input_schema
             mcp_headers = _collect_mcp_headers(tool_name, schema)
@@ -516,6 +586,7 @@ class MCPToolRegistry:
                 title=title,
                 icons=icons,
                 mcp_headers=mcp_headers,
+                arguments_model=arguments_model,
             )
 
             return func
@@ -545,7 +616,11 @@ class MCPToolRegistry:
             func: Function to generate schema for
 
         Returns:
-            JSON schema dict with type, properties, and required fields
+            JSON schema dict with exactly the root keys type, properties, and
+            required, plus "$defs" (copied unchanged from Pydantic) only when
+            Pydantic emits a non-empty "$defs". Refs in properties use
+            "#/$defs/..." and resolve against it; there is no root title or
+            "$schema", and refs are never inlined.
 
         Example:
             >>> async def simple(name: str, count: int = 1) -> dict:
@@ -588,6 +663,21 @@ class MCPToolRegistry:
             >>> print("user" in schema["properties"])
             False
         """
+        return self._schema_from_model(self._build_arguments_model(func))
+
+    def _build_arguments_model(self, func: types.FunctionType) -> type[BaseModel]:
+        """Build the dynamic Pydantic model of a handler's client-supplied parameters.
+
+        Injected parameters (Depends, ProgressCallback, SamplingManager,
+        ToolContext) and *args/**kwargs are excluded. The model has no fields
+        when the handler takes no client parameters.
+
+        Args:
+            func: Tool handler function.
+
+        Returns:
+            Pydantic model class with one field per client-supplied parameter.
+        """
         sig = signature(func)
 
         # Build dictionary of parameter types
@@ -628,10 +718,6 @@ class MCPToolRegistry:
             if param.default is not Parameter.empty:
                 param_defaults[param_name] = param.default
 
-        # No parameters case
-        if not param_types:
-            return {"type": "object", "properties": {}, "required": []}
-
         # Create a temporary model class for all parameters
         fields: dict[str, tuple[object, object]] = {}
         for param_name, param_type in param_types.items():
@@ -643,7 +729,7 @@ class MCPToolRegistry:
                 fields[param_name] = (param_type, ...)
 
         # Create dynamic model with all fields
-        TempModel = type(
+        model: type[BaseModel] = type(
             f"{func.__name__}_params",
             (BaseModel,),
             {
@@ -651,17 +737,35 @@ class MCPToolRegistry:
                 **{k: v[1] for k, v in fields.items()},
             },
         )
+        return model
+
+    def _schema_from_model(self, model: type[BaseModel]) -> dict[str, object]:
+        """Convert a params model into the MCP input schema shape.
+
+        Args:
+            model: Model returned by _build_arguments_model.
+
+        Returns:
+            JSON schema dict with type, properties, required and optional $defs.
+        """
+        # No parameters case
+        if not model.model_fields:
+            return {"type": "object", "properties": {}, "required": []}
 
         # Generate schema using TypeAdapter
-        adapter: TypeAdapter = TypeAdapter(TempModel)
+        adapter: TypeAdapter = TypeAdapter(model)
         schema = adapter.json_schema()
 
-        # Extract parameter schema (strip model wrapper)
-        return {
+        # Extract parameter schema (strip model wrapper). Properties may hold
+        # "#/$defs/..." refs, so "$defs" is carried over unchanged to keep them resolvable.
+        result: dict[str, object] = {
             "type": "object",
             "properties": schema.get("properties", {}),
             "required": schema.get("required", []),
         }
+        if schema.get("$defs"):
+            result["$defs"] = schema["$defs"]
+        return result
 
     def list_tools(self, protocol_version: str | None = None) -> list[dict[str, object]]:
         """List all registered tools with schemas.
@@ -676,6 +780,8 @@ class MCPToolRegistry:
                 "2025-11-25"). Controls whether icons are emitted: icons
                 require a version of "2025-11-25" or later. Defaults to None,
                 which omits icons regardless of whether a tool defines them.
+                An outputSchema whose "type" is not "object" is emitted only for
+                "2026-07-28" or later; earlier specs require an object schema.
 
         Returns:
             List of tool definition dicts with name, description, inputSchema,
@@ -728,7 +834,8 @@ class MCPToolRegistry:
         Args:
             tool: Raw tool definition to format.
             protocol_version: Negotiated MCP protocol version string.
-                Controls whether icons are emitted.
+                Controls whether icons are emitted and whether a non-object
+                outputSchema is emitted (only from "2026-07-28" on).
 
         Returns:
             Tool definition dict with name, description, inputSchema, and
@@ -742,7 +849,7 @@ class MCPToolRegistry:
         """
         # Deferred import: types.py is a leaf module (no internal imports).
         # Module-level import of types.py is forbidden by §LIB.3.1.
-        from fastapi_mcp_router.types import icons_supported
+        from fastapi_mcp_router.types import any_json_output_supported, icons_supported
 
         tool_dict: dict[str, object] = {
             "name": tool.name,
@@ -753,7 +860,10 @@ class MCPToolRegistry:
             tool_dict["title"] = tool.title
         if tool.annotations is not None:
             tool_dict["annotations"] = tool.annotations
-        if tool.output_schema is not None:
+        # A schema without a top-level "type" ($ref, allOf, oneOf) may still describe an object.
+        if tool.output_schema is not None and (
+            tool.output_schema.get("type", "object") == "object" or any_json_output_supported(protocol_version)
+        ):
             tool_dict["outputSchema"] = tool.output_schema
         if tool.icons is not None and icons_supported(protocol_version):
             tool_dict["icons"] = tool.icons
@@ -852,9 +962,17 @@ class MCPToolRegistry:
             omitted; the tool must declare it optional or the call raises MCPError.
 
         Error Handling:
-            - Tool not found → MCPError(-32601)
-            - Invalid arguments → MCPError(-32602)
-            - Execution failure → MCPError(-32603)
+            - Tool not found → MCPError(-32602)
+            - Invalid arguments → MCPError(-32602). For generated-schema tools the
+              arguments are validated against the handler signature (Pydantic lax
+              mode) before injection and before generators start; unknown keys
+              are rejected unless the handler declares **kwargs. Tools with a
+              user-supplied input_schema are never validated.
+            - Final call arguments that do not bind to the handler signature
+              (missing or unexpected, checked before the handler or generator
+              runs) → MCPError(-32602). A **kwargs handler accepts extra keys.
+            - Execution failure → MCPError(-32603). This includes a TypeError
+              raised by the tool body; its message stays server-side.
             - ToolError from tool → re-raised without wrapping (router converts to isError: true)
             - MCPError from tool → re-raised without wrapping
             - Generator non-dict yield → ToolError (isError: true)
@@ -881,11 +999,20 @@ class MCPToolRegistry:
                 ToolContext parameter. When None, a detached ToolContext is injected.
 
         Returns:
-            Tool execution result (any JSON-serializable value).
-            For generator tools: list[dict] collected from all yields.
+            Tool execution result (any JSON value). When the tool has an
+            output_schema, a dict with the return value unchanged under
+            "structuredContent" (any JSON value, including None) and its text
+            form under "content".
+            Non-stateful generator tools return the collected list[dict]; with
+            an output_schema they return a dict holding the list as
+            "structuredContent" plus its JSON text as "content". With
+            stateful=True, generator tools return the raw AsyncGenerator
+            whether or not an output_schema is set, and the router collects
+            it and applies the same wrapping.
 
         Raises:
             ToolError: If generator yields non-dict or raises an exception
+            ToolError: If an output_schema tool's result is not JSON-serializable
             ToolError: If tool raises business logic error (propagated to router)
             MCPError: If tool not found, invalid arguments, or execution fails
 
@@ -926,7 +1053,7 @@ class MCPToolRegistry:
             ...     result = await tools.call_tool("nonexistent", {})
             ... except MCPError as e:
             ...     print(f"Error {e.code}: {e.message}")
-            Error -32601: Tool not found: nonexistent
+            Error -32602: Tool not found: nonexistent
 
         Example with invalid arguments:
             >>> try:
@@ -936,43 +1063,41 @@ class MCPToolRegistry:
             Error -32602: Invalid arguments: ...
         """
         if name not in self._tools:
-            raise MCPError(code=-32601, message=f"Tool not found: {name}")
+            raise _unknown_tool_error(name)
 
         tool = self._tools[name]
 
         # Execute tool handler with Request, BackgroundTasks, and Depends injection
         try:
             sig = signature(tool.handler)
+            validated = self._validate_arguments(tool, sig, arguments)
             call_kwargs = await self._inject_parameters(
-                name, sig, arguments, request, background_tasks, progress_callback, sampling_manager, tool_context
+                name, sig, validated, request, background_tasks, progress_callback, sampling_manager, tool_context
             )
+
+            # Bind before invoking so argument mismatches are told apart from
+            # TypeErrors raised by the tool body, on every path including generators.
+            try:
+                sig.bind(**call_kwargs)
+            except TypeError as e:
+                raise _InvalidToolArguments(f"Invalid arguments: {e}") from e
 
             if tool.is_generator:
                 if stateful:
                     return tool.handler(**call_kwargs)
-                return await self._collect_generator(tool.handler(**call_kwargs))
+                collected = await self._collect_generator(tool.handler(**call_kwargs))
+                if tool.output_schema is not None:
+                    return _structured_result(collected)
+                return collected
 
             result = await tool.handler(**call_kwargs)
 
             # When output_schema is set, return structured content alongside
             # backward-compatible text content (MCP 2025-06-18 structuredContent field).
             if tool.output_schema is not None:
-                result_text = json.dumps(result) if not isinstance(result, str) else result
-                return {
-                    "structuredContent": result,
-                    "content": [{"type": "text", "text": result_text}],
-                }
+                return _structured_result(result)
 
             return result
-        except TypeError as e:
-            # Distinguish between argument errors and internal errors
-            error_msg = str(e)
-            if "missing" in error_msg or "unexpected" in error_msg or "argument" in error_msg:
-                raise MCPError(code=-32602, message=f"Invalid arguments: {e}") from e
-            else:
-                # Internal type error during execution; detail stays server-side
-                logger.error("Tool %r execution failed: %s", name, e, exc_info=True)
-                raise MCPError(code=-32603, message="Tool execution failed") from e
         except ToolError:
             # Re-raise ToolError without wrapping
             # Let router handler convert to isError: true response
@@ -983,6 +1108,63 @@ class MCPToolRegistry:
         except Exception as e:
             logger.error("Tool %r execution failed: %s", name, e, exc_info=True)
             raise MCPError(code=-32603, message="Tool execution failed") from e
+
+    def _validate_arguments(
+        self,
+        tool: ToolDefinition,
+        sig: Signature,
+        arguments: dict[str, object],
+    ) -> dict[str, object]:
+        """Validate raw arguments against the tool's params model.
+
+        Returns a new dict holding validated values for the supplied fields
+        only, so omitted optional parameters keep the handler's own defaults.
+        The caller's dict is never mutated. Tools without an arguments model
+        (user-supplied input_schema) return the arguments unchanged.
+
+        Args:
+            tool: Tool definition holding the optional arguments model.
+            sig: Signature of the tool handler.
+            arguments: Raw arguments dict from the MCP call.
+
+        Returns:
+            Dict of arguments ready for parameter injection.
+
+        Raises:
+            _InvalidToolArguments: If validation fails or an unknown key is
+                supplied to a handler without **kwargs. The message lists at
+                most 10 problems, each cut to 200 characters, then "... and N more".
+        """
+        model = tool.arguments_model
+        if model is None:
+            return arguments
+
+        known = {key: value for key, value in arguments.items() if key in model.model_fields}
+        unknown = sorted(key for key in arguments if key not in model.model_fields)
+        has_var_keyword = any(p.kind is Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+        entries: list[str] = []
+        instance: BaseModel | None = None
+        try:
+            instance = model.model_validate(known)
+        except ValidationError as e:
+            for err in e.errors(include_url=False, include_context=False, include_input=False):
+                loc = ".".join(str(part) for part in err["loc"])
+                entries.append(f"{loc}: {err['msg']}" if loc else err["msg"])
+        if not has_var_keyword:
+            entries.extend(f"{key}: Extra inputs are not permitted" for key in unknown)
+        if entries:
+            shown = [_truncate(entry, _MAX_ERROR_ENTRY_CHARS) for entry in entries[:_MAX_ERROR_ENTRIES]]
+            if len(entries) > _MAX_ERROR_ENTRIES:
+                shown.append(f"... and {len(entries) - _MAX_ERROR_ENTRIES} more")
+            raise _InvalidToolArguments("Invalid arguments: " + "; ".join(shown))
+
+        validated: dict[str, object] = {}
+        if instance is not None:
+            validated = {key: getattr(instance, key) for key in known}
+        if has_var_keyword:
+            validated.update({key: arguments[key] for key in unknown})
+        return validated
 
     async def _inject_parameters(
         self,

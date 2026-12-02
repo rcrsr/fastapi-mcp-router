@@ -152,7 +152,7 @@ async def analyze(text: str) -> dict:
     return {"score": 0.95}
 ```
 
-When `output_schema` is set, `tools/call` returns both `structuredContent` (the dict) and backward-compatible `content` (text). Omitting `output_schema` preserves the default text content format.
+When `output_schema` is set, `tools/call` returns both `structuredContent` and backward-compatible `content` (text). On `2026-07-28` and later `structuredContent` may be any JSON value (object, array, or scalar). Earlier specs require an object: for those versions an `outputSchema` whose top-level `type` is not `object` is omitted from `tools/list` (a schema without `type`, such as `$ref` or `oneOf`, is kept) and a non-object result is returned as text content only. The schema is never generated from the return annotation; a supplied `output_schema` (including `$defs` and `$ref`) is emitted unchanged. Omitting `output_schema` preserves the default text content format. Any tool result that is not strict JSON (NaN included) becomes an `isError: true` result.
 
 ### Dependency Injection
 
@@ -216,7 +216,7 @@ async def process_batch(items: list[str]) -> AsyncGenerator[dict, None]:
         yield {"item": item, "status": "done"}
 ```
 
-In stateful mode, each `yield` streams as an SSE event. In stateless mode, the generator collects all yields into a single JSON-RPC response.
+In both modes the router collects all yields into a single JSON-RPC response; yields are not streamed as individual SSE events. With `output_schema` set, `structuredContent` is the array of yielded items.
 
 Non-dict yields and generator exceptions produce a `ToolError` with `isError: true`.
 
@@ -628,7 +628,7 @@ mcp = MCPRouter(tool_filter=my_filter)
 
 The callback receives `is_oauth` (True when the client authenticated with a Bearer token) and returns a list of tool names to exclude, or `None` to include all.
 
-The filter is enforced on `tools/call` as well as `tools/list`. Calling an excluded tool is rejected exactly like an unknown tool (HTTP 200, JSON-RPC `-32601`) in every mode, and on 2026-07-28 it skips `Mcp-Param-*` header validation. The callback runs once per `tools/call` request on 2026-07-28 and again on `tools/list`; keep it cheap and pure, with no side effects.
+The filter is enforced on `tools/call` as well as `tools/list`. Calling an excluded tool is rejected exactly like an unknown tool (HTTP 200, JSON-RPC `-32602`) in every mode, and on 2026-07-28 it skips `Mcp-Param-*` header validation. The callback runs once per `tools/call` request on 2026-07-28 and again on `tools/list`; keep it cheap and pure, with no side effects.
 
 ### OAuth Protected Resource Metadata
 
@@ -714,6 +714,8 @@ Tool raises ToolError  -->  isError: true response  -->  LLM sees error, can ret
 Tool raises MCPError   -->  JSON-RPC error response  -->  Request terminates
 Tool raises Exception  -->  Wrapped as MCPError -32603  -->  Request terminates
 ```
+
+Invalid arguments are version-dependent. For tools with a generated schema, arguments are validated and coerced against the function signature in Pydantic lax mode (for example `True` is accepted for an `int` and `"yes"` for a `bool`), and the handler receives the validated types (`BaseModel` instances, `Enum` members, tuples). Error text lists at most 10 problems, each cut to 200 characters. On protocol versions 2025-11-25 and later, invalid arguments return an `isError: true` result so the LLM can correct them; on earlier versions they return a JSON-RPC `-32602` error. Tools with an explicit `input_schema` are not validated against the schema, but arguments that cannot bind to the handler signature (missing or unexpected) are still reported as invalid arguments.
 
 ## Sampling
 
@@ -860,6 +862,10 @@ The library emits one span per `tools/call` invocation and increments a `mcp.ser
 | `rpc.jsonrpc.version` | `2.0` |
 | `mcp.tool.name` | Tool name from request params |
 | `error.type` | Exception class name (on error only) |
+
+A `tools/call` request that carries `traceparent` or `tracestate` string values in `params._meta` has that trace context extracted and used as the parent of the tool span, so client traces continue through the server. Missing or non-string values are ignored. Extraction is a no-op when `enable_telemetry=False` or `opentelemetry-api` is not installed.
+
+These values come from the client and are trusted by default: a client can choose the trace id and sampling flag of your spans. Pass `extract_trace_context=False` to ignore them for untrusted clients. `baggage` is not extracted unless you also pass `extract_baggage=True`, because it propagates to downstream services.
 
 When `opentelemetry-instrumentation-fastapi` creates an HTTP span, MCP spans nest under it automatically via OTel context propagation.
 

@@ -37,6 +37,7 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import copy
 import hashlib
 import hmac
 import json
@@ -64,6 +65,7 @@ from fastapi_mcp_router.exceptions import (
     MCPError,
     ToolError,
     _InputRequired,
+    _InvalidToolArguments,
 )
 from fastapi_mcp_router.prompts import PromptRegistry
 from fastapi_mcp_router.protocol import (
@@ -73,7 +75,7 @@ from fastapi_mcp_router.protocol import (
     json_rpc_response,
     paginate,
 )
-from fastapi_mcp_router.registry import MCPToolRegistry
+from fastapi_mcp_router.registry import MCPToolRegistry, _json_text, _structured_result, _unknown_tool_error
 from fastapi_mcp_router.resources import Resource, ResourceProvider, ResourceRegistry, ResourceTemplate
 from fastapi_mcp_router.session import (
     _QUEUE_MAX,
@@ -91,7 +93,7 @@ from fastapi_mcp_router.session import (
     _normalise_log_level,
     _sampling_params,
 )
-from fastapi_mcp_router.telemetry import get_meter, get_tracer
+from fastapi_mcp_router.telemetry import get_meter, get_tracer, trace_context_from_meta
 from fastapi_mcp_router.types import (
     AudioContent,
     EmbeddedResource,
@@ -102,6 +104,7 @@ from fastapi_mcp_router.types import (
     ResourceLinkContent,
     ServerInfo,
     TextContent,
+    any_json_output_supported,
     icons_supported,
 )
 
@@ -1378,6 +1381,34 @@ def _validate_icons(icons: Sequence[object]) -> None:
         Icon.model_validate(icon)
 
 
+def _snapshot_extensions(extensions: dict[str, dict[str, object]] | None) -> dict[str, dict[str, object]]:
+    """Validate extensions and return a deep snapshot detached from the caller's dict.
+
+    Args:
+        extensions: Optional mapping of extension identifier to its settings object.
+
+    Returns:
+        A deep copy of ``extensions``, or an empty dict when ``extensions`` is None.
+
+    Raises:
+        ValueError: If ``extensions`` is not a dict, a key is not a non-empty str,
+            a value is not a dict, or the mapping is not JSON-serializable.
+    """
+    if extensions is None:
+        return {}
+    if not isinstance(extensions, dict):
+        raise ValueError("extensions must be a dict or None.")
+    for key, value in extensions.items():
+        if not isinstance(key, str) or not key:
+            raise ValueError(f"extensions keys must be non-empty strings, got {key!r}.")
+        if not isinstance(value, dict):
+            raise ValueError(f"extensions[{key!r}] must be a dict.")
+    try:
+        return json.loads(json.dumps(extensions, allow_nan=False))
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"extensions must be JSON-serializable: {e}") from e
+
+
 def _merged_server_info(server_info: ServerInfo | None) -> dict[str, object]:
     """Merge caller-supplied server info over the default name and version.
 
@@ -1412,6 +1443,7 @@ def create_mcp_router(
     session_creator: SessionCreator | None = None,
     tool_filter: ToolFilter | None = None,
     server_info: ServerInfo | None = None,
+    extensions: dict[str, dict[str, object]] | None = None,
     event_subscriber: EventSubscriber | None = None,
     oauth_resource_metadata: dict[str, object] | None = None,
     session_store: SessionStore | None = None,
@@ -1422,6 +1454,8 @@ def create_mcp_router(
     completion_handler: Callable[..., Awaitable[object]] | None = None,
     legacy_sse: bool = False,
     enable_telemetry: bool = True,
+    extract_trace_context: bool = True,
+    extract_baggage: bool = False,
     shutdown_event: asyncio.Event | None = None,
     request_state_secret: str | bytes | None = None,
     request_state_ttl_seconds: int = _DEFAULT_REQUEST_STATE_TTL_SECONDS,
@@ -1465,11 +1499,14 @@ def create_mcp_router(
             or None to include all tools. Used to hide tools from specific
             connection types (e.g., hide connection_info from OAuth connections).
             Excluded tools are hidden from tools/list and rejected on tools/call
-            with -32601 "Tool not found", exactly like an unregistered tool.
+            with -32602 "Tool not found", exactly like an unregistered tool.
         server_info: Optional server metadata for MCP initialize response.
             If provided, merges with default server info (name, version).
             Supports fields like title, description, icons, and websiteUrl
             for Claude Custom Connectors branding.
+        extensions: Optional extension settings keyed by extension identifier,
+            advertised as capabilities.extensions in initialize and server/discover.
+            Snapshotted at construction; None or empty omits the key.
         event_subscriber: Optional callable that returns an async generator
             yielding (event_id, json_rpc_notification) tuples for a session.
             Takes (session_id, last_event_id) and returns AsyncGenerator. If
@@ -1488,6 +1525,12 @@ def create_mcp_router(
         completion_handler: Optional async callable for completion/complete requests.
             Takes (ref, argument) and returns a dict with a "values" key (list).
             If None, completion/complete returns -32601 Method not found.
+        extract_trace_context: If True (default), `traceparent` and `tracestate`
+            in a tools/call `params._meta` become the parent of the tool span.
+            Client-controlled; set False when clients are untrusted.
+        extract_baggage: If True, `baggage` in `params._meta` is extracted too
+            (default False, since it propagates to downstream services). Only
+            applies when `extract_trace_context` and `enable_telemetry` are true.
         shutdown_event: Optional asyncio.Event that signals SSE generators to
             exit gracefully. When set, both legacy SSE generators
             (store_event_stream and event_stream) break their loops and yield
@@ -1599,6 +1642,8 @@ def create_mcp_router(
             _validate_icons(server_info_icons)
         except ValidationError as e:
             raise ValueError(f"Invalid server_info icon: {e}") from e
+
+    extensions_snapshot = _snapshot_extensions(extensions)
 
     _tracer: Any = get_tracer(enable_telemetry)
     _meter: Any = get_meter(enable_telemetry)
@@ -2710,9 +2755,12 @@ def create_mcp_router(
             "prompts": {"listChanged": True},
             "resources": {"subscribe": True, "listChanged": True},
         }
-        return {
+        offered: dict[str, object] = {
             cap: dict(with_store.get(cap, {})) if session_store is not None else {} for cap in _stateless_features()
         }
+        if extensions_snapshot:
+            offered["extensions"] = copy.deepcopy(extensions_snapshot)
+        return offered
 
     def _stateless_capabilities() -> dict[str, object]:
         """Return the capabilities advertised by server/discover."""
@@ -2908,7 +2956,7 @@ def create_mcp_router(
             result = handle_initialize(params, protocol_version, server_info)
             capabilities = dict(cast(dict[str, object], result["capabilities"]))
             offered_capabilities = _offered_capabilities()
-            for cap in ("tools", "resources", "prompts"):
+            for cap in ("tools", "resources", "prompts", "extensions"):
                 if cap in offered_capabilities:
                     capabilities[cap] = offered_capabilities[cap]
             if session_store is not None:
@@ -2940,6 +2988,13 @@ def create_mcp_router(
 
             # create OTel span for tools/call when tracer is available.
             # span creation failure must not break request handling.
+            # The inbound _meta trace context is entered first so the span is parented by it.
+            _trace_ctx_cm = trace_context_from_meta(
+                params.get("_meta") if params else None,
+                enable_telemetry and extract_trace_context,
+                extract_baggage,
+            )
+            _trace_ctx_cm.__enter__()
             _tracer_any = _tracer
             _span_cm: Any = None
             _span: Any = None
@@ -3060,6 +3115,8 @@ def create_mcp_router(
                     with contextlib.suppress(Exception):
                         _exc_info = sys.exc_info()
                         _span_cm.__exit__(_exc_info[0], _exc_info[1], _exc_info[2])
+                with contextlib.suppress(Exception):
+                    _trace_ctx_cm.__exit__(None, None, None)
 
         if method == "resources/subscribe":
             logger.info("Handling resources/subscribe request")
@@ -4172,6 +4229,7 @@ class MCPRouter(APIRouter):
         event_subscriber: "EventSubscriber | None" = None,
         tool_filter: ToolFilter | None = None,
         server_info: "ServerInfo | None" = None,
+        extensions: dict[str, dict[str, object]] | None = None,
         base_url: str | None = None,
         oauth_resource_metadata: dict[str, object] | None = None,
         rate_limit_dependency: Callable[..., Awaitable[None]] | None = None,
@@ -4179,6 +4237,8 @@ class MCPRouter(APIRouter):
         sampling_enabled: bool = False,
         legacy_sse: bool = False,
         enable_telemetry: bool = True,
+        extract_trace_context: bool = True,
+        extract_baggage: bool = False,
         request_state_secret: str | bytes | None = None,
         request_state_ttl_seconds: int = _DEFAULT_REQUEST_STATE_TTL_SECONDS,
         completion_handler: Callable[..., Awaitable[object]] | None = None,
@@ -4198,8 +4258,9 @@ class MCPRouter(APIRouter):
             session_creator: Optional legacy callback to create a new session.
             event_subscriber: Optional SSE event source callable.
             tool_filter: Optional per-connection tool filtering callback. Excluded
-                tools are hidden from tools/list and not callable (-32601).
+                tools are hidden from tools/list and not callable (-32602).
             server_info: Optional server metadata for MCP initialize response.
+            extensions: Optional extension settings advertised as capabilities.extensions.
             base_url: Optional base URL to prevent host header injection.
             oauth_resource_metadata: Optional RFC 9728 PRM fields.
             rate_limit_dependency: Optional rate limiting dependency.
@@ -4207,6 +4268,14 @@ class MCPRouter(APIRouter):
             sampling_enabled: If True, enables sampling. Requires stateful=True.
             legacy_sse: If True, enables legacy SSE transport compatibility mode.
             enable_telemetry: If True, enables telemetry collection (default True).
+            extract_trace_context: If True (default), `traceparent` and `tracestate`
+                in a tools/call `params._meta` become the parent of the tool span.
+                These values are client-controlled; set False when clients are
+                untrusted.
+            extract_baggage: If True, `baggage` in `params._meta` is extracted too
+                (default False, since it propagates to downstream services).
+                Only applies when `extract_trace_context` and `enable_telemetry`
+                are both true.
             request_state_secret: HMAC key (at least 32 bytes) signing stateless
                 requestState tokens. Defaults to a random per-router key; set it
                 explicitly for multi-worker or Lambda deployments.
@@ -4249,6 +4318,7 @@ class MCPRouter(APIRouter):
             session_creator=session_creator,
             tool_filter=tool_filter,
             server_info=server_info,
+            extensions=extensions,
             event_subscriber=event_subscriber,
             oauth_resource_metadata=oauth_resource_metadata,
             session_store=session_store,
@@ -4258,6 +4328,8 @@ class MCPRouter(APIRouter):
             sampling_enabled=sampling_enabled,
             legacy_sse=legacy_sse,
             enable_telemetry=enable_telemetry,
+            extract_trace_context=extract_trace_context,
+            extract_baggage=extract_baggage,
             shutdown_event=self._shutdown_event,
             request_state_secret=request_state_secret,
             request_state_ttl_seconds=request_state_ttl_seconds,
@@ -4447,6 +4519,9 @@ class MCPRouter(APIRouter):
         description: str | None = None,
         input_schema: dict[str, object] | None = None,
         annotations: dict[str, object] | None = None,
+        output_schema: dict[str, object] | None = None,
+        title: str | None = None,
+        icons: list[dict[str, object]] | None = None,
     ) -> Callable:
         """Decorator to register an async function as an MCP tool.
 
@@ -4456,13 +4531,32 @@ class MCPRouter(APIRouter):
             name: Tool name (defaults to function name)
             description: Tool description (defaults to function docstring)
             input_schema: JSON schema for parameters (auto-generated if not provided)
-            annotations: MCP annotations for tool capabilities
+            annotations: MCP annotations for tool capabilities (e.g., {"readOnlyHint": True}).
+                Validated via ToolAnnotations.model_validate() at registration
+                time; unknown/vendor keys are preserved verbatim since
+                ToolAnnotations allows extra fields.
+            output_schema: JSON schema describing structured tool output. When set,
+                outputSchema is included in tools/list and call_tool returns
+                structuredContent alongside the backward-compatible text content.
+                The schema may describe any JSON value (object, array, string,
+                number, boolean, null), and structuredContent is the tool's
+                return value unchanged.
+            title: Human-readable display label for the tool. Distinct from name;
+                never defaults to it. Omitted from tools/list when not provided.
+            icons: Optional list of icon descriptor dicts. Each entry is
+                validated via Icon.model_validate() at registration time, then
+                stored and re-emitted verbatim (preserving vendor-specific
+                keys). Only emitted in tools/list for clients negotiating a
+                protocol version that supports icons.
 
         Returns:
             Decorator that returns the original function unchanged
 
         Raises:
             TypeError: If decorated function is not async
+            pydantic.ValidationError: If an icon dict fails Icon validation
+                (e.g. src uses a disallowed scheme), or if a known annotation
+                field (e.g. readOnlyHint) fails ToolAnnotations validation
 
         Example:
             >>> @mcp.tool()
@@ -4475,6 +4569,9 @@ class MCPRouter(APIRouter):
             description=description,
             input_schema=input_schema,
             annotations=annotations,
+            output_schema=output_schema,
+            title=title,
+            icons=icons,
         )
 
     def resource(
@@ -4782,7 +4879,8 @@ def handle_tools_list(
         page_size: Maximum number of tools to return in this page.
         protocol_version: Negotiated MCP protocol version string. Controls
             whether icons are emitted on each tool (requires "2025-11-25" or
-            later). Defaults to None, which omits icons.
+            later) and omits a non-object outputSchema before "2026-07-28".
+            Defaults to None, which omits icons.
 
     Returns:
         Dictionary containing:
@@ -4824,6 +4922,35 @@ def handle_tools_list(
     return result
 
 
+_ARGUMENT_ERRORS_AS_RESULT_MIN_VERSION = "2025-11-25"
+
+
+def _invalid_arguments_as_result(protocol_version: str) -> bool:
+    """Return whether argument validation failures are reported as tool results.
+
+    From "2025-11-25" on, invalid tool arguments are tool execution errors the
+    model can correct; earlier versions use a JSON-RPC -32602 protocol error.
+    """
+    return protocol_version >= _ARGUMENT_ERRORS_AS_RESULT_MIN_VERSION
+
+
+def _gate_structured_content(wire: dict[str, object], protocol_version: str) -> dict[str, object]:
+    """Drop a non-object structuredContent for versions that require an object.
+
+    Specs before "2026-07-28" type structuredContent as an object; the text
+    content block already carries the value, so it is kept as the only output.
+    When the wire dict has no "content", a text block is built from the dropped
+    value (the string itself, else its JSON encoding).
+    """
+    if "structuredContent" in wire and not isinstance(wire["structuredContent"], dict):
+        if not any_json_output_supported(protocol_version):
+            gated = {key: value for key, value in wire.items() if key != "structuredContent"}
+            if "content" not in gated:
+                gated["content"] = _structured_result(wire["structuredContent"])["content"]
+            return gated
+    return wire
+
+
 async def handle_tools_call(
     registry: MCPToolRegistry,
     params: dict[str, object],
@@ -4847,7 +4974,10 @@ async def handle_tools_call(
     session_store + session_id: the registry returns the raw AsyncGenerator.
     The router collects all yielded dicts synchronously and returns them as a
     list in the POST response body. If the generator raises mid-iteration
-    the response contains isError: true with the error message.
+    the response contains isError: true with the error message. When the tool
+    has an output_schema, the collected list is returned as structuredContent
+    with its JSON text as content; a result that is not JSON-serializable
+    (including NaN) yields an isError result.
 
     For stateless mode or non-generator tools, behaviour is unchanged.
 
@@ -4889,7 +5019,11 @@ async def handle_tools_call(
     Returns:
         Dictionary containing:
         - content: List of content items (currently single text item)
-        - isError: Optional boolean, true if tool execution failed
+        - isError: Optional boolean, true if tool execution failed, including
+          argument validation failures when negotiated_version is
+          "2025-11-25" or later (no structuredContent in that case)
+        - structuredContent: Present for output_schema tools; a non-object
+          value is omitted (text content only) before "2026-07-28"
 
         Success result structure:
         {
@@ -4914,7 +5048,9 @@ async def handle_tools_call(
     Raises:
         MCPError: If tool name is missing (-32602 Invalid params)
         MCPError: If arguments is not an object (-32602 Invalid params)
-        MCPError: If the tool is in excluded_tools (-32601 Tool not found)
+        MCPError: If the tool is in excluded_tools (-32602 Tool not found)
+        MCPError: If tool arguments fail validation and negotiated_version is
+            older than "2025-11-25" (-32602 Invalid params)
         MCPError: Propagated from registry.call_tool for protocol errors
 
     Example:
@@ -4961,7 +5097,7 @@ async def handle_tools_call(
         raise MCPError(code=-32602, message="Invalid arguments: must be an object")
 
     if excluded_tools and tool_name in excluded_tools:
-        raise MCPError(code=-32601, message=f"Tool not found: {tool_name}")
+        raise _unknown_tool_error(tool_name)
 
     # Type narrowing for ty - after isinstance check, arguments is dict[str, object]
     tool_arguments = cast(dict[str, object], arguments)
@@ -4993,11 +5129,21 @@ async def handle_tools_call(
                     "content": [{"type": "text", "text": gen_err.message}],
                     "isError": True,
                 }
-            return {"content": collected}
+            stateful_tool = registry.get_tool(tool_name)
+            if stateful_tool is not None and stateful_tool.output_schema is not None:
+                return _gate_structured_content(_structured_result(collected), negotiated_version)
+            collected_result = {"content": collected}
+            _json_text(collected_result)
+            return collected_result
 
         # Pass through structured content if tool returned MCP wire format directly
         if isinstance(result, dict) and "structuredContent" in result:
-            wire: dict[str, object] = {str(k): v for k, v in result.items()}
+            wire = _gate_structured_content({str(k): v for k, v in result.items()}, negotiated_version)
+            # The registry already encoded its own structured wire dict; only a
+            # tool-supplied dict still needs the strict-JSON check.
+            called_tool = registry.get_tool(tool_name)
+            if called_tool is None or called_tool.output_schema is None:
+                _json_text(wire)
             return wire  # Already in correct MCP wire format with structuredContent + content
 
         # Tool returned one or more content-block model instances directly
@@ -5005,17 +5151,26 @@ async def handle_tools_call(
         # block through the shared builder for a consistent wire shape.
         content_blocks = _as_content_blocks(result)
         if content_blocks is not None:
-            return {"content": [build_content_block(block, negotiated_version) for block in content_blocks]}
+            blocks_result = {"content": [build_content_block(block, negotiated_version) for block in content_blocks]}
+            _json_text(blocks_result)
+            return blocks_result
 
         # Wrap successful result in MCP format
         # Convert dict/list results to JSON string, keep strings as-is
-        result_text = json.dumps(result) if not isinstance(result, str) else result
+        result_text = _json_text(result)
 
         return {"content": [{"type": "text", "text": result_text}]}
 
     except ToolError as e:
         # Business logic errors return isError: true
         # This allows LLM to see the error and potentially recover
+        return {
+            "content": [{"type": "text", "text": e.message}],
+            "isError": True,
+        }
+    except _InvalidToolArguments as e:
+        if not _invalid_arguments_as_result(negotiated_version):
+            raise
         return {
             "content": [{"type": "text", "text": e.message}],
             "isError": True,

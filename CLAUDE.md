@@ -55,7 +55,7 @@ session.py, resources.py, prompts.py
 
 **router.py** — `create_mcp_router()` factory and `MCPRouter` class. Dispatches inbound MCP methods (plus outbound `sampling/createMessage` and `elicitation/create`). Streamable HTTP POST returns `JSONResponse` or `StreamingResponse` based on `Accept` header. `legacy_sse=True` registers GET endpoint for backward compatibility. OTel instrumentation via `telemetry.py`.
 
-**registry.py** — `MCPToolRegistry` stores tool definitions registered via `@registry.tool()` decorator. Auto-generates JSON schemas from function signatures using Pydantic `TypeAdapter`. Filters out FastAPI `Depends()`, `Request`, and `BackgroundTasks` parameters from schemas.
+**registry.py** — `MCPToolRegistry` stores tool definitions registered via `@registry.tool()` decorator. Auto-generates JSON schemas from function signatures using Pydantic `TypeAdapter`. Filters out FastAPI `Depends()`, `Request`, and `BackgroundTasks` parameters from schemas. Validates and coerces arguments for generated-schema tools (not `input_schema` tools).
 
 **telemetry.py** — Leaf module with zero internal imports. Wraps optional `opentelemetry-api` behind try/except ImportError. Exports `get_tracer()` and `get_meter()`.
 
@@ -77,6 +77,8 @@ session.py, resources.py, prompts.py
 - Streamable HTTP: POST with `Accept: text/event-stream` returns `StreamingResponse`; without returns `JSONResponse`.
 - `legacy_sse=True` registers SSE GET endpoint alongside Streamable HTTP POST. Default is `False`.
 - JSON-RPC responses use HTTP 200. Errors are at the protocol level, not HTTP status codes. Client responses and notifications POSTed to the server return 202 with an empty body.
+- Invalid tool arguments: `MCPError` `-32602` from the registry; the router returns it as `isError: true` on 2025-11-25+ and as a JSON-RPC error on earlier versions.
+- Unknown tool (or one excluded by `tool_filter`) on `tools/call` is a `-32602` protocol error; a tool result that is not strict JSON (NaN, non-serializable) becomes an `isError` result.
 - Tool handlers can be sync or async. Registry detects and handles both.
 - `ToolFilter` callback enables per-connection tool filtering (e.g., OAuth vs API key scopes).
 - Auth validation uses `auth_validator` callback passed to `create_mcp_router()`.
@@ -84,7 +86,8 @@ session.py, resources.py, prompts.py
 - Stateless 2026-07-28 core: no `initialize` or session; classified per request in `_is_stateless_request`, validated by `_stateless_rejection` (400 for validation errors, 404 `-32601` for unroutable methods, -32021 is 400 before any SSE frame, other errors 200), `server/discover` branch in `_dispatch_method`, results stamped with `resultType` (plus `ttlMs`/`cacheScope` on cacheable methods), GET/DELETE return 405, `x-mcp-header` validated at registration and checked against `Mcp-Param-*` headers. `ToolContext` is bound per request (progress/log on the POST's SSE stream, sample/elicit/list_roots raise -32021 for undeclared capabilities, otherwise return an input-required result). MRTR (SEP-2322) is supported for `tools/call` and `prompts/get`: `ToolContext.sample/elicit/list_roots` return an `input_required` result with an HMAC-signed `requestState` (`request_state_secret`) and the handler re-runs on retry. `subscriptions/listen` (needs `session_store` and `Accept: text/event-stream`) is served by `_serve_subscriptions_listen`: it creates an owner-bound 2026-07-28 session in the store (visible in `list_sessions()`), acks the honored filter keys (`toolsListChanged`, `promptsListChanged`, `resourcesListChanged`, `resourceSubscriptions`), tags frames with `_meta` `subscriptionId`, polls the session queue, and deletes the session when the stream ends, caps open streams per caller (`max_listen_streams_per_caller`, per process, 429), and ends with a JSON-RPC error frame on a store error; `notify_*` reach it through the store. Tasks are out of scope.
 - Sessions are bound to the caller that initialized them (`Session.owner`); a different caller gets 404, and legacy DELETE requires authentication (401 otherwise).
 - Public API is defined in `__init__.py` via `__all__`.
-- OTel tracing is optional: `enable_telemetry=True` (default) emits spans when `opentelemetry-api` is installed. Install via `pip install fastapi-mcp-router[otel]`.
+- OTel tracing is optional: `enable_telemetry=True` (default) emits spans when `opentelemetry-api` is installed. Install via `pip install fastapi-mcp-router[otel]`. `tools/call` extracts inbound `traceparent`/`tracestate` from `params._meta` as the span's parent context (`extract_trace_context=False` disables; `baggage` only with `extract_baggage=True`). Non-object `outputSchema`/`structuredContent` are emitted only on 2026-07-28+; legacy versions omit an `outputSchema` whose top-level `type` is not `object` (typeless schemas are kept) and return text-only results for non-object values.
+- `extensions` kwarg (`create_mcp_router()`/`MCPRouter`) advertises `capabilities.extensions` in `initialize` and `server/discover`; validated and deep-copied at construction (`ValueError` on bad input).
 
 ## Testing
 

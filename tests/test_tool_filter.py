@@ -151,8 +151,8 @@ async def test_bearer_call_to_excluded_tool_matches_unknown_tool(
     missing_status, missing = await _call(client, transport, BEARER, "nonexistent", {"region": "eu"})
 
     assert hidden_status == missing_status
-    assert hidden["error"] == {"code": -32601, "message": "Tool not found: hidden"}
-    assert missing["error"] == {"code": -32601, "message": "Tool not found: nonexistent"}
+    assert hidden["error"] == {"code": -32602, "message": "Tool not found: hidden"}
+    assert missing["error"] == {"code": -32602, "message": "Tool not found: nonexistent"}
     assert counter.calls == []
 
 
@@ -216,7 +216,7 @@ async def test_stateless_missing_param_header_differs_by_caller(
     key_status, key = await _call(client, transport, API_KEY, "hidden", {"region": "eu"})
 
     assert bearer_status == 200
-    assert bearer["error"]["code"] == -32601
+    assert bearer["error"]["code"] == -32602
     assert key_status == 400
     assert key["error"]["code"] == -32020
     assert counter.calls == []
@@ -240,7 +240,7 @@ async def test_handle_tools_call_rejects_excluded_tool_without_invoking_handler(
             excluded_tools=["hidden"],
         )
 
-    assert exc_info.value.code == -32601
+    assert exc_info.value.code == -32602
     assert exc_info.value.message == "Tool not found: hidden"
     assert counter.calls == []
 

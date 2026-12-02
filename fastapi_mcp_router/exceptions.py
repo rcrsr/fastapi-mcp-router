@@ -86,6 +86,22 @@ class MCPError(Exception):
         super().__init__(message)
 
 
+class _InvalidToolArguments(MCPError):
+    """Tool arguments failed validation against the handler signature (code -32602).
+
+    Private subclass of MCPError raised by the registry so callers can tell
+    argument validation failures apart from other protocol errors. Not exported.
+    """
+
+    def __init__(self, message: str) -> None:
+        """Initialize with the invalid-params code.
+
+        Args:
+            message: Human-readable description of the invalid arguments
+        """
+        super().__init__(code=-32602, message=message)
+
+
 class ToolError(Exception):
     """Tool execution error for business logic failures.
 

@@ -469,7 +469,7 @@ def test_tools_call_str_result_as_is(client: TestClient):
 
 @pytest.mark.integration
 def test_tools_call_nonexistent_tool_returns_error(client: TestClient):
-    """Test calling non-existent tool returns error -32601."""
+    """Test calling non-existent tool returns error -32602."""
     request = make_jsonrpc_request(
         method="tools/call",
         params={"name": "nonexistent_tool", "arguments": {}},
@@ -481,7 +481,7 @@ def test_tools_call_nonexistent_tool_returns_error(client: TestClient):
     data = response.json()
     assert "error" in data
     assert "result" not in data
-    assert data["error"]["code"] == -32601
+    assert data["error"]["code"] == -32602
     assert "not found" in data["error"]["message"].lower()
 
 
