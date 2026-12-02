@@ -68,3 +68,7 @@ __pycache__/
 # Example of including specific files from ignored directories:
 # !target/doc/
 # !vendor/specific-file.rs
+
+# Conduct closed work and synced plugin copy
+conduct/archive/
+conduct/resources/
