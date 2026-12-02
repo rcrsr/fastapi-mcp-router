@@ -33,6 +33,7 @@ MCPRouter(
     request_state_secret: str | bytes | None = None,
     request_state_ttl_seconds: int = 300,
     max_listen_streams_per_caller: int | None = 10,
+    extensions: dict[str, dict[str, object]] | None = None,
 )
 ```
 
@@ -58,6 +59,7 @@ All parameters are keyword-only.
 | `request_state_secret` | `str \| bytes \| None` | `None` | HMAC key (at least 32 bytes; `str` is UTF-8 encoded) signing `requestState` for `2026-07-28` input-required results. `None` generates a random key per router and logs a warning on the first input-required result; set it for multi-worker and Lambda deployments |
 | `request_state_ttl_seconds` | `int` | `300` | Seconds a `requestState` stays valid. Tokens are signed, not encrypted (elicited content is readable by anyone who sees the token) and not single-use, so handlers must treat replayed answers as possibly stale |
 | `max_listen_streams_per_caller` | `int \| None` | `10` | Maximum open `subscriptions/listen` streams per caller (anonymous callers share one count); `None` is unlimited. Over the limit the request fails with `-32000` at HTTP 429. Counted per process (per worker), not across workers |
+| `extensions` | `dict[str, dict[str, object]] \| None` | `None` | Extension settings keyed by extension identifier, advertised as `capabilities.extensions` in `initialize` and `server/discover`. Deep-copied at construction. `None` or `{}` omits `capabilities.extensions` entirely |
 
 **Raises:**
 - `ValueError` if `stateful=True` and `session_store` is `None`
@@ -65,6 +67,7 @@ All parameters are keyword-only.
 - `ValueError` if `request_state_secret` is shorter than 32 bytes
 - `ValueError` if `request_state_ttl_seconds` is not greater than 0
 - `ValueError` if `max_listen_streams_per_caller` is not a positive int or `None`
+- `ValueError` if `extensions` is not a dict or `None`, a key is not a non-empty string, a value is not a dict, or the mapping is not JSON-serializable
 
 ### Methods
 
@@ -76,6 +79,9 @@ MCPRouter.tool(
     description: str | None = None,
     input_schema: dict | None = None,
     annotations: dict | None = None,
+    output_schema: dict | None = None,
+    title: str | None = None,
+    icons: list[dict] | None = None,
 ) -> Callable
 ```
 
@@ -87,6 +93,9 @@ Decorator. Registers an async function as an MCP tool. Delegates to internal `MC
 | `description` | Docstring | Tool description |
 | `input_schema` | Auto-generated | JSON Schema for parameters |
 | `annotations` | `None` | MCP tool annotations (e.g., `{"readOnlyHint": True}`) |
+| `output_schema` | `None` | JSON Schema for the structured result; enables `structuredContent` |
+| `title` | `None` | Human-readable tool title |
+| `icons` | `None` | List of icon dicts (`src`, `mimeType`, `sizes`, and optional `theme` of `"light"` or `"dark"`); see [Icon](#icon) |
 
 **Raises:** `TypeError` if the function is not async.
 
@@ -241,6 +250,7 @@ create_mcp_router(
     request_state_secret: str | bytes | None = None,
     request_state_ttl_seconds: int = 300,
     max_listen_streams_per_caller: int | None = 10,
+    extensions: dict[str, dict[str, object]] | None = None,
 ) -> APIRouter
 ```
 
@@ -268,6 +278,7 @@ create_mcp_router(
 | `request_state_secret` | `str \| bytes \| None` | `None` | HMAC key (at least 32 bytes) signing `requestState`; see `MCPRouter` |
 | `request_state_ttl_seconds` | `int` | `300` | Seconds a `requestState` stays valid; see `MCPRouter` |
 | `max_listen_streams_per_caller` | `int \| None` | `10` | Open `subscriptions/listen` streams allowed per caller, per process; see `MCPRouter` |
+| `extensions` | `dict[str, dict[str, object]] \| None` | `None` | Extension capabilities; see `MCPRouter`. Raises `ValueError` for the same invalid inputs |
 
 **Returns:** `APIRouter` — mount with `app.include_router(router, prefix="/mcp")`.
 
@@ -389,7 +400,7 @@ Validation runs before dispatch, in this order; the first failure wins. Requests
 | 10 | `_meta["io.modelcontextprotocol/logLevel"]` present but not a valid level | 400 | `-32602` |
 | 11 | Method not routable (unknown, `initialize`, `ping`, `logging/setLevel`, or a feature that is not configured) | 404 | `-32601` |
 | 12 | Tool needs a client capability that `clientCapabilities` did not declare (raised by `ctx.sample()` / `ctx.elicit()`) | 400 if no SSE frame has been sent yet, otherwise carried in the SSE stream | `-32021`, `data.requiredCapabilities` |
-| 13 | Any other JSON-RPC error (unknown tool name `-32601`, invalid params, `ToolError`, internal error) | 200 | as raised |
+| 13 | Any other JSON-RPC error (unknown tool name `-32602`, invalid params, `ToolError`, internal error) | 200 | as raised |
 
 Every error response is a JSON-RPC envelope echoing the request `id`.
 
@@ -536,7 +547,7 @@ Decorator. Registers an async function as an MCP tool.
 | `description` | Docstring | Tool description |
 | `input_schema` | Auto-generated | JSON Schema for parameters |
 | `annotations` | `None` | MCP annotations (dict, or a `ToolAnnotations` model dump) |
-| `output_schema` | `None` | JSON Schema for structured results |
+| `output_schema` | `None` | JSON Schema for structured results; `structuredContent` may be any JSON value, not only an object |
 | `title` | `None` | Human-readable display label for the tool. Distinct from `name`; never defaults to it. Omitted from `tools/list` when not provided |
 | `icons` | `None` | List of icon descriptor dicts (see `Icon`). Each entry is validated via `Icon.model_validate()` at registration time, then stored and re-emitted verbatim. Only emitted in `tools/list` for clients negotiating a protocol version of `2025-11-25` or later |
 
@@ -554,13 +565,13 @@ async def get_weather(location: str) -> dict:
     return {"location": location, "condition": "sunny"}
 ```
 
-Note: `MCPRouter.tool()` (the decorator on the router-level facade, see [MCPRouter](#mcprouter) above) does not accept `title` or `icons`; use `MCPToolRegistry` directly (or `create_mcp_router(registry=...)`) when those fields are needed.
-
 **Filtered parameters** (excluded from auto-generated schema):
 - `self`, `cls`, `*args`, `**kwargs`
 - `FastAPI.Depends()` defaults
 - `Request`, `BackgroundTasks` (FastAPI types)
 - `ProgressCallback`, `SamplingManager`, `ToolContext` (MCP types)
+
+Tools with a generated schema have their arguments validated and coerced against the function signature; tools with an explicit `input_schema` do not.
 
 #### list_tools()
 
@@ -632,11 +643,12 @@ Executes a registered tool with dependency injection.
 | `sampling_manager` | SamplingManager for sampling injection |
 | `tool_context` | ToolContext for per-request context injection |
 
-**Returns:** Tool result (any JSON-serializable value). Generator tools return `list[dict]` (or `AsyncGenerator` when `stateful=True`).
+**Returns:** Tool result (any JSON-serializable value). Non-stateful generator tools return the collected `list[dict]`; with `output_schema` set they return a dict holding the list as `structuredContent` plus its JSON text as `content`. With `stateful=True`, generator tools return the raw `AsyncGenerator` whether or not `output_schema` is set, and the router collects it and applies the same wrapping.
 
 **Raises:**
-- `MCPError(-32601)` — tool not found
-- `MCPError(-32602)` — invalid arguments
+- `MCPError(-32602)` — tool not found
+- `MCPError(-32602)` — invalid arguments (the router maps this to an `isError` result on protocol versions 2025-11-25 and later)
+- `ToolError` — structured result is not JSON-serializable
 - `MCPError(-32603)` — execution failure
 - `ToolError` — re-raised from tool (business logic)
 
@@ -1242,7 +1254,7 @@ ToolFilter = Callable[[bool], list[str] | None]
 #                     is_oauth -> excluded_tool_names or None
 ```
 
-The filter applies to `tools/list` and `tools/call`. An excluded tool is rejected on `tools/call` like an unknown tool (200, `-32601`). The callback may run more than once per request and must be pure.
+The filter applies to `tools/list` and `tools/call`. An excluded tool is rejected on `tools/call` like an unknown tool (200, `-32602`). The callback may run more than once per request and must be pure.
 
 ---
 

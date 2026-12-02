@@ -15,8 +15,10 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
+from opentelemetry import baggage, context, trace
 
 from fastapi_mcp_router import MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router.telemetry import trace_context_from_meta
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -587,3 +589,187 @@ async def test_non_tools_call_methods_do_not_create_span(
             )
 
     mock_tracer.start_as_current_span.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Inbound trace context from _meta
+# ---------------------------------------------------------------------------
+
+_TRACE_ID = "0af7651916cd43dd8448eb211c80319c"
+_TRACEPARENT = f"00-{_TRACE_ID}-b7ad6b7169203331-01"
+
+
+def _current_trace_id() -> int:
+    """Return the trace id of the current span context (0 when none)."""
+    return trace.get_current_span().get_span_context().trace_id
+
+
+@pytest.mark.unit
+def test_trace_context_from_meta_sets_trace_tracestate_and_baggage() -> None:
+    """The extracted context is current inside the block."""
+    meta = {"traceparent": _TRACEPARENT, "tracestate": "vendor=abc", "baggage": "user=alice"}
+
+    with trace_context_from_meta(meta, True):
+        span_context = trace.get_current_span().get_span_context()
+        assert span_context.trace_id == int(_TRACE_ID, 16)
+        assert span_context.trace_state.get("vendor") == "abc"
+        assert baggage.get_baggage("user") == "alice"
+
+
+@pytest.mark.unit
+def test_trace_context_from_meta_detaches_after_block() -> None:
+    """After the block the span context is invalid and the baggage is gone."""
+    with trace_context_from_meta({"traceparent": _TRACEPARENT, "baggage": "user=alice"}, True):
+        pass
+
+    assert not trace.get_current_span().get_span_context().is_valid
+    assert baggage.get_baggage("user") is None
+
+
+@pytest.mark.unit
+def test_trace_context_from_meta_baggage_only_keeps_parent_span() -> None:
+    """Baggage-only meta keeps the attached parent span and adds the baggage."""
+    parent = trace.NonRecordingSpan(
+        trace.SpanContext(trace_id=0xABC, span_id=0xDEF, is_remote=True, trace_flags=trace.TraceFlags(1))
+    )
+    token = context.attach(trace.set_span_in_context(parent))
+    try:
+        with trace_context_from_meta({"baggage": "user=alice"}, True):
+            assert _current_trace_id() == 0xABC
+            assert baggage.get_baggage("user") == "alice"
+    finally:
+        context.detach(token)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("value", [5, {"a": "b"}, ["x"], "not-a-traceparent"])
+def test_trace_context_from_meta_ignores_invalid_values(value: object) -> None:
+    """Non-str and malformed values raise nothing and change nothing."""
+    with trace_context_from_meta({"traceparent": value, "tracestate": value, "baggage": value}, True):
+        assert _current_trace_id() == 0
+        assert baggage.get_baggage("user") is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("meta", [None, "text", ["traceparent"]])
+def test_trace_context_from_meta_ignores_non_dict_meta(meta: object) -> None:
+    """A non-dict meta changes nothing."""
+    with trace_context_from_meta(meta, True):
+        assert _current_trace_id() == 0
+
+
+@pytest.mark.unit
+def test_trace_context_from_meta_disabled_changes_nothing() -> None:
+    """enable=False leaves the context untouched."""
+    with trace_context_from_meta({"traceparent": _TRACEPARENT}, False):
+        assert _current_trace_id() == 0
+
+
+@pytest.mark.unit
+def test_trace_context_from_meta_without_otel_modules_changes_nothing() -> None:
+    """Missing OTel modules make the helper a no-op."""
+    with (
+        patch("fastapi_mcp_router.telemetry._otel_context", None),
+        patch("fastapi_mcp_router.telemetry._otel_propagate", None),
+        trace_context_from_meta({"traceparent": _TRACEPARENT}, True),
+    ):
+        assert _current_trace_id() == 0
+
+
+async def _post_trace_probe(
+    *,
+    meta: dict | None,
+    version: str,
+    enable_telemetry: bool = True,
+    tracer: MagicMock | None = None,
+    second_without_meta: bool = False,
+) -> list[int]:
+    """Call a tool that reports the current trace id and return the reported ids."""
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def probe() -> str:
+        """Return the current trace id."""
+        return str(_current_trace_id())
+
+    params: dict = {"name": "probe", "arguments": {}}
+    if meta is not None:
+        params["_meta"] = meta
+    if version == "2026-07-28":
+        params["_meta"] = {
+            **params.get("_meta", {}),
+            "io.modelcontextprotocol/protocolVersion": version,
+            "io.modelcontextprotocol/clientCapabilities": {},
+        }
+    body = {"jsonrpc": "2.0", "method": "tools/call", "params": params, "id": 1}
+    headers = {"MCP-Protocol-Version": version, "X-API-Key": "test-key"}
+    if version == "2026-07-28":
+        headers.update({"Mcp-Method": "tools/call", "Mcp-Name": "probe"})
+
+    ids: list[int] = []
+    patcher = patch("fastapi_mcp_router.router.get_tracer", return_value=tracer) if tracer else None
+    if patcher:
+        patcher.start()
+    try:
+        app = FastAPI()
+        app.include_router(create_mcp_router(registry, enable_telemetry=enable_telemetry), prefix="/mcp")
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            bodies = [body]
+            if second_without_meta:
+                bodies.append({**body, "params": {"name": "probe", "arguments": {}}, "id": 2})
+            for request_body in bodies:
+                response = await client.post("/mcp", json=request_body, headers=headers)
+                assert response.status_code == 200
+                result = response.json()["result"]
+                ids.append(int(result["content"][0]["text"]))
+    finally:
+        if patcher:
+            patcher.stop()
+    return ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+@pytest.mark.parametrize("version", ["2025-06-18", "2026-07-28"])
+async def test_tools_call_meta_traceparent_is_current_in_tool(version: str) -> None:
+    """The tool sees the inbound trace id on legacy and stateless versions."""
+    ids = await _post_trace_probe(meta={"traceparent": _TRACEPARENT}, version=version)
+
+    assert ids == [int(_TRACE_ID, 16)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_tools_call_without_meta_after_meta_sees_no_trace() -> None:
+    """A following request without _meta does not inherit the earlier trace id."""
+    ids = await _post_trace_probe(meta={"traceparent": _TRACEPARENT}, version="2025-06-18", second_without_meta=True)
+
+    assert ids == [int(_TRACE_ID, 16), 0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_tools_call_meta_ignored_when_telemetry_disabled() -> None:
+    """enable_telemetry=False leaves the tool with no trace context."""
+    ids = await _post_trace_probe(meta={"traceparent": _TRACEPARENT}, version="2025-06-18", enable_telemetry=False)
+
+    assert ids == [0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_tools_call_span_is_parented_by_meta_context() -> None:
+    """The library span starts after the _meta context is attached."""
+    seen: list[int] = []
+    tracer = _make_mock_tracer()
+
+    def _record(*_args: object, **_kwargs: object) -> MagicMock:
+        seen.append(_current_trace_id())
+        return tracer.start_as_current_span.return_value
+
+    tracer.start_as_current_span.side_effect = _record
+
+    await _post_trace_probe(meta={"traceparent": _TRACEPARENT}, version="2025-06-18", tracer=tracer)
+
+    assert seen == [int(_TRACE_ID, 16)]

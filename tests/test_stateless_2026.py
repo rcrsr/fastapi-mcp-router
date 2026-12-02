@@ -379,13 +379,13 @@ async def test_legacy_server_discover_is_method_not_found_at_http_200(stateless_
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_unknown_tool_name_is_method_not_found_at_http_200(stateless_client: httpx.AsyncClient) -> None:
+async def test_unknown_tool_name_is_invalid_params_at_http_200(stateless_client: httpx.AsyncClient) -> None:
     response = await _post(
         stateless_client, "tools/call", _params(name="missing", arguments={}), _headers("tools/call", "missing")
     )
 
     assert response.status_code == 200
-    assert response.json()["error"]["code"] == -32601
+    assert response.json()["error"]["code"] == -32602
 
 
 @pytest.mark.integration

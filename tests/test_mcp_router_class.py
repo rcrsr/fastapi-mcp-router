@@ -4,6 +4,7 @@ Covers AC-35, AC-36, AC-37, AC-38, AC-40, AC-75, AC-76, EC-13, EC-14.
 """
 
 import httpx
+import pydantic
 import pytest
 from fastapi import APIRouter, FastAPI
 
@@ -83,6 +84,82 @@ async def test_mcp_tool_decorator_callable_via_http() -> None:
     content = body["result"]["content"]
     assert len(content) == 1
     assert "echo: hello" in content[0]["text"]
+
+
+_LIST_HEADERS = {"MCP-Protocol-Version": "2025-11-25", "X-API-Key": "test-key"}
+_OUTPUT_SCHEMA: dict = {
+    "type": "object",
+    "properties": {"echoed": {"type": "string"}},
+    "required": ["echoed"],
+}
+_ICON: dict = {"src": "https://example.com/icon.png", "mimeType": "image/png"}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_mcp_tool_decorator_forwards_output_schema_title_and_icons() -> None:
+    """@mcp.tool() forwards output_schema, title and icons to tools/list and call."""
+    mcp = MCPRouter()
+
+    @mcp.tool(output_schema=_OUTPUT_SCHEMA, title="Echo Tool", icons=[_ICON])
+    async def echo(message: str) -> dict:
+        """Echo the message back."""
+        return {"echoed": message}
+
+    app = FastAPI()
+    app.include_router(mcp, prefix="/mcp")
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        listed = await client.post("/mcp", json=_rpc("tools/list"), headers=_LIST_HEADERS)
+        called = await client.post(
+            "/mcp",
+            json=_rpc("tools/call", {"name": "echo", "arguments": {"message": "hi"}}),
+            headers=_LIST_HEADERS,
+        )
+
+    tool = listed.json()["result"]["tools"][0]
+    assert tool["outputSchema"] == _OUTPUT_SCHEMA
+    assert tool["title"] == "Echo Tool"
+    assert tool["icons"] == [_ICON]
+    assert called.json()["result"]["structuredContent"] == {"echoed": "hi"}
+
+
+@pytest.mark.unit
+def test_mcp_tool_decorator_rejects_disallowed_icon_scheme() -> None:
+    """@mcp.tool() raises ValidationError at decoration for a disallowed icon src."""
+    mcp = MCPRouter()
+
+    with pytest.raises(pydantic.ValidationError):
+
+        @mcp.tool(icons=[{"src": "javascript:alert(1)"}])
+        async def bad_icon() -> str:
+            """Tool with a disallowed icon scheme."""
+            return "ok"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_mcp_tool_decorator_bare_omits_optional_metadata() -> None:
+    """Bare @mcp.tool() emits no title, outputSchema or icons keys in tools/list."""
+    mcp = MCPRouter()
+
+    @mcp.tool()
+    async def plain() -> str:
+        """Plain tool."""
+        return "ok"
+
+    app = FastAPI()
+    app.include_router(mcp, prefix="/mcp")
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        listed = await client.post("/mcp", json=_rpc("tools/list"), headers=_LIST_HEADERS)
+
+    tool = listed.json()["result"]["tools"][0]
+    assert "title" not in tool
+    assert "outputSchema" not in tool
+    assert "icons" not in tool
 
 
 # ---------------------------------------------------------------------------

@@ -11,6 +11,7 @@ from fastapi import FastAPI
 
 from fastapi_mcp_router import (
     InMemorySessionStore,
+    MCPRouter,
     MCPToolRegistry,
     PromptRegistry,
     ResourceRegistry,
@@ -179,3 +180,114 @@ async def test_no_tasks_capability_advertised() -> None:
     capabilities = await _post_initialize(app)
 
     assert "tasks" not in capabilities
+
+
+_EXTENSIONS: dict[str, dict[str, object]] = {"io.example/ui": {"v": "1"}}
+
+
+async def _initialize_at(app: FastAPI, version: str) -> dict:
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/mcp",
+            json=_rpc("initialize", {"protocolVersion": version, "clientInfo": {}, "capabilities": {}}),
+            headers={"MCP-Protocol-Version": version, "X-API-Key": "test-key"},
+        )
+    assert resp.status_code == 200
+    return resp.json()["result"]["capabilities"]
+
+
+async def _discover(app: FastAPI) -> dict:
+    version = "2026-07-28"
+    meta = {
+        "io.modelcontextprotocol/protocolVersion": version,
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/mcp",
+            json=_rpc("server/discover", {"_meta": meta}),
+            headers={"MCP-Protocol-Version": version, "Mcp-Method": "server/discover", "X-API-Key": "test-key"},
+        )
+    assert resp.status_code == 200
+    return resp.json()["result"]["capabilities"]
+
+
+def _app_with_extensions(extensions: dict | None) -> FastAPI:
+    app = FastAPI()
+    app.include_router(create_mcp_router(MCPToolRegistry(), extensions=extensions), prefix="/mcp")
+    return app
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_extensions_advertised_in_initialize_and_discover() -> None:
+    """Configured extensions appear in initialize (each legacy version) and server/discover."""
+    app = _app_with_extensions(_EXTENSIONS)
+
+    legacy_2025_06 = await _initialize_at(app, "2025-06-18")
+    legacy_2025_11 = await _initialize_at(app, "2025-11-25")
+    discovered = await _discover(app)
+
+    assert legacy_2025_06["extensions"] == _EXTENSIONS
+    assert legacy_2025_11["extensions"] == _EXTENSIONS
+    assert discovered["extensions"] == _EXTENSIONS
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extensions", [None, {}])
+async def test_empty_extensions_omit_the_key(extensions: dict | None) -> None:
+    """None and {} advertise no extensions key in initialize or server/discover."""
+    app = _app_with_extensions(extensions)
+
+    initialized = await _initialize_at(app, "2025-06-18")
+    discovered = await _discover(app)
+
+    assert "extensions" not in initialized
+    assert "extensions" not in discovered
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_extensions_snapshot_ignores_later_caller_mutation() -> None:
+    """Mutating the caller's dict after construction does not change the advertised value."""
+    configured = {"io.example/ui": {"v": "1"}}
+    app = _app_with_extensions(configured)
+
+    configured["io.example/ui"]["v"] = "2"
+    configured["io.example/other"] = {}
+    capabilities = await _initialize_at(app, "2025-06-18")
+
+    assert capabilities["extensions"] == _EXTENSIONS
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "extensions",
+    [
+        ["io.example/ui"],
+        {"": {}},
+        {1: {}},
+        {"io.example/ui": "v1"},
+        {"io.example/ui": {"v": object()}},
+    ],
+    ids=["not-a-dict", "empty-key", "non-str-key", "non-dict-value", "not-json-serializable"],
+)
+def test_invalid_extensions_raise_value_error(extensions: object) -> None:
+    """Each invalid extensions shape fails fast at construction."""
+    with pytest.raises(ValueError):
+        create_mcp_router(MCPToolRegistry(), extensions=extensions)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_mcp_router_class_advertises_extensions() -> None:
+    """MCPRouter(extensions=...) forwards the setting to initialize."""
+    app = FastAPI()
+    app.include_router(MCPRouter(extensions=_EXTENSIONS), prefix="/mcp")
+
+    capabilities = await _initialize_at(app, "2025-06-18")
+
+    assert capabilities["extensions"] == _EXTENSIONS
