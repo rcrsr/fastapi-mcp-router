@@ -1296,6 +1296,16 @@ class ToolContext:
     The router binds each operation to the current request; operations left
     unbound degrade as documented on each method.
 
+    Input requests (sample, elicit, elicit_url, list_roots) behave per mode:
+    a legacy request with an active session answers sample and elicit over its
+    stream, while elicit_url and list_roots are supported only on 2026-07-28
+    requests; legacy session-less mode raises -32601; on 2026-07-28 the handler
+    re-runs on each retry; after ``start_task()`` the call parks and the handler
+    does not re-run.
+
+    There is deliberately no retry flag or round counter: a handler that must
+    be safe to re-run keeps its side effects after its last input request.
+
     Example::
 
         async def my_tool(ctx: ToolContext) -> str:
@@ -1383,9 +1393,14 @@ class ToolContext:
     ) -> dict:
         """Request an LLM completion from the client.
 
-        On a stateless 2026-07-28 request the handler re-runs from the start on
-        every retry: ask for input before any side effect or background task, and
-        keep the questions deterministic for the given arguments and answers.
+        Behaviour by mode:
+
+        - Legacy request with an active session: answered over the session's stream.
+        - Legacy session-less mode: raises MCPError -32601.
+        - 2026-07-28: the handler re-runs from the start on every retry (ask before any side effect;
+          keep questions deterministic).
+        - After ``start_task()``: the call parks until answered and the handler
+          does not re-run.
 
         Args:
             messages: Sampling messages.
@@ -1401,7 +1416,11 @@ class ToolContext:
 
         Raises:
             ValueError: If key is given and is not a non-empty string.
-            MCPError: -32601 when unbound; the client's code on a client error.
+            MCPError: -32601 when unbound (legacy request without a session); -32601 when the
+                session's client did not declare the capability at initialize, or sampling is
+                disabled; -32603 on a 60 s timeout; -32021 with ``data.requiredCapabilities``
+                when the client did not declare the capability (stateless 2026-07-28); the
+                client's code on a client error.
         """
         _validate_key(key)
         if self._sample is None:
@@ -1420,9 +1439,14 @@ class ToolContext:
     async def elicit(self, message: str, requested_schema: dict, *, key: str | None = None) -> dict:
         """Ask the client for structured user input.
 
-        On a stateless 2026-07-28 request the handler re-runs from the start on
-        every retry: ask for input before any side effect or background task, and
-        keep the questions deterministic for the given arguments and answers.
+        Behaviour by mode:
+
+        - Legacy request with an active session: answered over the session's stream.
+        - Legacy session-less mode: raises MCPError -32601.
+        - 2026-07-28: the handler re-runs from the start on every retry (ask before any side effect;
+          keep questions deterministic).
+        - After ``start_task()``: the call parks until answered and the handler
+          does not re-run.
 
         Args:
             message: Prompt shown to the user.
@@ -1434,7 +1458,10 @@ class ToolContext:
 
         Raises:
             ValueError: If key is given and is not a non-empty string.
-            MCPError: -32601 when unbound; the client's code on a client error.
+            MCPError: -32601 when unbound; -32601 when the session's client did not declare the
+                capability at initialize; -32603 on a 30 s timeout; -32021 when the client did not
+                declare elicitation or declared only url mode (stateless 2026-07-28); the
+                client's code on a client error.
         """
         _validate_key(key)
         if self._elicit is None:
@@ -1446,9 +1473,14 @@ class ToolContext:
     async def elicit_url(self, message: str, url: str, *, key: str | None = None) -> dict:
         """Ask the client to send the user to a URL for an out-of-band interaction.
 
-        On a stateless 2026-07-28 request the handler re-runs from the start on
-        every retry: ask for input before any side effect or background task, and
-        keep the questions deterministic for the given arguments and answers.
+        Behaviour by mode:
+
+        - Legacy request with an active session: not supported, raises MCPError -32601.
+        - Legacy session-less mode: raises MCPError -32601.
+        - 2026-07-28: the handler re-runs from the start on every retry (ask before any side effect;
+          keep questions deterministic).
+        - After ``start_task()``: the call parks until answered and the handler
+          does not re-run.
 
         Args:
             message: Prompt explaining why the user is being sent to the URL.
@@ -1463,8 +1495,9 @@ class ToolContext:
         Raises:
             ValueError: If key is given and is not a non-empty string, or url is not
                 an absolute http or https URL without credentials.
-            MCPError: -32601 when unbound (only stateless 2026-07-28 requests support it);
-                the client's code on a client error.
+            MCPError: -32601 when unbound, including every legacy request; -32021 when the client
+                did not declare elicitation or lacks url mode (stateless 2026-07-28); the client's
+                code on a client error.
         """
         _validate_key(key)
         _validate_elicitation_url(url)
@@ -1477,9 +1510,14 @@ class ToolContext:
     async def list_roots(self, *, key: str | None = None) -> dict:
         """Ask the client for its filesystem roots.
 
-        On a stateless 2026-07-28 request the handler re-runs from the start on
-        every retry: ask for input before any side effect or background task, and
-        keep the questions deterministic for the given arguments and answers.
+        Behaviour by mode:
+
+        - Legacy request with an active session: not supported, raises MCPError -32601.
+        - Legacy session-less mode: raises MCPError -32601.
+        - 2026-07-28: the handler re-runs from the start on every retry (ask before any side effect;
+          keep questions deterministic).
+        - After ``start_task()``: the call parks until answered and the handler
+          does not re-run.
 
         Args:
             key: Optional stable key identifying this request across stateless retries.
@@ -1489,7 +1527,8 @@ class ToolContext:
 
         Raises:
             ValueError: If key is given and is not a non-empty string.
-            MCPError: -32601 when unbound (only stateless 2026-07-28 requests support it).
+            MCPError: -32601 when unbound, including every legacy request; -32021 when the client
+                did not declare roots (stateless 2026-07-28).
         """
         _validate_key(key)
         if self._list_roots is None:

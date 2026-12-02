@@ -95,6 +95,7 @@ from fastapi_mcp_router.session import (
 )
 from fastapi_mcp_router.tasks import (
     _TERMINAL_STATUSES,
+    TASKS_EXTENSION,
     InMemoryTaskStore,
     TaskRecord,
     TaskStatus,
@@ -229,8 +230,6 @@ _MCP_NAME_PARAM: dict[str, str] = {
     "tasks/cancel": "taskId",
 }
 
-# Extension key that enables the tasks methods when present in ``extensions``.
-_TASKS_EXTENSION = "io.modelcontextprotocol/tasks"
 _TASKS_NOTIFICATION_METHOD = "notifications/tasks"
 _TASK_METHODS = ("tasks/get", "tasks/update", "tasks/cancel")
 
@@ -1452,10 +1451,12 @@ def create_mcp_router(
         extensions: Optional extension settings keyed by extension identifier,
             advertised as capabilities.extensions in server/discover (and in
             initialize, except the tasks key). Snapshotted at construction; None
-            or empty omits the key. Including "io.modelcontextprotocol/tasks"
+            or empty omits the key. Including TASKS_EXTENSION
             enables tasks/get, tasks/update, and tasks/cancel on stateless
             versions; it is never advertised as capabilities.tasks, and legacy
-            versions answer those methods with -32601.
+            versions answer those methods with -32601. A registry tool whose
+            task_support is not "forbidden" logs one warning per tool on its
+            first tools/call when TASKS_EXTENSION is absent.
         event_subscriber: Optional callable that returns an async generator
             yielding (event_id, json_rpc_notification) tuples for a session.
             Takes (session_id, last_event_id) and returns AsyncGenerator. If
@@ -1517,7 +1518,7 @@ def create_mcp_router(
             router that uses the same store.
         task_store: Where task records live when the tasks extension is
             enabled. Defaults to an in-process store, which makes tasks
-            per-process. Requires the tasks extension in ``extensions``.
+            per-process. Requires TASKS_EXTENSION in ``extensions``.
 
     Returns:
         Configured APIRouter with POST endpoint at route "". When included
@@ -1584,6 +1585,7 @@ def create_mcp_router(
     if len(state_secret) < _MIN_REQUEST_STATE_SECRET_BYTES:
         raise ValueError(f"request_state_secret must be at least {_MIN_REQUEST_STATE_SECRET_BYTES} bytes.")
     _secret_warning_pending = request_state_secret is None
+    _task_support_warned: set[str] = set()
     state_ttl = request_state_ttl_seconds
     if request_state_ttl_seconds <= 0:
         raise ValueError("request_state_ttl_seconds must be greater than 0.")
@@ -1613,8 +1615,8 @@ def create_mcp_router(
             raise ValueError(f"Invalid server_info icon: {e}") from e
 
     extensions_snapshot = _snapshot_extensions(extensions)
-    if task_store is not None and _TASKS_EXTENSION not in extensions_snapshot:
-        raise ValueError(f"task_store requires the {_TASKS_EXTENSION} extension.")
+    if task_store is not None and TASKS_EXTENSION not in extensions_snapshot:
+        raise ValueError(f"task_store requires the {TASKS_EXTENSION} extension.")
     # Per-stream task notification feeds, keyed by task id. In-process only: each stream feeds on this
     # router's own writes.
     task_feeds: dict[str, list[list[dict]]] = {}
@@ -1668,7 +1670,7 @@ def create_mcp_router(
             shutdown_event=shutdown_event,
             on_change=_on_task_change,
         )
-        if _TASKS_EXTENSION in extensions_snapshot
+        if TASKS_EXTENSION in extensions_snapshot
         else None
     )
 
@@ -3119,15 +3121,15 @@ def create_mcp_router(
     def _client_declares_tasks(params: dict) -> bool:
         """Whether the request's _meta clientCapabilities declare the tasks extension."""
         client_extensions = params["_meta"][_META_CLIENT_CAPABILITIES].get("extensions")
-        return isinstance(client_extensions, dict) and _TASKS_EXTENSION in client_extensions
+        return isinstance(client_extensions, dict) and TASKS_EXTENSION in client_extensions
 
     def _require_tasks_declared(params: dict) -> None:
         """Raise -32021 unless the client declared the tasks extension."""
         if not _client_declares_tasks(params):
             raise MCPError(
                 code=_MISSING_REQUIRED_CLIENT_CAPABILITY,
-                message=f"Client did not declare the {_TASKS_EXTENSION} extension",
-                data={"requiredCapabilities": {"extensions": {_TASKS_EXTENSION: {}}}},
+                message=f"Client did not declare the {TASKS_EXTENSION} extension",
+                data={"requiredCapabilities": {"extensions": {TASKS_EXTENSION: {}}}},
             )
 
     async def _handle_task_method(supervisor: _TaskSupervisor, method: str, params: dict, caller: str | None) -> dict:
@@ -3240,7 +3242,7 @@ def create_mcp_router(
             legacy_extensions = {
                 key: value
                 for key, value in cast(dict[str, object], capabilities.get("extensions", {})).items()
-                if key != _TASKS_EXTENSION
+                if key != TASKS_EXTENSION
             }
             if legacy_extensions:
                 capabilities["extensions"] = legacy_extensions
@@ -3310,6 +3312,14 @@ def create_mcp_router(
             # pass None in stateless mode (registry injects no-op)
             cancel_key: str | None = None
             try:
+                called_tool = registry.get_tool(str(tool_name))
+                if called_tool is not None and tool_name not in (excluded or ()):
+                    problem = _task_support_extension_problem(
+                        called_tool.name, called_tool.task_support, _task_supervisor is not None
+                    )
+                    if problem is not None and called_tool.name not in _task_support_warned:
+                        _task_support_warned.add(called_tool.name)
+                        logger.warning("%s; this tool runs synchronously", problem)
                 if protocol_version in _STATELESS_PROTOCOL_VERSIONS:
                     # No session: the store, sampling manager and cancellation
                     # tracker are never touched. A stream is present only for
@@ -3330,7 +3340,6 @@ def create_mcp_router(
                         )
 
                     task_run: _TaskRun | None = None
-                    called_tool = registry.get_tool(str(tool_name))
                     if _task_supervisor is not None and called_tool is not None and tool_name not in (excluded or ()):
                         if called_tool.task_support == "required":
                             _require_tasks_declared(params)
@@ -4575,6 +4584,26 @@ def create_mcp_router(
     return router
 
 
+def _task_support_extension_problem(tool_name: str, task_support: str, tasks_enabled: bool) -> str | None:
+    """Describe a tool whose task_support needs the tasks extension that is not enabled.
+
+    Args:
+        tool_name: Registered tool name.
+        task_support: The tool's task_support value.
+        tasks_enabled: Whether TASKS_EXTENSION is among the router's extensions.
+
+    Returns:
+        An error message when task_support is "optional" or "required" and the
+        tasks extension is not enabled, else None.
+    """
+    if tasks_enabled or task_support not in ("optional", "required"):
+        return None
+    return (
+        f"Tool {tool_name}: task_support={task_support!r} requires the {TASKS_EXTENSION} extension; "
+        f"add {TASKS_EXTENSION!r} to extensions, or use task_support='forbidden'"
+    )
+
+
 class MCPRouter(APIRouter):
     """Unified MCP router extending FastAPI APIRouter.
 
@@ -4677,8 +4706,8 @@ class MCPRouter(APIRouter):
                 (default 100, None for unlimited); enforced by the task store.
                 Over the limit ``ctx.start_task()`` raises MCPError -32000.
             task_store: Where task records live when the tasks extension is
-                enabled (default: an in-process store). Requires the tasks
-                extension in ``extensions``.
+                enabled (default: an in-process store). Requires
+                TASKS_EXTENSION in ``extensions``.
 
         Raises:
             ValueError: If sampling_enabled=True and session_store is None.
@@ -4686,7 +4715,7 @@ class MCPRouter(APIRouter):
             ValueError: If request_state_ttl_seconds is not greater than 0.
             ValueError: If max_listen_streams_per_caller is not a positive int or None.
             ValueError: If max_tasks_per_caller is not a positive int or None.
-            ValueError: If task_store is given without the tasks extension.
+            ValueError: If task_store is given without TASKS_EXTENSION in extensions.
         """
         super().__init__()
 
@@ -4697,6 +4726,7 @@ class MCPRouter(APIRouter):
         self._prompt_registry = PromptRegistry()
         self._shutdown_event: asyncio.Event = asyncio.Event()
         self._session_store = session_store
+        self._tasks_enabled = TASKS_EXTENSION in _snapshot_extensions(extensions)
 
         inner = create_mcp_router(
             registry=self._tool_registry,
@@ -4958,7 +4988,10 @@ class MCPRouter(APIRouter):
                 extension enabled. It does not force the handler to call
                 start_task(): a handler that never does returns a plain
                 result, and with the extension disabled or on a legacy
-                protocol version the tool runs synchronously.
+                protocol version the tool runs synchronously. "required" does
+                not escalate a plain call to a task; the handler decides.
+                Anything but "forbidden" also needs TASKS_EXTENSION in the
+                router's extensions; otherwise registration fails.
 
         Returns:
             Decorator that returns the original function unchanged
@@ -4966,7 +4999,8 @@ class MCPRouter(APIRouter):
         Raises:
             TypeError: If decorated function is not async
             ValueError: If task_support is unknown, or is not "forbidden" and
-                the function has no ToolContext parameter
+                the function has no ToolContext parameter or the tasks
+                extension is not enabled; nothing is registered
             pydantic.ValidationError: If an icon dict fails Icon validation
                 (e.g. src uses a disallowed scheme), or if a known annotation
                 field (e.g. readOnlyHint) fails ToolAnnotations validation
@@ -4977,7 +5011,7 @@ class MCPRouter(APIRouter):
             ...     '''Search for items.'''
             ...     return f"results for {query}"
         """
-        return self._tool_registry.tool(
+        registry_decorator = self._tool_registry.tool(
             name=name,
             description=description,
             input_schema=input_schema,
@@ -4987,6 +5021,16 @@ class MCPRouter(APIRouter):
             icons=icons,
             task_support=task_support,
         )
+
+        def decorator(func: Callable) -> Callable:
+            problem = _task_support_extension_problem(
+                name or getattr(func, "__name__", ""), task_support, self._tasks_enabled
+            )
+            if problem is not None:
+                raise ValueError(problem)
+            return registry_decorator(func)
+
+        return decorator
 
     def resource(
         self,

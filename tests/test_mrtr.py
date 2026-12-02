@@ -1099,3 +1099,69 @@ async def test_legacy_session_elicit_url_is_method_not_found_and_sends_no_frame(
     error = call.frames[-1]["error"]
     assert error["code"] == -32601
     assert error["message"] == "URL elicitation requires a 2026-07-28 request"
+
+
+def _run_counting_app() -> tuple[FastAPI, list[int]]:
+    registry = MCPToolRegistry()
+    runs: list[int] = []
+
+    @registry.tool()
+    async def sequential(ctx: ToolContext) -> str:
+        """Ask two keyed questions one after the other."""
+        runs.append(1)
+        first = await ctx.elicit("a?", NAME_SCHEMA, key="a")
+        second = await ctx.elicit("b?", NAME_SCHEMA, key="b")
+        return f"{first['content']['name']}+{second['content']['name']}"
+
+    @registry.tool()
+    async def batched(ctx: ToolContext) -> str:
+        """Ask two keyed questions concurrently."""
+        runs.append(1)
+        first, second = await asyncio.gather(
+            ctx.elicit("a?", NAME_SCHEMA, key="a"), ctx.elicit("b?", NAME_SCHEMA, key="b")
+        )
+        return f"{first['content']['name']}+{second['content']['name']}"
+
+    return _build_app(registry=registry), runs
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_sequential_asks_rerun_handler_once_per_round() -> None:
+    app, runs = _run_counting_app()
+    async with _client(app) as client:
+        first = _result(await _call(client, "sequential"))
+        second = _result(
+            await _call(client, "sequential", responses={"a": _accepted("A")}, state=first["requestState"])
+        )
+        third = _result(
+            await _call(client, "sequential", responses={"b": _accepted("B")}, state=second["requestState"])
+        )
+
+    assert first["resultType"] == "input_required"
+    assert second["resultType"] == "input_required"
+    assert list(second["inputRequests"]) == ["b"]
+    assert third["resultType"] == "complete"
+    assert _text(third) == "A+B"
+    assert len(runs) == 3
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_batched_asks_rerun_handler_once() -> None:
+    app, runs = _run_counting_app()
+    async with _client(app) as client:
+        first = _result(await _call(client, "batched"))
+        second = _result(
+            await _call(
+                client,
+                "batched",
+                responses={"a": _accepted("A"), "b": _accepted("B")},
+                state=first["requestState"],
+            )
+        )
+
+    assert first["resultType"] == "input_required"
+    assert set(first["inputRequests"]) == {"a", "b"}
+    assert _text(second) == "A+B"
+    assert len(runs) == 2

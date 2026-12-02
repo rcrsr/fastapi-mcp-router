@@ -62,7 +62,7 @@ All parameters are keyword-only.
 | `request_state_ttl_seconds` | `int` | `300` | Seconds a `requestState` stays valid. Tokens are signed, not encrypted (elicited content is readable by anyone who sees the token) and not single-use, so handlers must treat replayed answers as possibly stale |
 | `max_listen_streams_per_caller` | `int \| None` | `10` | Maximum open `subscriptions/listen` streams per caller (anonymous callers share one count); `None` is unlimited. Over the limit the request fails with `-32000` at HTTP 429. Counted per process (per worker), not across workers |
 | `max_tasks_per_caller` | `int \| None` | `100` | Maximum non-terminal tasks one caller may hold when the tasks extension is enabled (anonymous callers share one count); `None` is unlimited. Over the limit `ctx.start_task()` raises `MCPError` `-32000`. Each caller also retains at most twice this many records (finished ones are evicted oldest first, and only active tasks cause rejection). Counted per task store (per process with the default) |
-| `task_store` | `TaskStore \| None` | `None` | Where task records live when the tasks extension is enabled. `None` uses a new `InMemoryTaskStore`, so tasks are per process. Requires the `io.modelcontextprotocol/tasks` key in `extensions`. Only task state is shared through a custom store; see [Tasks extension](#tasks-extension-iomodelcontextprotocoltasks) |
+| `task_store` | `TaskStore \| None` | `None` | Where task records live when the tasks extension is enabled. `None` uses a new `InMemoryTaskStore`, so tasks are per process. Requires the `TASKS_EXTENSION` key in `extensions`. Only task state is shared through a custom store; see [Tasks extension](#tasks-extension-iomodelcontextprotocoltasks) |
 | `extensions` | `dict[str, dict[str, object]] \| None` | `None` | Extension settings keyed by extension identifier, advertised as `capabilities.extensions` in `server/discover` and in `initialize` (except the tasks key, which `initialize` omits). Deep-copied at construction. `None` or `{}` omits `capabilities.extensions` entirely |
 
 **Raises:**
@@ -71,7 +71,7 @@ All parameters are keyword-only.
 - `ValueError` if `request_state_ttl_seconds` is not greater than 0
 - `ValueError` if `max_listen_streams_per_caller` is not a positive int or `None`
 - `ValueError` if `max_tasks_per_caller` is not a positive int or `None`
-- `ValueError` if `task_store` is given without the `io.modelcontextprotocol/tasks` key in `extensions`
+- `ValueError` if `task_store` is given without the `TASKS_EXTENSION` key in `extensions`
 - `ValueError` if `extensions` is not a dict or `None`, a key is not a non-empty string, a value is not a dict, or the mapping is not JSON-serializable
 
 ### Methods
@@ -104,7 +104,7 @@ Decorator. Registers an async function as an MCP tool. Delegates to internal `MC
 | `icons` | `None` | List of icon dicts (`src`, `mimeType`, `sizes`, and optional `theme` of `"light"` or `"dark"`); see [Icon](#icon) |
 | `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`; `"required"` only checks the client declaration and does not force `start_task()`. See [Tasks extension](#tasks-extension-iomodelcontextprotocoltasks) |
 
-**Raises:** `TypeError` if the function is not async. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter.
+**Raises:** `TypeError` if the function is not async. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter. `ValueError` if `task_support` is not `"forbidden"` and `TASKS_EXTENSION` is not in the router's `extensions`.
 
 #### resource()
 
@@ -300,7 +300,7 @@ Parameters after `registry` are keyword-only.
 - `ValueError` if both `session_store` and `session_getter` are provided
 - `ValueError` if `sampling_enabled=True` and `session_store` is `None`
 - `ValueError` if `oauth_resource_metadata` is missing `resource` or `authorization_servers`
-- `ValueError` if `task_store` is given without the `io.modelcontextprotocol/tasks` key in `extensions`
+- `ValueError` if `task_store` is given without the `TASKS_EXTENSION` key in `extensions`
 
 ### Pagination
 
@@ -466,9 +466,11 @@ Any rejection is HTTP 400 with `-32020`.
 
 #### Tasks extension (io.modelcontextprotocol/tasks)
 
-Enabled only when `"io.modelcontextprotocol/tasks"` is a key of `extensions`, and only on stateless versions. It is never advertised as `capabilities.tasks`, and legacy `initialize` omits the key. A client declares it with `_meta` `clientCapabilities.extensions` containing the key.
+`TASKS_EXTENSION` is the exported constant for the extension identifier `"io.modelcontextprotocol/tasks"`.
 
-- **`task_support`:** see `MCPRouter.tool()`. `"required"` is enforced only by the client-declaration check (`-32021`); it does not force the handler to call `start_task()`, and a handler that never calls it returns a plain result. With the extension disabled or on a legacy version the tool runs synchronously. `tools/list` emits `execution: {"taskSupport": value}` only on stateless versions, with tasks enabled, for values other than `"forbidden"`; with tasks disabled the output is unchanged. `MCPToolRegistry.shape_tool(tool, protocol_version, tasks_enabled=False)` and `handle_tools_list(..., tasks_enabled=False)` take the flag.
+Enabled only when `TASKS_EXTENSION` (`"io.modelcontextprotocol/tasks"`) is a key of `extensions`, and only on stateless versions. It is never advertised as `capabilities.tasks`, and legacy `initialize` omits the key. A client declares it with `_meta` `clientCapabilities.extensions` containing the key.
+
+- **`task_support`:** see `MCPRouter.tool()`. `"required"` is enforced only by the client-declaration check (`-32021`); it does not force the handler to call `start_task()`, and a handler that never calls it returns a plain result. On a legacy version the tool runs synchronously. `MCPRouter.tool` raises `ValueError` for a non-`"forbidden"` `task_support` without `TASKS_EXTENSION` in `extensions`; `create_mcp_router` logs one warning per tool per router on its first `tools/call`. `tools/list` emits `execution: {"taskSupport": value}` only on stateless versions, with tasks enabled, for values other than `"forbidden"`; with tasks disabled the output is unchanged. `MCPToolRegistry.shape_tool(tool, protocol_version, tasks_enabled=False)` and `handle_tools_list(..., tasks_enabled=False)` take the flag.
 - **`ToolContext.start_task()`:** `await ctx.start_task()` turns the call into a task and returns nothing. It is a no-op when unbound (tasks disabled, client did not declare, `"forbidden"` tool) or already called. The `tools/call` response is then `{resultType: "task", taskId, status: "working", createdAt, lastUpdatedAt, ttlMs}`. Code before the call re-runs on multi round-trip retries.
 - **`tasks/get`:** result `{resultType: "complete", taskId, status, createdAt, lastUpdatedAt, ttlMs}` plus `inputRequests` (`input_required`), `result` (`completed`), or `error` (`failed`: `code`, `message`, optional `data`). Timestamps are UTC ISO-8601 with milliseconds and a `Z` suffix.
 - **`tasks/update`:** `params.inputResponses` (object). Result `{resultType: "complete"}`. Unknown or answered keys are ignored; no-op on a finished task. An answer that fails validation for its request is rejected with `-32602` and the task stays `input_required`.
@@ -590,7 +592,7 @@ Decorator. Registers an async function as an MCP tool.
 | `icons` | `None` | List of icon descriptor dicts (see `Icon`). Each entry is validated via `Icon.model_validate()` at registration time, then stored and re-emitted verbatim. Only emitted in `tools/list` for clients negotiating a protocol version of `2025-11-25` or later |
 | `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`; `"required"` only checks the client declaration and does not force `start_task()`. See [Tasks extension](#tasks-extension-iomodelcontextprotocoltasks) |
 
-**Raises:** `TypeError` if the function is not async. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter.
+**Raises:** `TypeError` if the function is not async. The router factory logs one warning per tool per router on the tool's first `tools/call` when `task_support` is not `"forbidden"` and the tasks extension is not enabled. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter.
 
 **Example — title and icons:**
 
@@ -998,7 +1000,7 @@ class RedisTaskStore(TaskStore):
 
 
 router = MCPRouter(
-    extensions={"io.modelcontextprotocol/tasks": {}},
+    extensions={TASKS_EXTENSION: {}},
     task_store=RedisTaskStore(),
 )
 ```
@@ -1195,6 +1197,8 @@ from fastapi_mcp_router import ToolContext
 
 Per-request handle injected into tools that declare a `ToolContext` parameter. Excluded from the generated JSON Schema. The router binds each operation to the current request.
 
+For how each operation behaves per request mode, see the [mode table in the guide](guide.md#toolcontext).
+
 | Method | Description |
 |--------|-------------|
 | `await report_progress(current, total, message=None)` | Emit a progress notification; no-op when unbound |
@@ -1204,7 +1208,7 @@ Per-request handle injected into tools that declare a `ToolContext` parameter. E
 | `await elicit_url(message, url, *, key=None)` | Ask the client to send the user to an http(s) URL; returns `{"action": ...}` with no `content`. `accept` means consent to open the URL, not completion. Only bound on stateless `2026-07-28` requests |
 | `await list_roots(*, key=None)` | Request the client's roots; returns a dict with a `roots` list. Only bound on stateless `2026-07-28` requests |
 
-`sample()` and `elicit()` raise `MCPError` (-32601) when unavailable, and raise `MCPError` with the client's code when the client replies with a JSON-RPC error. `list_roots()` and `elicit_url()` raise `MCPError` (-32601) when unbound. `elicit_url()` raises `ValueError` when `url` is not an absolute `http` or `https` URL with a host and without userinfo, whitespace, or control characters.
+`sample()` and `elicit()` raise `MCPError` (-32601) when unavailable, raise `MCPError` (-32021) on `2026-07-28` requests when the client did not declare the capability, and raise `MCPError` with the client's code when the client replies with a JSON-RPC error. `list_roots()` and `elicit_url()` raise `MCPError` (-32601) when unbound, and `MCPError` (-32021) on `2026-07-28` requests when the client did not declare the capability. `elicit_url()` raises `ValueError` when `url` is not an absolute `http` or `https` URL with a host and without userinfo, whitespace, or control characters.
 
 `key` must be a non-empty `str` (otherwise `ValueError`). On a stateless `2026-07-28` request it names the request in `inputRequests`/`inputResponses`; the default is `"<method>#<n>"`, counted from 1 per method per run. When the answer is not yet available the router returns an `input_required` result with a signed `requestState` and the handler re-runs on retry. Legacy session calls accept and ignore `key`.
 

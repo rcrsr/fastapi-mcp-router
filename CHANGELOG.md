@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`TASKS_EXTENSION`:** The identifier of the tasks extension (`"io.modelcontextprotocol/tasks"`) is exported from the top-level package; use it as the `extensions` key instead of the raw string.
 - **Python 3.15:** Python 3.15 is supported and tested in CI. ([#46](https://github.com/rcrsr/fastapi-mcp-router/pull/46))
 - **URL-mode elicitation:** `ToolContext.elicit_url(message, url, *, key=None)` asks the client to send the user to a URL on `2026-07-28` requests, through the same multi round-trip flow as `elicit()`. It returns `{"action": ...}` without `content`; `accept` means consent, not completion. It raises `-32601` outside a `2026-07-28` request. ([#43](https://github.com/rcrsr/fastapi-mcp-router/pull/43))
 - **Tasks extension (`io.modelcontextprotocol/tasks`):** Tools opt in with `task_support`, and `ctx.start_task()` returns a task that clients manage with `tasks/get`, `tasks/update`, and `tasks/cancel`. Clients can push-subscribe to task status through `subscriptions/listen` `taskIds`. Nine of the ten `tasks-*` conformance scenarios pass; `tasks-status-notifications` is skipped by the harness. Each caller holds at most `max_tasks_per_caller` (default 100) active tasks, expired tasks are treated as absent by the task store and cancelled by a per-task watcher, and `MCPRouter.shutdown()` cancels running task handlers. Each caller also retains at most twice `max_tasks_per_caller` task records (oldest finished records are evicted first), a full `taskIds` notification feed sheds old non-terminal updates so terminal ones survive, and task logs carry a hashed tag instead of the task id. ([#42](https://github.com/rcrsr/fastapi-mcp-router/pull/42))
@@ -27,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`MCPRouter.tool` rejects `task_support` without the tasks extension:** `MCPRouter.tool` raises `ValueError` when `task_support` is not `"forbidden"` and `TASKS_EXTENSION` is not in `extensions`. Migration (pre-1.0): add `TASKS_EXTENSION` to `extensions`, or use `task_support="forbidden"`. `create_mcp_router` instead logs one warning per tool per router on that tool's first `tools/call`.
 - **OpenTelemetry floor:** The `otel` extra requires `opentelemetry-api>=1.16`; releases 1.0 to 1.15 import `pkg_resources`. ([#46](https://github.com/rcrsr/fastapi-mcp-router/pull/46))
 - **Dev tests use httpx2:** The test suite runs on `httpx2` instead of httpx. ([#46](https://github.com/rcrsr/fastapi-mcp-router/pull/46))
 - **Subscriber idle ticks no longer close SSE streams:** A legacy SSE `event_subscriber` that stays idle for a few ticks now keeps its generator and delivers later events; previously the first idle timeout cancelled it and the stream closed. Both streams poll at the same tick. ([#45](https://github.com/rcrsr/fastapi-mcp-router/pull/45))
