@@ -467,14 +467,14 @@ On `2026-07-28` requests there is no session, so `ToolContext` is bound from the
 
 - **Progress** (`ctx.report_progress()` and injected `ProgressCallback`) is bound only when the client accepts `text/event-stream` and `_meta` carries a `progressToken`. Each call emits `notifications/progress` on the POST's own SSE stream. Otherwise it is a no-op.
 - **Log** (`ctx.log()`) is bound only when the client accepts `text/event-stream` and `_meta["io.modelcontextprotocol/logLevel"]` is a valid level. Messages at or above that level are emitted on the same stream; without a `logLevel` it is a no-op.
-- **Sample, elicit, and list roots** (`ctx.sample()`, `ctx.elicit()`, `ctx.list_roots()`) never send a server-to-client request. If the capability is not declared in `_meta` `clientCapabilities`, the call raises `MCPError` `-32021` with `data.requiredCapabilities` (for example `{"sampling": {}}`), returned as HTTP 400 when no SSE frame has been sent yet. If the capability is declared and no answer is available yet, the router returns an input-required result; see [Asking the client for input](#asking-the-client-for-input-2026-07-28).
+- **Sample, elicit, and list roots** (`ctx.sample()`, `ctx.elicit()`, `ctx.elicit_url()`, `ctx.list_roots()`) never send a server-to-client request. If the capability is not declared in `_meta` `clientCapabilities`, the call raises `MCPError` `-32021` with `data.requiredCapabilities` (for example `{"sampling": {}}`), returned as HTTP 400 when no SSE frame has been sent yet. If the capability is declared and no answer is available yet, the router returns an input-required result; see [Asking the client for input](#asking-the-client-for-input-2026-07-28).
 - **Cancellation:** once a progress or log frame has been sent, a client disconnect before the final response cancels the running tool and nothing is flushed. A disconnect before the first frame is not observed: the tool runs to completion and its result is discarded. JSON-only clients run the tool inline.
 
 The first progress or log message commits the response to SSE (HTTP 200); a call that finishes before any message gets a plain JSON response.
 
 ### Asking the client for input (2026-07-28)
 
-On a `2026-07-28` request, `ctx.sample()`, `ctx.elicit()`, and `ctx.list_roots()` (also available to prompts, see `PromptRegistry.get_prompt`) work through a retry loop. When the client has not answered yet, the router returns `{"resultType": "input_required", "inputRequests": {...}, "requestState": "..."}`. The client collects the answers and repeats the same `tools/call` (or `prompts/get`) with `inputResponses` and the echoed `requestState` beside `name` and `arguments`.
+On a `2026-07-28` request, `ctx.sample()`, `ctx.elicit()`, `ctx.elicit_url()`, and `ctx.list_roots()` (also available to prompts, see `PromptRegistry.get_prompt`) work through a retry loop. When the client has not answered yet, the router returns `{"resultType": "input_required", "inputRequests": {...}, "requestState": "..."}`. The client collects the answers and repeats the same `tools/call` (or `prompts/get`) with `inputResponses` and the echoed `requestState` beside `name` and `arguments`.
 
 ```python
 @registry.tool()
@@ -496,9 +496,12 @@ async def greet(ctx: ToolContext) -> str:
 - **Size limit:** A `requestState` longer than 64 KiB is rejected with `-32602`; a new one that would exceed it fails with `-32603`.
 - **Validation:** Every answer is validated each time it is consumed (elicitation answers against the requested schema). Invalid `inputResponses` or `requestState` return `-32602`; a `requestState` that fails its signature, was issued for a different method, tool, arguments, or caller, or is older than `request_state_ttl_seconds` (default 300) returns `-32602` "Invalid or expired requestState".
 - **Capabilities:** Requests are only emitted for capabilities declared in `_meta` `clientCapabilities`; otherwise the call raises `MCPError` `-32021`.
+- **URL elicitation:** `await ctx.elicit_url(message, url, *, key=None)` asks the client to send the user to a URL for an out-of-band interaction, and returns `{"action": "accept" | "decline" | "cancel"}` with no `content`. `accept` means the user consented to open the URL, not that the interaction completed. There is no `elicitationId` and no completion notification, so the handler cannot observe the outcome; check it by other means. The request params are `{"mode": "url", "url": ..., "message": ...}`.
+- **Elicitation modes:** `clientCapabilities.elicitation` selects the modes the client supports: `{}` means form only, `{"form": {}}` form only, `{"url": {}}` URL only, and `{"form": {}, "url": {}}` both. `ctx.elicit()` needs form support and `ctx.elicit_url()` needs `url`; otherwise the call raises `MCPError` `-32021`. `ctx.elicit()` reports `data.requiredCapabilities` of `{"elicitation": {}}` when the client declared no `elicitation` capability, and `{"elicitation": {"form": {}}}` when it declared only `url`. `ctx.elicit_url()` always reports `{"elicitation": {"url": {}}}`.
+- **URL rules:** `url` must be an absolute `http` or `https` URL with a host, no userinfo, no whitespace, and no control characters; anything else raises `ValueError`. Use HTTPS in production. Do not put credentials or personal information in the URL, and do not send pre-authenticated URLs.
 - **Secret:** `requestState` is signed with HMAC-SHA256. Pass `request_state_secret` (a `str` or `bytes` of at least 32 bytes) to `create_mcp_router()` or `MCPRouter`. Without it each router instance generates a random secret and logs a warning on the first input-required result, so a retry fails if it lands on another worker, a new Lambda container, or after a restart. Set the same secret on every worker in multi-worker and Lambda deployments. There is no key rotation.
 - **Signed, not encrypted:** `requestState` carries the consumed answers in readable form, so elicited content is visible to anything that sees the token. Tokens are not single-use: a token can be replayed until it expires, so handlers must treat replayed answers as possibly stale. Set `request_state_ttl_seconds` on `create_mcp_router()` or `MCPRouter` to shorten or lengthen the lifetime.
-- **Legacy:** `ctx.list_roots()` raises `-32601` outside a `2026-07-28` request. Sampling and elicitation on earlier versions behave as before.
+- **Legacy:** `ctx.list_roots()` and `ctx.elicit_url()` raise `-32601` outside a `2026-07-28` request. Sampling and elicitation on earlier versions behave as before.
 
 ### Listening for notifications (2026-07-28)
 
@@ -548,9 +551,9 @@ async def build_report(ctx: ToolContext, topic: str) -> str:
 
 A handler becomes a task only by calling `await ctx.start_task()`. A handler that never calls it returns a normal result. The call does nothing when tasks are not enabled, the client did not declare the extension, the tool is `"forbidden"`, or it was already called.
 
-- **Before `start_task()`:** `ctx.elicit()`, `ctx.sample()`, and `ctx.list_roots()` use the multi round-trip flow (`input_required` plus `requestState`).
+- **Before `start_task()`:** `ctx.elicit()`, `ctx.elicit_url()`, `ctx.sample()`, and `ctx.list_roots()` use the multi round-trip flow (`input_required` plus `requestState`).
 - **Re-run caveat:** Code before `start_task()` re-runs from the start on every multi round-trip retry, so call it early, ahead of side effects. Once it is called, the handler runs once and no `requestState` is issued.
-- **After `start_task()`:** The POST returns a `resultType: "task"` result with `taskId`, `status: "working"`, `createdAt`, `lastUpdatedAt`, and `ttlMs`. The handler keeps running in the background, detached from the POST; a client disconnect does not stop it. `ctx.report_progress()` and `ctx.log()` become no-ops, and `BackgroundTasks` are not guaranteed to run. `ctx.elicit()`, `ctx.sample()`, and `ctx.list_roots()` park the task in `input_required` until `tasks/update` answers them.
+- **After `start_task()`:** The POST returns a `resultType: "task"` result with `taskId`, `status: "working"`, `createdAt`, `lastUpdatedAt`, and `ttlMs`. The handler keeps running in the background, detached from the POST; a client disconnect does not stop it. `ctx.report_progress()` and `ctx.log()` become no-ops, and `BackgroundTasks` are not guaranteed to run. `ctx.elicit()`, `ctx.elicit_url()`, `ctx.sample()`, and `ctx.list_roots()` park the task in `input_required` until `tasks/update` answers them.
 - **Before escalation:** A client disconnect cancels the handler as for any call.
 
 ### Polling and ending a task
@@ -604,7 +607,7 @@ When a `tools/call` POST sends `Accept: text/event-stream` and a session store i
 
 - JSON-mode POSTs (no `text/event-stream` in `Accept`) still use the session queue, so the client needs a GET stream to receive those messages.
 - Request correlation for sampling and elicitation replies is in-process only: the client's reply must reach the same worker that issued the request.
-- On `2026-07-28` requests, code before a `ctx.elicit()`, `ctx.sample()`, or `ctx.list_roots()` call re-runs on every retry of the input-required loop; keep it idempotent. Earlier versions are unaffected.
+- On `2026-07-28` requests, code before a `ctx.elicit()`, `ctx.elicit_url()`, `ctx.sample()`, or `ctx.list_roots()` call re-runs on every retry of the input-required loop; keep it idempotent. Earlier versions are unaffected.
 
 The SSE stream merges application events with protocol messages (progress, sampling, logs). The `Last-Event-ID` header enables stream resumption after disconnection.
 
@@ -838,6 +841,8 @@ async def book_table(ctx: ToolContext) -> str:
 The client responds with `{"action": "accept", "content": {...}}`, `{"action": "decline"}`, or `{"action": "cancel"}`.
 
 Elicitation has a 30-second timeout. The response content is validated against the requested schema.
+
+URL-mode elicitation (`ctx.elicit_url()`) exists only on `2026-07-28` requests; see [Asking the client for input](#asking-the-client-for-input-2026-07-28).
 
 ## Logging
 

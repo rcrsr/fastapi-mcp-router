@@ -411,7 +411,7 @@ Validation runs before dispatch, in this order; the first failure wins. Requests
 | 9 | `Mcp-Param-*` header disagrees with its `x-mcp-header` argument (`tools/call` only; skipped for tools excluded by `tool_filter`, which fall through to step 13) | 400 | `-32020` |
 | 10 | `_meta["io.modelcontextprotocol/logLevel"]` present but not a valid level | 400 | `-32602` |
 | 11 | Method not routable (unknown, `initialize`, `ping`, `logging/setLevel`, or a feature that is not configured) | 404 | `-32601` |
-| 12 | Tool needs a client capability that `clientCapabilities` did not declare (raised by `ctx.sample()` / `ctx.elicit()`, or a `tasks/*` call or `required`-task tool call without the tasks extension declared) | 400 if no SSE frame has been sent yet, otherwise carried in the SSE stream | `-32021`, `data.requiredCapabilities` |
+| 12 | Tool needs a client capability that `clientCapabilities` did not declare (raised by `ctx.sample()` / `ctx.elicit()` / `ctx.elicit_url()`, or a `tasks/*` call or `required`-task tool call without the tasks extension declared) | 400 if no SSE frame has been sent yet, otherwise carried in the SSE stream | `-32021`, `data.requiredCapabilities` (`{"elicitation": {"form": {}}}` for `ctx.elicit()` when the client declared only `url`; `{"elicitation": {"url": {}}}` for `ctx.elicit_url()` without `url`) |
 | 13 | Any other JSON-RPC error (unknown tool name `-32602`, invalid params, `ToolError`, internal error) | 200 | as raised |
 
 Every error response is a JSON-RPC envelope echoing the request `id`.
@@ -842,7 +842,7 @@ async PromptRegistry.get_prompt(
 ) -> list[dict]
 ```
 
-Validates required arguments, calls handler, returns message list. A handler parameter annotated `ToolContext` (or `ToolContext | None`) receives `context`, or a detached `ToolContext()` when none is given; it is excluded from the prompt's arguments. On stateless `2026-07-28` `prompts/get`, the router binds a context whose `elicit()`, `sample()`, and `list_roots()` return an input-required result.
+Validates required arguments, calls handler, returns message list. A handler parameter annotated `ToolContext` (or `ToolContext | None`) receives `context`, or a detached `ToolContext()` when none is given; it is excluded from the prompt's arguments. On stateless `2026-07-28` `prompts/get`, the router binds a context whose `elicit()`, `elicit_url()`, `sample()`, and `list_roots()` return an input-required result.
 
 **Raises:**
 - `MCPError(-32602)` — prompt not found or missing required argument
@@ -1117,9 +1117,10 @@ Per-request handle injected into tools that declare a `ToolContext` parameter. E
 | `await log(level, data, logger=None)` | Send a log message; raises `MCPError` (-32602) for an invalid level |
 | `await sample(messages, *, max_tokens, system_prompt=None, temperature=None, stop_sequences=None, model_preferences=None, key=None)` | Request an LLM completion; returns the raw `CreateMessageResult` dict. `None` options are omitted |
 | `await elicit(message, requested_schema, *, key=None)` | Request user input; returns a dict with `action` and `content` |
+| `await elicit_url(message, url, *, key=None)` | Ask the client to send the user to an http(s) URL; returns `{"action": ...}` with no `content`. `accept` means consent to open the URL, not completion. Only bound on stateless `2026-07-28` requests |
 | `await list_roots(*, key=None)` | Request the client's roots; returns a dict with a `roots` list. Only bound on stateless `2026-07-28` requests |
 
-`sample()` and `elicit()` raise `MCPError` (-32601) when unavailable, and raise `MCPError` with the client's code when the client replies with a JSON-RPC error. `list_roots()` raises `MCPError` (-32601) when unbound.
+`sample()` and `elicit()` raise `MCPError` (-32601) when unavailable, and raise `MCPError` with the client's code when the client replies with a JSON-RPC error. `list_roots()` and `elicit_url()` raise `MCPError` (-32601) when unbound. `elicit_url()` raises `ValueError` when `url` is not an absolute `http` or `https` URL with a host and without userinfo, whitespace, or control characters.
 
 `key` must be a non-empty `str` (otherwise `ValueError`). On a stateless `2026-07-28` request it names the request in `inputRequests`/`inputResponses`; the default is `"<method>#<n>"`, counted from 1 per method per run. When the answer is not yet available the router returns an `input_required` result with a signed `requestState` and the handler re-runs on retry. Legacy session calls accept and ignore `key`.
 

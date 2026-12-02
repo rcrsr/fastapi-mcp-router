@@ -750,6 +750,29 @@ def _validate_elicitation_response(client_response: object, requested_schema: di
     return {"action": action, "content": content}
 
 
+def _validate_url_elicitation_response(answer: object) -> dict[str, object]:
+    """Validate a client URL-mode elicitation answer and reduce it to the action.
+
+    Args:
+        answer: The client's answer: a dict with ``action``. Any ``content`` is ignored.
+
+    Returns:
+        Dict with ``action`` only.
+
+    Raises:
+        MCPError: -32602 if the answer is not an object or the action is unknown.
+    """
+    if not isinstance(answer, dict):
+        raise MCPError(code=-32602, message="Elicitation response must be an object")
+    action = answer.get("action", "cancel")
+    if not isinstance(action, str) or action not in _ELICITATION_ACTIONS:
+        raise MCPError(
+            code=-32602,
+            message="Elicitation action must be one of: accept, decline, cancel",
+        )
+    return {"action": action}
+
+
 class ElicitationManager:
     """Server-to-client elicitation request manager.
 
@@ -2782,12 +2805,31 @@ def create_mcp_router(
             key: str | None,
             request_params: dict[str, object],
             validate: Callable[[object], dict[str, object]],
+            *,
+            mode: Literal["form", "url"] | None = None,
         ) -> dict[str, object]:
             if capability not in client_caps:
+                required: dict[str, object] = {capability: {mode: {}} if mode == "url" else {}}
                 raise MCPError(
                     code=_MISSING_REQUIRED_CLIENT_CAPABILITY,
                     message=f"Client did not declare the {capability} capability",
-                    data={"requiredCapabilities": {capability: {}}},
+                    data={"requiredCapabilities": required},
+                )
+            declared = client_caps[capability]
+            if mode is not None and isinstance(declared, dict):
+                has_form, has_url = "form" in declared, "url" in declared
+                allowed = has_url if mode == "url" else (has_form or not has_url)
+                if not allowed:
+                    raise MCPError(
+                        code=_MISSING_REQUIRED_CLIENT_CAPABILITY,
+                        message=f"Client did not declare the {capability}.{mode} capability",
+                        data={"requiredCapabilities": {capability: {mode: {}}}},
+                    )
+            elif mode == "url":
+                raise MCPError(
+                    code=_MISSING_REQUIRED_CLIENT_CAPABILITY,
+                    message=f"Client did not declare the {capability}.url capability",
+                    data={"requiredCapabilities": {capability: {"url": {}}}},
                 )
             resolved = key if key is not None else input_round.default_key(method)
             if task_run is not None and task_run.record is not None:
@@ -2839,6 +2881,18 @@ def create_mcp_router(
                 key,
                 request_params,
                 lambda answer: _validate_elicitation_response(answer, requested_schema),
+                mode="form",
+            )
+
+        async def _elicit_url(message: str, url: str, *, key: str | None = None) -> dict:
+            request_params: dict[str, object] = {"mode": "url", "url": url, "message": message}
+            return await _answer_or_signal(
+                "elicitation",
+                "elicitation/create",
+                key,
+                request_params,
+                _validate_url_elicitation_response,
+                mode="url",
             )
 
         async def _list_roots(*, key: str | None = None) -> dict:
@@ -2869,6 +2923,7 @@ def create_mcp_router(
             log=log_cb,
             sample=_sample,
             elicit=_elicit,
+            elicit_url=_elicit_url,
             list_roots=_list_roots,
             start_task=start_task,
         )

@@ -204,3 +204,84 @@ async def test_bound_start_task_invokes_callback() -> None:
 
     # Assert
     assert calls == [1]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_unbound_elicit_url_raises_32601() -> None:
+    # Arrange
+    ctx = ToolContext()
+
+    # Act
+    with pytest.raises(MCPError) as exc_info:
+        await ctx.elicit_url("pay", "https://example.com/pay")
+
+    # Assert
+    assert exc_info.value.code == -32601
+    assert exc_info.value.message == "URL elicitation requires a 2026-07-28 request"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url",
+    [
+        "",
+        "not a url",
+        "ftp://h/x",
+        "javascript:alert(1)",
+        "https://u:p@h/",
+        "https://@h/",
+        "https:///p",
+        "https://h/a b",
+        "https://h:99999/",
+    ],
+)
+async def test_elicit_url_rejects_invalid_urls(url: str) -> None:
+    # Arrange
+    calls: list[str] = []
+
+    async def elicit_url(message: str, url: str) -> dict:
+        calls.append(url)
+        return {"action": "accept"}
+
+    ctx = ToolContext(elicit_url=elicit_url)
+
+    # Act / Assert
+    with pytest.raises(ValueError):
+        await ctx.elicit_url("m", url)
+    assert calls == []
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["", 5])
+async def test_elicit_url_rejects_bad_key(key: Any) -> None:
+    # Arrange
+    ctx = ToolContext()
+
+    # Act / Assert
+    with pytest.raises(ValueError):
+        await ctx.elicit_url("m", "https://example.com/", key=key)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_bound_elicit_url_receives_message_url_and_key_only_when_given() -> None:
+    # Arrange
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    async def elicit_url(message: str, url: str, **options: Any) -> dict:
+        calls.append((message, url, options))
+        return {"action": "accept"}
+
+    ctx = ToolContext(elicit_url=elicit_url)
+
+    # Act
+    first = await ctx.elicit_url("m", "https://example.com/a")
+    await ctx.elicit_url("m2", "https://example.com/b", key="pay")
+
+    # Assert
+    assert first == {"action": "accept"}
+    assert calls[0] == ("m", "https://example.com/a", {})
+    assert calls[1] == ("m2", "https://example.com/b", {"key": "pay"})

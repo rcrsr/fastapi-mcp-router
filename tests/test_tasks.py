@@ -694,6 +694,52 @@ async def test_invalid_answer_after_escalation_is_rejected_and_task_stays_answer
     assert done["result"]["content"][0]["text"] == "Ada-Ada"
 
 
+def _elicit_url_registry() -> MCPToolRegistry:
+    registry = MCPToolRegistry()
+
+    @registry.tool(task_support="optional")
+    async def pay(ctx: ToolContext) -> str:
+        await ctx.start_task()
+        answer = await ctx.elicit_url("Pay now", "https://example.com/pay", key="pay")
+        return f"paid {answer['action']}"
+
+    return registry
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_elicit_url_after_escalation_parks_task_and_validates_answers():
+    caps: dict[str, object] = {**_DECLARED, "elicitation": {"url": {}}}
+    async with _tool_client(_elicit_url_registry(), {_TASKS_KEY: {}}) as client:
+        task_id = (await _call(client, "pay", caps=caps)).json()["result"]["taskId"]
+        waiting = await _wait_for_status(client, task_id, "input_required", caps=caps)
+        rejected = await _rpc(
+            client,
+            "tasks/update",
+            {"taskId": task_id, "inputResponses": {"pay": {"action": "bogus"}}},
+            name=task_id,
+            caps=caps,
+        )
+        still_waiting = await _get_task(client, task_id, caps=caps)
+        await _rpc(
+            client,
+            "tasks/update",
+            {"taskId": task_id, "inputResponses": {"pay": {"action": "accept"}}},
+            name=task_id,
+            caps=caps,
+        )
+        done = await _wait_for_status(client, task_id, "completed", caps=caps)
+
+    assert waiting["inputRequests"]["pay"] == {
+        "method": "elicitation/create",
+        "params": {"mode": "url", "url": "https://example.com/pay", "message": "Pay now"},
+    }
+    assert _error(rejected)["code"] == -32602
+    assert still_waiting["status"] == "input_required"
+    assert set(still_waiting["inputRequests"]) == {"pay"}
+    assert done["result"]["content"][0]["text"] == "paid accept"
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_router_shutdown_requests_handler_cancellation_before_returning():

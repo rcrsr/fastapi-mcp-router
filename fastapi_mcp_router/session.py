@@ -31,6 +31,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Protocol, runtime_checkable
+from urllib.parse import urlsplit
 
 from fastapi_mcp_router.exceptions import MCPError
 
@@ -1243,6 +1244,7 @@ class MCPLoggingHandler:
 _UNBOUND_SAMPLING = "Sampling requires stateful mode"
 _UNBOUND_ELICITATION = "Elicitation requires stateful mode"
 _UNBOUND_ROOTS = "Roots listing requires a 2026-07-28 request"
+_UNBOUND_URL_ELICITATION = "URL elicitation requires a 2026-07-28 request"
 
 
 def _sampling_params(
@@ -1272,6 +1274,22 @@ def _validate_key(key: str | None) -> None:
         raise ValueError("key must be a non-empty string")
 
 
+def _validate_elicitation_url(url: str) -> None:
+    message = "url must be an absolute http or https URL without credentials"
+    if not isinstance(url, str) or not url:
+        raise ValueError(message)
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        raise ValueError(message)
+    try:
+        parts = urlsplit(url)
+        # Accessing port validates it; an invalid port raises ValueError.
+        _ = parts.port
+    except ValueError as e:
+        raise ValueError(message) from e
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname or "@" in parts.netloc:
+        raise ValueError(message)
+
+
 class ToolContext:
     """Per-request handle a tool uses to report progress, log, sample, and elicit.
 
@@ -1294,6 +1312,7 @@ class ToolContext:
         sample: Callable[..., Awaitable[dict]] | None = None,
         elicit: Callable[..., Awaitable[dict]] | None = None,
         list_roots: Callable[..., Awaitable[dict]] | None = None,
+        elicit_url: Callable[..., Awaitable[dict]] | None = None,
         start_task: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         """Bind the context to request-scoped operations.
@@ -1304,6 +1323,7 @@ class ToolContext:
             sample: Async function forwarding a sampling request, or None.
             elicit: Async function receiving (message, requested_schema), or None.
             list_roots: Async function listing client roots, or None.
+            elicit_url: Async function receiving (message, url) for URL-mode elicitation, or None.
             start_task: Async function that turns the call into a task, or None.
         """
         self._progress = progress
@@ -1311,6 +1331,7 @@ class ToolContext:
         self._sample = sample
         self._elicit = elicit
         self._list_roots = list_roots
+        self._elicit_url = elicit_url
         self._start_task = start_task
 
     async def start_task(self) -> None:
@@ -1421,6 +1442,37 @@ class ToolContext:
         if key is None:
             return await self._elicit(message, requested_schema)
         return await self._elicit(message, requested_schema, key=key)
+
+    async def elicit_url(self, message: str, url: str, *, key: str | None = None) -> dict:
+        """Ask the client to send the user to a URL for an out-of-band interaction.
+
+        On a stateless 2026-07-28 request the handler re-runs from the start on
+        every retry: ask for input before any side effect or background task, and
+        keep the questions deterministic for the given arguments and answers.
+
+        Args:
+            message: Prompt explaining why the user is being sent to the URL.
+            url: Absolute http or https URL without credentials.
+            key: Optional stable key identifying this request across stateless retries.
+
+        Returns:
+            Dict with "action" ("accept", "decline" or "cancel") and no content.
+            "accept" means the user consented to open the URL, not that the
+            interaction completed.
+
+        Raises:
+            ValueError: If key is given and is not a non-empty string, or url is not
+                an absolute http or https URL without credentials.
+            MCPError: -32601 when unbound (only stateless 2026-07-28 requests support it);
+                the client's code on a client error.
+        """
+        _validate_key(key)
+        _validate_elicitation_url(url)
+        if self._elicit_url is None:
+            raise MCPError(code=-32601, message=_UNBOUND_URL_ELICITATION)
+        if key is None:
+            return await self._elicit_url(message, url)
+        return await self._elicit_url(message, url, key=key)
 
     async def list_roots(self, *, key: str | None = None) -> dict:
         """Ask the client for its filesystem roots.
