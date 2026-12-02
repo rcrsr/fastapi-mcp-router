@@ -513,7 +513,8 @@ With a `session_store`, a `2026-07-28` client opens `subscriptions/listen` to re
 - **Ack:** The first frame is `notifications/subscriptions/acknowledged`, listing what the server honors. A feature the server does not offer is dropped from the ack.
 - **Tagging:** Every frame carries `_meta["io.modelcontextprotocol/subscriptionId"]` equal to the request id.
 - **Triggering:** `notify_tools_list_changed()`, `notify_resources_list_changed()`, `notify_prompts_list_changed()`, and `notify_resource_updated(uri)` reach matching streams.
-- **Shutdown:** When the router's shutdown event is set the stream ends with a `complete` result. A disconnect or an expired session also ends it, and the internal session is deleted.
+- **Shutdown:** When the router's shutdown event is set the stream ends with a `complete` result. A disconnect or an expired session also ends it, and the internal session is deleted. Under uvicorn, lifespan shutdown runs after connections drain, so set `--timeout-graceful-shutdown` (or signal shutdown before the drain) for listen streams to close promptly.
+- **Stream cap:** Each caller may hold `max_listen_streams_per_caller` streams (default 10, per worker); beyond that the request returns HTTP 429.
 - **Polling latency:** The stream polls its session queue once per second, so notifications can arrive about a second after the `notify_*` call.
 - **Sessions:** Each stream appears in `list_sessions()` with `protocol_version` `2026-07-28`.
 

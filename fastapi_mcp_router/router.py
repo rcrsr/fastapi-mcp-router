@@ -171,6 +171,7 @@ _LISTEN_POLL_SECONDS = 1.0
 """Seconds between listen-session queue polls; module-level so tests can shorten it."""
 _LISTEN_KEEPALIVE_SECONDS = 30.0
 """Seconds between listen keepalive comments, which also refresh the session TTL."""
+_DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER = 10
 
 # Capability name -> stateless methods it makes routable. The single source for
 # both the routable method set and the server/discover capabilities.
@@ -1424,6 +1425,7 @@ def create_mcp_router(
     shutdown_event: asyncio.Event | None = None,
     request_state_secret: str | bytes | None = None,
     request_state_ttl_seconds: int = _DEFAULT_REQUEST_STATE_TTL_SECONDS,
+    max_listen_streams_per_caller: int | None = _DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER,
 ) -> APIRouter:
     """
     Create FastAPI router for MCP protocol.
@@ -1501,6 +1503,11 @@ def create_mcp_router(
         request_state_ttl_seconds: Seconds a requestState token stays valid
             (default 300). Tokens are signed, not encrypted, and not single-use,
             so a token can be replayed until it expires.
+        max_listen_streams_per_caller: Maximum concurrently open
+            subscriptions/listen streams per caller (default 10); None means
+            unlimited. Anonymous callers share one count. Over the limit the
+            request fails with -32000 at HTTP 429. The count is per process
+            (per worker), not shared across workers.
 
     Returns:
         Configured APIRouter with POST endpoint at route "". When included
@@ -1514,6 +1521,7 @@ def create_mcp_router(
             "authorization_servers" keys.
         ValueError: If request_state_secret is shorter than 32 bytes.
         ValueError: If request_state_ttl_seconds is not greater than 0.
+        ValueError: If max_listen_streams_per_caller is not a positive int or None.
 
     Example:
         >>> from fastapi import FastAPI, HTTPException
@@ -1571,6 +1579,14 @@ def create_mcp_router(
     state_ttl = request_state_ttl_seconds
     if request_state_ttl_seconds <= 0:
         raise ValueError("request_state_ttl_seconds must be greater than 0.")
+    if max_listen_streams_per_caller is not None and (
+        isinstance(max_listen_streams_per_caller, bool)
+        or not isinstance(max_listen_streams_per_caller, int)
+        or max_listen_streams_per_caller <= 0
+    ):
+        raise ValueError("max_listen_streams_per_caller must be a positive int or None.")
+    # Open listen streams per caller key; in-process only, so the cap applies per worker.
+    open_listen_streams: dict[str | None, int] = {}
 
     if oauth_resource_metadata is not None:
         missing = [key for key in ("resource", "authorization_servers") if key not in oauth_resource_metadata]
@@ -3565,6 +3581,8 @@ def create_mcp_router(
             raise MCPError(-32601, "Method not found: subscriptions/listen")
         store = session_store
 
+        if not _is_wire_id(request_id):
+            return json_rpc_error(None, -32600, "Invalid request: id must be a string or integer", status_code=400)
         notifications = params.get("notifications")
         if not isinstance(notifications, dict):
             return json_rpc_error(request_id, -32602, "Invalid params: notifications must be an object")
@@ -3590,8 +3608,10 @@ def create_mcp_router(
 
         features = _stateless_features()
         # Only offered features are honored; the ack reports exactly what will be delivered.
-        if "prompts" not in features:
-            honored.pop("promptsListChanged", None)
+        for key, list_method in _LISTEN_LIST_CHANGED_KEYS.items():
+            feature = list_method.split("/")[1]
+            if feature not in features:
+                honored.pop(key, None)
         if "resources" in features and uris:
             honored["resourceSubscriptions"] = list(uris)
         wanted_methods = {_LISTEN_LIST_CHANGED_KEYS[key] for key in honored if key in _LISTEN_LIST_CHANGED_KEYS}
@@ -3607,6 +3627,21 @@ def create_mcp_router(
             except Exception:
                 logger.exception("Failed to delete listen session")
 
+        if (
+            max_listen_streams_per_caller is not None
+            and open_listen_streams.get(caller, 0) >= max_listen_streams_per_caller
+        ):
+            return json_rpc_error(request_id, -32000, "Too many open subscriptions/listen streams", status_code=429)
+        # Reserve the slot before the first await so concurrent opens cannot overshoot the cap.
+        open_listen_streams[caller] = open_listen_streams.get(caller, 0) + 1
+
+        def _release_slot() -> None:
+            remaining = open_listen_streams[caller] - 1
+            if remaining > 0:
+                open_listen_streams[caller] = remaining
+            else:
+                open_listen_streams.pop(caller, None)
+
         created_id: str | None = None
         try:
             listen_session = await store.create(
@@ -3619,16 +3654,18 @@ def create_mcp_router(
             listen_session.subscriptions = set(watched_uris)
             await store.update(listen_session)
         except MCPError as e:
+            _release_slot()
             if created_id is not None:
                 await _discard_listen_session(created_id)
             logger.warning("MCP protocol error: %s (code: %s)", e.message, e.code)
             return json_rpc_error(request_id, e.code, e.message, e.data)
         except BaseException:
+            _release_slot()
             if created_id is not None:
                 await _discard_listen_session(created_id)
             raise
         listen_id = listen_session.session_id
-        logger.debug("Opened listen session: %s", listen_id)
+        logger.debug("Opened listen stream")
 
         def _frame(message: dict) -> str:
             return f"data: {json.dumps(message, allow_nan=False)}\n\n"
@@ -3656,16 +3693,26 @@ def create_mcp_router(
                 )
             )
             last_keepalive = time.monotonic()
-            while shutdown_event is None or not shutdown_event.is_set():
-                for message in await store.dequeue_messages(listen_id):
-                    if _deliverable(message):
-                        yield _frame(_with_subscription_id(message))
-                if time.monotonic() - last_keepalive >= _LISTEN_KEEPALIVE_SECONDS:
-                    last_keepalive = time.monotonic()
-                    if await store.get(listen_id) is None:
-                        break
-                    yield ": keepalive\n\n"
-                await asyncio.sleep(_LISTEN_POLL_SECONDS)
+            # Refresh at least twice per store TTL so a short TTL cannot expire a live stream.
+            store_ttl = getattr(store, "ttl_seconds", None)
+            refresh_seconds = _LISTEN_KEEPALIVE_SECONDS
+            if isinstance(store_ttl, int | float) and store_ttl > 0:
+                refresh_seconds = min(refresh_seconds, store_ttl / 2)
+            try:
+                while shutdown_event is None or not shutdown_event.is_set():
+                    for message in await store.dequeue_messages(listen_id):
+                        if _deliverable(message):
+                            yield _frame(_with_subscription_id(message))
+                    if time.monotonic() - last_keepalive >= refresh_seconds:
+                        last_keepalive = time.monotonic()
+                        if await store.get(listen_id) is None:
+                            break
+                        yield ": keepalive\n\n"
+                    await asyncio.sleep(_LISTEN_POLL_SECONDS)
+            except MCPError as e:
+                logger.warning("Listen stream ended by store error: %s (code: %s)", e.message, e.code)
+                yield _frame({"jsonrpc": "2.0", "id": request_id, "error": {"code": e.code, "message": e.message}})
+                return
             yield _frame(
                 {
                     "jsonrpc": "2.0",
@@ -3684,6 +3731,8 @@ def create_mcp_router(
                 try:
                     await super().__call__(scope, receive, send)
                 finally:
+                    # If the response is never invoked, the slot and session leak; the store TTL bounds the session.
+                    _release_slot()
                     cleanup = asyncio.ensure_future(_cleanup())
                     _running_calls.add(cleanup)
                     cleanup.add_done_callback(_running_calls.discard)
@@ -4133,6 +4182,7 @@ class MCPRouter(APIRouter):
         request_state_secret: str | bytes | None = None,
         request_state_ttl_seconds: int = _DEFAULT_REQUEST_STATE_TTL_SECONDS,
         completion_handler: Callable[..., Awaitable[object]] | None = None,
+        max_listen_streams_per_caller: int | None = _DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER,
     ) -> None:
         """Initialize MCPRouter with MCP configuration.
 
@@ -4164,12 +4214,16 @@ class MCPRouter(APIRouter):
                 (default 300). Tokens are not single-use.
             completion_handler: Optional async callable serving completion/complete
                 requests; passed through to create_mcp_router.
+            max_listen_streams_per_caller: Maximum concurrently open
+                subscriptions/listen streams per caller (default 10, None for
+                unlimited); per process, not shared across workers.
 
         Raises:
             ValueError: If stateful=True and session_store is None.
             ValueError: If sampling_enabled=True and stateful is False.
             ValueError: If request_state_secret is shorter than 32 bytes.
             ValueError: If request_state_ttl_seconds is not greater than 0.
+            ValueError: If max_listen_streams_per_caller is not a positive int or None.
         """
         if stateful and session_store is None:
             raise ValueError("stateful=True requires session_store to be provided.")
@@ -4208,6 +4262,7 @@ class MCPRouter(APIRouter):
             request_state_secret=request_state_secret,
             request_state_ttl_seconds=request_state_ttl_seconds,
             completion_handler=completion_handler,
+            max_listen_streams_per_caller=max_listen_streams_per_caller,
         )
         # FastAPI blocks include_router when both prefix and route path are
         # empty strings. Since create_mcp_router() registers routes at ""
@@ -4220,7 +4275,9 @@ class MCPRouter(APIRouter):
         """Signal active SSE streams to close gracefully.
 
         Sets the internal shutdown event, causing all SSE generator loops to
-        exit and yield a ``: server-shutdown`` comment before returning.
+        exit. Legacy SSE streams yield a ``: server-shutdown`` comment before
+        returning; ``subscriptions/listen`` streams end with a ``complete``
+        result frame.
 
         Typical usage inside a FastAPI lifespan handler::
 

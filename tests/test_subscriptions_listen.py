@@ -42,6 +42,7 @@ class _Stream:
         self.status = 0
         self.headers: dict[str, str] = {}
         self.frames: list[dict[str, object]] = []
+        self.raw: list[str] = []
         self.disconnect = asyncio.Event()
         self.task: asyncio.Task[None] | None = None
 
@@ -95,8 +96,15 @@ def _listen_body(notifications: object, request_id: object = 1) -> dict[str, obj
 class _FailingListenStore(InMemorySessionStore):
     """An in-memory store whose create or update call can be made to raise."""
 
-    def __init__(self, *, create_error: Exception | None = None, update_error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        create_error: Exception | None = None,
+        update_error: Exception | None = None,
+        dequeue_error: Exception | None = None,
+    ) -> None:
         super().__init__()
+        self.dequeue_error = dequeue_error
         self.create_error = create_error
         self.update_error = update_error
         self.created_ids: list[str] = []
@@ -110,6 +118,11 @@ class _FailingListenStore(InMemorySessionStore):
         self.created_ids.append(session.session_id)
         return session
 
+    async def dequeue_messages(self, session_id: str) -> list[dict[str, object]]:
+        if self.dequeue_error is not None:
+            raise self.dequeue_error
+        return await super().dequeue_messages(session_id)
+
     async def update(self, session: Session) -> None:
         if self.update_error is not None:
             raise self.update_error
@@ -122,22 +135,30 @@ def _build(
     prompts: bool = False,
     completion: bool = False,
     custom_store: InMemorySessionStore | None = None,
+    resources: bool = True,
+    max_streams: int | None = 10,
 ) -> tuple[MCPRouter, FastAPI, InMemorySessionStore | None]:
     session_store = custom_store if custom_store is not None else InMemorySessionStore() if store else None
 
     async def complete(ref: dict[str, object], argument: dict[str, object]) -> dict[str, object]:
         return {"values": ["a"]}
 
-    mcp = MCPRouter(session_store=session_store, completion_handler=complete if completion else None)
+    mcp = MCPRouter(
+        session_store=session_store,
+        completion_handler=complete if completion else None,
+        max_listen_streams_per_caller=max_streams,
+    )
 
     @mcp.tool()
     async def echo(message: str) -> str:
         """Echo a message."""
         return message
 
-    @mcp.resource("docs://readme", name="readme")
-    async def readme() -> str:
-        return "hello"
+    if resources:
+
+        @mcp.resource("docs://readme", name="readme")
+        async def readme() -> str:
+            return "hello"
 
     if prompts:
 
@@ -202,6 +223,7 @@ def _start_stream(app: FastAPI, body: dict[str, object]) -> _Stream:
             stream.headers = {k.decode().lower(): v.decode() for k, v in raw_headers}
         chunk = message.get("body", b"")
         if message["type"] == "http.response.body" and isinstance(chunk, bytes):
+            stream.raw.append(chunk.decode())
             stream.frames.extend(
                 json.loads(part[len("data: ") :]) for part in chunk.decode().split("\n\n") if part.startswith("data: ")
             )
@@ -581,6 +603,157 @@ async def test_store_update_failure_rolls_back_the_created_session(error: Except
     assert len(store.created_ids) == 1
     assert await store.get(store.created_ids[0]) is None
     assert await store.list_sessions() == []
+
+
+# --- limits, validation, keepalive, and store errors ---------------------------
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_listen_stream_over_the_per_caller_limit_returns_429() -> None:
+    mcp, app, _ = _build(max_streams=1)
+    async with _listening(mcp, app, {"toolsListChanged": True}):
+        response = await _post_listen(app, {"toolsListChanged": True})
+
+    assert response.status_code == 429
+    assert response.json()["error"]["code"] == -32000
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_listen_slot_is_freed_after_the_stream_ends() -> None:
+    mcp, app, _ = _build(max_streams=1)
+    first = _start_stream(app, _listen_body({"toolsListChanged": True}))
+    await first.wait_frames(1)
+    first.disconnect.set()
+    await first.wait_done()
+
+    second = _start_stream(app, _listen_body({"toolsListChanged": True}))
+    await second.wait_frames(1)
+
+    assert second.status == 200
+    await mcp.shutdown()
+    await second.wait_done()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing", ["create", "update"])
+async def test_listen_slot_is_released_when_store_open_fails(failing: str) -> None:
+    store = _FailingListenStore(**{f"{failing}_error": MCPError(-32000, "store down")})
+    mcp, app, _ = _build(custom_store=store, max_streams=1)
+    failed = await _post_listen(app, {"toolsListChanged": True})
+    assert failed.json()["error"]["code"] == -32000
+    setattr(store, f"{failing}_error", None)
+
+    second = _start_stream(app, _listen_body({"toolsListChanged": True}))
+    await second.wait_frames(1)
+
+    assert second.status == 200
+    await mcp.shutdown()
+    await second.wait_done()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_listen_slot_is_released_when_a_store_error_ends_the_stream() -> None:
+    store = _FailingListenStore()
+    mcp, app, _ = _build(custom_store=store, max_streams=1)
+    store.dequeue_error = MCPError(-32000, "queue down")
+    first = _start_stream(app, _listen_body({"toolsListChanged": True}))
+    await first.wait_done()
+    store.dequeue_error = None
+
+    second = _start_stream(app, _listen_body({"toolsListChanged": True}))
+    await second.wait_frames(1)
+
+    assert second.status == 200
+    await mcp.shutdown()
+    await second.wait_done()
+
+
+@pytest.mark.unit
+def test_zero_listen_stream_limit_raises_value_error() -> None:
+    with pytest.raises(ValueError, match="max_listen_streams_per_caller"):
+        MCPRouter(max_listen_streams_per_caller=0)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_resources_list_changed_is_dropped_when_no_resources_are_registered() -> None:
+    mcp, app, _ = _build(resources=False)
+    async with _listening(mcp, app, {"resourcesListChanged": True, "toolsListChanged": True}) as stream:
+        assert _params(stream.frames[0])["notifications"] == {"toolsListChanged": True}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_non_finite_request_id_is_rejected_with_400_before_a_session_is_created() -> None:
+    _, app, store = _build()
+    assert store is not None
+    body = json.dumps(_listen_body({"toolsListChanged": True})).replace('"id": 1', '"id": NaN')
+
+    async with _client(app) as client:
+        response = await client.post(
+            "/mcp",
+            content=body,
+            headers={**_headers("subscriptions/listen", Accept=SSE_ACCEPT), "content-type": "application/json"},
+        )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == -32600
+    assert await store.list_sessions() == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_keepalive_comment_is_emitted_and_refreshes_last_activity(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("fastapi_mcp_router.router._LISTEN_KEEPALIVE_SECONDS", 0.05)
+    mcp, app, store = _build()
+    assert store is not None
+    async with _listening(mcp, app, {"toolsListChanged": True}) as stream:
+        session_id = (await store.list_sessions())[0]
+        session = await store.get(session_id)
+        assert session is not None
+        before = session.last_activity
+
+        await _eventually(lambda: any(": keepalive" in chunk for chunk in stream.raw))
+        after = await store.get(session_id)
+
+    assert after is not None
+    assert after.last_activity > before
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_deleting_the_session_ends_the_stream_with_a_complete_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("fastapi_mcp_router.router._LISTEN_KEEPALIVE_SECONDS", 0.05)
+    _, app, store = _build()
+    assert store is not None
+    stream = _start_stream(app, _listen_body({"toolsListChanged": True}, "x"))
+    await stream.wait_frames(1)
+
+    await store.delete((await store.list_sessions())[0])
+    await stream.wait_done()
+
+    last = stream.frames[-1]
+    assert last["id"] == "x"
+    assert _result(last)["resultType"] == "complete"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_store_error_mid_stream_ends_with_a_json_rpc_error_frame() -> None:
+    store = _FailingListenStore()
+    _, app, _ = _build(custom_store=store)
+    store.dequeue_error = MCPError(-32000, "queue down")
+    stream = _start_stream(app, _listen_body({"toolsListChanged": True}, "e"))
+
+    await stream.wait_done()
+
+    last = stream.frames[-1]
+    assert last["id"] == "e"
+    assert last["error"] == {"code": -32000, "message": "queue down"}
 
 
 # --- completion and regressions -----------------------------------------------
