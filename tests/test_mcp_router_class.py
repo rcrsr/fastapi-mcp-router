@@ -356,6 +356,8 @@ def test_mcp_router_accepts_all_create_mcp_router_params() -> None:
         server_info=server_info,
         base_url="http://localhost:8000",
         stateful=True,
+        extract_trace_context=False,
+        extract_baggage=True,
     )
 
     assert isinstance(mcp, MCPRouter)

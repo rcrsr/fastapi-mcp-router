@@ -27,7 +27,7 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-_TRACE_CONTEXT_KEYS = ("traceparent", "tracestate", "baggage")
+_TRACE_CONTEXT_KEYS = ("traceparent", "tracestate")
 
 
 def _get_otel_provider(enable: bool, module: object, factory: str) -> object:
@@ -86,18 +86,20 @@ def get_meter(enable: bool) -> object:
 
 
 @contextlib.contextmanager
-def trace_context_from_meta(meta: object, enable: bool) -> Generator[None, None, None]:
+def trace_context_from_meta(meta: object, enable: bool, baggage: bool = False) -> Generator[None, None, None]:
     """Make the trace context carried in a request's ``_meta`` current for the block.
 
-    Reads the ``traceparent``, ``tracestate`` and ``baggage`` keys (string values
-    only) and attaches the extracted context on top of the current one. Does
-    nothing when disabled, when OpenTelemetry is not installed, when ``meta`` is
+    Reads the ``traceparent`` and ``tracestate`` keys, plus ``baggage`` only when
+    ``baggage`` is True (string values only), and attaches the extracted context
+    on top of the current one. Does nothing when disabled, when OpenTelemetry is not installed, when ``meta`` is
     not a dict, or when none of the keys hold a string. Extraction or attach
     failures are logged as warnings and never raised.
 
     Args:
         meta: The ``params._meta`` value from an inbound request.
         enable: When False, the block runs without any context change.
+        baggage: When True, the ``baggage`` key is extracted too. Off by default
+            because client-supplied baggage is untrusted and propagates downstream.
 
     Yields:
         None. The extracted context is current inside the block and detached on exit.
@@ -108,7 +110,8 @@ def trace_context_from_meta(meta: object, enable: bool) -> Generator[None, None,
     """
     token: object = None
     if enable and _otel_context is not None and _otel_propagate is not None and isinstance(meta, dict):
-        carrier = {key: meta[key] for key in _TRACE_CONTEXT_KEYS if isinstance(meta.get(key), str)}
+        keys = (*_TRACE_CONTEXT_KEYS, "baggage") if baggage else _TRACE_CONTEXT_KEYS
+        carrier = {key: meta[key] for key in keys if isinstance(meta.get(key), str)}
         if carrier:
             try:
                 extracted = _otel_propagate.extract(carrier, context=_otel_context.get_current())

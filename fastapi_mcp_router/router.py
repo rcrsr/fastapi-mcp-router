@@ -104,6 +104,7 @@ from fastapi_mcp_router.types import (
     ResourceLinkContent,
     ServerInfo,
     TextContent,
+    any_json_output_supported,
     icons_supported,
 )
 
@@ -1453,6 +1454,8 @@ def create_mcp_router(
     completion_handler: Callable[..., Awaitable[object]] | None = None,
     legacy_sse: bool = False,
     enable_telemetry: bool = True,
+    extract_trace_context: bool = True,
+    extract_baggage: bool = False,
     shutdown_event: asyncio.Event | None = None,
     request_state_secret: str | bytes | None = None,
     request_state_ttl_seconds: int = _DEFAULT_REQUEST_STATE_TTL_SECONDS,
@@ -1522,6 +1525,12 @@ def create_mcp_router(
         completion_handler: Optional async callable for completion/complete requests.
             Takes (ref, argument) and returns a dict with a "values" key (list).
             If None, completion/complete returns -32601 Method not found.
+        extract_trace_context: If True (default), `traceparent` and `tracestate`
+            in a tools/call `params._meta` become the parent of the tool span.
+            Client-controlled; set False when clients are untrusted.
+        extract_baggage: If True, `baggage` in `params._meta` is extracted too
+            (default False, since it propagates to downstream services). Only
+            applies when `extract_trace_context` and `enable_telemetry` are true.
         shutdown_event: Optional asyncio.Event that signals SSE generators to
             exit gracefully. When set, both legacy SSE generators
             (store_event_stream and event_stream) break their loops and yield
@@ -2980,7 +2989,11 @@ def create_mcp_router(
             # create OTel span for tools/call when tracer is available.
             # span creation failure must not break request handling.
             # The inbound _meta trace context is entered first so the span is parented by it.
-            _trace_ctx_cm = trace_context_from_meta(params.get("_meta") if params else None, enable_telemetry)
+            _trace_ctx_cm = trace_context_from_meta(
+                params.get("_meta") if params else None,
+                enable_telemetry and extract_trace_context,
+                extract_baggage,
+            )
             _trace_ctx_cm.__enter__()
             _tracer_any = _tracer
             _span_cm: Any = None
@@ -4224,6 +4237,8 @@ class MCPRouter(APIRouter):
         sampling_enabled: bool = False,
         legacy_sse: bool = False,
         enable_telemetry: bool = True,
+        extract_trace_context: bool = True,
+        extract_baggage: bool = False,
         request_state_secret: str | bytes | None = None,
         request_state_ttl_seconds: int = _DEFAULT_REQUEST_STATE_TTL_SECONDS,
         completion_handler: Callable[..., Awaitable[object]] | None = None,
@@ -4253,6 +4268,14 @@ class MCPRouter(APIRouter):
             sampling_enabled: If True, enables sampling. Requires stateful=True.
             legacy_sse: If True, enables legacy SSE transport compatibility mode.
             enable_telemetry: If True, enables telemetry collection (default True).
+            extract_trace_context: If True (default), `traceparent` and `tracestate`
+                in a tools/call `params._meta` become the parent of the tool span.
+                These values are client-controlled; set False when clients are
+                untrusted.
+            extract_baggage: If True, `baggage` in `params._meta` is extracted too
+                (default False, since it propagates to downstream services).
+                Only applies when `extract_trace_context` and `enable_telemetry`
+                are both true.
             request_state_secret: HMAC key (at least 32 bytes) signing stateless
                 requestState tokens. Defaults to a random per-router key; set it
                 explicitly for multi-worker or Lambda deployments.
@@ -4305,6 +4328,8 @@ class MCPRouter(APIRouter):
             sampling_enabled=sampling_enabled,
             legacy_sse=legacy_sse,
             enable_telemetry=enable_telemetry,
+            extract_trace_context=extract_trace_context,
+            extract_baggage=extract_baggage,
             shutdown_event=self._shutdown_event,
             request_state_secret=request_state_secret,
             request_state_ttl_seconds=request_state_ttl_seconds,
@@ -4854,7 +4879,8 @@ def handle_tools_list(
         page_size: Maximum number of tools to return in this page.
         protocol_version: Negotiated MCP protocol version string. Controls
             whether icons are emitted on each tool (requires "2025-11-25" or
-            later). Defaults to None, which omits icons.
+            later) and omits a non-object outputSchema before "2026-07-28".
+            Defaults to None, which omits icons.
 
     Returns:
         Dictionary containing:
@@ -4906,6 +4932,23 @@ def _invalid_arguments_as_result(protocol_version: str) -> bool:
     model can correct; earlier versions use a JSON-RPC -32602 protocol error.
     """
     return protocol_version >= _ARGUMENT_ERRORS_AS_RESULT_MIN_VERSION
+
+
+def _gate_structured_content(wire: dict[str, object], protocol_version: str) -> dict[str, object]:
+    """Drop a non-object structuredContent for versions that require an object.
+
+    Specs before "2026-07-28" type structuredContent as an object; the text
+    content block already carries the value, so it is kept as the only output.
+    When the wire dict has no "content", a text block is built from the dropped
+    value (the string itself, else its JSON encoding).
+    """
+    if "structuredContent" in wire and not isinstance(wire["structuredContent"], dict):
+        if not any_json_output_supported(protocol_version):
+            gated = {key: value for key, value in wire.items() if key != "structuredContent"}
+            if "content" not in gated:
+                gated["content"] = _structured_result(wire["structuredContent"])["content"]
+            return gated
+    return wire
 
 
 async def handle_tools_call(
@@ -4979,6 +5022,8 @@ async def handle_tools_call(
         - isError: Optional boolean, true if tool execution failed, including
           argument validation failures when negotiated_version is
           "2025-11-25" or later (no structuredContent in that case)
+        - structuredContent: Present for output_schema tools; a non-object
+          value is omitted (text content only) before "2026-07-28"
 
         Success result structure:
         {
@@ -5086,15 +5131,19 @@ async def handle_tools_call(
                 }
             stateful_tool = registry.get_tool(tool_name)
             if stateful_tool is not None and stateful_tool.output_schema is not None:
-                return _structured_result(collected)
+                return _gate_structured_content(_structured_result(collected), negotiated_version)
             collected_result = {"content": collected}
             _json_text(collected_result)
             return collected_result
 
         # Pass through structured content if tool returned MCP wire format directly
         if isinstance(result, dict) and "structuredContent" in result:
-            wire: dict[str, object] = {str(k): v for k, v in result.items()}
-            _json_text(wire)
+            wire = _gate_structured_content({str(k): v for k, v in result.items()}, negotiated_version)
+            # The registry already encoded its own structured wire dict; only a
+            # tool-supplied dict still needs the strict-JSON check.
+            called_tool = registry.get_tool(tool_name)
+            if called_tool is None or called_tool.output_schema is None:
+                _json_text(wire)
             return wire  # Already in correct MCP wire format with structuredContent + content
 
         # Tool returned one or more content-block model instances directly

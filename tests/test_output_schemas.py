@@ -69,7 +69,7 @@ def test_output_schema_stored_in_tool_definition() -> None:
     reflects the value exactly as passed.
     """
     registry = MCPToolRegistry()
-    schema = {"type": "object", "properties": {"score": {"type": "number"}}}
+    schema: dict[str, object] = {"type": "object", "properties": {"score": {"type": "number"}}}
 
     @registry.tool(output_schema=schema)
     async def analyze(text: str) -> dict:
@@ -368,6 +368,10 @@ async def test_structured_content_is_the_return_value_unchanged(
 
     assert response.status_code == 200
     result = _final_result(response)
+    assert result["content"][0]["text"] == _expected_text(value)
+    if mode == "legacy-json" and not isinstance(value, dict):
+        assert "structuredContent" not in result
+        return
     assert "structuredContent" in result
     assert result["structuredContent"] == value
     assert type(result["structuredContent"]) is type(value)
@@ -375,21 +379,65 @@ async def test_structured_content_is_the_return_value_unchanged(
         assert result["structuredContent"] is None
     if value is False:
         assert result["structuredContent"] is False
-    assert result["content"][0]["text"] == _expected_text(value)
     if mode != "legacy-json":
         assert result["resultType"] == "complete"
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_non_object_output_schema_appears_unchanged_in_tools_list(value_client: httpx.AsyncClient) -> None:
-    """A non-object output_schema is advertised verbatim in tools/list."""
+async def test_non_object_output_schema_appears_unchanged_in_stateless_tools_list(
+    value_client: httpx.AsyncClient,
+) -> None:
+    """A non-object output_schema is advertised verbatim on 2026-07-28."""
+    body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": {"_meta": {_META_VERSION: _STATELESS_VERSION, _META_CAPS: {}}},
+    }
+    headers = {"MCP-Protocol-Version": _STATELESS_VERSION, "Mcp-Method": "tools/list", "X-API-Key": "test-key"}
+
+    response = await value_client.post("/mcp", json=body, headers=headers)
+
+    tools = {tool["name"]: tool for tool in response.json()["result"]["tools"]}
+    assert tools["numbers"]["outputSchema"] == _ARRAY_SCHEMA
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_non_object_output_schema_is_omitted_from_legacy_tools_list(value_client: httpx.AsyncClient) -> None:
+    """Legacy specs require an object outputSchema: an explicit non-object type is omitted, a typeless one is kept."""
     payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
 
     response = await value_client.post("/mcp", json=payload, headers=_HEADERS)
 
     tools = {tool["name"]: tool for tool in response.json()["result"]["tools"]}
-    assert tools["numbers"]["outputSchema"] == _ARRAY_SCHEMA
+    assert "outputSchema" not in tools["numbers"]
+    assert tools["echo_value"]["outputSchema"] == {}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_object_output_schema_with_defs_is_emitted_intact() -> None:
+    """A user-supplied output_schema with $defs and a $ref into them passes through deep-equal."""
+    schema: dict[str, object] = {
+        "type": "object",
+        "properties": {"item": {"$ref": "#/$defs/Item"}},
+        "$defs": {"Item": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}},
+    }
+    registry = MCPToolRegistry()
+
+    @registry.tool(output_schema=schema)
+    async def get_item() -> dict[str, object]:
+        """Return an item."""
+        return {"item": {"id": 1}}
+
+    app = FastAPI()
+    app.include_router(create_mcp_router(registry), prefix="/mcp")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, headers=_HEADERS)
+
+    assert response.json()["result"]["tools"][0]["outputSchema"] == schema
 
 
 @pytest.mark.integration
@@ -556,7 +604,10 @@ async def test_generator_with_output_schema_returns_structured_list(
     """Without a session store, collected yields are structuredContent with their JSON text."""
     result = await _call_in_mode(serialization_client, mode, "gen_items")
 
-    assert result["structuredContent"] == _ITEMS
+    if mode == "legacy-json":
+        assert "structuredContent" not in result
+    else:
+        assert result["structuredContent"] == _ITEMS
     assert result["content"] == [{"type": "text", "text": json.dumps(_ITEMS)}]
 
 
@@ -601,7 +652,7 @@ async def test_stateful_generator_with_output_schema(tool_name: str) -> None:
     assert resp.status_code == 200
     result = resp.json()["result"]
     if tool_name == "gen_items":
-        assert result["structuredContent"] == _ITEMS
+        assert "structuredContent" not in result
         assert result["content"] == [{"type": "text", "text": json.dumps(_ITEMS)}]
     else:
         assert result["isError"] is True
@@ -645,3 +696,37 @@ async def test_session_sse_non_serializable_plain_result_ends_with_tool_error() 
     result = call.frames[-1]["result"]
     assert result["isError"] is True
     assert result["content"][0]["text"].startswith(_NOT_SERIALIZABLE_PREFIX)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["legacy", "stateless"])
+async def test_passthrough_non_object_structured_content_without_content(mode: str) -> None:
+    """A tool-returned wire dict with a list structuredContent and no content keeps its value only on 2026-07-28."""
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def raw_list() -> dict[str, object]:
+        """Return wire format with a non-object structuredContent and no content."""
+        return {"structuredContent": [1, 2]}
+
+    app = FastAPI()
+    app.include_router(create_mcp_router(registry), prefix="/mcp")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        if mode == "legacy":
+            payload = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "raw_list", "arguments": {}},
+            }
+            response = await client.post("/mcp", json=payload, headers=_HEADERS)
+        else:
+            response = await _stateless_call(client, "raw_list")
+
+    result = _final_result(response)
+    if mode == "legacy":
+        assert result["content"] == [{"type": "text", "text": "[1, 2]"}]
+        assert "structuredContent" not in result
+    else:
+        assert result["structuredContent"] == [1, 2]

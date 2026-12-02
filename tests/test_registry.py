@@ -2218,3 +2218,88 @@ async def test_call_tool_input_schema_with_context_missing_user_arg() -> None:
         await registry.call_tool("ctx_tool", {})
 
     assert exc_info.value.code == -32602
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_invalid_arguments_message_caps_entries_at_ten() -> None:
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def count(a: int) -> int:
+        return a
+
+    arguments: dict[str, object] = {"a": "abc", **{f"extra_{i:02d}": i for i in range(14)}}
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.call_tool("count", arguments)
+
+    message = exc_info.value.message
+    assert message.count("Extra inputs are not permitted") == 9
+    assert message.endswith("... and 5 more")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_invalid_arguments_message_truncates_long_entries() -> None:
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def count(a: int) -> int:
+        return a
+
+    long_key = "k" * 1000
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.call_tool("count", {"a": 1, long_key: 1})
+
+    message = exc_info.value.message
+    assert long_key not in message
+    assert len(message) < 300
+    assert message.endswith("...")
+
+
+@pytest.mark.unit
+def test_list_tools_omits_non_object_output_schema_before_stateless_version() -> None:
+    registry = MCPToolRegistry()
+    array_schema: dict[str, object] = {"type": "array", "items": {"type": "integer"}}
+    object_schema: dict[str, object] = {"type": "object"}
+
+    @registry.tool(output_schema=array_schema)
+    async def numbers() -> list[int]:
+        return [1]
+
+    @registry.tool(output_schema=object_schema)
+    async def record() -> dict[str, int]:
+        return {}
+
+    legacy = {t["name"]: t for t in registry.list_tools("2025-11-25")}
+    stateless = {t["name"]: t for t in registry.list_tools("2026-07-28")}
+
+    assert "outputSchema" not in legacy["numbers"]
+    assert legacy["record"]["outputSchema"] == object_schema
+    assert stateless["numbers"]["outputSchema"] == array_schema
+    assert stateless["record"]["outputSchema"] == object_schema
+
+
+@pytest.mark.unit
+def test_list_tools_keeps_typeless_output_schema_on_legacy_version() -> None:
+    registry = MCPToolRegistry()
+    ref_schema: dict[str, object] = {
+        "$ref": "#/$defs/Item",
+        "$defs": {"Item": {"type": "object", "properties": {"id": {"type": "integer"}}}},
+    }
+    one_of_schema: dict[str, object] = {"oneOf": [{"type": "object"}, {"type": "object", "title": "b"}]}
+
+    @registry.tool(output_schema=ref_schema)
+    async def by_ref() -> dict[str, int]:
+        return {"id": 1}
+
+    @registry.tool(output_schema=one_of_schema)
+    async def either() -> dict[str, int]:
+        return {}
+
+    legacy = {t["name"]: t for t in registry.list_tools("2025-06-18")}
+
+    assert legacy["by_ref"]["outputSchema"] == ref_schema
+    assert legacy["either"]["outputSchema"] == one_of_schema

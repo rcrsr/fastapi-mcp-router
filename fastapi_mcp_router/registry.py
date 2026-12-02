@@ -38,6 +38,15 @@ def _unknown_tool_error(name: str) -> MCPError:
     return MCPError(code=-32602, message=f"Tool not found: {name}")
 
 
+_MAX_ERROR_ENTRIES = 10
+_MAX_ERROR_ENTRY_CHARS = 200
+
+
+def _truncate(text: str, limit: int) -> str:
+    """Return text cut to limit characters, ending in "..." when shortened."""
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
 def _json_text(value: object) -> str:
     """Return a string unchanged, else its strict JSON encoding.
 
@@ -771,6 +780,8 @@ class MCPToolRegistry:
                 "2025-11-25"). Controls whether icons are emitted: icons
                 require a version of "2025-11-25" or later. Defaults to None,
                 which omits icons regardless of whether a tool defines them.
+                An outputSchema whose "type" is not "object" is emitted only for
+                "2026-07-28" or later; earlier specs require an object schema.
 
         Returns:
             List of tool definition dicts with name, description, inputSchema,
@@ -823,7 +834,8 @@ class MCPToolRegistry:
         Args:
             tool: Raw tool definition to format.
             protocol_version: Negotiated MCP protocol version string.
-                Controls whether icons are emitted.
+                Controls whether icons are emitted and whether a non-object
+                outputSchema is emitted (only from "2026-07-28" on).
 
         Returns:
             Tool definition dict with name, description, inputSchema, and
@@ -837,7 +849,7 @@ class MCPToolRegistry:
         """
         # Deferred import: types.py is a leaf module (no internal imports).
         # Module-level import of types.py is forbidden by §LIB.3.1.
-        from fastapi_mcp_router.types import icons_supported
+        from fastapi_mcp_router.types import any_json_output_supported, icons_supported
 
         tool_dict: dict[str, object] = {
             "name": tool.name,
@@ -848,7 +860,10 @@ class MCPToolRegistry:
             tool_dict["title"] = tool.title
         if tool.annotations is not None:
             tool_dict["annotations"] = tool.annotations
-        if tool.output_schema is not None:
+        # A schema without a top-level "type" ($ref, allOf, oneOf) may still describe an object.
+        if tool.output_schema is not None and (
+            tool.output_schema.get("type", "object") == "object" or any_json_output_supported(protocol_version)
+        ):
             tool_dict["outputSchema"] = tool.output_schema
         if tool.icons is not None and icons_supported(protocol_version):
             tool_dict["icons"] = tool.icons
@@ -1117,7 +1132,8 @@ class MCPToolRegistry:
 
         Raises:
             _InvalidToolArguments: If validation fails or an unknown key is
-                supplied to a handler without **kwargs.
+                supplied to a handler without **kwargs. The message lists at
+                most 10 problems, each cut to 200 characters, then "... and N more".
         """
         model = tool.arguments_model
         if model is None:
@@ -1138,7 +1154,10 @@ class MCPToolRegistry:
         if not has_var_keyword:
             entries.extend(f"{key}: Extra inputs are not permitted" for key in unknown)
         if entries:
-            raise _InvalidToolArguments("Invalid arguments: " + "; ".join(entries))
+            shown = [_truncate(entry, _MAX_ERROR_ENTRY_CHARS) for entry in entries[:_MAX_ERROR_ENTRIES]]
+            if len(entries) > _MAX_ERROR_ENTRIES:
+                shown.append(f"... and {len(entries) - _MAX_ERROR_ENTRIES} more")
+            raise _InvalidToolArguments("Invalid arguments: " + "; ".join(shown))
 
         validated: dict[str, object] = {}
         if instance is not None:

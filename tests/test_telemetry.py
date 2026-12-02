@@ -606,10 +606,10 @@ def _current_trace_id() -> int:
 
 @pytest.mark.unit
 def test_trace_context_from_meta_sets_trace_tracestate_and_baggage() -> None:
-    """The extracted context is current inside the block."""
+    """The extracted context is current inside the block; baggage only when opted in."""
     meta = {"traceparent": _TRACEPARENT, "tracestate": "vendor=abc", "baggage": "user=alice"}
 
-    with trace_context_from_meta(meta, True):
+    with trace_context_from_meta(meta, True, True):
         span_context = trace.get_current_span().get_span_context()
         assert span_context.trace_id == int(_TRACE_ID, 16)
         assert span_context.trace_state.get("vendor") == "abc"
@@ -617,9 +617,19 @@ def test_trace_context_from_meta_sets_trace_tracestate_and_baggage() -> None:
 
 
 @pytest.mark.unit
+def test_trace_context_from_meta_ignores_baggage_by_default() -> None:
+    """Without the baggage opt-in only traceparent and tracestate are extracted."""
+    meta = {"traceparent": _TRACEPARENT, "tracestate": "vendor=abc", "baggage": "user=alice"}
+
+    with trace_context_from_meta(meta, True):
+        assert _current_trace_id() == int(_TRACE_ID, 16)
+        assert baggage.get_baggage("user") is None
+
+
+@pytest.mark.unit
 def test_trace_context_from_meta_detaches_after_block() -> None:
     """After the block the span context is invalid and the baggage is gone."""
-    with trace_context_from_meta({"traceparent": _TRACEPARENT, "baggage": "user=alice"}, True):
+    with trace_context_from_meta({"traceparent": _TRACEPARENT, "baggage": "user=alice"}, True, True):
         pass
 
     assert not trace.get_current_span().get_span_context().is_valid
@@ -634,7 +644,7 @@ def test_trace_context_from_meta_baggage_only_keeps_parent_span() -> None:
     )
     token = context.attach(trace.set_span_in_context(parent))
     try:
-        with trace_context_from_meta({"baggage": "user=alice"}, True):
+        with trace_context_from_meta({"baggage": "user=alice"}, True, True):
             assert _current_trace_id() == 0xABC
             assert baggage.get_baggage("user") == "alice"
     finally:
@@ -681,6 +691,7 @@ async def _post_trace_probe(
     meta: dict | None,
     version: str,
     enable_telemetry: bool = True,
+    router_options: dict | None = None,
     tracer: MagicMock | None = None,
     second_without_meta: bool = False,
 ) -> list[int]:
@@ -712,7 +723,9 @@ async def _post_trace_probe(
         patcher.start()
     try:
         app = FastAPI()
-        app.include_router(create_mcp_router(registry, enable_telemetry=enable_telemetry), prefix="/mcp")
+        app.include_router(
+            create_mcp_router(registry, enable_telemetry=enable_telemetry, **(router_options or {})), prefix="/mcp"
+        )
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             bodies = [body]
@@ -753,6 +766,17 @@ async def test_tools_call_without_meta_after_meta_sees_no_trace() -> None:
 async def test_tools_call_meta_ignored_when_telemetry_disabled() -> None:
     """enable_telemetry=False leaves the tool with no trace context."""
     ids = await _post_trace_probe(meta={"traceparent": _TRACEPARENT}, version="2025-06-18", enable_telemetry=False)
+
+    assert ids == [0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_tools_call_meta_ignored_when_extract_trace_context_disabled() -> None:
+    """extract_trace_context=False leaves the tool with no trace context."""
+    ids = await _post_trace_probe(
+        meta={"traceparent": _TRACEPARENT}, version="2025-06-18", router_options={"extract_trace_context": False}
+    )
 
     assert ids == [0]
 
