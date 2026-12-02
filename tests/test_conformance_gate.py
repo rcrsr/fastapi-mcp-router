@@ -1,0 +1,97 @@
+"""Tests for the tasks conformance gate function in conformance/run.sh."""
+
+import re
+import subprocess
+from pathlib import Path
+
+import pytest
+
+RUN_SH = Path(__file__).resolve().parent.parent / "conformance" / "run.sh"
+
+PRETTY_FAILURE = """[
+  {"id": "a", "status": "SUCCESS"},
+  {
+    "id": "b",
+    "status": "FAILURE"
+  },
+  {"id": "c", "status": "SUCCESS"}
+]
+"""
+COMPACT_FAILURE = '[{"id":"a","status":"SUCCESS"},{"id":"b","status":"FAILURE"}]'
+NO_FAILURE = """[
+  {"id": "a", "status": "SUCCESS"},
+  {"id": "b", "status": "SKIPPED"}
+]
+"""
+
+
+def _gate_function() -> str:
+    """Extract the check_tasks_gate function text from run.sh."""
+    lines = RUN_SH.read_text().splitlines()
+    start = next(i for i, line in enumerate(lines) if re.match(r"^check_tasks_gate\(\)", line))
+    end = next(i for i in range(start + 1, len(lines)) if re.match(r"^}", lines[i]))
+    return "\n".join(lines[start : end + 1])
+
+
+def _run_gate(results_dir: Path) -> subprocess.CompletedProcess[str]:
+    block = _gate_function()
+    assert block.strip()
+    return subprocess.run(
+        ["bash", "-c", block + '\ncheck_tasks_gate "$1"', "_", str(results_dir)],
+        capture_output=True,
+        text=True,
+    )
+
+
+def _write_checks(results_dir: Path, name: str, content: str) -> Path:
+    scenario = results_dir / name
+    scenario.mkdir()
+    path = scenario / "checks.json"
+    path.write_text(content)
+    return path
+
+
+@pytest.mark.unit
+def test_gate_function_is_extracted_from_run_sh() -> None:
+    block = _gate_function()
+
+    assert block.startswith("check_tasks_gate()")
+    assert block.rstrip().endswith("}")
+
+
+@pytest.mark.unit
+def test_gate_fails_on_pretty_printed_failure_and_names_file(tmp_path: Path) -> None:
+    checks = _write_checks(tmp_path, "server-tasks-x", PRETTY_FAILURE)
+
+    result = _run_gate(tmp_path)
+
+    assert result.returncode == 1
+    assert str(checks) in result.stderr
+
+
+@pytest.mark.unit
+def test_gate_fails_on_compact_failure(tmp_path: Path) -> None:
+    _write_checks(tmp_path, "server-tasks-x", COMPACT_FAILURE)
+
+    result = _run_gate(tmp_path)
+
+    assert result.returncode == 1
+
+
+@pytest.mark.unit
+def test_gate_passes_with_only_success_and_skipped(tmp_path: Path) -> None:
+    _write_checks(tmp_path, "server-tasks-x", NO_FAILURE)
+
+    result = _run_gate(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.unit
+def test_gate_fails_when_no_tasks_results_exist(tmp_path: Path) -> None:
+    _write_checks(tmp_path, "server-other", PRETTY_FAILURE)
+
+    result = _run_gate(tmp_path)
+
+    assert result.returncode == 1
+    assert "no server-tasks-* results" in result.stderr

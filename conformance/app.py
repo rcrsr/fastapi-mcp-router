@@ -103,6 +103,7 @@ mcp = MCPRouter(
     sampling_enabled=True,
     completion_handler=_complete,
     request_state_secret=_REQUEST_STATE_SECRET,
+    extensions={"io.modelcontextprotocol/tasks": {}},
 )
 
 
@@ -386,6 +387,66 @@ async def test_input_required_result_capabilities(ctx: ToolContext) -> str:
     content = result.get("content")
     text = content.get("text", "") if isinstance(content, dict) else ""
     return f"LLM response: {text}"
+
+
+@mcp.tool()
+async def greet(name: str) -> str:
+    """Greet by name; never becomes a task."""
+    return f"Hello, {name}!"
+
+
+@mcp.tool(task_support="optional")
+async def slow_compute(seconds: float, label: str, ctx: ToolContext) -> str:
+    """Become a task, sleep, then return the label."""
+    await ctx.start_task()
+    await asyncio.sleep(seconds)
+    return f"computed: {label}"
+
+
+@mcp.tool(task_support="required")
+async def failing_job(ctx: ToolContext) -> str:
+    """Become a task, then fail with a recoverable tool error."""
+    await ctx.start_task()
+    await asyncio.sleep(1)
+    raise ToolError("job failed intentionally")
+
+
+@mcp.tool(task_support="optional")
+async def protocol_error_job(ctx: ToolContext) -> str:
+    """Become a task, then raise an unexpected exception."""
+    await ctx.start_task()
+    raise RuntimeError("protocol error job failed intentionally")
+
+
+@mcp.tool(task_support="optional")
+async def confirm_delete(filename: str, ctx: ToolContext) -> str:
+    """Become a task, then ask the client to confirm the deletion."""
+    await ctx.start_task()
+    answer = await ctx.elicit(
+        f"Delete {filename}?",
+        {"type": "object", "properties": {"confirm": {"type": "boolean"}}, "required": ["confirm"]},
+        key="confirm",
+    )
+    return f"delete {filename}: action={answer.get('action')}"
+
+
+@mcp.tool(task_support="optional")
+async def multi_input(ctx: ToolContext) -> str:
+    """Become a task, then ask two questions at once."""
+    await ctx.start_task()
+    first, second = await asyncio.gather(
+        ctx.elicit("First name?", _NAME_SCHEMA, key="first"),
+        ctx.elicit("Second name?", _NAME_SCHEMA, key="second"),
+    )
+    return f"{_answer_name(first)} and {_answer_name(second)}"
+
+
+@mcp.tool(task_support="required")
+async def test_tool_with_task(ctx: ToolContext) -> str:
+    """Ask for the name before becoming a task, then finish as a task."""
+    answer = await ctx.elicit("What is your name?", _NAME_SCHEMA, key="user_name")
+    await ctx.start_task()
+    return f"Hello, {_answer_name(answer)}!"
 
 
 @mcp.tool()

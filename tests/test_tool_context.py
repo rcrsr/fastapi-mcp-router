@@ -176,3 +176,31 @@ async def test_bound_callable_without_key_param_works_when_key_omitted() -> None
 
     assert (await ctx.elicit("q", {}))["action"] == "accept"
     assert await ctx.list_roots() == {"roots": []}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_unbound_start_task_is_noop() -> None:
+    # Arrange
+    ctx = ToolContext()
+
+    # Act / Assert
+    assert await ctx.start_task() is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_bound_start_task_invokes_callback() -> None:
+    # Arrange
+    calls: list[int] = []
+
+    async def start() -> None:
+        calls.append(1)
+
+    ctx = ToolContext(start_task=start)
+
+    # Act
+    await ctx.start_task()
+
+    # Assert
+    assert calls == [1]

@@ -84,6 +84,7 @@ MCPRouter.tool(
     output_schema: dict | None = None,
     title: str | None = None,
     icons: list[dict] | None = None,
+    task_support: Literal["forbidden", "optional", "required"] = "forbidden",
 ) -> Callable
 ```
 
@@ -98,8 +99,9 @@ Decorator. Registers an async function as an MCP tool. Delegates to internal `MC
 | `output_schema` | `None` | JSON Schema for the structured result; enables `structuredContent` |
 | `title` | `None` | Human-readable tool title |
 | `icons` | `None` | List of icon dicts (`src`, `mimeType`, `sizes`, and optional `theme` of `"light"` or `"dark"`); see [Icon](#icon) |
+| `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`. See [Tasks extension](#tasks-extension-iomodelcontextprotocoltasks) |
 
-**Raises:** `TypeError` if the function is not async.
+**Raises:** `TypeError` if the function is not async. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter.
 
 #### resource()
 
@@ -399,11 +401,11 @@ Validation runs before dispatch, in this order; the first failure wins. Requests
 | 5 | Header version differs from `_meta` version | 400 | `-32020` |
 | 6 | Version not supported | 400 | `-32022`, `data.supported` and `data.requested` |
 | 7 | `Mcp-Method` header missing or different from the body `method` | 400 | `-32020` |
-| 8 | `Mcp-Name` header missing or different from `params.name` (`tools/call`, `prompts/get`) or `params.uri` (`resources/read`) | 400 | `-32020` |
+| 8 | `Mcp-Name` header missing or different from `params.name` (`tools/call`, `prompts/get`) or `params.uri` (`resources/read`) or `params.taskId` (`tasks/get`, `tasks/update`, `tasks/cancel`; tasks extension enabled only) | 400 | `-32020` |
 | 9 | `Mcp-Param-*` header disagrees with its `x-mcp-header` argument (`tools/call` only; skipped for tools excluded by `tool_filter`, which fall through to step 13) | 400 | `-32020` |
 | 10 | `_meta["io.modelcontextprotocol/logLevel"]` present but not a valid level | 400 | `-32602` |
 | 11 | Method not routable (unknown, `initialize`, `ping`, `logging/setLevel`, or a feature that is not configured) | 404 | `-32601` |
-| 12 | Tool needs a client capability that `clientCapabilities` did not declare (raised by `ctx.sample()` / `ctx.elicit()`) | 400 if no SSE frame has been sent yet, otherwise carried in the SSE stream | `-32021`, `data.requiredCapabilities` |
+| 12 | Tool needs a client capability that `clientCapabilities` did not declare (raised by `ctx.sample()` / `ctx.elicit()`, or a `tasks/*` call or `required`-task tool call without the tasks extension declared) | 400 if no SSE frame has been sent yet, otherwise carried in the SSE stream | `-32021`, `data.requiredCapabilities` |
 | 13 | Any other JSON-RPC error (unknown tool name `-32602`, invalid params, `ToolError`, internal error) | 200 | as raised |
 
 Every error response is a JSON-RPC envelope echoing the request `id`.
@@ -452,6 +454,28 @@ On `tools/call`, for every mapped property:
 Any rejection is HTTP 400 with `-32020`.
 
 ---
+
+#### Tasks extension (io.modelcontextprotocol/tasks)
+
+Enabled only when `"io.modelcontextprotocol/tasks"` is a key of `extensions`, and only on stateless versions. It is never advertised as `capabilities.tasks`, and legacy `initialize` omits the key. A client declares it with `_meta` `clientCapabilities.extensions` containing the key.
+
+- **`task_support`:** see `MCPRouter.tool()`. `tools/list` emits `execution: {"taskSupport": value}` only on stateless versions, with tasks enabled, for values other than `"forbidden"`; with tasks disabled the output is unchanged. `MCPToolRegistry.shape_tool(tool, protocol_version, tasks_enabled=False)` and `handle_tools_list(..., tasks_enabled=False)` take the flag.
+- **`ToolContext.start_task()`:** `await ctx.start_task()` turns the call into a task and returns nothing. It is a no-op when unbound (tasks disabled, client did not declare, `"forbidden"` tool) or already called. The `tools/call` response is then `{resultType: "task", taskId, status: "working", createdAt, lastUpdatedAt, ttlMs}`. Code before the call re-runs on multi round-trip retries.
+- **`tasks/get`:** result `{resultType: "complete", taskId, status, createdAt, lastUpdatedAt, ttlMs}` plus `inputRequests` (`input_required`), `result` (`completed`), or `error` (`failed`: `code`, `message`, optional `data`). Timestamps are UTC ISO-8601 with milliseconds and a `Z` suffix.
+- **`tasks/update`:** `params.inputResponses` (object). Result `{resultType: "complete"}`. Unknown or answered keys are ignored; no-op on a finished task.
+- **`tasks/cancel`:** Result `{resultType: "complete"}`; no-op on a finished task.
+- **Lifetime and scope:** `ttlMs` is `3600000` (not configurable). Tasks live in process memory, are bound to the creating caller, and are lost on restart; multi-worker deployments need sticky routing. No status notifications are sent.
+
+| Condition | HTTP | Code |
+|---|---|---|
+| `tasks/get`, `tasks/update`, `tasks/cancel` when the extension is not enabled (on legacy versions the methods are not routable at all) | 404 on stateless versions | `-32601` |
+| `tasks/result`, `tasks/list` | 404 | `-32601` |
+| `Mcp-Name` missing or different from `taskId` (checked before routing and the declaration check) | 400 | `-32020` |
+| Client did not declare the extension (any `tasks/*`, or `tools/call` of a `"required"` tool) | 400 | `-32021`, `data.requiredCapabilities` is `{"extensions": {"io.modelcontextprotocol/tasks": {}}}` |
+| `taskId` missing, not a string, or empty; `inputResponses` not an object | 200 | `-32602` |
+| Unknown, expired, or another caller's task | 200 | `-32602` "Unknown task" |
+
+A task failure appears inside `tasks/get` as `error`: `MCPError` from the handler keeps its code, message, and data; an unexpected exception becomes `-32603` "Internal error"; an answer that fails validation becomes `-32602`. `ToolError`, invalid arguments, and non-strict-JSON results complete the task with `result.isError` true.
 
 ## create_prm_router()
 
@@ -540,6 +564,7 @@ MCPToolRegistry.tool(
     output_schema: dict | None = None,
     title: str | None = None,
     icons: list[dict] | None = None,
+    task_support: Literal["forbidden", "optional", "required"] = "forbidden",
 ) -> Callable
 ```
 
@@ -554,8 +579,9 @@ Decorator. Registers an async function as an MCP tool.
 | `output_schema` | `None` | JSON Schema for structured results, passed through unchanged (never generated from return annotations). `structuredContent` may be any JSON value only on `2026-07-28` and later; earlier versions require an object, so an `outputSchema` whose top-level `type` is not `object` is omitted from `tools/list` (a schema without `type` is kept) and a non-object structured result is returned as text content only |
 | `title` | `None` | Human-readable display label for the tool. Distinct from `name`; never defaults to it. Omitted from `tools/list` when not provided |
 | `icons` | `None` | List of icon descriptor dicts (see `Icon`). Each entry is validated via `Icon.model_validate()` at registration time, then stored and re-emitted verbatim. Only emitted in `tools/list` for clients negotiating a protocol version of `2025-11-25` or later |
+| `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`. See [Tasks extension](#tasks-extension-iomodelcontextprotocoltasks) |
 
-**Raises:** `TypeError` if the function is not async.
+**Raises:** `TypeError` if the function is not async. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter.
 
 **Example — title and icons:**
 

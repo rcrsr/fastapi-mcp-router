@@ -34,6 +34,7 @@ import pytest
         ),
         pytest.param("fastapi_mcp_router.session:SessionStore.list_sessions", id="list_sessions"),
         pytest.param("fastapi_mcp_router.session:SessionStore.find_subscribers", id="find_subscribers"),
+        pytest.param("fastapi_mcp_router.session:ToolContext.start_task", id="start_task"),
         pytest.param("fastapi_mcp_router.types:ImageContent", id="ImageContent"),
         pytest.param("fastapi_mcp_router.types:AudioContent", id="AudioContent"),
         pytest.param("fastapi_mcp_router.types:ResourceLinkContent", id="ResourceLinkContent"),

@@ -12,7 +12,7 @@ import pytest
 from fastapi import Depends
 from pydantic import BaseModel, Field
 
-from fastapi_mcp_router import MCPError, MCPToolRegistry, ToolError
+from fastapi_mcp_router import MCPError, MCPToolRegistry, ToolContext, ToolError
 from fastapi_mcp_router.registry import ToolDefinition
 
 # ToolDefinition tests
@@ -2303,3 +2303,55 @@ def test_list_tools_keeps_typeless_output_schema_on_legacy_version() -> None:
 
     assert legacy["by_ref"]["outputSchema"] == ref_schema
     assert legacy["either"]["outputSchema"] == one_of_schema
+
+
+@pytest.mark.unit
+def test_tool_invalid_task_support_raises_value_error() -> None:
+    # Arrange
+    registry = MCPToolRegistry()
+
+    # Act / Assert
+    with pytest.raises(ValueError, match="task_support"):
+
+        @registry.tool(task_support=cast(Literal["optional"], "sometimes"))
+        async def bad(ctx: ToolContext) -> str:
+            return "x"
+
+
+@pytest.mark.unit
+def test_tool_task_support_without_tool_context_raises_value_error() -> None:
+    # Arrange
+    registry = MCPToolRegistry()
+
+    # Act / Assert
+    with pytest.raises(ValueError, match="ToolContext"):
+
+        @registry.tool(task_support="optional")
+        async def no_ctx(value: str) -> str:
+            return value
+
+
+@pytest.mark.unit
+def test_shape_tool_emits_task_support_only_when_tasks_enabled_and_not_forbidden() -> None:
+    # Arrange
+    registry = MCPToolRegistry()
+
+    @registry.tool(task_support="required")
+    async def slow(ctx: ToolContext) -> str:
+        return "x"
+
+    @registry.tool()
+    async def quick(ctx: ToolContext) -> str:
+        return "x"
+
+    slow_def, quick_def = registry.get_raw_tools()
+
+    # Act
+    enabled = registry.shape_tool(slow_def, "2026-07-28", tasks_enabled=True)
+    disabled = registry.shape_tool(slow_def, "2026-07-28")
+    forbidden = registry.shape_tool(quick_def, "2026-07-28", tasks_enabled=True)
+
+    # Assert
+    assert enabled["execution"] == {"taskSupport": "required"}
+    assert "execution" not in disabled
+    assert "execution" not in forbidden

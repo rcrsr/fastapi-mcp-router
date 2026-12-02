@@ -48,7 +48,7 @@ import sys
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Request
@@ -93,6 +93,7 @@ from fastapi_mcp_router.session import (
     _normalise_log_level,
     _sampling_params,
 )
+from fastapi_mcp_router.tasks import _TaskManager, _TaskRecord
 from fastapi_mcp_router.telemetry import get_meter, get_tracer, trace_context_from_meta
 from fastapi_mcp_router.types import (
     AudioContent,
@@ -199,7 +200,18 @@ _STATELESS_CACHEABLE_METHODS = frozenset(
 )
 
 # Methods whose params name the target; the value must match the Mcp-Name header.
-_MCP_NAME_PARAM: dict[str, str] = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri"}
+_MCP_NAME_PARAM: dict[str, str] = {
+    "tools/call": "name",
+    "prompts/get": "name",
+    "resources/read": "uri",
+    "tasks/get": "taskId",
+    "tasks/update": "taskId",
+    "tasks/cancel": "taskId",
+}
+
+# Extension key that enables the tasks methods when present in ``extensions``.
+_TASKS_EXTENSION = "io.modelcontextprotocol/tasks"
+_TASK_METHODS = ("tasks/get", "tasks/update", "tasks/cancel")
 
 _DATE_SHAPE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _BASE64_HEADER_PREFIX = "=?base64?"
@@ -273,12 +285,14 @@ def _stateless_rejection(
     params: object,
     registry: MCPToolRegistry,
     excluded_tools: Collection[str] | None = None,
+    tasks_enabled: bool = False,
 ) -> tuple[int, str, dict[str, object] | None] | None:
     """Validate a stateless request, in the order the protocol defines.
 
     Checks, first failure wins: protocol version header present; params._meta
     well formed; header matches _meta version; version supported; Mcp-Method
-    matches the body; Mcp-Name matches the body; Mcp-Param-* match the
+    matches the body; Mcp-Name matches the body (task methods only when the
+    tasks extension is enabled); Mcp-Param-* match the
     arguments; _meta log level valid. Header names are case-insensitive and
     values are trimmed.
 
@@ -290,6 +304,9 @@ def _stateless_rejection(
         excluded_tools: Tool names hidden from this connection. An excluded
             tool is treated like an unregistered one, so its Mcp-Param-*
             headers are not checked.
+        tasks_enabled: Whether the tasks extension is enabled. When False,
+            task methods skip the Mcp-Name check and fall through to the
+            routing rejection.
 
     Returns:
         None when valid, otherwise (error code, message, error data); the
@@ -325,7 +342,8 @@ def _stateless_rejection(
     if method_header != method:
         return _HEADER_MISMATCH, f"Mcp-Method header {method_header!r} does not match method {method!r}", None
 
-    name_key = _MCP_NAME_PARAM.get(method)
+    skip_name_check = method in _TASK_METHODS and not tasks_enabled
+    name_key = None if skip_name_check else _MCP_NAME_PARAM.get(method)
     expected_name = params.get(name_key) if name_key is not None else None
     if isinstance(expected_name, str):
         name_header = (headers.get("Mcp-Name") or "").strip()
@@ -1142,6 +1160,25 @@ class _InputRound:
         return f"{method}#{self.counts[method]}"
 
 
+@dataclass
+class _TaskRun:
+    """Escalation state of one stateless tools/call that may turn into a task.
+
+    Attributes:
+        manager: Task manager that owns the record created on escalation.
+        owner: Caller identity the task is bound to.
+        escalated: Set once the handler called ``ToolContext.start_task``.
+        record: The task record; None until the handler escalates.
+        runner: The asyncio task running the handler.
+    """
+
+    manager: _TaskManager
+    owner: str | None
+    escalated: asyncio.Event = field(default_factory=asyncio.Event)
+    record: _TaskRecord | None = None
+    runner: asyncio.Task[dict[str, object]] | None = None
+
+
 def _validate_sampling_response(answer: object) -> dict[str, object]:
     """Return a sampling answer unchanged once it is known to be a JSON object."""
     if not isinstance(answer, dict):
@@ -1505,8 +1542,12 @@ def create_mcp_router(
             Supports fields like title, description, icons, and websiteUrl
             for Claude Custom Connectors branding.
         extensions: Optional extension settings keyed by extension identifier,
-            advertised as capabilities.extensions in initialize and server/discover.
-            Snapshotted at construction; None or empty omits the key.
+            advertised as capabilities.extensions in server/discover (and in
+            initialize, except the tasks key). Snapshotted at construction; None
+            or empty omits the key. Including "io.modelcontextprotocol/tasks"
+            enables tasks/get, tasks/update, and tasks/cancel on stateless
+            versions; it is never advertised as capabilities.tasks, and legacy
+            versions answer those methods with -32601.
         event_subscriber: Optional callable that returns an async generator
             yielding (event_id, json_rpc_notification) tuples for a session.
             Takes (session_id, last_event_id) and returns AsyncGenerator. If
@@ -1644,6 +1685,7 @@ def create_mcp_router(
             raise ValueError(f"Invalid server_info icon: {e}") from e
 
     extensions_snapshot = _snapshot_extensions(extensions)
+    _task_manager = _TaskManager() if _TASKS_EXTENSION in extensions_snapshot else None
 
     _tracer: Any = get_tracer(enable_telemetry)
     _meter: Any = get_meter(enable_telemetry)
@@ -2606,6 +2648,7 @@ def create_mcp_router(
         stream: _RequestStream | None,
         tool_name: str,
         input_round: _InputRound,
+        task_run: _TaskRun | None = None,
     ) -> tuple[ToolContext, object | None]:
         """Bind a ToolContext to one stateless tools/call or prompts/get request.
 
@@ -2623,6 +2666,10 @@ def create_mcp_router(
             stream: This POST's SSE stream, or None for JSON-only clients.
             tool_name: Tool or prompt name, used as the default log logger name.
             input_round: Answers available to this run; receives the recorded requests.
+            task_run: Escalation state when the call may become a task, else None.
+                ``ToolContext.start_task`` is bound only then. After escalation,
+                input requests park the task in input_required instead of
+                returning an input-required result, and progress and log do nothing.
 
         Returns:
             The bound ToolContext and the progress callable also injected into
@@ -2632,6 +2679,8 @@ def create_mcp_router(
         client_caps = cast(dict[str, object], meta[_META_CLIENT_CAPABILITIES])
 
         async def _emit(message: dict) -> None:
+            if task_run is not None and task_run.record is not None:
+                return
             if stream is not None and not await stream.send(message, timeout=_STREAM_SEND_TIMEOUT):
                 logger.warning("Stream closed or full; dropped %s for tools/call %s", message["method"], tool_name)
 
@@ -2655,7 +2704,7 @@ def create_mcp_router(
 
             log_cb = _log
 
-        def _answer_or_signal(
+        async def _answer_or_signal(
             capability: str,
             method: str,
             key: str | None,
@@ -2669,6 +2718,11 @@ def create_mcp_router(
                     data={"requiredCapabilities": {capability: {}}},
                 )
             resolved = key if key is not None else input_round.default_key(method)
+            if task_run is not None and task_run.record is not None:
+                answer = await task_run.manager.await_input(
+                    task_run.record, resolved, {"method": method, "params": request_params}
+                )
+                return validate(answer)
             request_hash = _request_hash(method, request_params)
             if input_round.asked.setdefault(resolved, request_hash) != request_hash:
                 raise MCPError(
@@ -2701,13 +2755,13 @@ def create_mcp_router(
                 max_tokens=max_tokens,
                 stop_sequences=stop_sequences,
             )
-            return _answer_or_signal(
+            return await _answer_or_signal(
                 "sampling", "sampling/createMessage", key, request_params, _validate_sampling_response
             )
 
         async def _elicit(message: str, requested_schema: dict, *, key: str | None = None) -> dict:
             request_params: dict[str, object] = {"message": message, "requestedSchema": requested_schema}
-            return _answer_or_signal(
+            return await _answer_or_signal(
                 "elicitation",
                 "elicitation/create",
                 key,
@@ -2716,9 +2770,29 @@ def create_mcp_router(
             )
 
         async def _list_roots(*, key: str | None = None) -> dict:
-            return _answer_or_signal("roots", "roots/list", key, {}, _validate_roots_response)
+            return await _answer_or_signal("roots", "roots/list", key, {}, _validate_roots_response)
 
-        context = ToolContext(progress=progress_cb, log=log_cb, sample=_sample, elicit=_elicit, list_roots=_list_roots)
+        start_task: Callable[[], Awaitable[None]] | None = None
+        if task_run is not None:
+            run = task_run
+
+            async def _start_task() -> None:
+                if run.record is not None:
+                    return
+                run.record = run.manager.create(run.owner)
+                run.record.runner = run.runner
+                run.escalated.set()
+
+            start_task = _start_task
+
+        context = ToolContext(
+            progress=progress_cb,
+            log=log_cb,
+            sample=_sample,
+            elicit=_elicit,
+            list_roots=_list_roots,
+            start_task=start_task,
+        )
         return context, progress_cb
 
     def _stateless_features() -> dict[str, tuple[str, ...]]:
@@ -2771,6 +2845,8 @@ def create_mcp_router(
         methods = {"server/discover"} | {method for methods in _stateless_features().values() for method in methods}
         if session_store is not None:
             methods.add("subscriptions/listen")
+        if _task_manager is not None:
+            methods.update(_TASK_METHODS)
         return frozenset(methods)
 
     def _stamp_stateless_result(method: str, result: dict) -> dict:
@@ -2793,12 +2869,80 @@ def create_mcp_router(
             stamped.setdefault("cacheScope", "private")
         return stamped
 
+    def _settle_task(record: _TaskRecord, runner: asyncio.Task[dict[str, object]]) -> None:
+        """Map the finished handler of an escalated task to its terminal status.
+
+        Runs as the runner's done callback, so every outcome, including an
+        unexpected exception, ends in a terminal status. A cancelled runner is
+        cancelled, never failed; the first terminal write wins.
+        """
+        manager = cast(_TaskManager, _task_manager)
+        if runner.cancelled():
+            manager.mark_cancelled(record)
+            return
+        error = runner.exception()
+        if error is None:
+            manager.complete(record, _stamp_stateless_result("tools/call", runner.result()))
+        elif isinstance(error, MCPError):
+            manager.fail(record, error.code, error.message, error.data)
+        else:
+            logger.error("Task %s handler failed: %s", record.task_id, error, exc_info=error)
+            manager.fail(record, -32603, "Internal error")
+
+    def _settle_if_escalated(task_run: _TaskRun) -> Callable[[asyncio.Task[dict[str, object]]], None]:
+        """Build a done callback that settles the task only if the handler escalated."""
+
+        def callback(finished: asyncio.Task[dict[str, object]]) -> None:
+            if task_run.record is not None:
+                _settle_task(task_run.record, finished)
+
+        return callback
+
+    async def _run_escalatable(task_run: _TaskRun, handler_call: Awaitable[dict[str, object]]) -> dict[str, object]:
+        """Run a handler in its own task until it finishes or escalates into a task.
+
+        Cancelling the caller before escalation cancels the handler. After
+        escalation the handler is detached: it is held in ``_running_calls``
+        and on the record, and ends the task through ``_settle_task``.
+
+        Args:
+            task_run: Escalation state shared with the bound ToolContext.
+            handler_call: The handler coroutine to run.
+
+        Returns:
+            The handler's result, or the CreateTaskResult after escalation.
+
+        Raises:
+            Exception: Whatever the handler raised, when it finished before escalating.
+        """
+        runner = asyncio.ensure_future(handler_call)
+        task_run.runner = runner
+        _running_calls.add(runner)
+        runner.add_done_callback(_running_calls.discard)
+        runner.add_done_callback(_settle_if_escalated(task_run))
+        escalated = asyncio.ensure_future(task_run.escalated.wait())
+        try:
+            await asyncio.wait({runner, escalated}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            # An already-escalated handler is detached and must survive the caller.
+            if task_run.record is None:
+                runner.cancel()
+            raise
+        finally:
+            escalated.cancel()
+        record = task_run.record
+        if record is None:
+            return runner.result()
+        # The handler may already have parked on input; the pinned wire shape is "working".
+        return {**task_run.manager.create_result(record), "status": "working"}
+
     async def _run_with_input_requests(
         method: str,
         params: dict,
         caller: str | None,
         stream: _RequestStream | None,
         handler: Callable[[ToolContext, object | None], Awaitable[dict[str, object]]],
+        task_run: _TaskRun | None = None,
     ) -> dict[str, object]:
         """Run a stateless tools/call or prompts/get handler, turning missing client input into a result.
 
@@ -2819,9 +2963,13 @@ def create_mcp_router(
             stream: This POST's SSE stream, or None.
             handler: Runs the tool or prompt with the bound context and the
                 progress callable, returning the result dict.
+            task_run: Escalation state for a tools/call that may become a task, else None.
+                With it the handler runs in its own asyncio task; if it calls
+                ``ToolContext.start_task`` the CreateTaskResult is returned and the
+                handler keeps running detached, with no requestState from then on.
 
         Returns:
-            The handler's result, or the ``input_required`` result.
+            The handler's result, the CreateTaskResult, or the ``input_required`` result.
 
         Raises:
             MCPError: -32602 for bad inputResponses, requestState, a consumed
@@ -2853,9 +3001,12 @@ def create_mcp_router(
         expected.update({k: h for k, h in issued_pending.items() if k in input_responses})
 
         input_round = _InputRound(answers=answers, expected=expected)
-        context, progress = _build_stateless_tool_context(params, stream, name, input_round)
+        context, progress = _build_stateless_tool_context(params, stream, name, input_round, task_run)
         try:
-            result = await handler(context, progress)
+            if task_run is None:
+                result = await handler(context, progress)
+            else:
+                result = await _run_escalatable(task_run, handler(context, progress))
         except _InputRequired:
             pass
         else:
@@ -2885,6 +3036,54 @@ def create_mcp_router(
         if len(new_state) > _MAX_REQUEST_STATE_CHARS:
             raise MCPError(code=-32603, message="requestState would exceed the maximum size")
         return {"resultType": "input_required", "inputRequests": input_round.pending, "requestState": new_state}
+
+    def _client_declares_tasks(params: dict) -> bool:
+        """Whether the request's _meta clientCapabilities declare the tasks extension."""
+        client_extensions = params["_meta"][_META_CLIENT_CAPABILITIES].get("extensions")
+        return isinstance(client_extensions, dict) and _TASKS_EXTENSION in client_extensions
+
+    def _require_tasks_declared(params: dict) -> None:
+        """Raise -32021 unless the client declared the tasks extension."""
+        if not _client_declares_tasks(params):
+            raise MCPError(
+                code=_MISSING_REQUIRED_CLIENT_CAPABILITY,
+                message=f"Client did not declare the {_TASKS_EXTENSION} extension",
+                data={"requiredCapabilities": {"extensions": {_TASKS_EXTENSION: {}}}},
+            )
+
+    def _handle_task_method(manager: _TaskManager, method: str, params: dict, caller: str | None) -> dict:
+        """Serve tasks/get, tasks/update, or tasks/cancel for a stateless request.
+
+        Checks run in order: the client declared the tasks extension, params are
+        well formed, then the manager call.
+
+        Args:
+            manager: Task manager of this router.
+            method: One of the tasks/* method names.
+            params: Parsed params dict, including ``_meta``.
+            caller: Identity from ``_caller_identity``; tasks are bound to it.
+
+        Returns:
+            The task detail for tasks/get, otherwise an empty result for the caller to stamp.
+
+        Raises:
+            MCPError: -32021 when the client did not declare the extension; -32602 for
+                bad params or an unknown, expired, or foreign task.
+        """
+        _require_tasks_declared(params)
+        task_id = params.get("taskId")
+        if not isinstance(task_id, str) or not task_id:
+            raise MCPError(code=-32602, message="Invalid params: taskId must be a non-empty string")
+        if method == "tasks/get":
+            return manager.detailed(manager.get(task_id, caller))
+        if method == "tasks/cancel":
+            manager.cancel(task_id, caller)
+            return {}
+        input_responses = params.get("inputResponses")
+        if not isinstance(input_responses, dict):
+            raise MCPError(code=-32602, message="Invalid params: inputResponses must be an object")
+        manager.update(task_id, caller, input_responses)
+        return {}
 
     async def _dispatch_method(
         method: str | None,
@@ -2959,6 +3158,15 @@ def create_mcp_router(
             for cap in ("tools", "resources", "prompts", "extensions"):
                 if cap in offered_capabilities:
                     capabilities[cap] = offered_capabilities[cap]
+            legacy_extensions = {
+                key: value
+                for key, value in cast(dict[str, object], capabilities.get("extensions", {})).items()
+                if key != _TASKS_EXTENSION
+            }
+            if legacy_extensions:
+                capabilities["extensions"] = legacy_extensions
+            else:
+                capabilities.pop("extensions", None)
             if session_store is not None:
                 capabilities["logging"] = {}
             return {**result, "capabilities": capabilities}
@@ -2976,7 +3184,11 @@ def create_mcp_router(
                 excluded_tools=excluded,
                 cursor=str(list_cursor) if list_cursor is not None else None,
                 protocol_version=protocol_version,
+                tasks_enabled=_task_manager is not None and protocol_version in _STATELESS_PROTOCOL_VERSIONS,
             )
+
+        if method in _TASK_METHODS and _task_manager is not None and protocol_version in _STATELESS_PROTOCOL_VERSIONS:
+            return _handle_task_method(_task_manager, method, params, caller)
 
         if method == "tools/call":
             logger.info("Handling tools/call request: %s", params.get("name"))
@@ -3034,7 +3246,15 @@ def create_mcp_router(
                             excluded_tools=excluded,
                         )
 
-                    return await _run_with_input_requests("tools/call", params, caller, stream, _call_tool)
+                    task_run: _TaskRun | None = None
+                    called_tool = registry.get_tool(str(tool_name))
+                    if _task_manager is not None and called_tool is not None and tool_name not in (excluded or ()):
+                        if called_tool.task_support == "required":
+                            _require_tasks_declared(params)
+                        if called_tool.task_support != "forbidden" and _client_declares_tasks(params):
+                            task_run = _TaskRun(manager=_task_manager, owner=caller)
+
+                    return await _run_with_input_requests("tools/call", params, caller, stream, _call_tool, task_run)
 
                 sender: MessageSender | None = None
                 if session_store is not None and active_session_id is not None:
@@ -3834,7 +4054,9 @@ def create_mcp_router(
         excluded: Collection[str] | None = None
         if tool_filter and method == "tools/call":
             excluded = frozenset(tool_filter(is_oauth_connection) or ())
-        rejection = _stateless_rejection(request.headers, method, params, registry, excluded)
+        rejection = _stateless_rejection(
+            request.headers, method, params, registry, excluded, tasks_enabled=_task_manager is not None
+        )
         if rejection is not None:
             code, message, data = rejection
             logger.warning("Rejected stateless request: %s (code: %s)", message, code)
@@ -3969,7 +4191,9 @@ def create_mcp_router(
               (-32602); header differs from _meta version (-32020);
               unsupported version (-32022, data supported/requested);
               missing or different Mcp-Method (-32020); missing or different
-              Mcp-Name for tools/call, prompts/get, resources/read (-32020);
+              Mcp-Name for tools/call, prompts/get, resources/read, and (with
+              the tasks extension enabled) tasks/get, tasks/update,
+              tasks/cancel (-32020);
               Mcp-Param-* disagreeing with x-mcp-header arguments (-32020);
               invalid _meta logLevel (-32602)
             - A method outside the routable set (initialize, ping,
@@ -4522,6 +4746,7 @@ class MCPRouter(APIRouter):
         output_schema: dict[str, object] | None = None,
         title: str | None = None,
         icons: list[dict[str, object]] | None = None,
+        task_support: Literal["forbidden", "optional", "required"] = "forbidden",
     ) -> Callable:
         """Decorator to register an async function as an MCP tool.
 
@@ -4548,12 +4773,19 @@ class MCPRouter(APIRouter):
                 stored and re-emitted verbatim (preserving vendor-specific
                 keys). Only emitted in tools/list for clients negotiating a
                 protocol version that supports icons.
+            task_support: Whether the tool may run as a task: "forbidden"
+                (default), "optional", or "required". Advertised as
+                execution.taskSupport in tools/list only on stateless versions
+                with the tasks extension enabled. Anything but "forbidden"
+                needs a ToolContext parameter.
 
         Returns:
             Decorator that returns the original function unchanged
 
         Raises:
             TypeError: If decorated function is not async
+            ValueError: If task_support is unknown, or is not "forbidden" and
+                the function has no ToolContext parameter
             pydantic.ValidationError: If an icon dict fails Icon validation
                 (e.g. src uses a disallowed scheme), or if a known annotation
                 field (e.g. readOnlyHint) fails ToolAnnotations validation
@@ -4572,6 +4804,7 @@ class MCPRouter(APIRouter):
             output_schema=output_schema,
             title=title,
             icons=icons,
+            task_support=task_support,
         )
 
     def resource(
@@ -4861,6 +5094,7 @@ def handle_tools_list(
     cursor: str | None = None,
     page_size: int = _DEFAULT_PAGE_SIZE,
     protocol_version: str | None = None,
+    tasks_enabled: bool = False,
 ) -> dict[str, object]:
     """
     Handle tools/list request.
@@ -4881,6 +5115,8 @@ def handle_tools_list(
             whether icons are emitted on each tool (requires "2025-11-25" or
             later) and omits a non-object outputSchema before "2026-07-28".
             Defaults to None, which omits icons.
+        tasks_enabled: Emit execution.taskSupport on tools that are not
+            "forbidden". Defaults to False, which leaves the output unchanged.
 
     Returns:
         Dictionary containing:
@@ -4916,7 +5152,7 @@ def handle_tools_list(
     if excluded_tools:
         raw_tools = [t for t in raw_tools if t.name not in excluded_tools]
     page_raw, next_cursor = _paginate_or_raise(raw_tools, cursor, page_size=page_size)
-    result: dict[str, object] = {"tools": [registry.shape_tool(t, protocol_version) for t in page_raw]}
+    result: dict[str, object] = {"tools": [registry.shape_tool(t, protocol_version, tasks_enabled) for t in page_raw]}
     if next_cursor is not None:
         result["nextCursor"] = next_cursor
     return result

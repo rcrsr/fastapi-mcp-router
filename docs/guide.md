@@ -518,6 +518,55 @@ With a `session_store`, a `2026-07-28` client opens `subscriptions/listen` to re
 - **Polling latency:** The stream polls its session queue once per second, so notifications can arrive about a second after the `notify_*` call.
 - **Sessions:** Each stream appears in `list_sessions()` with `protocol_version` `2026-07-28`.
 
+## Tasks (2026-07-28)
+
+The tasks extension (`io.modelcontextprotocol/tasks`) lets a tool turn a long-running call into a task that the client polls instead of holding the POST open.
+
+### Enabling tasks
+
+Add the extension key to `extensions` and mark the tool with `task_support`:
+
+```python
+router = MCPRouter(
+    extensions={"io.modelcontextprotocol/tasks": {}},
+)
+
+
+@router.tool(task_support="optional")
+async def build_report(ctx: ToolContext, topic: str) -> str:
+    await ctx.start_task()
+    ...  # long-running work now continues after the POST ends
+    return f"Report on {topic}"
+```
+
+- **`task_support`:** `"forbidden"` (default), `"optional"`, or `"required"`. Any other value, or a non-`"forbidden"` value on a tool without a `ToolContext` parameter, raises `ValueError` at registration. `tools/list` shows `execution: {"taskSupport": ...}` only on `2026-07-28` requests, with tasks enabled, for tools that are not `"forbidden"`.
+- **Client declaration:** The client declares support with `_meta` `clientCapabilities.extensions` containing `io.modelcontextprotocol/tasks`. Calling a `"required"` tool without it returns `-32021` (HTTP 400) with `data.requiredCapabilities`; `tasks/*` calls without it do the same.
+- **Not advertised as `capabilities.tasks`:** The extension appears only under `capabilities.extensions`; the legacy `initialize` result omits it. `tasks/get`, `tasks/update`, and `tasks/cancel` exist only on stateless versions and only when the key is in `extensions`; otherwise they return `-32601` (HTTP 404).
+
+### start_task semantics
+
+A handler becomes a task only by calling `await ctx.start_task()`. A handler that never calls it returns a normal result. The call does nothing when tasks are not enabled, the client did not declare the extension, the tool is `"forbidden"`, or it was already called.
+
+- **Before `start_task()`:** `ctx.elicit()`, `ctx.sample()`, and `ctx.list_roots()` use the multi round-trip flow (`input_required` plus `requestState`).
+- **Re-run caveat:** Code before `start_task()` re-runs from the start on every multi round-trip retry, so call it early, ahead of side effects. Once it is called, the handler runs once and no `requestState` is issued.
+- **After `start_task()`:** The POST returns a `resultType: "task"` result with `taskId`, `status: "working"`, `createdAt`, `lastUpdatedAt`, and `ttlMs`. The handler keeps running in the background, detached from the POST; a client disconnect does not stop it. `ctx.report_progress()` and `ctx.log()` become no-ops, and `BackgroundTasks` are not guaranteed to run. `ctx.elicit()`, `ctx.sample()`, and `ctx.list_roots()` park the task in `input_required` until `tasks/update` answers them.
+- **Before escalation:** A client disconnect cancels the handler as for any call.
+
+### Polling and ending a task
+
+- **`tasks/get`** returns `taskId`, `status` (`working`, `input_required`, `completed`, `failed`, `cancelled`), `createdAt`, `lastUpdatedAt`, `ttlMs`, plus `inputRequests` (`input_required`), `result` (`completed`, the normal `tools/call` result), or `error` (`failed`, with `code`, `message`, and optional `data`). It has no side effects.
+- **`tasks/update`** takes `inputResponses` keyed like `inputRequests`. Unknown or already-answered keys are ignored; a partial answer keeps the task in `input_required` until every key is answered. An answer that fails validation fails the task with `-32602`.
+- **`tasks/cancel`** cancels the handler. On a finished task both calls succeed and change nothing. Both return `{"resultType": "complete"}`.
+- **Outcomes:** `MCPError` from the handler fails the task with that error. `ToolError`, invalid arguments, or a result that is not strict JSON complete the task with `result.isError` true. Any other exception is logged and fails the task with `-32603` "Internal error". The first terminal state wins, so a cancel that races completion leaves the task cancelled.
+- **Headers:** `tasks/get`, `tasks/update`, and `tasks/cancel` need `Mcp-Name` equal to `taskId`, otherwise `-32020` (HTTP 400).
+
+### Limits
+
+- **Lifetime:** A task lives one hour (`ttlMs` is `3600000`; there is no setting). After that it is cancelled if still running and dropped, and the id becomes unknown.
+- **Per process:** Tasks are stored in process memory, with no session store or Redis. With several workers or Lambda containers, route every `tasks/*` call to the process that created the task (sticky routing); otherwise it returns `-32602` "Unknown task". A restart loses all tasks.
+- **Caller binding:** A task is bound to the caller that created it. An unknown, expired, or other caller's `taskId` returns `-32602` "Unknown task".
+- **No notifications:** The server sends no task status notifications, and `tasks/result` and `tasks/list` return `-32601`. Clients poll `tasks/get`.
+
 ## SSE Event Delivery
 
 Supply an `EventSubscriber` callback for application-driven server-to-client events (requires `legacy_sse=True`):

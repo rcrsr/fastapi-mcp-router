@@ -39,4 +39,6 @@ The suite exits 1 on any scenario that fails outside the baseline, and also on
 any baselined scenario that starts passing. When you close a gap, delete its
 entry from the matching baseline in the same PR.
 
+The tasks extension (`io.modelcontextprotocol/tasks`) is a separate hard gate in `run.sh`: after the 2026-07-28 requirements run it exits 1 if any `server-tasks-*/checks.json` holds a `"status": "FAILURE"` check, or if no `server-tasks-*` directory exists. The gate applies even to scenarios listed in the baseline, and `baseline.2026-07-28.yml` carries no tasks entries.
+
 CI runs this in the `conformance` job, one matrix entry per spec revision plus one for the 2026-07-28 requirements run. The `pre-push` lefthook gate runs it too.
