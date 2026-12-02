@@ -150,3 +150,12 @@ class ToolError(Exception):
         self.message = message
         self.details = details
         super().__init__(message)
+
+
+class _InputRequired(BaseException):
+    """Internal signal that a stateless handler needs client input to continue.
+
+    Derives from BaseException so handler-level ``except Exception`` blocks do
+    not swallow it. Carries no data: the router reads the recorded input
+    requests from the per-request context where it runs the handler.
+    """

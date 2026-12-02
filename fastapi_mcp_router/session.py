@@ -1060,15 +1060,14 @@ class SamplingManager:
                 message="Sampling is not enabled on this server",
             )
         request_id = str(uuid.uuid4())
-        optional_params: dict[str, object] = {
-            "modelPreferences": model_preferences,
-            "systemPrompt": system_prompt,
-            "temperature": temperature,
-            "maxTokens": max_tokens,
-            "stopSequences": stop_sequences,
-        }
-        params: dict[str, object] = {"messages": messages}
-        params.update({key: value for key, value in optional_params.items() if value is not None})
+        params = _sampling_params(
+            messages,
+            model_preferences=model_preferences,
+            system_prompt=system_prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            stop_sequences=stop_sequences,
+        )
         message: dict[str, object] = {
             "jsonrpc": "2.0",
             "method": "sampling/createMessage",
@@ -1243,6 +1242,34 @@ class MCPLoggingHandler:
 
 _UNBOUND_SAMPLING = "Sampling requires stateful mode"
 _UNBOUND_ELICITATION = "Elicitation requires stateful mode"
+_UNBOUND_ROOTS = "Roots listing requires a 2026-07-28 request"
+
+
+def _sampling_params(
+    messages: list[dict],
+    *,
+    model_preferences: dict | None = None,
+    system_prompt: str | None = None,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+    stop_sequences: list[str] | None = None,
+) -> dict[str, object]:
+    """Build sampling/createMessage params, omitting options that are None."""
+    optional_params: dict[str, object] = {
+        "modelPreferences": model_preferences,
+        "systemPrompt": system_prompt,
+        "temperature": temperature,
+        "maxTokens": max_tokens,
+        "stopSequences": stop_sequences,
+    }
+    params: dict[str, object] = {"messages": messages}
+    params.update({name: value for name, value in optional_params.items() if value is not None})
+    return params
+
+
+def _validate_key(key: str | None) -> None:
+    if key is not None and (not isinstance(key, str) or not key):
+        raise ValueError("key must be a non-empty string")
 
 
 class ToolContext:
@@ -1265,7 +1292,8 @@ class ToolContext:
         progress: Callable[[int, int, str | None], Awaitable[None]] | None = None,
         log: Callable[[str, object, str | None], Awaitable[None]] | None = None,
         sample: Callable[..., Awaitable[dict]] | None = None,
-        elicit: Callable[[str, dict], Awaitable[dict]] | None = None,
+        elicit: Callable[..., Awaitable[dict]] | None = None,
+        list_roots: Callable[..., Awaitable[dict]] | None = None,
     ) -> None:
         """Bind the context to request-scoped operations.
 
@@ -1274,11 +1302,13 @@ class ToolContext:
             log: Async function receiving (level, data, logger), or None.
             sample: Async function forwarding a sampling request, or None.
             elicit: Async function receiving (message, requested_schema), or None.
+            list_roots: Async function listing client roots, or None.
         """
         self._progress = progress
         self._log = log
         self._sample = sample
         self._elicit = elicit
+        self._list_roots = list_roots
 
     async def report_progress(self, current: int, total: int, message: str | None = None) -> None:
         """Report progress; a no-op when unbound.
@@ -1315,8 +1345,13 @@ class ToolContext:
         temperature: float | None = None,
         stop_sequences: list[str] | None = None,
         model_preferences: dict | None = None,
+        key: str | None = None,
     ) -> dict:
         """Request an LLM completion from the client.
+
+        On a stateless 2026-07-28 request the handler re-runs from the start on
+        every retry: ask for input before any side effect or background task, and
+        keep the questions deterministic for the given arguments and answers.
 
         Args:
             messages: Sampling messages.
@@ -1325,15 +1360,19 @@ class ToolContext:
             temperature: Optional sampling temperature.
             stop_sequences: Optional stop sequences.
             model_preferences: Optional model preference hints.
+            key: Optional stable key identifying this request across stateless retries.
 
         Returns:
             The raw CreateMessageResult dict.
 
         Raises:
+            ValueError: If key is given and is not a non-empty string.
             MCPError: -32601 when unbound; the client's code on a client error.
         """
+        _validate_key(key)
         if self._sample is None:
             raise MCPError(code=-32601, message=_UNBOUND_SAMPLING)
+        extra: dict[str, object] = {} if key is None else {"key": key}
         return await self._sample(
             messages,
             max_tokens=max_tokens,
@@ -1341,21 +1380,55 @@ class ToolContext:
             temperature=temperature,
             stop_sequences=stop_sequences,
             model_preferences=model_preferences,
+            **extra,
         )
 
-    async def elicit(self, message: str, requested_schema: dict) -> dict:
+    async def elicit(self, message: str, requested_schema: dict, *, key: str | None = None) -> dict:
         """Ask the client for structured user input.
+
+        On a stateless 2026-07-28 request the handler re-runs from the start on
+        every retry: ask for input before any side effect or background task, and
+        keep the questions deterministic for the given arguments and answers.
 
         Args:
             message: Prompt shown to the user.
             requested_schema: JSON schema forwarded unchanged.
+            key: Optional stable key identifying this request across stateless retries.
 
         Returns:
             Dict with "action" and "content".
 
         Raises:
+            ValueError: If key is given and is not a non-empty string.
             MCPError: -32601 when unbound; the client's code on a client error.
         """
+        _validate_key(key)
         if self._elicit is None:
             raise MCPError(code=-32601, message=_UNBOUND_ELICITATION)
-        return await self._elicit(message, requested_schema)
+        if key is None:
+            return await self._elicit(message, requested_schema)
+        return await self._elicit(message, requested_schema, key=key)
+
+    async def list_roots(self, *, key: str | None = None) -> dict:
+        """Ask the client for its filesystem roots.
+
+        On a stateless 2026-07-28 request the handler re-runs from the start on
+        every retry: ask for input before any side effect or background task, and
+        keep the questions deterministic for the given arguments and answers.
+
+        Args:
+            key: Optional stable key identifying this request across stateless retries.
+
+        Returns:
+            Dict with a "roots" list.
+
+        Raises:
+            ValueError: If key is given and is not a non-empty string.
+            MCPError: -32601 when unbound (only stateless 2026-07-28 requests support it).
+        """
+        _validate_key(key)
+        if self._list_roots is None:
+            raise MCPError(code=-32601, message=_UNBOUND_ROOTS)
+        if key is None:
+            return await self._list_roots()
+        return await self._list_roots(key=key)

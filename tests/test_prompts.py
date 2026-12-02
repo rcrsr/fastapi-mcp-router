@@ -15,8 +15,8 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from fastapi_mcp_router import MCPToolRegistry, PromptRegistry, create_mcp_router
-from fastapi_mcp_router.exceptions import MCPError
+from fastapi_mcp_router import MCPToolRegistry, PromptRegistry, ToolContext, create_mcp_router
+from fastapi_mcp_router.exceptions import MCPError, _InputRequired
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -733,3 +733,79 @@ def test_prompt_icon_with_disallowed_scheme_rejected_at_registration() -> None:
         async def bad_icon_prompt(topic: str) -> list[dict]:
             """Prompt with a disallowed icon scheme."""
             return [{"role": "user", "content": topic}]
+
+
+# ---------------------------------------------------------------------------
+# ToolContext injection
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_context_param_is_not_listed_or_required_in_prompt_arguments() -> None:
+    # Arrange
+    registry = PromptRegistry()
+
+    @registry.prompt()
+    async def ask(topic: str, ctx: ToolContext, other: ToolContext | None = None) -> list[dict]:
+        return []
+
+    # Act
+    arguments = registry.get_raw_prompts()[0].arguments
+
+    # Assert
+    assert [a.name for a in arguments] == ["topic"]
+    assert all(a.required for a in arguments)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_prompt_injects_detached_context_when_none_passed() -> None:
+    # Arrange
+    registry = PromptRegistry()
+    seen: list[object] = []
+
+    @registry.prompt()
+    async def ask(topic: str, ctx: ToolContext) -> list[dict]:
+        seen.append(ctx)
+        return [{"role": "user", "content": topic}]
+
+    # Act
+    await registry.get_prompt("ask", {"topic": "x"})
+
+    # Assert
+    assert isinstance(seen[0], ToolContext)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_prompt_injects_provided_context() -> None:
+    # Arrange
+    registry = PromptRegistry()
+    seen: list[object] = []
+    provided = ToolContext()
+
+    @registry.prompt()
+    def ask(ctx: ToolContext | None = None) -> list[dict]:
+        seen.append(ctx)
+        return []
+
+    # Act
+    await registry.get_prompt("ask", context=provided)
+
+    # Assert
+    assert seen[0] is provided
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_prompt_input_required_signal_passes_through_unwrapped() -> None:
+    # Arrange
+    registry = PromptRegistry()
+
+    @registry.prompt()
+    async def ask(ctx: ToolContext) -> list[dict]:
+        raise _InputRequired
+
+    # Act / Assert
+    with pytest.raises(_InputRequired):
+        await registry.get_prompt("ask")

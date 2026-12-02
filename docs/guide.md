@@ -467,10 +467,38 @@ On `2026-07-28` requests there is no session, so `ToolContext` is bound from the
 
 - **Progress** (`ctx.report_progress()` and injected `ProgressCallback`) is bound only when the client accepts `text/event-stream` and `_meta` carries a `progressToken`. Each call emits `notifications/progress` on the POST's own SSE stream. Otherwise it is a no-op.
 - **Log** (`ctx.log()`) is bound only when the client accepts `text/event-stream` and `_meta["io.modelcontextprotocol/logLevel"]` is a valid level. Messages at or above that level are emitted on the same stream; without a `logLevel` it is a no-op.
-- **Sample and elicit** (`ctx.sample()`, `ctx.elicit()`) never send a server-to-client request. If the capability is not declared in `_meta` `clientCapabilities`, the call raises `MCPError` `-32021` with `data.requiredCapabilities` (for example `{"sampling": {}}`), returned as HTTP 400 when no SSE frame has been sent yet. If the capability is declared, the call raises `-32601`.
+- **Sample, elicit, and list roots** (`ctx.sample()`, `ctx.elicit()`, `ctx.list_roots()`) never send a server-to-client request. If the capability is not declared in `_meta` `clientCapabilities`, the call raises `MCPError` `-32021` with `data.requiredCapabilities` (for example `{"sampling": {}}`), returned as HTTP 400 when no SSE frame has been sent yet. If the capability is declared and no answer is available yet, the router returns an input-required result; see [Asking the client for input](#asking-the-client-for-input-2026-07-28).
 - **Cancellation:** once a progress or log frame has been sent, a client disconnect before the final response cancels the running tool and nothing is flushed. A disconnect before the first frame is not observed: the tool runs to completion and its result is discarded. JSON-only clients run the tool inline.
 
 The first progress or log message commits the response to SSE (HTTP 200); a call that finishes before any message gets a plain JSON response.
+
+### Asking the client for input (2026-07-28)
+
+On a `2026-07-28` request, `ctx.sample()`, `ctx.elicit()`, and `ctx.list_roots()` (also available to prompts, see `PromptRegistry.get_prompt`) work through a retry loop. When the client has not answered yet, the router returns `{"resultType": "input_required", "inputRequests": {...}, "requestState": "..."}`. The client collects the answers and repeats the same `tools/call` (or `prompts/get`) with `inputResponses` and the echoed `requestState` beside `name` and `arguments`.
+
+```python
+@registry.tool()
+async def greet(ctx: ToolContext) -> str:
+    answer = await ctx.elicit(
+        "What is your name?",
+        {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+        key="user_name",
+    )
+    if answer["action"] != "accept":
+        return "No name given."
+    return f"Hello, {answer['content']['name']}!"
+```
+
+- **`key=`:** Each call takes an optional keyword-only `key` that names the request in `inputRequests` and `inputResponses`. Without it the key is `"<method>#<n>"`, counted from 1 per method on each run (for example `elicitation/create#1`). Use explicit keys when call order can change.
+- **Batching:** Calls made together with `asyncio.gather` are all recorded in one run, so they come back as one result with several `inputRequests`.
+- **Re-run semantics:** The handler re-runs from the start on every retry, including `Depends()` resolution and `BackgroundTasks` injection, so `k` sequential asks run it `k+1` times and repeat any work before each ask on every later round. Ask for input before any side effect or background task, and keep the questions deterministic for the given arguments and answers. Answers already given are returned immediately from the signed `requestState` or the current `inputResponses`; the current `inputResponses` wins on a key clash.
+- **Answer binding:** Each answer applies only to the request (method and params) it was given for. If the handler asks a different question under the same key on a retry, the stale answer is ignored and the request is issued again. Asking one key twice with different params in one run raises `-32602`.
+- **Size limit:** A `requestState` longer than 64 KiB is rejected with `-32602`; a new one that would exceed it fails with `-32603`.
+- **Validation:** Every answer is validated each time it is consumed (elicitation answers against the requested schema). Invalid `inputResponses` or `requestState` return `-32602`; a `requestState` that fails its signature, was issued for a different method, tool, arguments, or caller, or is older than `request_state_ttl_seconds` (default 300) returns `-32602` "Invalid or expired requestState".
+- **Capabilities:** Requests are only emitted for capabilities declared in `_meta` `clientCapabilities`; otherwise the call raises `MCPError` `-32021`.
+- **Secret:** `requestState` is signed with HMAC-SHA256. Pass `request_state_secret` (a `str` or `bytes` of at least 32 bytes) to `create_mcp_router()` or `MCPRouter`. Without it each router instance generates a random secret and logs a warning on the first input-required result, so a retry fails if it lands on another worker, a new Lambda container, or after a restart. Set the same secret on every worker in multi-worker and Lambda deployments. There is no key rotation.
+- **Signed, not encrypted:** `requestState` carries the consumed answers in readable form, so elicited content is visible to anything that sees the token. Tokens are not single-use: a token can be replayed until it expires, so handlers must treat replayed answers as possibly stale. Set `request_state_ttl_seconds` on `create_mcp_router()` or `MCPRouter` to shorten or lengthen the lifetime.
+- **Legacy:** `ctx.list_roots()` raises `-32601` outside a `2026-07-28` request. Sampling and elicitation on earlier versions behave as before.
 
 ## SSE Event Delivery
 
@@ -506,7 +534,7 @@ When a `tools/call` POST sends `Accept: text/event-stream` and a session store i
 
 - JSON-mode POSTs (no `text/event-stream` in `Accept`) still use the session queue, so the client needs a GET stream to receive those messages.
 - Request correlation for sampling and elicitation replies is in-process only: the client's reply must reach the same worker that issued the request.
-- Code before an `ctx.elicit()` or `ctx.sample()` call may be re-run if the server later adopts multi-round-trip requests (MRTR); keep it idempotent.
+- On `2026-07-28` requests, code before a `ctx.elicit()`, `ctx.sample()`, or `ctx.list_roots()` call re-runs on every retry of the input-required loop; keep it idempotent. Earlier versions are unaffected.
 
 The SSE stream merges application events with protocol messages (progress, sampling, logs). The `Last-Event-ID` header enables stream resumption after disconnection.
 

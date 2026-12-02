@@ -23,6 +23,7 @@ from fastapi_mcp_router import (
     EmbeddedResource,
     ImageContent,
     InMemorySessionStore,
+    MCPError,
     MCPToolRegistry,
     ProgressCallback,
     PromptRegistry,
@@ -68,6 +69,11 @@ JSON_SCHEMA_2020_12_FIXTURE: dict[str, object] = {
 }
 
 
+# Fixed so retries verify across uvicorn restarts; a real deployment loads it
+# from configuration.
+_REQUEST_STATE_SECRET = "conformance-fixture-request-state-secret-0123456789"
+
+
 async def _allow_all(_api_key: str | None, _bearer: str | None) -> bool:
     return True
 
@@ -78,6 +84,18 @@ async def _complete(ref: dict, argument: dict) -> dict:
     prefix = str(argument.get("value", ""))
     values = [c for c in candidates if c.startswith(prefix)]
     return {"values": values, "total": len(values), "hasMore": False}
+
+
+_NAME_SCHEMA: dict[str, object] = {
+    "type": "object",
+    "properties": {"name": {"type": "string"}},
+    "required": ["name"],
+}
+
+
+def _answer_name(answer: dict) -> str:
+    content = answer.get("content")
+    return str(content.get("name", "")) if isinstance(content, dict) else ""
 
 
 # create_mcp_router() is used instead of MCPRouter because only the factory
@@ -276,6 +294,100 @@ async def test_elicitation_sep1330_enums(ctx: ToolContext) -> str:
 
 
 @tools.tool()
+async def test_input_required_result_elicitation(ctx: ToolContext) -> str:
+    """Ask for the user's name through an input-required round trip."""
+    answer = await ctx.elicit("What is your name?", _NAME_SCHEMA, key="user_name")
+    return f"Hello, {_answer_name(answer)}!"
+
+
+@tools.tool()
+async def test_input_required_result_sampling(ctx: ToolContext) -> str:
+    """Ask the client's LLM a question through an input-required round trip."""
+    result = await ctx.sample(
+        [{"role": "user", "content": {"type": "text", "text": "What is the capital of France?"}}],
+        max_tokens=100,
+        key="capital_question",
+    )
+    content = result.get("content")
+    text = content.get("text", "") if isinstance(content, dict) else ""
+    return f"LLM response: {text}"
+
+
+@tools.tool()
+async def test_input_required_result_list_roots(ctx: ToolContext) -> str:
+    """Ask the client for its roots through an input-required round trip."""
+    result = await ctx.list_roots(key="client_roots")
+    return f"Client roots: {json.dumps(result.get('roots'))}"
+
+
+@tools.tool()
+async def test_input_required_result_request_state(ctx: ToolContext) -> str:
+    """Confirm through an input-required round trip; the retry carries signed state."""
+    answer = await ctx.elicit(
+        "Please confirm",
+        {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]},
+        key="confirm",
+    )
+    return f"state-ok: action={answer.get('action')}"
+
+
+@tools.tool()
+async def test_input_required_result_multiple_inputs(ctx: ToolContext) -> str:
+    """Request an elicitation, a sampling call, and roots in one round."""
+    answer, greeting, roots = await asyncio.gather(
+        ctx.elicit("What is your name?", _NAME_SCHEMA, key="user_name"),
+        ctx.sample(
+            [{"role": "user", "content": {"type": "text", "text": "Generate a greeting"}}],
+            max_tokens=50,
+            key="greeting",
+        ),
+        ctx.list_roots(key="client_roots"),
+    )
+    content = greeting.get("content")
+    text = content.get("text", "") if isinstance(content, dict) else ""
+    return f"Hello, {_answer_name(answer)}! {text} roots={json.dumps(roots.get('roots'))}"
+
+
+@tools.tool()
+async def test_input_required_result_multi_round(ctx: ToolContext) -> str:
+    """Ask two questions in sequence, one input-required round each."""
+    first = await ctx.elicit("Step 1: What is your name?", _NAME_SCHEMA, key="step1")
+    second = await ctx.elicit(
+        "Step 2: What is your favorite color?",
+        {"type": "object", "properties": {"color": {"type": "string"}}, "required": ["color"]},
+        key="step2",
+    )
+    color = (second.get("content") or {}).get("color", "")
+    return f"{_answer_name(first)} likes {color}"
+
+
+@tools.tool()
+async def test_input_required_result_tampered_state(ctx: ToolContext) -> str:
+    """Elicit once; the signed state on the retry is what the suite tampers with."""
+    answer = await ctx.elicit("What is your name?", _NAME_SCHEMA, key="user_name")
+    return f"Hello, {_answer_name(answer)}!"
+
+
+@tools.tool()
+async def test_input_required_result_capabilities(ctx: ToolContext) -> str:
+    """Request only the input kinds the client declared in its capabilities."""
+    try:
+        answer = await ctx.elicit("What is your name?", _NAME_SCHEMA, key="user_name")
+        return f"Hello, {_answer_name(answer)}!"
+    except MCPError as e:
+        if e.code != -32021:
+            raise
+    result = await ctx.sample(
+        [{"role": "user", "content": {"type": "text", "text": "Say hello"}}],
+        max_tokens=50,
+        key="greeting",
+    )
+    content = result.get("content")
+    text = content.get("text", "") if isinstance(content, dict) else ""
+    return f"LLM response: {text}"
+
+
+@tools.tool()
 async def test_missing_capability(ctx: ToolContext) -> str:
     """Request sampling without the client having declared the capability."""
     await ctx.sample([{"role": "user", "content": {"type": "text", "text": "hello"}}], max_tokens=10)
@@ -411,6 +523,19 @@ async def test_prompt_with_image() -> list[dict]:
     ]
 
 
+@prompts.prompt()
+async def test_input_required_result_prompt(ctx: ToolContext) -> list[dict]:
+    """A prompt that asks the client for context through an input-required round trip."""
+    answer = await ctx.elicit(
+        "What context should the prompt use?",
+        {"type": "object", "properties": {"context": {"type": "string"}}, "required": ["context"]},
+        key="user_context",
+    )
+    content = answer.get("content")
+    context = str(content.get("context", "")) if isinstance(content, dict) else ""
+    return [{"role": "user", "content": _text(f"Use this context: {context}")}]
+
+
 app = FastAPI(title="fastapi-mcp-router conformance fixture")
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]"])
 app.include_router(
@@ -424,6 +549,7 @@ app.include_router(
         prompt_registry=prompts,
         sampling_enabled=True,
         completion_handler=_complete,
+        request_state_secret=_REQUEST_STATE_SECRET,
     ),
     prefix="/mcp",
 )

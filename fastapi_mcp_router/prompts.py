@@ -16,6 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from fastapi_mcp_router.exceptions import MCPError
+from fastapi_mcp_router.session import ToolContext
 from fastapi_mcp_router.types import Icon, icons_supported
 
 logger = logging.getLogger(__name__)
@@ -312,6 +313,8 @@ class PromptRegistry:
         self,
         name: str,
         arguments: dict[str, object] | None = None,
+        *,
+        context: ToolContext | None = None,
     ) -> list[dict[str, object]]:
         """Call registered prompt handler with validated arguments.
 
@@ -322,6 +325,9 @@ class PromptRegistry:
         Args:
             name: Prompt name to execute
             arguments: Dict of argument values keyed by argument name
+            context: Context injected into handler parameters annotated
+                ``ToolContext`` or ``ToolContext | None``. A detached
+                ``ToolContext()`` is injected when omitted.
 
         Returns:
             List of message dicts with role and content keys. A string
@@ -356,6 +362,9 @@ class PromptRegistry:
                     message=f"Missing required argument: {arg.name}",
                 )
 
+        for param_name in _context_param_names(defn.handler):
+            call_args = {**call_args, param_name: context if context is not None else ToolContext()}
+
         try:
             if inspect.iscoroutinefunction(defn.handler):
                 result = await defn.handler(**call_args)
@@ -386,6 +395,25 @@ class PromptRegistry:
         return len(self._prompts) > 0
 
 
+def _context_param_names(func: Callable) -> list[str]:
+    """Return names of parameters annotated ``ToolContext`` or ``ToolContext | None``.
+
+    Args:
+        func: Prompt handler to inspect
+
+    Returns:
+        Parameter names that receive the injected context
+    """
+    # Deferred import: registry.py must not be imported at module load (§LIB.3.1).
+    from fastapi_mcp_router.registry import _is_tool_context_annotation
+
+    return [
+        name
+        for name, param in inspect.signature(func).parameters.items()
+        if _is_tool_context_annotation(param.annotation)
+    ]
+
+
 def _extract_arguments(func: Callable) -> list[PromptArgument]:
     """Extract prompt arguments from a function signature.
 
@@ -399,6 +427,9 @@ def _extract_arguments(func: Callable) -> list[PromptArgument]:
     Returns:
         List of PromptArgument descriptors ordered by signature position
     """
+    # Deferred import: registry.py must not be imported at module load (§LIB.3.1).
+    from fastapi_mcp_router.registry import _is_tool_context_annotation
+
     sig = inspect.signature(func)
     arguments: list[PromptArgument] = []
 
@@ -409,6 +440,8 @@ def _extract_arguments(func: Callable) -> list[PromptArgument]:
             inspect.Parameter.VAR_POSITIONAL,
             inspect.Parameter.VAR_KEYWORD,
         ):
+            continue
+        if _is_tool_context_annotation(param.annotation):
             continue
 
         required = param.default is inspect.Parameter.empty

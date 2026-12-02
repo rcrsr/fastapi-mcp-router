@@ -14,10 +14,14 @@ Key protocol rules:
 """
 
 import base64
+import hashlib
+import hmac
+import json
 
 from fastapi.responses import JSONResponse
 
 _CURSOR_BYTE_LENGTH = 8
+_REQUEST_STATE_PREFIX = "v1."
 
 
 def encode_cursor(offset: int) -> str:
@@ -251,3 +255,73 @@ def json_rpc_error(
             "error": error,
         },
     )
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(text: str) -> bytes:
+    if not text.isascii():
+        raise ValueError("Invalid requestState encoding")
+    try:
+        return base64.b64decode(text.replace("-", "+").replace("_", "/") + "=" * (-len(text) % 4), validate=True)
+    except ValueError as e:
+        raise ValueError("Invalid requestState encoding") from e
+
+
+def _sign(signing_input: str, secret: bytes) -> bytes:
+    return hmac.new(secret, signing_input.encode("ascii"), hashlib.sha256).digest()
+
+
+def encode_request_state(payload: dict[str, object], secret: bytes) -> str:
+    """Encode and sign a requestState token.
+
+    The token is ``"v1." + b64url(payload) + "." + b64url(HMAC-SHA256)``,
+    unpadded. The MAC covers the version prefix and the encoded payload.
+
+    Args:
+        payload: JSON-serialisable state object.
+        secret: HMAC key.
+
+    Returns:
+        The opaque token string.
+    """
+    body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    signing_input = f"{_REQUEST_STATE_PREFIX}{_b64url_encode(body)}"
+    return f"{signing_input}.{_b64url_encode(_sign(signing_input, secret))}"
+
+
+def decode_request_state(token: str, secret: bytes) -> dict[str, object]:
+    """Verify a requestState token and return its payload.
+
+    The MAC is verified before the payload is parsed as JSON. Binding and
+    expiry checks are the caller's responsibility.
+
+    Args:
+        token: Token produced by ``encode_request_state``.
+        secret: HMAC key.
+
+    Returns:
+        The decoded payload object.
+
+    Raises:
+        ValueError: If the prefix, encoding, or MAC is invalid, or the payload
+            is not a JSON object.
+    """
+    if not token.startswith(_REQUEST_STATE_PREFIX):
+        raise ValueError("Invalid requestState prefix")
+    parts = token.split(".")
+    if len(parts) != 3:
+        raise ValueError("Invalid requestState format")
+    signing_input = f"{parts[0]}.{parts[1]}"
+    mac = _b64url_decode(parts[2])
+    if not hmac.compare_digest(mac, _sign(signing_input, secret)):
+        raise ValueError("Invalid requestState signature")
+    try:
+        payload = json.loads(_b64url_decode(parts[1]))
+    except json.JSONDecodeError as e:
+        raise ValueError("Invalid requestState payload") from e
+    if not isinstance(payload, dict):
+        raise ValueError("requestState payload must be an object")
+    return payload
