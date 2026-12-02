@@ -469,7 +469,8 @@ class MCPToolRegistry:
                 time; unknown/vendor keys are preserved verbatim since
                 ToolAnnotations allows extra fields.
             output_schema: JSON schema describing structured tool output. When set,
-                outputSchema is included in tools/list and call_tool returns
+                outputSchema is included in tools/list (protocol versions
+                2025-06-18 and later) and call_tool returns
                 structuredContent alongside the backward-compatible text content.
                 The schema may describe any JSON value (object, array, string,
                 number, boolean, null), and structuredContent is the tool's
@@ -813,8 +814,10 @@ class MCPToolRegistry:
                 "2025-11-25"). Controls whether icons are emitted: icons
                 require a version of "2025-11-25" or later. Defaults to None,
                 which omits icons regardless of whether a tool defines them.
-                An outputSchema whose "type" is not "object" is emitted only for
-                "2026-07-28" or later; earlier specs require an object schema.
+                outputSchema is omitted for versions before "2025-06-18" (None
+                keeps it). An outputSchema whose "type" is not "object" is
+                emitted only for "2026-07-28" or later; earlier specs require
+                an object schema.
 
         Returns:
             List of tool definition dicts with name, description, inputSchema,
@@ -872,8 +875,10 @@ class MCPToolRegistry:
         Args:
             tool: Raw tool definition to format.
             protocol_version: Negotiated MCP protocol version string.
-                Controls whether icons are emitted and whether a non-object
-                outputSchema is emitted (only from "2026-07-28" on).
+                Controls whether icons are emitted, whether outputSchema is
+                emitted at all (omitted before "2025-06-18"; None keeps it),
+                and whether a non-object outputSchema is emitted (only from
+                "2026-07-28" on).
             tasks_enabled: When True, tools whose task_support is not
                 "forbidden" carry execution.taskSupport. The caller passes True
                 only for stateless protocol versions with the tasks extension
@@ -891,7 +896,11 @@ class MCPToolRegistry:
         """
         # Deferred import: types.py is a leaf module (no internal imports).
         # Module-level import of types.py is forbidden by §LIB.3.1.
-        from fastapi_mcp_router.types import any_json_output_supported, icons_supported
+        from fastapi_mcp_router.types import (
+            any_json_output_supported,
+            icons_supported,
+            structured_output_supported,
+        )
 
         tool_dict: dict[str, object] = {
             "name": tool.name,
@@ -903,8 +912,10 @@ class MCPToolRegistry:
         if tool.annotations is not None:
             tool_dict["annotations"] = tool.annotations
         # A schema without a top-level "type" ($ref, allOf, oneOf) may still describe an object.
-        if tool.output_schema is not None and (
-            tool.output_schema.get("type", "object") == "object" or any_json_output_supported(protocol_version)
+        if (
+            tool.output_schema is not None
+            and structured_output_supported(protocol_version)
+            and (tool.output_schema.get("type", "object") == "object" or any_json_output_supported(protocol_version))
         ):
             tool_dict["outputSchema"] = tool.output_schema
         if tool.icons is not None and icons_supported(protocol_version):

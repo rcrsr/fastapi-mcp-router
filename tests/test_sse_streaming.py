@@ -33,7 +33,7 @@ from fastapi import FastAPI, Request
 from fastapi_mcp_router import MCPToolRegistry, create_mcp_router
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.session import InMemorySessionStore
-from fastapi_mcp_router.types import McpSessionData
+from fastapi_mcp_router.types import EventSubscriber, McpSessionData
 from tests.conftest import SseCapture
 
 # ---------------------------------------------------------------------------
@@ -579,25 +579,17 @@ async def test_sse_session_getter_returns_none_after_create_returns_500() -> Non
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_sse_keepalive_yield_fires_with_patched_sleep(session_client: StatefulSession) -> None:
-    """SSE stream emits keepalive comment when the 30-second sleep is patched to return immediately.
+    """SSE stream emits keepalive comment when the poll tick is patched to 1 ms.
 
-    Patches asyncio.sleep selectively: skips the 30-second keepalive wait but
-    preserves the short settle sleep in _run_sse_capture so the task is not
-    cancelled before the generator yields the keepalive comment.
+    Shortens _SSE_POLL_SECONDS so the 30-tick keepalive fires within the
+    settle window of _run_sse_capture.
 
     Args:
         session_client: Stateful fixture bundle with app and AsyncClient.
     """
     session_id = await _create_session(session_client.client)
 
-    real_sleep = asyncio.sleep
-
-    async def fast_sleep(delay: float) -> None:
-        if delay >= 10:
-            return  # skip long keepalive waits
-        await real_sleep(delay)
-
-    with patch("asyncio.sleep", new=fast_sleep):
+    with patch("fastapi_mcp_router.router._SSE_POLL_SECONDS", 0.001):
         capture = await _run_sse_capture(
             session_client.app,
             headers={
@@ -618,8 +610,11 @@ async def test_sse_keepalive_yield_fires_with_patched_sleep(session_client: Stat
 # ---------------------------------------------------------------------------
 
 
-def _build_store_app() -> tuple[FastAPI, InMemorySessionStore]:
+def _build_store_app(event_subscriber: EventSubscriber | None = None) -> tuple[FastAPI, InMemorySessionStore]:
     """Build a FastAPI app using InMemorySessionStore for the session_store code path.
+
+    Args:
+        event_subscriber: Optional subscriber passed through to the router.
 
     Returns:
         Tuple of (FastAPI app, InMemorySessionStore instance).
@@ -639,6 +634,7 @@ def _build_store_app() -> tuple[FastAPI, InMemorySessionStore]:
         registry,
         session_store=store,
         auth_validator=auth_validator,
+        event_subscriber=event_subscriber,
         legacy_sse=True,
     )
     app = FastAPI()
@@ -707,6 +703,31 @@ async def test_sse_stream_survives_transient_dequeue_failure() -> None:
     body = "".join(capture.chunks)
     assert "SSE stream established" in body
     assert "event: error" not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_store_stream_idle_subscriber_still_delivers_later_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A subscriber idle for many poll ticks keeps its generator on the session_store path."""
+
+    async def event_subscriber(session_id: str, last_event_id: int | None) -> AsyncGenerator[tuple[int, dict]]:
+        await asyncio.sleep(0.1)
+        yield 1, {"late": True}
+
+    app, _store = _build_store_app(event_subscriber)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        session_id = await _init_store_session(client)
+
+    monkeypatch.setattr("fastapi_mcp_router.router._SSE_POLL_SECONDS", 0.01)
+    capture = await _run_sse_capture(
+        app,
+        headers={"Authorization": "Bearer test-token", "Mcp-Session-Id": session_id},
+        settle_seconds=0.5,
+    )
+
+    body = "".join(capture.chunks)
+    assert 'data: {"late": true}' in body, f"Expected the late event, got: {body!r}"
 
 
 # ---------------------------------------------------------------------------

@@ -9,13 +9,14 @@ transport, negotiating MCP protocol versions 2025-11-25, 2025-06-18, and
 __version__ = "0.4.0"
 
 # Public API exports
-from fastapi_mcp_router.exceptions import MCPError, ToolError
+from fastapi_mcp_router.exceptions import MCPError, TaskExistsError, ToolError
 from fastapi_mcp_router.prompts import PromptRegistry
 from fastapi_mcp_router.protocol import encode_cursor, paginate
 from fastapi_mcp_router.registry import MCPToolRegistry
 from fastapi_mcp_router.resources import ResourceRegistry
 from fastapi_mcp_router.router import AuthValidator, MCPRouter, ToolFilter, create_mcp_router, create_prm_router
 from fastapi_mcp_router.session import InMemorySessionStore, SessionStore, ToolContext
+from fastapi_mcp_router.tasks import InMemoryTaskStore, TaskRecord, TaskStatus, TaskStore
 from fastapi_mcp_router.types import (
     AudioContent,
     EmbeddedResource,
@@ -39,6 +40,7 @@ __all__ = [
     "Icon",
     "ImageContent",
     "InMemorySessionStore",
+    "InMemoryTaskStore",
     "MCPError",
     "MCPRouter",
     "MCPToolRegistry",
@@ -49,6 +51,10 @@ __all__ = [
     "ServerIcon",
     "ServerInfo",
     "SessionStore",
+    "TaskExistsError",
+    "TaskRecord",
+    "TaskStatus",
+    "TaskStore",
     "TextContent",
     "ToolAnnotations",
     "ToolContext",

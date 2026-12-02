@@ -350,6 +350,37 @@ def icons_supported(protocol_version: str | None) -> bool:
     return protocol_version is not None and protocol_version >= _ICONS_MIN_PROTOCOL_VERSION
 
 
+_STRUCTURED_OUTPUT_MIN_PROTOCOL_VERSION = "2025-06-18"
+
+
+def structured_output_supported(protocol_version: str | None) -> bool:
+    """
+    Return whether the negotiated version supports structured tool output.
+
+    ``outputSchema`` and ``structuredContent`` were added in the "2025-06-18"
+    spec revision. Earlier versions get text content only.
+
+    Args:
+        protocol_version: Negotiated MCP protocol version string, or None when
+            no version has been negotiated (treated as supported). This differs
+            from ``handle_tools_call``, which defaults to "2025-03-26" and drops
+            structuredContent.
+
+    Returns:
+        True if protocol_version is None or is greater than or equal to
+        "2025-06-18".
+
+    Example:
+        >>> structured_output_supported("2025-06-18")
+        True
+        >>> structured_output_supported("2025-03-26")
+        False
+        >>> structured_output_supported(None)
+        True
+    """
+    return protocol_version is None or protocol_version >= _STRUCTURED_OUTPUT_MIN_PROTOCOL_VERSION
+
+
 _ANY_JSON_OUTPUT_MIN_PROTOCOL_VERSION = "2026-07-28"
 
 

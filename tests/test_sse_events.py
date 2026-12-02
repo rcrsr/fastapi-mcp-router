@@ -359,26 +359,62 @@ async def test_sse_last_event_id_passed_to_subscriber() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_sse_keepalive_at_30s_interval() -> None:
-    """Keepalive comment appears in stream when asyncio.wait_for timeout fires.
+async def test_sse_idle_subscriber_still_delivers_later_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A subscriber idle for many poll ticks keeps its generator and delivers a later event."""
 
-    The router uses asyncio.wait_for(gen.__anext__(), timeout=1.0) to poll for
-    events. After 30 consecutive timeouts, it yields a keepalive. This test
-    patches asyncio.wait_for in the router module so the 1-second timeout
-    raises TimeoutError immediately, accumulating 30 ticks quickly.
+    async def event_subscriber(
+        session_id: str,
+        last_event_id: int | None,
+    ) -> AsyncGenerator[tuple[int, dict]]:
+        """Stay idle for many poll ticks, then yield one event.
+
+        Args:
+            session_id: MCP session ID.
+            last_event_id: Last-Event-ID value from header, or None.
+        """
+        await asyncio.sleep(0.1)
+        yield 1, {"late": True}
+
+    fastapi_app, _ = _build_stateful_app(event_subscriber=event_subscriber)
+    transport = httpx.ASGITransport(app=fastapi_app)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        session_id = await _create_session(client)
+
+    monkeypatch.setattr("fastapi_mcp_router.router._SSE_POLL_SECONDS", 0.01)
+    capture = await _run_sse_capture(
+        fastapi_app,
+        headers={
+            "Authorization": "Bearer test-token",
+            "Mcp-Session-Id": session_id,
+        },
+        settle_seconds=0.5,
+    )
+
+    full_content = "".join(capture.chunks)
+    assert 'data: {"late": true}' in full_content, f"Expected the late event, got: {full_content!r}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_sse_keepalive_at_30s_interval(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keepalive comment appears in the stream after enough idle poll ticks.
+
+    The router polls the subscriber once per tick. This test shortens the tick
+    and the keepalive tick count so the keepalive arrives quickly.
     """
 
     async def event_subscriber(
         session_id: str,
         last_event_id: int | None,
     ) -> AsyncGenerator[tuple[int, dict]]:
-        """Yield no events — forces wait_for timeout to fire.
+        """Yield no events, so every poll tick times out.
 
         Args:
             session_id: MCP session ID.
             last_event_id: Last-Event-ID value from header, or None.
         """
-        # Never yields; wait_for will hit its timeout on __anext__.
+        # Never yields; every poll tick times out.
         await asyncio.Event().wait()
         yield  # make this an async generator
 
@@ -388,34 +424,16 @@ async def test_sse_keepalive_at_30s_interval() -> None:
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _create_session(client)
 
-    real_wait_for = asyncio.wait_for
-
-    async def instant_timeout(coro: Any, timeout: float, **kwargs: Any) -> Any:
-        """Raise TimeoutError immediately for subscriber poll waits; delegate otherwise.
-
-        Args:
-            coro: Coroutine or future to wrap.
-            timeout: Timeout in seconds.
-            **kwargs: Additional keyword arguments passed to real wait_for.
-        """
-        if timeout >= 0.5:
-            # Cancel the wrapped coroutine to avoid resource leaks before raising.
-            task = asyncio.ensure_future(coro)
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
-            raise TimeoutError
-        return await real_wait_for(coro, timeout=timeout, **kwargs)
-
-    with patch("fastapi_mcp_router.router.asyncio.wait_for", new=instant_timeout):
-        capture = await _run_sse_capture(
-            fastapi_app,
-            headers={
-                "Authorization": "Bearer test-token",
-                "Mcp-Session-Id": session_id,
-            },
-            settle_seconds=0.1,
-        )
+    monkeypatch.setattr("fastapi_mcp_router.router._SSE_POLL_SECONDS", 0.001)
+    monkeypatch.setattr("fastapi_mcp_router.router._SSE_KEEPALIVE_TICKS", 3)
+    capture = await _run_sse_capture(
+        fastapi_app,
+        headers={
+            "Authorization": "Bearer test-token",
+            "Mcp-Session-Id": session_id,
+        },
+        settle_seconds=0.3,
+    )
 
     assert capture.status_code == 200
     full_content = "".join(capture.chunks)
@@ -473,7 +491,7 @@ async def test_sse_client_disconnect_logged(caplog: Any) -> None:
 async def test_sse_keepalive_only_when_no_subscriber() -> None:
     """SSE stream sends only keepalives when event_subscriber is None.
 
-    Patches asyncio.sleep to return immediately, then verifies the stream
+    Patches _SSE_POLL_SECONDS to 1 ms, then verifies the stream
     contains a keepalive and no application event lines.
     """
     fastapi_app, _ = _build_stateful_app(event_subscriber=None)
@@ -482,14 +500,7 @@ async def test_sse_keepalive_only_when_no_subscriber() -> None:
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _create_session(client)
 
-    real_sleep = asyncio.sleep
-
-    async def fast_sleep(delay: float, *args: Any, **kwargs: Any) -> None:
-        if delay >= 10:
-            return
-        await real_sleep(delay)
-
-    with patch("asyncio.sleep", new=fast_sleep):
+    with patch("fastapi_mcp_router.router._SSE_POLL_SECONDS", 0.001):
         capture = await _run_sse_capture(
             fastapi_app,
             headers={

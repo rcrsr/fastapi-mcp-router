@@ -2355,3 +2355,57 @@ def test_shape_tool_emits_task_support_only_when_tasks_enabled_and_not_forbidden
     assert enabled["execution"] == {"taskSupport": "required"}
     assert "execution" not in disabled
     assert "execution" not in forbidden
+
+
+@pytest.mark.unit
+def test_list_tools_omits_every_output_schema_before_structured_output_version() -> None:
+    registry = MCPToolRegistry()
+    schemas: dict[str, dict[str, object]] = {
+        "as_object": {"type": "object", "properties": {"a": {"type": "integer"}}},
+        "as_typeless": {},
+        "as_ref": {"$ref": "#/$defs/Item", "$defs": {"Item": {"type": "object"}}},
+        "as_array": {"type": "array", "items": {"type": "integer"}},
+    }
+    for name, schema in schemas.items():
+
+        async def handler() -> dict[str, int]:
+            return {}
+
+        registry.tool(name=name, output_schema=schema)(handler)
+
+    old = registry.list_tools("2025-03-26")
+
+    assert [t["name"] for t in old] == list(schemas)
+    assert all("outputSchema" not in t for t in old)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("version", [None, "2025-06-18"])
+def test_list_tools_keeps_object_output_schema_when_version_unknown_or_supported(version: str | None) -> None:
+    registry = MCPToolRegistry()
+    object_schema: dict[str, object] = {"type": "object"}
+    array_schema: dict[str, object] = {"type": "array", "items": {"type": "integer"}}
+
+    @registry.tool(output_schema=object_schema)
+    async def record() -> dict[str, int]:
+        return {}
+
+    @registry.tool(output_schema=array_schema)
+    async def numbers() -> list[int]:
+        return [1]
+
+    tools = {t["name"]: t for t in registry.list_tools(version)}
+
+    assert tools["record"]["outputSchema"] == object_schema
+    assert "outputSchema" not in tools["numbers"]
+
+
+@pytest.mark.unit
+def test_list_tools_default_keeps_object_output_schema() -> None:
+    registry = MCPToolRegistry()
+
+    @registry.tool(output_schema={"type": "object"})
+    async def record() -> dict[str, int]:
+        return {}
+
+    assert registry.list_tools()[0]["outputSchema"] == {"type": "object"}
