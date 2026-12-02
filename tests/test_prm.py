@@ -6,7 +6,7 @@ Covers PRM endpoint correctness, WWW-Authenticate header injection, and
 TypeError/ValueError guards on create_prm_router() and create_mcp_router().
 """
 
-import httpx
+import httpx2
 import pytest
 from fastapi import FastAPI
 
@@ -51,8 +51,8 @@ async def test_prm_endpoint_returns_rfc9728_json() -> None:
     prm_router = create_prm_router(metadata)
     app.include_router(prm_router)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.get("/.well-known/oauth-protected-resource")
 
     assert response.status_code == 200
@@ -75,8 +75,8 @@ async def test_prm_fields_match_configured_metadata() -> None:
     prm_router = create_prm_router(metadata)
     app.include_router(prm_router)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.get("/.well-known/oauth-protected-resource")
 
     assert response.status_code == 200
@@ -113,8 +113,8 @@ async def test_401_includes_www_authenticate_with_prm_url(registry: MCPToolRegis
     )
     app.include_router(mcp_router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.post(
             "/mcp",
             json={"jsonrpc": "2.0", "method": "ping", "id": 1},
@@ -141,8 +141,8 @@ async def test_no_prm_endpoint_when_not_configured(registry: MCPToolRegistry) ->
     mcp_router = create_mcp_router(registry)
     app.include_router(mcp_router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.get("/.well-known/oauth-protected-resource")
 
     assert response.status_code == 404
@@ -227,8 +227,8 @@ async def test_create_prm_router_from_mcp_router_endpoint_returns_correct_metada
     prm_router = create_prm_router(mcp=mcp)
     app.include_router(prm_router)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.get("/.well-known/oauth-protected-resource")
 
     assert response.status_code == 200
@@ -256,8 +256,8 @@ async def test_create_prm_router_keyword_metadata_arg_returns_correct_endpoint()
     prm_router = create_prm_router(oauth_resource_metadata=metadata)
     app.include_router(prm_router)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.get("/.well-known/oauth-protected-resource")
 
     assert response.status_code == 200

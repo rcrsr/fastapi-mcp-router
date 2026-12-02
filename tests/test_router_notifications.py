@@ -14,7 +14,7 @@ import asyncio
 import contextlib
 import time
 
-import httpx
+import httpx2
 import pytest
 from fastapi import FastAPI
 
@@ -290,8 +290,8 @@ async def test_initialize_capability_flags_stay_camel_case() -> None:
     app = FastAPI()
     app.include_router(mcp, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.post(
             "/mcp",
             json={
@@ -360,8 +360,8 @@ async def test_notification_reaches_active_sse_stream_within_one_dequeue_cycle()
     app = FastAPI()
     app.include_router(mcp, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as init_client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as init_client:
         init_response = await init_client.post(
             "/mcp",
             json={
@@ -376,8 +376,8 @@ async def test_notification_reaches_active_sse_stream_within_one_dequeue_cycle()
         session_id = init_response.headers["Mcp-Session-Id"]
 
     capture = SseCapture(app)
-    stream_transport = httpx.ASGITransport(app=capture)
-    async with httpx.AsyncClient(transport=stream_transport, base_url="http://test") as stream_client:
+    stream_transport = httpx2.ASGITransport(app=capture)
+    async with httpx2.AsyncClient(transport=stream_transport, base_url="http://test") as stream_client:
         stream_task = asyncio.create_task(
             stream_client.get(
                 "/mcp",

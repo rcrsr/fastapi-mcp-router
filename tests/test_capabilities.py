@@ -5,7 +5,7 @@ and `logging` based on the presence of a `session_store`, resource registry,
 and prompt registry.
 """
 
-import httpx
+import httpx2
 import pytest
 from fastapi import FastAPI
 
@@ -51,8 +51,8 @@ def _make_app(
 
 async def _post_initialize(app: FastAPI) -> dict:
     """POST an initialize request and return the parsed capabilities dict."""
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=_rpc(
@@ -186,8 +186,8 @@ _EXTENSIONS: dict[str, dict[str, object]] = {"io.example/ui": {"v": "1"}}
 
 
 async def _initialize_at(app: FastAPI, version: str) -> dict:
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=_rpc("initialize", {"protocolVersion": version, "clientInfo": {}, "capabilities": {}}),
@@ -203,8 +203,8 @@ async def _discover(app: FastAPI) -> dict:
         "io.modelcontextprotocol/protocolVersion": version,
         "io.modelcontextprotocol/clientCapabilities": {},
     }
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=_rpc("server/discover", {"_meta": meta}),

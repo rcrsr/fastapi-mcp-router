@@ -11,7 +11,7 @@
 - No prompts registered, method called -> MCPError -32601
 """
 
-import httpx
+import httpx2
 import pytest
 from fastapi import FastAPI
 
@@ -153,8 +153,8 @@ async def test_prompts_list_returns_name_description_arguments() -> None:
         return [{"role": "user", "content": f"Hello {username}"}]
 
     app = build_app_with_prompts(prompt_registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=make_jsonrpc("prompts/list"),
@@ -189,8 +189,8 @@ async def test_prompts_get_calls_handler_and_returns_messages() -> None:
         return [{"role": "user", "content": f"Hello {username}"}]
 
     app = build_app_with_prompts(prompt_registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=make_jsonrpc(
@@ -221,8 +221,8 @@ async def test_prompts_get_sync_handler_works() -> None:
         return [{"role": "assistant", "content": f"Topic: {topic}"}]
 
     app = build_app_with_prompts(prompt_registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=make_jsonrpc(
@@ -252,8 +252,8 @@ async def test_prompts_get_dict_content_passed_through() -> None:
         return [{"role": "user", "content": image_block}]
 
     app = build_app_with_prompts(prompt_registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=make_jsonrpc("prompts/get", params={"name": "image_prompt"}),
@@ -294,8 +294,8 @@ async def test_prompts_get_message_not_dict_returns_32603() -> None:
         return ["not a dict"]
 
     app = build_app_with_prompts(prompt_registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=make_jsonrpc("prompts/get", params={"name": "malformed_prompt"}),
@@ -325,8 +325,8 @@ async def test_initialize_includes_prompts_capability_when_registry_has_prompts(
         return [{"role": "user", "content": text}]
 
     app = build_app_with_prompts(prompt_registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=make_jsonrpc(
@@ -352,8 +352,8 @@ async def test_initialize_includes_prompts_capability_when_registry_has_prompts(
 async def test_initialize_no_prompts_capability_when_no_registry() -> None:
     """AC-33: initialize result.capabilities has no prompts key when no registry."""
     app = build_app_no_prompts()
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=make_jsonrpc(
@@ -375,8 +375,8 @@ async def test_initialize_no_prompts_capability_when_empty_registry() -> None:
     """AC-33: initialize result.capabilities has no prompts key when registry is empty."""
     empty_registry = PromptRegistry()
     app = build_app_with_prompts(empty_registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=make_jsonrpc(
@@ -402,8 +402,8 @@ async def test_initialize_no_prompts_capability_when_empty_registry() -> None:
 async def test_prompts_list_returns_32601_when_no_registry() -> None:
     """AC-33 / EC-8: prompts/list returns -32601 when no prompt registry provided."""
     app = build_app_no_prompts()
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=make_jsonrpc("prompts/list"),
@@ -420,8 +420,8 @@ async def test_prompts_list_returns_32601_when_no_registry() -> None:
 async def test_prompts_get_returns_32601_when_no_registry() -> None:
     """AC-33 / EC-8: prompts/get returns -32601 when no prompt registry provided."""
     app = build_app_no_prompts()
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=make_jsonrpc(
@@ -471,8 +471,8 @@ async def test_prompts_get_missing_required_arg_returns_32602() -> None:
         return [{"role": "user", "content": f"Hello {username}"}]
 
     app = build_app_with_prompts(prompt_registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=make_jsonrpc(
@@ -517,8 +517,8 @@ async def test_prompts_get_unknown_prompt_returns_32602() -> None:
         return [{"role": "user", "content": text}]
 
     app = build_app_with_prompts(prompt_registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=make_jsonrpc(
@@ -567,8 +567,8 @@ async def test_prompts_get_handler_exception_returns_32603() -> None:
         raise ValueError("internal failure")
 
     app = build_app_with_prompts(prompt_registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=make_jsonrpc(
@@ -614,8 +614,8 @@ async def test_prompts_list_returns_32601_when_registry_is_empty() -> None:
     """EC-8: prompts/list returns -32601 when the prompt registry has no prompts."""
     empty_registry = PromptRegistry()
     app = build_app_with_prompts(empty_registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=make_jsonrpc("prompts/list"),
@@ -670,9 +670,9 @@ async def test_prompts_list_endpoint_emits_icons_when_negotiated_version_support
     _register_prompt_with_icon(registry)
 
     app = build_app_with_prompts(registry)
-    transport = httpx.ASGITransport(app=app)
+    transport = httpx2.ASGITransport(app=app)
     headers = {**MCP_HEADERS, "MCP-Protocol-Version": "2025-11-25"}
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post("/mcp", json=make_jsonrpc("prompts/list"), headers=headers)
 
     body = resp.json()
@@ -687,8 +687,8 @@ async def test_prompts_list_endpoint_omits_icons_below_negotiated_version() -> N
     _register_prompt_with_icon(registry)
 
     app = build_app_with_prompts(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post("/mcp", json=make_jsonrpc("prompts/list"), headers=MCP_HEADERS)
 
     body = resp.json()
@@ -709,9 +709,9 @@ async def test_prompts_list_endpoint_omits_icons_when_no_protocol_version_header
     _register_prompt_with_icon(registry)
 
     app = build_app_with_prompts(registry)
-    transport = httpx.ASGITransport(app=app)
+    transport = httpx2.ASGITransport(app=app)
     headers = {k: v for k, v in MCP_HEADERS.items() if k != "MCP-Protocol-Version"}
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post("/mcp", json=make_jsonrpc("prompts/list"), headers=headers)
 
     body = resp.json()

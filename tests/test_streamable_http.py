@@ -15,7 +15,7 @@ Covers:
 - Client with protocolVersion: "2025-03-26" receives "2025-03-26" in response.
 
 SSE response reading strategy:
-  httpx.AsyncClient with ASGITransport accumulates SSE body automatically.
+  httpx2.AsyncClient with ASGITransport accumulates SSE body automatically.
   The body contains one or more 'data: ...' lines terminated by a blank line.
   Tests decode response.text to verify the SSE payload.
 """
@@ -24,7 +24,7 @@ import asyncio
 import json
 from datetime import datetime
 
-import httpx
+import httpx2
 import pytest
 from fastapi import FastAPI
 from starlette.requests import ClientDisconnect
@@ -67,10 +67,10 @@ def _build_stateful_app(store: InMemorySessionStore) -> FastAPI:
 
 
 async def _post_initialize(
-    client: httpx.AsyncClient,
+    client: httpx2.AsyncClient,
     extra_headers: dict[str, str] | None = None,
     params: dict[str, object] | None = None,
-) -> httpx.Response:
+) -> httpx2.Response:
     """POST initialize to /mcp and return the raw response.
 
     Args:
@@ -79,7 +79,7 @@ async def _post_initialize(
         params: JSON-RPC params dict (merged into the request body).
 
     Returns:
-        httpx.Response from the POST.
+        httpx2.Response from the POST.
     """
     headers = {"X-API-Key": "test-key", "MCP-Protocol-Version": "2025-06-18"}
     if extra_headers:
@@ -116,8 +116,8 @@ async def test_post_sse_accept_returns_streaming_response_with_headers() -> None
     app = _build_stateful_app(store)
 
     capture = SseCapture(app)
-    transport = httpx.ASGITransport(app=capture)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=capture)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await _post_initialize(
             client,
             extra_headers={"Accept": "text/event-stream"},
@@ -147,8 +147,8 @@ async def test_post_sse_body_contains_jsonrpc_data_event() -> None:
     store = InMemorySessionStore()
     app = _build_stateful_app(store)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await _post_initialize(
             client,
             extra_headers={"Accept": "text/event-stream"},
@@ -185,8 +185,8 @@ async def test_post_json_accept_returns_json_response() -> None:
     store = InMemorySessionStore()
     app = _build_stateful_app(store)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await _post_initialize(
             client,
             extra_headers={"Accept": "application/json"},
@@ -220,8 +220,8 @@ async def test_initialize_stores_client_info_in_session() -> None:
 
     client_info = {"name": "test-client", "version": "1.0"}
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await _post_initialize(
             client,
             params={"clientInfo": client_info},
@@ -254,8 +254,8 @@ async def test_initialize_stores_capabilities_in_session() -> None:
 
     capabilities = {"roots": {"listChanged": True}}
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await _post_initialize(
             client,
             params={"capabilities": capabilities},
@@ -364,9 +364,9 @@ async def test_legacy_sse_true_get_returns_200_sse_stream() -> None:
 
     fastapi_app = _build_legacy_sse_app()
     capture = SseCapture(fastapi_app)
-    transport = httpx.ASGITransport(app=capture)
+    transport = httpx2.ASGITransport(app=capture)
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         task = asyncio.create_task(client.get("/mcp", headers={"Authorization": "Bearer test-token"}))
 
         with contextlib.suppress(asyncio.TimeoutError):
@@ -397,8 +397,8 @@ async def test_legacy_sse_false_get_returns_405() -> None:
     store = InMemorySessionStore()
     app = _build_stateful_app(store)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.get(
             "/mcp",
             headers={"X-API-Key": "test-key"},
@@ -428,8 +428,8 @@ async def test_legacy_sse_true_serves_both_get_and_post() -> None:
 
     # Verify GET returns 200
     capture = SseCapture(fastapi_app)
-    transport_get = httpx.ASGITransport(app=capture)
-    async with httpx.AsyncClient(transport=transport_get, base_url="http://test") as client:
+    transport_get = httpx2.ASGITransport(app=capture)
+    async with httpx2.AsyncClient(transport=transport_get, base_url="http://test") as client:
         task = asyncio.create_task(client.get("/mcp", headers={"Authorization": "Bearer test-token"}))
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(asyncio.shield(capture.headers_received.wait()), timeout=5.0)
@@ -440,8 +440,8 @@ async def test_legacy_sse_true_serves_both_get_and_post() -> None:
     assert capture.status_code == 200, f"GET /mcp expected 200, got {capture.status_code}"
 
     # Verify POST returns 200 with SSE accept header
-    transport_post = httpx.ASGITransport(app=fastapi_app)
-    async with httpx.AsyncClient(transport=transport_post, base_url="http://test") as client:
+    transport_post = httpx2.ASGITransport(app=fastapi_app)
+    async with httpx2.AsyncClient(transport=transport_post, base_url="http://test") as client:
         response = await client.post(
             "/mcp",
             json={
@@ -482,8 +482,8 @@ async def test_protocol_version_2025_03_26_reflected_in_response() -> None:
     app = FastAPI()
     app.include_router(mcp_router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.post(
             "/mcp",
             json={
@@ -523,8 +523,8 @@ async def test_post_sse_accept_stateless_returns_json_response() -> None:
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.post(
             "/mcp",
             json={
@@ -569,8 +569,8 @@ async def test_initialize_without_client_info_stores_empty_dict() -> None:
     store = InMemorySessionStore()
     app = _build_stateful_app(store)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await _post_initialize(client)
 
     assert response.status_code == 200
@@ -598,8 +598,8 @@ async def test_initialize_without_capabilities_stores_empty_dict() -> None:
     store = InMemorySessionStore()
     app = _build_stateful_app(store)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await _post_initialize(client)
 
     assert response.status_code == 200
@@ -629,8 +629,8 @@ async def test_post_combined_accept_header_chooses_sse() -> None:
     store = InMemorySessionStore()
     app = _build_stateful_app(store)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await _post_initialize(
             client,
             extra_headers={"Accept": "application/json, text/event-stream"},
@@ -659,8 +659,8 @@ async def test_post_unknown_accept_header_defaults_to_json() -> None:
     store = InMemorySessionStore()
     app = _build_stateful_app(store)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await _post_initialize(
             client,
             extra_headers={"Accept": "text/xml"},
@@ -693,8 +693,8 @@ async def test_concurrent_post_sse_requests_get_distinct_session_ids() -> None:
     store = InMemorySessionStore()
     app = _build_stateful_app(store)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response_a, response_b = await asyncio.gather(
             _post_initialize(client, extra_headers={"Accept": "text/event-stream"}),
             _post_initialize(client, extra_headers={"Accept": "text/event-stream"}),
@@ -756,8 +756,8 @@ async def test_mcp_2025_06_18_full_lifecycle_initialize_sse_then_tools_call() ->
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         # Step 1: POST initialize with Accept: text/event-stream
         init_response = await client.post(
             "/mcp",
@@ -956,7 +956,7 @@ def _stream_app(registry: MCPToolRegistry, store: InMemorySessionStore, sampling
 
 async def _initialize(app: FastAPI, capabilities: dict[str, object] | None = None) -> str:
     """Initialize a session over JSON and return its session ID."""
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post(
             "/mcp",
             headers=_AUTH_HEADERS,
@@ -970,8 +970,8 @@ async def _initialize(app: FastAPI, capabilities: dict[str, object] | None = Non
     return response.headers["mcp-session-id"]
 
 
-async def _post_json(app: FastAPI, session_id: str, body: dict[str, object]) -> httpx.Response:
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+async def _post_json(app: FastAPI, session_id: str, body: dict[str, object]) -> httpx2.Response:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         return await client.post("/mcp", headers={**_AUTH_HEADERS, "Mcp-Session-Id": session_id}, json=body)
 
 
@@ -1238,7 +1238,7 @@ async def test_stateless_context_log_is_noop_and_elicit_returns_32601() -> None:
 
     app = FastAPI()
     app.include_router(create_mcp_router(registry), prefix="/mcp")
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         logged = await client.post("/mcp", headers=_SSE_HEADERS, json=_call_body("logs"))
         elicited = await client.post("/mcp", headers=_SSE_HEADERS, json=_call_body("asks"))
 

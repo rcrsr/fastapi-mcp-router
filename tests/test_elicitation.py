@@ -14,7 +14,7 @@ import asyncio
 from typing import cast
 from unittest.mock import patch
 
-import httpx
+import httpx2
 import pytest
 from fastapi import FastAPI
 
@@ -62,11 +62,11 @@ def _make_stateful_app(
     return app
 
 
-async def _initialize_session(client: httpx.AsyncClient) -> str:
+async def _initialize_session(client: httpx2.AsyncClient) -> str:
     """Send initialize request and return the Mcp-Session-Id header value.
 
     Args:
-        client: Configured httpx.AsyncClient for the stateful app.
+        client: Configured httpx2.AsyncClient for the stateful app.
 
     Returns:
         Session ID string from the Mcp-Session-Id response header.
@@ -87,7 +87,7 @@ async def _initialize_session(client: httpx.AsyncClient) -> str:
 # ---------------------------------------------------------------------------
 
 
-async def _post_client_elicitation(client: httpx.AsyncClient, headers: dict[str, str]) -> dict:
+async def _post_client_elicitation(client: httpx2.AsyncClient, headers: dict[str, str]) -> dict:
     """POST a client-originated elicitation/create and return the JSON body."""
     resp = await client.post(
         "/mcp",
@@ -107,8 +107,8 @@ async def _post_client_elicitation(client: httpx.AsyncClient, headers: dict[str,
 @pytest.mark.asyncio
 async def test_client_sent_elicitation_create_stateless_returns_method_not_found() -> None:
     app = _make_stateless_app(MCPToolRegistry())
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         body = await _post_client_elicitation(client, _HEADERS)
 
     assert body["error"]["code"] == -32601
@@ -119,8 +119,8 @@ async def test_client_sent_elicitation_create_stateless_returns_method_not_found
 @pytest.mark.asyncio
 async def test_client_sent_elicitation_create_stateful_returns_method_not_found() -> None:
     app = _make_stateful_app(MCPToolRegistry(), InMemorySessionStore())
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
         body = await _post_client_elicitation(client, {**_HEADERS, "Mcp-Session-Id": session_id})
 
@@ -637,8 +637,8 @@ async def test_tool_ctx_elicit_roundtrip_in_json_mode() -> None:
         return f"{answer['action']}:{answer['content']['ok']}"
 
     app = _make_stateful_app(registry, store)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         init = await client.post(
             "/mcp",
             json={
@@ -841,9 +841,9 @@ async def test_legacy_session_non_object_elicitation_reply_raises_invalid_params
         return "no error"
 
     app = _make_stateful_app(registry, store)
-    transport = httpx.ASGITransport(app=app)
+    transport = httpx2.ASGITransport(app=app)
     reply_statuses: list[int] = []
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         init = await client.post(
             "/mcp",
             json={

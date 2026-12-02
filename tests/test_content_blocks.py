@@ -8,14 +8,14 @@ cover handle_tools_call routing content-block tool results through the
 builder with the negotiated version, including mixed-content ordering.
 
 Integration tests cover the same behavior through a real HTTP round trip
-(httpx.AsyncClient against a mounted FastAPI app), per the unit/integration
+(httpx2.AsyncClient against a mounted FastAPI app), per the unit/integration
 split pattern established by the removed tests/test_roots.py.
 """
 
 import json
 from typing import cast
 
-import httpx
+import httpx2
 import pytest
 from fastapi import BackgroundTasks, FastAPI, Request
 from pydantic import ValidationError
@@ -378,8 +378,8 @@ async def test_tools_call_image_content_over_http_flat_shape():
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(
         transport=transport,
         base_url="http://test",
         headers={"X-API-Key": "test-key", "MCP-Protocol-Version": "2025-11-25"},
@@ -407,8 +407,8 @@ async def test_tools_call_audio_content_over_http_flat_shape():
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(
         transport=transport,
         base_url="http://test",
         headers={"X-API-Key": "test-key", "MCP-Protocol-Version": "2025-11-25"},
@@ -436,8 +436,8 @@ async def test_tools_call_resource_link_content_over_http_flat_shape():
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(
         transport=transport,
         base_url="http://test",
         headers={"X-API-Key": "test-key", "MCP-Protocol-Version": "2025-11-25"},
@@ -473,8 +473,8 @@ async def test_tools_call_resource_link_content_with_icon_over_http_flat_shape()
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(
         transport=transport,
         base_url="http://test",
         headers={"X-API-Key": "test-key", "MCP-Protocol-Version": "2025-11-25"},
@@ -515,8 +515,8 @@ async def test_tools_call_all_content_blocks_emitted_over_http_for_older_clients
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(
         transport=transport,
         base_url="http://test",
         headers={"X-API-Key": "test-key", "MCP-Protocol-Version": protocol_version},

@@ -96,7 +96,7 @@ tasks.py (imports exceptions only; router.py imports it)
 ## Testing
 
 - Tests use pytest + pytest-asyncio.
-- Integration tests use `httpx.AsyncClient` with FastAPI `TestClient`.
+- Integration tests use `httpx2.AsyncClient` with FastAPI `TestClient`.
 - Tests use `@pytest.mark.unit` and `@pytest.mark.integration` markers.
 - Async test functions use explicit `@pytest.mark.asyncio` decorator (`asyncio_mode = "auto"` is NOT configured).
 - Key test files: `test_streamable_http.py` (Streamable HTTP transport), `test_telemetry.py` (OTel), `test_sse_streaming.py` (legacy SSE).

@@ -3,7 +3,7 @@
 Covers AC-35, AC-36, AC-37, AC-38, AC-40, AC-75, AC-76, EC-13, EC-14.
 """
 
-import httpx
+import httpx2
 import pydantic
 import pytest
 from fastapi import APIRouter, FastAPI
@@ -70,8 +70,8 @@ async def test_mcp_tool_decorator_callable_via_http() -> None:
     app = FastAPI()
     app.include_router(mcp, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=_rpc("tools/call", {"name": "echo", "arguments": {"message": "hello"}}),
@@ -109,8 +109,8 @@ async def test_mcp_tool_decorator_forwards_output_schema_title_and_icons() -> No
     app = FastAPI()
     app.include_router(mcp, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         listed = await client.post("/mcp", json=_rpc("tools/list"), headers=_LIST_HEADERS)
         called = await client.post(
             "/mcp",
@@ -152,8 +152,8 @@ async def test_mcp_tool_decorator_bare_omits_optional_metadata() -> None:
     app = FastAPI()
     app.include_router(mcp, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         listed = await client.post("/mcp", json=_rpc("tools/list"), headers=_LIST_HEADERS)
 
     tool = listed.json()["result"]["tools"][0]
@@ -181,8 +181,8 @@ async def test_mcp_resource_decorator_callable_via_http() -> None:
     app = FastAPI()
     app.include_router(mcp, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=_rpc("resources/read", {"uri": "docs://intro"}),
@@ -216,8 +216,8 @@ async def test_mcp_prompt_decorator_callable_via_http() -> None:
     app = FastAPI()
     app.include_router(mcp, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=_rpc("prompts/get", {"name": "greet", "arguments": {"username": "Alice"}}),
@@ -273,8 +273,8 @@ async def test_add_resource_provider_included_in_resources_list() -> None:
     app = FastAPI()
     app.include_router(mcp, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=_rpc("resources/list"),
@@ -301,8 +301,8 @@ async def test_include_router_mounts_post_endpoint() -> None:
     app = FastAPI()
     app.include_router(mcp, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=_rpc("ping"),
@@ -320,8 +320,8 @@ async def test_include_router_mounts_get_endpoint() -> None:
     app = FastAPI()
     app.include_router(mcp, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.get("/mcp", headers=_MCP_HEADERS)
 
     # Stateless mode returns 405 or 200; any non-404 means the route is mounted.

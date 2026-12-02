@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
-import httpx
+import httpx2
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
@@ -116,7 +116,7 @@ def post_mcp(
     body: Mapping[str, object],
     protocol_version: str = "2025-06-18",
     auth_header: str | None = "test-api-key",
-) -> httpx.Response:
+) -> httpx2.Response:
     """Post MCP request with protocol header and authentication.
 
     Args:
@@ -1249,7 +1249,7 @@ def test_get_endpoint_sse_with_auth_returns_server_info(client: TestClient):
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_client_disconnect_during_body_read_returns_gracefully(
-    auth_client: httpx.AsyncClient,
+    auth_client: httpx2.AsyncClient,
 ) -> None:
     """Test ClientDisconnect during request.body() read returns HTTP 499 with empty body."""
     from unittest.mock import AsyncMock, patch
@@ -1291,8 +1291,8 @@ async def test_tool_raises_unexpected_exception_returns_32603(
     mcp_router = create_mcp_router(registry, auth_validator=auth_validator)
     fastapi_app.include_router(mcp_router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=fastapi_app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as local_client:
+    transport = httpx2.ASGITransport(app=fastapi_app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as local_client:
         response = await local_client.post(
             "/mcp",
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "boom", "arguments": {}}},
@@ -1339,8 +1339,8 @@ async def test_session_creation_failure_returns_500() -> None:
     )
     fastapi_app.include_router(mcp_router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=fastapi_app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as local_client:
+    transport = httpx2.ASGITransport(app=fastapi_app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as local_client:
         response = await local_client.post(
             "/mcp",
             json={
@@ -1363,7 +1363,7 @@ async def test_session_creation_failure_returns_500() -> None:
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_notifications_cancelled_returns_202(
-    auth_client: httpx.AsyncClient,
+    auth_client: httpx2.AsyncClient,
 ) -> None:
     """Test notifications/cancelled returns HTTP 202 with empty body."""
     response = await auth_client.post(
@@ -1400,8 +1400,8 @@ async def test_tools_call_with_array_arguments_returns_32602(
     mcp_router = create_mcp_router(registry, auth_validator=auth_validator)
     fastapi_app.include_router(mcp_router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=fastapi_app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as local_client:
+    transport = httpx2.ASGITransport(app=fastapi_app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as local_client:
         response = await local_client.post(
             "/mcp",
             json={
@@ -1439,8 +1439,8 @@ async def test_tools_call_with_string_arguments_returns_32602(
     mcp_router = create_mcp_router(registry, auth_validator=auth_validator)
     fastapi_app.include_router(mcp_router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=fastapi_app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as local_client:
+    transport = httpx2.ASGITransport(app=fastapi_app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as local_client:
         response = await local_client.post(
             "/mcp",
             json={
@@ -1476,8 +1476,8 @@ async def test_unexpected_value_error_in_handler_returns_32603() -> None:
     mcp_router = create_mcp_router(registry, auth_validator=auth_validator)
     app.include_router(mcp_router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         with patch("fastapi_mcp_router.router.handle_tools_list", side_effect=ValueError("unexpected value error")):
             response = await client.post(
                 "/mcp",
@@ -1509,8 +1509,8 @@ async def test_unexpected_runtime_error_in_handler_returns_32603() -> None:
     mcp_router = create_mcp_router(registry, auth_validator=auth_validator)
     app.include_router(mcp_router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         with patch("fastapi_mcp_router.router.handle_tools_list", side_effect=RuntimeError("unexpected router error")):
             response = await client.post(
                 "/mcp",
@@ -1534,7 +1534,7 @@ async def test_sampling_reply_post_returns_202_empty_and_resolves_waiting_call()
     final_response = {"model": "m", "role": "assistant", "content": {"type": "text", "text": "pong"}}
     session_ids: list[str] = []
     sampled: list[dict] = []
-    replies: list[httpx.Response] = []
+    replies: list[httpx2.Response] = []
     headers = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
 
     async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
@@ -1560,7 +1560,7 @@ async def test_sampling_reply_post_returns_202_empty_and_resolves_waiting_call()
         prefix="/mcp",
     )
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         init = await client.post(
             "/mcp", json={"jsonrpc": "2.0", "method": "initialize", "id": 1, "params": {}}, headers=headers
         )

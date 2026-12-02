@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import cast
 
-import httpx
+import httpx2
 import pytest
 from fastapi import FastAPI
 
@@ -207,8 +207,8 @@ def _build(
     return mcp, app, session_store
 
 
-def _client(app: FastAPI) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test", headers=AUTH)
+def _client(app: FastAPI) -> httpx2.AsyncClient:
+    return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test", headers=AUTH)
 
 
 async def _post_listen(
@@ -216,7 +216,7 @@ async def _post_listen(
     notifications: object,
     headers: dict[str, str] | None = None,
     caps: dict[str, object] | None = None,
-) -> httpx.Response:
+) -> httpx2.Response:
     async with _client(app) as client:
         return await client.post(
             "/mcp",
@@ -906,29 +906,29 @@ async def test_stateless_get_is_still_405() -> None:
 
 
 async def _task_rpc(
-    client: httpx.AsyncClient,
+    client: httpx2.AsyncClient,
     method: str,
     params: dict[str, object],
     name: str,
     api_key: str = "test-key",
-) -> httpx.Response:
+) -> httpx2.Response:
     body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": {**params, "_meta": _meta(DECLARED_CAPS)}}
     headers = {"MCP-Protocol-Version": VERSION, "Mcp-Method": method, "Mcp-Name": name, "X-API-Key": api_key}
     return await client.post("/mcp", json=body, headers=headers)
 
 
 async def _create_task(
-    client: httpx.AsyncClient, tool: str, arguments: dict[str, object] | None = None, api_key: str = "test-key"
+    client: httpx2.AsyncClient, tool: str, arguments: dict[str, object] | None = None, api_key: str = "test-key"
 ) -> str:
     response = await _task_rpc(client, "tools/call", {"name": tool, "arguments": arguments or {}}, tool, api_key)
     return response.json()["result"]["taskId"]
 
 
-async def _get_task(client: httpx.AsyncClient, task_id: str) -> dict[str, object]:
+async def _get_task(client: httpx2.AsyncClient, task_id: str) -> dict[str, object]:
     return (await _task_rpc(client, "tasks/get", {"taskId": task_id}, task_id)).json()["result"]
 
 
-async def _wait_for_status(client: httpx.AsyncClient, task_id: str, status: str) -> None:
+async def _wait_for_status(client: httpx2.AsyncClient, task_id: str, status: str) -> None:
     async def _until() -> None:
         while (await _get_task(client, task_id))["status"] != status:
             await asyncio.sleep(0.005)

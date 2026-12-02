@@ -18,7 +18,7 @@ from typing import Any
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
-import httpx
+import httpx2
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI, Request
@@ -38,12 +38,12 @@ class StatefulApp:
 
     Attributes:
         app: FastAPI app configured with session callbacks.
-        client: httpx.AsyncClient backed by ASGITransport.
+        client: httpx2.AsyncClient backed by ASGITransport.
         session_store: In-memory session store backing the app.
     """
 
     app: FastAPI
-    client: httpx.AsyncClient
+    client: httpx2.AsyncClient
     session_store: dict[str, McpSessionData]
 
 
@@ -127,8 +127,8 @@ async def stateful_app_fixture() -> AsyncGenerator[StatefulApp]:
         StatefulApp with app, client, and session_store configured.
     """
     fastapi_app, session_store = _build_stateful_app(event_subscriber=None)
-    transport = httpx.ASGITransport(app=fastapi_app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as async_client:
+    transport = httpx2.ASGITransport(app=fastapi_app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as async_client:
         yield StatefulApp(app=fastapi_app, client=async_client, session_store=session_store)
 
 
@@ -137,7 +137,7 @@ async def stateful_app_fixture() -> AsyncGenerator[StatefulApp]:
 # ---------------------------------------------------------------------------
 
 
-async def _create_session(client: httpx.AsyncClient) -> str:
+async def _create_session(client: httpx2.AsyncClient) -> str:
     """Send an initialize POST and return the Mcp-Session-Id header value.
 
     Args:
@@ -184,9 +184,9 @@ async def _run_sse_capture(
         SseCapture instance populated with status_code, headers, and chunks.
     """
     capture = SseCapture(app)
-    transport = httpx.ASGITransport(app=capture)
+    transport = httpx2.ASGITransport(app=capture)
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         task = asyncio.create_task(client.get("/mcp", headers=headers))
 
         with contextlib.suppress(asyncio.TimeoutError):
@@ -231,9 +231,9 @@ async def test_sse_delivers_subscriber_events() -> None:
         yield (1, {"jsonrpc": "2.0", "method": "notifications/tools/list_changed", "params": {}})
 
     fastapi_app, _ = _build_stateful_app(event_subscriber=event_subscriber)
-    transport = httpx.ASGITransport(app=fastapi_app)
+    transport = httpx2.ASGITransport(app=fastapi_app)
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _create_session(client)
 
     capture = await _run_sse_capture(
@@ -280,9 +280,9 @@ async def test_sse_event_format() -> None:
         yield (7, payload)
 
     fastapi_app, _ = _build_stateful_app(event_subscriber=event_subscriber)
-    transport = httpx.ASGITransport(app=fastapi_app)
+    transport = httpx2.ASGITransport(app=fastapi_app)
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _create_session(client)
 
     capture = await _run_sse_capture(
@@ -333,9 +333,9 @@ async def test_sse_last_event_id_passed_to_subscriber() -> None:
         yield  # make this an async generator
 
     fastapi_app, _ = _build_stateful_app(event_subscriber=event_subscriber)
-    transport = httpx.ASGITransport(app=fastapi_app)
+    transport = httpx2.ASGITransport(app=fastapi_app)
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _create_session(client)
 
     await _run_sse_capture(
@@ -376,9 +376,9 @@ async def test_sse_idle_subscriber_still_delivers_later_event(monkeypatch: pytes
         yield 1, {"late": True}
 
     fastapi_app, _ = _build_stateful_app(event_subscriber=event_subscriber)
-    transport = httpx.ASGITransport(app=fastapi_app)
+    transport = httpx2.ASGITransport(app=fastapi_app)
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _create_session(client)
 
     monkeypatch.setattr("fastapi_mcp_router.router._SSE_POLL_SECONDS", 0.01)
@@ -419,9 +419,9 @@ async def test_sse_keepalive_at_30s_interval(monkeypatch: pytest.MonkeyPatch) ->
         yield  # make this an async generator
 
     fastapi_app, _ = _build_stateful_app(event_subscriber=event_subscriber)
-    transport = httpx.ASGITransport(app=fastapi_app)
+    transport = httpx2.ASGITransport(app=fastapi_app)
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _create_session(client)
 
     monkeypatch.setattr("fastapi_mcp_router.router._SSE_POLL_SECONDS", 0.001)
@@ -456,9 +456,9 @@ async def test_sse_client_disconnect_logged(caplog: Any) -> None:
     import logging
 
     fastapi_app, _ = _build_stateful_app(event_subscriber=None)
-    transport = httpx.ASGITransport(app=fastapi_app)
+    transport = httpx2.ASGITransport(app=fastapi_app)
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _create_session(client)
 
     with caplog.at_level(logging.INFO, logger="fastapi_mcp_router.router"):
@@ -495,9 +495,9 @@ async def test_sse_keepalive_only_when_no_subscriber() -> None:
     contains a keepalive and no application event lines.
     """
     fastapi_app, _ = _build_stateful_app(event_subscriber=None)
-    transport = httpx.ASGITransport(app=fastapi_app)
+    transport = httpx2.ASGITransport(app=fastapi_app)
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _create_session(client)
 
     with patch("fastapi_mcp_router.router._SSE_POLL_SECONDS", 0.001):
@@ -546,9 +546,9 @@ async def test_sse_empty_generator_closes_cleanly() -> None:
         yield  # make this an async generator
 
     fastapi_app, _ = _build_stateful_app(event_subscriber=empty_subscriber)
-    transport = httpx.ASGITransport(app=fastapi_app)
+    transport = httpx2.ASGITransport(app=fastapi_app)
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _create_session(client)
 
     capture = await _run_sse_capture(
@@ -594,9 +594,9 @@ async def test_sse_last_event_id_zero_passed_as_int() -> None:
         yield  # make this an async generator
 
     fastapi_app, _ = _build_stateful_app(event_subscriber=event_subscriber)
-    transport = httpx.ASGITransport(app=fastapi_app)
+    transport = httpx2.ASGITransport(app=fastapi_app)
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _create_session(client)
 
     await _run_sse_capture(
@@ -644,9 +644,9 @@ async def test_sse_last_event_id_absent_passed_as_none() -> None:
         yield  # make this an async generator
 
     fastapi_app, _ = _build_stateful_app(event_subscriber=event_subscriber)
-    transport = httpx.ASGITransport(app=fastapi_app)
+    transport = httpx2.ASGITransport(app=fastapi_app)
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _create_session(client)
 
     await _run_sse_capture(

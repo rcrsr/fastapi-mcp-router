@@ -10,7 +10,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-import httpx
+import httpx2
 import pytest
 from fastapi import FastAPI, Request
 
@@ -115,7 +115,7 @@ def _build_app(
     return fastapi_app, session_store
 
 
-async def _create_session(client: httpx.AsyncClient) -> str:
+async def _create_session(client: httpx2.AsyncClient) -> str:
     """Send an initialize POST and return the Mcp-Session-Id header value.
 
     Args:
@@ -171,15 +171,15 @@ async def test_shutdown_event_stops_event_stream() -> None:
         yield  # pragma: no cover  — makes this an async generator
 
     fastapi_app, _ = _build_app(shutdown_event, event_subscriber=blocking_subscriber)
-    transport = httpx.ASGITransport(app=fastapi_app)
+    transport = httpx2.ASGITransport(app=fastapi_app)
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _create_session(client)
 
     capture = SseCapture(fastapi_app)
-    sse_transport = httpx.ASGITransport(app=capture)
+    sse_transport = httpx2.ASGITransport(app=capture)
 
-    async with httpx.AsyncClient(transport=sse_transport, base_url="http://test") as sse_client:
+    async with httpx2.AsyncClient(transport=sse_transport, base_url="http://test") as sse_client:
         sse_task = asyncio.create_task(
             sse_client.get(
                 "/mcp",
@@ -221,15 +221,15 @@ async def test_shutdown_event_stops_keepalive_only_stream() -> None:
     shutdown_event = asyncio.Event()
 
     fastapi_app, _ = _build_app(shutdown_event, event_subscriber=None)
-    transport = httpx.ASGITransport(app=fastapi_app)
+    transport = httpx2.ASGITransport(app=fastapi_app)
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _create_session(client)
 
     capture = SseCapture(fastapi_app)
-    sse_transport = httpx.ASGITransport(app=capture)
+    sse_transport = httpx2.ASGITransport(app=capture)
 
-    async with httpx.AsyncClient(transport=sse_transport, base_url="http://test") as sse_client:
+    async with httpx2.AsyncClient(transport=sse_transport, base_url="http://test") as sse_client:
         sse_task = asyncio.create_task(
             sse_client.get(
                 "/mcp",
@@ -314,11 +314,11 @@ def test_keepalive_only_stream_honours_shutdown_event_across_event_loops(monkeyp
     fastapi_app, _ = _build_app(shutdown_event, event_subscriber=None)
     headers_template = {"Authorization": "Bearer test-token"}
 
-    async def open_stream() -> tuple[SseCapture, asyncio.Task[httpx.Response], httpx.AsyncClient]:
-        client = httpx.AsyncClient(transport=httpx.ASGITransport(app=fastapi_app), base_url="http://test")
+    async def open_stream() -> tuple[SseCapture, asyncio.Task[httpx2.Response], httpx2.AsyncClient]:
+        client = httpx2.AsyncClient(transport=httpx2.ASGITransport(app=fastapi_app), base_url="http://test")
         session_id = await _create_session(client)
         capture = SseCapture(fastapi_app)
-        sse_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=capture), base_url="http://test")
+        sse_client = httpx2.AsyncClient(transport=httpx2.ASGITransport(app=capture), base_url="http://test")
         task = asyncio.create_task(sse_client.get("/mcp", headers={**headers_template, "Mcp-Session-Id": session_id}))
         await asyncio.wait_for(capture.headers_received.wait(), timeout=5.0)
         return capture, task, sse_client
@@ -331,7 +331,7 @@ def test_keepalive_only_stream_honours_shutdown_event_across_event_loops(monkeyp
             await task
         await sse_client.aclose()
 
-    async def second_loop() -> tuple[SseCapture, httpx.Response]:
+    async def second_loop() -> tuple[SseCapture, httpx2.Response]:
         capture, task, sse_client = await open_stream()
         await asyncio.sleep(0.1)  # let the stream block before the event is set
         shutdown_event.set()
