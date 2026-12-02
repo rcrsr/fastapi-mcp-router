@@ -41,18 +41,9 @@ Git hooks live in `lefthook.yml`: pre-commit runs ruff on staged files, commit-m
 
 ## Architecture
 
-The package modules follow this dependency flow:
+Dependency flow is downward from `router.py`; leaf modules (`protocol.py`, `types.py`, `exceptions.py`, `telemetry.py`) import no internal modules; never import upward at module top level.
 
-```
-router.py → registry.py → exceptions.py
-    ↓            ↓
-protocol.py   types.py
-    ↓
-telemetry.py (leaf, zero internal imports)
-    ↓
-session.py, resources.py, prompts.py
-tasks.py (imports exceptions only; router.py imports it)
-```
+Keep `fastapi_mcp_router/` flat: no sub-packages and no `utils`/`helpers` modules; add code to the module that owns the concern.
 
 **router.py** — `create_mcp_router()` factory and `MCPRouter` class. Dispatches inbound MCP methods (plus outbound `sampling/createMessage` and `elicitation/create`). Streamable HTTP POST returns `JSONResponse` or `StreamingResponse` based on `Accept` header. `legacy_sse=True` registers GET endpoint for backward compatibility. OTel instrumentation via `telemetry.py`.
 
@@ -76,22 +67,15 @@ tasks.py (imports exceptions only; router.py imports it)
 
 ## Key Patterns
 
-- `tools/call` POST with `Accept: text/event-stream` and a session store streams multiple SSE frames (progress, log, sampling, elicitation, then the final response); JSON-mode POSTs use the session queue.
-- Streamable HTTP: POST with `Accept: text/event-stream` returns `StreamingResponse`; without returns `JSONResponse`.
-- `legacy_sse=True` registers SSE GET endpoint alongside Streamable HTTP POST. Default is `False`.
-- JSON-RPC responses use HTTP 200. Errors are at the protocol level, not HTTP status codes. Client responses and notifications POSTed to the server return 202 with an empty body.
-- Invalid tool arguments: `MCPError` `-32602` from the registry; the router returns it as `isError: true` on 2025-11-25+ and as a JSON-RPC error on earlier versions.
-- Unknown tool (or one excluded by `tool_filter`) on `tools/call` is a `-32602` protocol error; a tool result that is not strict JSON (NaN, non-serializable) becomes an `isError` result.
-- Tool handlers can be sync or async. Registry detects and handles both.
-- `ToolFilter` callback enables per-connection tool filtering (e.g., OAuth vs API key scopes).
-- Auth validation uses `auth_validator` callback passed to `create_mcp_router()`.
-- Protocol versions supported: `2026-07-28` (stateless core), `2025-11-25`, `2025-06-18`, `2025-03-26`. Legacy requests clamp to the highest legacy version <= the request; stateless versions (>= 2026-07-28, or non-date version with `_meta` protocolVersion) are never clamped and unsupported ones return -32022.
-- Stateless 2026-07-28 core: no `initialize` or session; classified per request in `_is_stateless_request`, validated by `_stateless_rejection` (400 for validation errors, 404 `-32601` for unroutable methods, -32021 is 400 before any SSE frame, other errors 200), `server/discover` branch in `_dispatch_method`, results stamped with `resultType` (plus `ttlMs`/`cacheScope` on cacheable methods), GET/DELETE return 405, `x-mcp-header` validated at registration and checked against `Mcp-Param-*` headers. `ToolContext` is bound per request (progress/log on the POST's SSE stream, sample/elicit/list_roots raise -32021 for undeclared capabilities, otherwise return an input-required result). MRTR (SEP-2322) is supported for `tools/call` and `prompts/get`: `ToolContext.sample/elicit/elicit_url/list_roots` return an `input_required` result with an HMAC-signed `requestState` (`request_state_secret`) and the handler re-runs on retry. `elicit_url` (URL-mode elicitation, no `content`, `accept` is consent only) exists on stateless requests only, is checked against the declared `elicitation` modes (`{}` is form only; a missing mode is -32021 `requiredCapabilities`), and raises -32601 on legacy requests. `subscriptions/listen` (needs `session_store` and `Accept: text/event-stream`) is served by `_serve_subscriptions_listen`: it creates an owner-bound 2026-07-28 session in the store (visible in `list_sessions()`), acks the honored filter keys (`toolsListChanged`, `promptsListChanged`, `resourcesListChanged`, `resourceSubscriptions`, and `taskIds` for the tasks extension: owner-checked, a snapshot then changes through an in-process feed), tags frames with `_meta` `subscriptionId`, polls the session queue, and deletes the session when the stream ends, caps open streams per caller (`max_listen_streams_per_caller`, per process, 429), and ends with a JSON-RPC error frame on a store error; `notify_*` reach it through the store. Tasks (extension `io.modelcontextprotocol/tasks`) are enabled by putting that key in `extensions`; a tool with `task_support` other than `forbidden` becomes a task when its handler calls `await ctx.start_task()` (task records live in the `TaskStore`, per process with the default `InMemoryTaskStore`; the running handler, pending input, and notifications stay per process), `tasks/get`, `tasks/update`, and `tasks/cancel` are routable only then, and `tasks/result` and `tasks/list` return `-32601`.
-- Sessions are bound to the caller that initialized them (`Session.owner`); a different caller gets 404, and legacy DELETE requires authentication (401 otherwise).
-- Public API is defined in `__init__.py` via `__all__`.
-- OTel tracing is optional: `enable_telemetry=True` (default) emits spans when `opentelemetry-api` is installed. Install via `pip install fastapi-mcp-router[otel]`. `tools/call` extracts inbound `traceparent`/`tracestate` from `params._meta` as the span's parent context (`extract_trace_context=False` disables; `baggage` only with `extract_baggage=True`, which also needs `extract_trace_context` and `enable_telemetry`). Neither `outputSchema` nor `structuredContent` is emitted below 2025-06-18. Non-object `outputSchema`/`structuredContent` are emitted only on 2026-07-28+; legacy versions omit an `outputSchema` whose top-level `type` is not `object` (typeless schemas are kept) and return text-only results for non-object values.
-- `extensions` kwarg (`create_mcp_router()`/`MCPRouter`) advertises `capabilities.extensions` in `server/discover` and in `initialize` (the tasks key is omitted from `initialize`); validated and deep-copied at construction (`ValueError` on bad input).
-- `task_store` kwarg (`create_mcp_router()`/`MCPRouter`) swaps the `TaskStore` holding task records (default `InMemoryTaskStore`); it requires the `io.modelcontextprotocol/tasks` key in `extensions` (`ValueError` otherwise). `max_tasks_per_caller` is counted per store. Only task state is shared: the running handler, pending input, cancellation delivery, and `notifications/tasks` stay per process, so with a shared custom store `tasks/update` and `tasks/cancel` must reach the worker running the handler. Store `get`/`update` treat `now >= expires_at` as absent, and `update` is a compare-and-set on `TaskRecord.revision` that never changes a terminal record.
+- Tool handlers must be `async def`; sync handlers raise `TypeError` at registration.
+- New opt-in features take one argument, derive other settings, raise `ValueError` on bad config, export typed identifier strings as constants, and leave the quickstart unchanged.
+- JSON-RPC errors return HTTP 200; client responses and notifications return 202. Stateless 2026-07-28 requests use 400/404/405 instead (see `.claude/rules/stateless-2026.md`).
+- Invalid tool arguments are `-32602`: an `isError` result on 2025-11-25+, a JSON-RPC error earlier. An unknown or `tool_filter`-excluded tool is a `-32602` protocol error. A non-strict-JSON tool result (NaN, non-serializable) becomes an `isError` result.
+- Versions: `2026-07-28` (stateless), `2025-11-25`, `2025-06-18`, `2025-03-26`. Legacy requests clamp down to the highest legacy version <= the request; stateless versions never clamp (unsupported is `-32022`).
+- Sessions and tasks are bound to the creating caller; another caller gets 404, and legacy DELETE without auth gets 401.
+- A shared `TaskStore` shares task records only; the running handler, pending input, and cancellation stay in the worker that started it.
+- `outputSchema`/`structuredContent` are omitted below 2025-06-18; non-object ones only on 2026-07-28+.
+- Prefer `object` over `Any` in new annotations (a few existing `Any` uses remain).
 
 ## Testing
 
@@ -99,5 +83,7 @@ tasks.py (imports exceptions only; router.py imports it)
 - Integration tests use `httpx2.AsyncClient` with FastAPI `TestClient`.
 - Tests use `@pytest.mark.unit` and `@pytest.mark.integration` markers.
 - Async test functions use explicit `@pytest.mark.asyncio` decorator (`asyncio_mode = "auto"` is NOT configured).
+- Write flat `test_verb_noun_scenario` functions (no test classes) and name fixtures with `@pytest.fixture(name=...)`.
+- Bug fixes start with a failing regression test: a unit test in `tests/test_registry.py` for `registry.py`, an integration test for `router.py`.
 - Key test files: `test_streamable_http.py` (Streamable HTTP transport), `test_telemetry.py` (OTel), `test_sse_streaming.py` (legacy SSE).
 - `conformance/` runs the official MCP conformance suite against a public-API fixture server. `conformance/baseline.yml` (spec runs) and `conformance/baseline.2026-07-28.yml` (requirements run) list known-failing scenarios with the library gap behind each; remove an entry when the gap closes or the suite fails.

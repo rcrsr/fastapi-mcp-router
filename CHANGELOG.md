@@ -60,6 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Dependency sweep:** Bumped dev pins (httpx 0.29.0, pytest 9.2.0, pytest-asyncio 1.5.0, ruff 0.17.6, ty 0.0.115, uvicorn 0.55.0, lefthook 2.2.4, build 1.6.1) and SHA-pinned GitHub Actions (setup-uv v10.4.0, setup-python v7.1.0, setup-node v7.1.0, upload-artifact v7.0.2, pypi-publish v1.14.3). Runtime floors unchanged; verified against fastapi 0.165.0 and pydantic 2.14.4. ([#23](https://github.com/rcrsr/fastapi-mcp-router/pull/23))
 - **BREAKING: `max_tasks_per_caller` is counted per task store:** The cap is enforced by the `TaskStore`, so it is per process with the default in-process store and shared by every router using the same custom store. Retention is unchanged: at most twice the cap per caller, finished records evicted oldest first. ([#45](https://github.com/rcrsr/fastapi-mcp-router/pull/45))
 - **BREAKING: expired tasks no longer send `cancelled`:** A task that reaches the end of its lifetime while running is dropped from the store and its handler cancelled, but no `notifications/tasks` `cancelled` update is sent for it. ([#45](https://github.com/rcrsr/fastapi-mcp-router/pull/45))
+- **Docstring and print() lint:** Ruff now enforces Google-style docstrings and bans `print()` calls in the package. ([#53](https://github.com/rcrsr/fastapi-mcp-router/pull/53))
 
 ### Fixed
 

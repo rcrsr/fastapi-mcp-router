@@ -77,11 +77,16 @@ target-version = "py311"
 line-length = 120
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
-ignore = ["SIM102", "SIM108"]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "D", "T20"]
+ignore = ["SIM102", "SIM108", "D212"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["B008"]
+"tests/*" = ["B008", "D"]
+"conformance/*" = ["D"]
+"examples/*" = ["D"]
 
 [tool.ty.environment]
 python-version = "3.11"

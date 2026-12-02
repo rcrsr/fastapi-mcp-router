@@ -1,0 +1,54 @@
+---
+paths:
+  - "fastapi_mcp_router/router.py"
+  - "fastapi_mcp_router/session.py"
+  - "fastapi_mcp_router/tasks.py"
+  - "fastapi_mcp_router/telemetry.py"
+  - "tests/test_stateless_2026.py"
+  - "tests/test_mrtr.py"
+  - "tests/test_subscriptions_listen.py"
+  - "tests/test_tasks.py"
+  - "tests/test_task_store.py"
+  - "tests/test_telemetry.py"
+  - "tests/test_capabilities.py"
+---
+
+# Stateless 2026-07-28 core, MRTR, listen, tasks, telemetry, output schema
+
+## Request handling
+
+- No `initialize` or session. Requests are classified per request in `_is_stateless_request` (>= 2026-07-28, or a non-date version with `_meta` protocolVersion).
+- `_stateless_rejection` validates: 400 for validation errors, 404 `-32601` for unroutable methods, `-32021` is 400 before any SSE frame, other errors 200. GET and DELETE return 405.
+- `server/discover` is a branch in `_dispatch_method`. Results carry `resultType`, plus `ttlMs`/`cacheScope` on cacheable methods.
+- `x-mcp-header` is validated at registration and checked against `Mcp-Param-*` headers.
+
+## ToolContext and MRTR (SEP-2322)
+
+- `ToolContext` is bound per request: progress and log go on the POST's SSE stream; sample, elicit, and list_roots raise `-32021` for undeclared capabilities.
+- On `tools/call` and `prompts/get`, `sample/elicit/elicit_url/list_roots` return `input_required` with an HMAC-signed `requestState` (`request_state_secret`), and the handler re-runs from the start on retry.
+- `elicit_url` exists on stateless requests only (`-32601` on legacy): no `content`, `accept` means consent only. It is checked against declared `elicitation` modes; `{}` is form only, a missing mode is `-32021` with `requiredCapabilities`.
+
+## subscriptions/listen
+
+- Needs `session_store` and `Accept: text/event-stream`; served by `_serve_subscriptions_listen`.
+- Creates an owner-bound 2026-07-28 session in the store (visible in `list_sessions()`), deleted when the stream ends.
+- Acks honored filter keys: `toolsListChanged`, `promptsListChanged`, `resourcesListChanged`, `resourceSubscriptions`, and `taskIds` (owner-checked; a snapshot, then changes through an in-process feed).
+- Tags frames with `_meta` `subscriptionId`, polls the session queue, caps open streams per caller (`max_listen_streams_per_caller`, per process, 429), and ends with a JSON-RPC error frame on a store error. `notify_*` reach it through the store.
+
+## Tasks extension (`io.modelcontextprotocol/tasks`)
+
+- Enabled by the key in `extensions`. A tool with `task_support` other than `forbidden` becomes a task when its handler calls `await ctx.start_task()`.
+- `tasks/get`, `tasks/update`, `tasks/cancel` are routable only when enabled; `tasks/result` and `tasks/list` return `-32601`.
+- `extensions` is advertised in `server/discover` and `initialize` (the tasks key is omitted from `initialize`); validated and deep-copied at construction (`ValueError` on bad input).
+- `task_store` requires the tasks key in `extensions` (`ValueError` otherwise). `max_tasks_per_caller` is counted per store.
+- With a shared store, `tasks/update` and `tasks/cancel` must reach the worker running the handler; `notifications/tasks` also stay per process.
+- Store `get`/`update` treat `now >= expires_at` as absent; `update` is a compare-and-set on `TaskRecord.revision` and never changes a terminal record.
+
+## Telemetry
+
+- `enable_telemetry=True` (default) emits spans when `opentelemetry-api` is installed (`fastapi-mcp-router[otel]`).
+- `tools/call` uses `traceparent`/`tracestate` from `params._meta` as the span parent (`extract_trace_context=False` disables). `baggage` needs `extract_baggage=True`, which also needs `extract_trace_context` and `enable_telemetry`.
+
+## Output schema
+
+- Legacy versions omit an `outputSchema` whose top-level `type` is not `object` (typeless schemas are kept) and return text-only results for non-object values.
