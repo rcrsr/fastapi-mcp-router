@@ -563,9 +563,7 @@ async def test_session_router_still_sends_elicitation_request_frame_and_ignores_
 
     registry = MCPToolRegistry()
     _register_tools(registry)
-    router = create_mcp_router(
-        registry, session_store=InMemorySessionStore(), stateful=True, auth_validator=auth_validator
-    )
+    router = create_mcp_router(registry, session_store=InMemorySessionStore(), auth_validator=auth_validator)
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
     auth = {"X-API-Key": API_KEY}
@@ -1073,9 +1071,7 @@ async def test_legacy_session_elicit_url_is_method_not_found_and_sends_no_frame(
 
     registry = MCPToolRegistry()
     _register_tools(registry)
-    router = create_mcp_router(
-        registry, session_store=InMemorySessionStore(), stateful=True, auth_validator=auth_validator
-    )
+    router = create_mcp_router(registry, session_store=InMemorySessionStore(), auth_validator=auth_validator)
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
     auth = {"X-API-Key": API_KEY}

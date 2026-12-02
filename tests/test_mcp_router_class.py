@@ -355,7 +355,6 @@ def test_mcp_router_accepts_all_create_mcp_router_params() -> None:
         tool_filter=tool_filter,
         server_info=server_info,
         base_url="http://localhost:8000",
-        stateful=True,
         extract_trace_context=False,
         extract_baggage=True,
     )
@@ -364,24 +363,24 @@ def test_mcp_router_accepts_all_create_mcp_router_params() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-75 / EC-13: stateful=True without session_store raises ValueError
+# The removed stateful kwarg is rejected
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
-def test_mcp_router_stateful_without_session_store_raises_value_error() -> None:
-    """AC-75 / EC-13: MCPRouter(stateful=True) without session_store raises ValueError."""
-    with pytest.raises(ValueError, match="session_store"):
-        MCPRouter(stateful=True)
+def test_mcp_router_stateful_kwarg_raises_type_error() -> None:
+    """MCPRouter(stateful=True) raises TypeError because the kwarg was removed."""
+    with pytest.raises(TypeError, match="stateful"):
+        MCPRouter(stateful=True)  # ty: ignore[unknown-argument]
 
 
 # ---------------------------------------------------------------------------
-# AC-76 / EC-14: sampling_enabled=True without stateful=True raises ValueError
+# sampling_enabled=True without session_store raises ValueError
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
-def test_mcp_router_sampling_enabled_without_stateful_raises_value_error() -> None:
-    """AC-76 / EC-14: MCPRouter(sampling_enabled=True, stateful=False) raises ValueError."""
-    with pytest.raises(ValueError, match="stateful"):
+def test_mcp_router_sampling_enabled_without_session_store_raises_value_error() -> None:
+    """MCPRouter(sampling_enabled=True) without session_store raises ValueError."""
+    with pytest.raises(ValueError, match="sampling_enabled=True requires session_store"):
         MCPRouter(sampling_enabled=True)

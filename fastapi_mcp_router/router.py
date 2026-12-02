@@ -1379,6 +1379,7 @@ def _merged_server_info(server_info: ServerInfo | None) -> dict[str, object]:
 
 def create_mcp_router(
     registry: MCPToolRegistry,
+    *,
     rate_limit_dependency: Callable[..., Awaitable[None]] | None = None,
     auth_validator: AuthValidator | None = None,
     base_url: str | None = None,
@@ -1390,7 +1391,6 @@ def create_mcp_router(
     event_subscriber: EventSubscriber | None = None,
     oauth_resource_metadata: dict[str, object] | None = None,
     session_store: SessionStore | None = None,
-    stateful: bool = False,
     resource_registry: ResourceRegistry | None = None,
     prompt_registry: PromptRegistry | None = None,
     sampling_enabled: bool = False,
@@ -1464,13 +1464,11 @@ def create_mcp_router(
             dict. Must contain "resource" and "authorization_servers" keys. If
             None, no PRM endpoint is registered. Raises ValueError if provided
             without required keys.
-        session_store: Optional SessionStore for stateful SSE mode. Provides
-            session lifecycle (create/get/delete) and message queuing for
+        session_store: Optional SessionStore. Passing one selects stateful mode and
+            provides session lifecycle (create/get/delete) and message queuing for
             streaming tool results. Cannot be combined with session_getter.
             Raises ValueError if both session_store and session_getter are
             provided.
-        stateful: If True, enables stateful SSE mode. Requires session_store
-            to be provided. Raises ValueError if True and session_store is None.
         completion_handler: Optional async callable for completion/complete requests.
             Takes (ref, argument) and returns a dict with a "values" key (list).
             If None, completion/complete returns -32601 Method not found.
@@ -1478,7 +1476,7 @@ def create_mcp_router(
             resources/read, and resources/templates/list.
         prompt_registry: Optional PromptRegistry serving prompts/list and prompts/get.
         sampling_enabled: If True, enables server-to-client sampling. Requires
-            stateful=True.
+            session_store.
         legacy_sse: If True, also registers the legacy SSE GET endpoint.
         enable_telemetry: If True (default), emits OpenTelemetry spans and metrics
             when opentelemetry-api is installed.
@@ -1527,8 +1525,7 @@ def create_mcp_router(
 
     Raises:
         ValueError: If both session_store and session_getter are provided.
-        ValueError: If stateful=True and session_store is None.
-        ValueError: If sampling_enabled=True and stateful is False.
+        ValueError: If sampling_enabled=True and session_store is None.
         ValueError: If oauth_resource_metadata is missing "resource" or
             "authorization_servers" keys.
         ValueError: If request_state_secret is shorter than 32 bytes.
@@ -1575,11 +1572,8 @@ def create_mcp_router(
     if session_store is not None and session_getter is not None:
         raise ValueError("session_store and session_getter are mutually exclusive. Provide one or the other, not both.")
 
-    if stateful and session_store is None:
-        raise ValueError("stateful=True requires session_store to be provided.")
-
-    if sampling_enabled and not stateful:
-        raise ValueError("sampling_enabled=True requires stateful=True.")
+    if sampling_enabled and session_store is None:
+        raise ValueError("sampling_enabled=True requires session_store to be provided.")
 
     if request_state_secret is None:
         state_secret = secrets.token_bytes(_MIN_REQUEST_STATE_SECRET_BYTES)
@@ -4626,7 +4620,6 @@ class MCPRouter(APIRouter):
         base_url: str | None = None,
         oauth_resource_metadata: dict[str, object] | None = None,
         rate_limit_dependency: Callable[..., Awaitable[None]] | None = None,
-        stateful: bool = False,
         sampling_enabled: bool = False,
         legacy_sse: bool = False,
         enable_telemetry: bool = True,
@@ -4647,8 +4640,8 @@ class MCPRouter(APIRouter):
 
         Args:
             auth_validator: Optional callback to validate authentication credentials.
-            session_store: Optional SessionStore for stateful SSE mode. Enables
-                stateful=True behaviour automatically.
+            session_store: Optional SessionStore. Passing one selects
+                stateful mode.
             session_getter: Optional legacy callback to retrieve session data.
             session_creator: Optional legacy callback to create a new session.
             event_subscriber: Optional SSE event source callable.
@@ -4659,8 +4652,7 @@ class MCPRouter(APIRouter):
             base_url: Optional base URL to prevent host header injection.
             oauth_resource_metadata: Optional RFC 9728 PRM fields.
             rate_limit_dependency: Optional rate limiting dependency.
-            stateful: If True, enables stateful mode. Requires session_store.
-            sampling_enabled: If True, enables sampling. Requires stateful=True.
+            sampling_enabled: If True, enables sampling. Requires session_store.
             legacy_sse: If True, enables legacy SSE transport compatibility mode.
             enable_telemetry: If True, enables telemetry collection (default True).
             extract_trace_context: If True (default), `traceparent` and `tracestate`
@@ -4689,19 +4681,13 @@ class MCPRouter(APIRouter):
                 extension in ``extensions``.
 
         Raises:
-            ValueError: If stateful=True and session_store is None.
-            ValueError: If sampling_enabled=True and stateful is False.
+            ValueError: If sampling_enabled=True and session_store is None.
             ValueError: If request_state_secret is shorter than 32 bytes.
             ValueError: If request_state_ttl_seconds is not greater than 0.
             ValueError: If max_listen_streams_per_caller is not a positive int or None.
             ValueError: If max_tasks_per_caller is not a positive int or None.
             ValueError: If task_store is given without the tasks extension.
         """
-        if stateful and session_store is None:
-            raise ValueError("stateful=True requires session_store to be provided.")
-        if sampling_enabled and not stateful:
-            raise ValueError("sampling_enabled=True requires stateful=True.")
-
         super().__init__()
 
         self.base_url = base_url
@@ -4725,7 +4711,6 @@ class MCPRouter(APIRouter):
             event_subscriber=event_subscriber,
             oauth_resource_metadata=oauth_resource_metadata,
             session_store=session_store,
-            stateful=stateful,
             resource_registry=self._resource_registry,
             prompt_registry=self._prompt_registry,
             sampling_enabled=sampling_enabled,

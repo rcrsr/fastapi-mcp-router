@@ -635,7 +635,6 @@ async def test_stateful_generator_with_output_schema(tool_name: str) -> None:
     router = create_mcp_router(
         _build_serialization_registry(),
         session_store=InMemorySessionStore(),
-        stateful=True,
         auth_validator=auth_validator,
     )
     app.include_router(router, prefix="/mcp")

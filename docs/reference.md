@@ -25,7 +25,6 @@ MCPRouter(
     base_url: str | None = None,
     oauth_resource_metadata: dict[str, object] | None = None,
     rate_limit_dependency: Callable[..., Awaitable[None]] | None = None,
-    stateful: bool = False,
     sampling_enabled: bool = False,
     completion_handler: Callable[..., Awaitable[object]] | None = None,
     legacy_sse: bool = False,
@@ -53,7 +52,6 @@ All parameters are keyword-only.
 | `base_url` | `str \| None` | `None` | Base URL for PRM discovery |
 | `oauth_resource_metadata` | `dict \| None` | `None` | RFC 9728 PRM metadata |
 | `rate_limit_dependency` | `Callable \| None` | `None` | FastAPI rate limit dependency |
-| `stateful` | `bool` | `False` | Enable stateful mode |
 | `sampling_enabled` | `bool` | `False` | Enable server-to-client sampling |
 | `completion_handler` | `Callable[..., Awaitable[object]] \| None` | `None` | Async `(ref, argument)` callback serving `completion/complete`; its presence advertises the `completions` capability on `server/discover` |
 | `legacy_sse` | `bool` | `False` | Register GET endpoint for legacy SSE transport |
@@ -68,8 +66,7 @@ All parameters are keyword-only.
 | `extensions` | `dict[str, dict[str, object]] \| None` | `None` | Extension settings keyed by extension identifier, advertised as `capabilities.extensions` in `server/discover` and in `initialize` (except the tasks key, which `initialize` omits). Deep-copied at construction. `None` or `{}` omits `capabilities.extensions` entirely |
 
 **Raises:**
-- `ValueError` if `stateful=True` and `session_store` is `None`
-- `ValueError` if `sampling_enabled=True` and `stateful` is `False`
+- `ValueError` if `sampling_enabled=True` and `session_store` is `None`
 - `ValueError` if `request_state_secret` is shorter than 32 bytes
 - `ValueError` if `request_state_ttl_seconds` is not greater than 0
 - `ValueError` if `max_listen_streams_per_caller` is not a positive int or `None`
@@ -204,7 +201,7 @@ async MCPRouter.notify_resource_updated(uri: str) -> None
 **Example:**
 
 ```python
-mcp = MCPRouter(session_store=InMemorySessionStore(), stateful=True)
+mcp = MCPRouter(session_store=InMemorySessionStore())
 
 
 @mcp.tool()
@@ -239,6 +236,7 @@ Factory function returning a configured `APIRouter` with MCP endpoints.
 ```python
 create_mcp_router(
     registry: MCPToolRegistry,
+    *,
     rate_limit_dependency: Callable | None = None,
     auth_validator: AuthValidator | None = None,
     base_url: str | None = None,
@@ -249,7 +247,6 @@ create_mcp_router(
     event_subscriber: EventSubscriber | None = None,
     oauth_resource_metadata: dict | None = None,
     session_store: SessionStore | None = None,
-    stateful: bool = False,
     resource_registry: ResourceRegistry | None = None,
     prompt_registry: PromptRegistry | None = None,
     sampling_enabled: bool = False,
@@ -266,6 +263,8 @@ create_mcp_router(
 ) -> APIRouter
 ```
 
+Parameters after `registry` are keyword-only.
+
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `registry` | `MCPToolRegistry` | (required) | Tool registry |
@@ -279,7 +278,6 @@ create_mcp_router(
 | `event_subscriber` | `EventSubscriber \| None` | `None` | SSE event source |
 | `oauth_resource_metadata` | `dict \| None` | `None` | RFC 9728 PRM fields |
 | `session_store` | `SessionStore \| None` | `None` | Session persistence |
-| `stateful` | `bool` | `False` | Enable stateful mode |
 | `resource_registry` | `ResourceRegistry \| None` | `None` | Resource registry |
 | `prompt_registry` | `PromptRegistry \| None` | `None` | Prompt registry |
 | `sampling_enabled` | `bool` | `False` | Enable sampling |
@@ -300,8 +298,7 @@ create_mcp_router(
 
 **Raises:**
 - `ValueError` if both `session_store` and `session_getter` are provided
-- `ValueError` if `stateful=True` and `session_store` is `None`
-- `ValueError` if `sampling_enabled=True` and `stateful` is `False`
+- `ValueError` if `sampling_enabled=True` and `session_store` is `None`
 - `ValueError` if `oauth_resource_metadata` is missing `resource` or `authorization_servers`
 - `ValueError` if `task_store` is given without the `io.modelcontextprotocol/tasks` key in `extensions`
 
