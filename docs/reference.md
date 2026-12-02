@@ -99,7 +99,7 @@ Decorator. Registers an async function as an MCP tool. Delegates to internal `MC
 | `description` | Docstring | Tool description |
 | `input_schema` | Auto-generated | JSON Schema for parameters |
 | `annotations` | `None` | MCP tool annotations (e.g., `{"readOnlyHint": True}`) |
-| `output_schema` | `None` | JSON Schema for the structured result; enables `structuredContent` |
+| `output_schema` | `None` | JSON Schema for the structured result; enables `structuredContent`. Neither `outputSchema` nor `structuredContent` is emitted on `2025-03-26` (including requests with no session and no version header); the tool still returns text |
 | `title` | `None` | Human-readable tool title |
 | `icons` | `None` | List of icon dicts (`src`, `mimeType`, `sizes`, and optional `theme` of `"light"` or `"dark"`); see [Icon](#icon) |
 | `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`; `"required"` only checks the client declaration and does not force `start_task()`. See [Tasks extension](#tasks-extension-iomodelcontextprotocoltasks) |
@@ -284,7 +284,7 @@ create_mcp_router(
 | `enable_telemetry` | `bool` | `True` | Emit OTel spans and counters when `opentelemetry-api` is installed |
 | `extract_trace_context` | `bool` | `True` | Use `traceparent` and `tracestate` from `tools/call` `params._meta` as the parent of the tool span. These values are client-controlled; set `False` for untrusted clients |
 | `extract_baggage` | `bool` | `False` | Also extract `baggage` from `params._meta` (it propagates to downstream services, so it is opt-in); only applies when `extract_trace_context` and `enable_telemetry` are true |
-| `shutdown_event` | `asyncio.Event \| None` | `None` | Signaled to gracefully close active SSE streams (set via `MCPRouter.shutdown()`) |
+| `shutdown_event` | `asyncio.Event \| None` | `None` | Signaled to gracefully close active SSE streams (set via `MCPRouter.shutdown()`). Setting it also cancels running task handlers, on any event loop, within the poll interval |
 | `request_state_secret` | `str \| bytes \| None` | `None` | HMAC key (at least 32 bytes) signing `requestState`; see `MCPRouter` |
 | `request_state_ttl_seconds` | `int` | `300` | Seconds a `requestState` stays valid; see `MCPRouter` |
 | `max_listen_streams_per_caller` | `int \| None` | `10` | Open `subscriptions/listen` streams allowed per caller, per process; see `MCPRouter` |
@@ -582,7 +582,7 @@ Decorator. Registers an async function as an MCP tool.
 | `description` | Docstring | Tool description |
 | `input_schema` | Auto-generated | JSON Schema for parameters |
 | `annotations` | `None` | MCP annotations (dict, or a `ToolAnnotations` model dump) |
-| `output_schema` | `None` | JSON Schema for structured results, passed through unchanged (never generated from return annotations). `structuredContent` may be any JSON value only on `2026-07-28` and later; earlier versions require an object, so an `outputSchema` whose top-level `type` is not `object` is omitted from `tools/list` (a schema without `type` is kept) and a non-object structured result is returned as text content only |
+| `output_schema` | `None` | JSON Schema for structured results, passed through unchanged (never generated from return annotations). `structuredContent` may be any JSON value only on `2026-07-28` and later; `2025-03-26` omits `outputSchema` and `structuredContent` entirely (including requests with no session and no version header; the tool still returns text), and other earlier versions require an object, so an `outputSchema` whose top-level `type` is not `object` is omitted from `tools/list` (a schema without `type` is kept) and a non-object structured result is returned as text content only |
 | `title` | `None` | Human-readable display label for the tool. Distinct from `name`; never defaults to it. Omitted from `tools/list` when not provided |
 | `icons` | `None` | List of icon descriptor dicts (see `Icon`). Each entry is validated via `Icon.model_validate()` at registration time, then stored and re-emitted verbatim. Only emitted in `tools/list` for clients negotiating a protocol version of `2025-11-25` or later |
 | `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`; `"required"` only checks the client declaration and does not force `start_task()`. See [Tasks extension](#tasks-extension-iomodelcontextprotocoltasks) |
@@ -623,7 +623,7 @@ Returns tool definitions in MCP format. Each dict contains:
     "description": str,
     "inputSchema": dict,  # Always present
     "annotations": dict | None,  # Present when set
-    "outputSchema": dict | None,  # Present when set
+    "outputSchema": dict | None,  # Present when set; never emitted on 2025-03-26
 }
 ```
 

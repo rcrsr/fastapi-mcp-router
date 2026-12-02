@@ -152,7 +152,7 @@ async def analyze(text: str) -> dict:
     return {"score": 0.95}
 ```
 
-When `output_schema` is set, `tools/call` returns both `structuredContent` and backward-compatible `content` (text). On `2026-07-28` and later `structuredContent` may be any JSON value (object, array, or scalar). Earlier specs require an object: for those versions an `outputSchema` whose top-level `type` is not `object` is omitted from `tools/list` (a schema without `type`, such as `$ref` or `oneOf`, is kept) and a non-object result is returned as text content only. The schema is never generated from the return annotation; a supplied `output_schema` (including `$defs` and `$ref`) is emitted unchanged. Omitting `output_schema` preserves the default text content format. Any tool result that is not strict JSON (NaN included) becomes an `isError: true` result.
+When `output_schema` is set, `tools/call` returns both `structuredContent` and backward-compatible `content` (text). On `2026-07-28` and later `structuredContent` may be any JSON value (object, array, or scalar). `outputSchema` and `structuredContent` are omitted entirely on `2025-03-26` (including requests with no session and no version header); the tool still returns its result as text content. Other earlier specs require an object: for those versions an `outputSchema` whose top-level `type` is not `object` is omitted from `tools/list` (a schema without `type`, such as `$ref` or `oneOf`, is kept) and a non-object result is returned as text content only. The schema is never generated from the return annotation; a supplied `output_schema` (including `$defs` and `$ref`) is emitted unchanged. Omitting `output_schema` preserves the default text content format. Any tool result that is not strict JSON (NaN included) becomes an `isError: true` result.
 
 ### Dependency Injection
 
@@ -570,7 +570,7 @@ A handler becomes a task only by calling `await ctx.start_task()`. A handler tha
 - **Per process:** Tasks are stored in process memory, with no session store or Redis. With several workers or Lambda containers, route every `tasks/*` call to the process that created the task (sticky routing); otherwise it returns `-32602` "Unknown task". A restart loses all tasks.
 - **Task cap:** Each caller may hold `max_tasks_per_caller` non-terminal tasks (default 100, per process; `None` is unlimited). Past the cap `ctx.start_task()` raises `MCPError` `-32000` "Too many active tasks", which fails that `tools/call`. Finished tasks do not count toward the cap, but they are retained until the lifetime ends: one caller keeps at most twice `max_tasks_per_caller` records in total, and a new task past that evicts the caller's oldest finished records first. A caller is rejected only when its active count reaches the cap. With `None` there is no bound.
 - **Caller binding:** A task is bound to the caller that created it (the same identity rules as [Session Ownership](#session-ownership)). An unknown, expired, or other caller's `taskId` returns `-32602` "Unknown task". Anonymous callers (no resolvable identity) share one namespace, so their tasks are isolated only by the unguessable task id, as with unbound sessions.
-- **Shutdown:** `MCPRouter.shutdown()` cancels running task handlers.
+- **Shutdown:** `MCPRouter.shutdown()` cancels running task handlers. Setting a `shutdown_event` you passed to the router does the same, on any event loop.
 - **Notifications:** `tasks/result` and `tasks/list` return `-32601`. Clients poll `tasks/get`, or pass `notifications.taskIds` to `subscriptions/listen` to receive `notifications/tasks` pushes. Pushes need a `session_store`, come from the process that holds the task, and are best effort at shutdown. Frame order, not `lastUpdatedAt`, is authoritative.
 
 ## SSE Event Delivery
@@ -922,7 +922,7 @@ The library emits one span per `tools/call` invocation and increments a `mcp.ser
 
 A `tools/call` request that carries `traceparent` or `tracestate` string values in `params._meta` has that trace context extracted and used as the parent of the tool span, so client traces continue through the server. Missing or non-string values are ignored. Extraction is a no-op when `enable_telemetry=False` or `opentelemetry-api` is not installed.
 
-These values come from the client and are trusted by default: a client can choose the trace id and sampling flag of your spans. Pass `extract_trace_context=False` to ignore them for untrusted clients. `baggage` is not extracted unless you also pass `extract_baggage=True`, because it propagates to downstream services.
+These values come from the client and are trusted by default: a client can choose the trace id and sampling flag of your spans. Pass `extract_trace_context=False` to ignore them for untrusted clients. `baggage` is not extracted unless you also pass `extract_baggage=True`, because it propagates to downstream services. `extract_baggage` takes effect only while `extract_trace_context` and `enable_telemetry` are also true.
 
 When `opentelemetry-instrumentation-fastapi` creates an HTTP span, MCP spans nest under it automatically via OTel context propagation.
 

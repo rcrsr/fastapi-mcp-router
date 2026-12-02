@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`outputSchema` and `structuredContent` omitted on `2025-03-26`:** Neither is emitted on `2025-03-26`, including requests with no session and no version header; a tool with `output_schema` still returns its result as text content. ([#44](https://github.com/rcrsr/fastapi-mcp-router/issues/44))
 - **Stateless form elicitation checks the declared mode:** `ctx.elicit()` on a `2026-07-28` request now raises `-32021` with `{"elicitation": {"form": {}}}` when the client declared only `url`. ([#43](https://github.com/rcrsr/fastapi-mcp-router/pull/43))
 - **Unknown tool returns `-32602`:** `tools/call` for an unknown tool now returns `-32602` (was `-32601`). Tools excluded by `tool_filter` match. The HTTP status is unchanged. ([#41](https://github.com/rcrsr/fastapi-mcp-router/pull/41))
 - **NaN and non-JSON results are `isError`:** NaN and other non-JSON results from any tool produce an `isError` result. ([#41](https://github.com/rcrsr/fastapi-mcp-router/pull/41))
@@ -54,6 +55,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Caller-owned `shutdown_event` cancels tasks:** Setting a `shutdown_event` you passed in now cancels running task handlers on any event loop. ([#44](https://github.com/rcrsr/fastapi-mcp-router/issues/44))
+- **`extract_baggage` prerequisites documented:** The docs now state that `extract_baggage` needs `extract_trace_context` and `enable_telemetry`. ([#44](https://github.com/rcrsr/fastapi-mcp-router/issues/44))
+- **Tasks deployment caveat in the README:** The README now states that tasks need sticky routing and are lost on restart. ([#44](https://github.com/rcrsr/fastapi-mcp-router/issues/44))
 - **Generator tools with `output_schema`:** Generator tools now honor `output_schema`, returning the collected items as `structuredContent`. ([#41](https://github.com/rcrsr/fastapi-mcp-router/pull/41))
 - **Non-serializable tool results:** Any tool result that is not JSON-serializable, including from stateful generators and SSE streams, now produces an `isError` result instead of an internal error. ([#41](https://github.com/rcrsr/fastapi-mcp-router/pull/41))
 - **`TypeError` inside a tool body:** A `TypeError` raised inside a tool body is an internal error (`-32603`), not invalid arguments. ([#41](https://github.com/rcrsr/fastapi-mcp-router/pull/41))

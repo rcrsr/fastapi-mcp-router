@@ -1,7 +1,9 @@
 """Unit tests for the in-process task manager."""
 
 import asyncio
+import contextlib
 import json
+import threading
 from typing import Any, Literal, cast
 
 import httpx
@@ -9,6 +11,7 @@ import pytest
 from fastapi import FastAPI
 
 from fastapi_mcp_router import MCPError, MCPRouter, MCPToolRegistry, ToolContext, ToolError, create_mcp_router
+from fastapi_mcp_router import router as router_module
 from fastapi_mcp_router import tasks as tasks_module
 from fastapi_mcp_router.tasks import _TaskManager
 
@@ -1327,3 +1330,57 @@ async def test_on_change_sees_the_last_updated_at_the_record_holds_at_call_time(
     assert len({created_at, *stamps}) == 4
     assert stamps == sorted(stamps, key=lambda stamp: int(stamp.removeprefix("stamp-")))
     assert stamps[-1] == record.last_updated_at
+
+
+@pytest.mark.integration
+def test_shutdown_event_cancels_tasks_across_event_loops_without_leaking_pollers(monkeypatch):
+    monkeypatch.setattr(router_module, "_TASK_SHUTDOWN_POLL_SECONDS", 0.01)
+    caller_event = asyncio.Event()
+    registry = _escalating_registry(asyncio.Event())
+    handler_cancelled = threading.Event()
+    gate_holder: list[asyncio.Event] = []
+
+    @registry.tool(task_support="optional")
+    async def cancellable(ctx: ToolContext) -> str:
+        await ctx.start_task()
+        try:
+            await gate_holder[0].wait()
+        except asyncio.CancelledError:
+            handler_cancelled.set()
+            raise
+        return "done"
+
+    app = FastAPI()
+    app.include_router(
+        create_mcp_router(registry, extensions={_TASKS_KEY: {}}, shutdown_event=caller_event), prefix="/mcp"
+    )
+
+    def new_client() -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+
+    async def first_loop() -> list[asyncio.Task[Any]]:
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(caller_event.wait(), 0.01)
+        gate = asyncio.Event()
+        gate_holder[:] = [gate]
+        async with new_client() as client:
+            task_id = (await _call(client, "cancellable")).json()["result"]["taskId"]
+            gate.set()
+            await _wait_for_status(client, task_id, "completed")
+        await asyncio.sleep(0.05)
+        return [t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()]
+
+    async def second_loop() -> dict[str, Any]:
+        gate_holder[:] = [asyncio.Event()]
+        async with new_client() as client:
+            task_id = (await _call(client, "cancellable")).json()["result"]["taskId"]
+            caller_event.set()
+            await asyncio.wait_for(asyncio.to_thread(handler_cancelled.wait, 2), 3)
+            return await _wait_for_status(client, task_id, "cancelled")
+
+    leaked = asyncio.run(first_loop())
+    detail = asyncio.run(second_loop())
+
+    assert leaked == []
+    assert handler_cancelled.is_set()
+    assert detail["status"] == "cancelled"

@@ -10,15 +10,16 @@ Covers AC-67 through AC-70:
 import json
 from collections.abc import AsyncGenerator, Awaitable
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI
+from fastapi import BackgroundTasks, FastAPI, Request
 
 from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, ToolContext, create_mcp_router
 from fastapi_mcp_router.registry import ToolDefinition  # internal symbol — submodule import per §LIB.2.2
+from fastapi_mcp_router.router import handle_tools_call
 from tests.test_streamable_http import _call_body, _initialize, _start_call, _stream_app
 
 _HEADERS = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
@@ -730,3 +731,141 @@ async def test_passthrough_non_object_structured_content_without_content(mode: s
         assert "structuredContent" not in result
     else:
         assert result["structuredContent"] == [1, 2]
+
+
+# ---------------------------------------------------------------------------
+# Versions before 2025-06-18 get text only
+# ---------------------------------------------------------------------------
+
+_OLD_VERSION = "2025-03-26"
+
+
+def _old_headers(header: str | None) -> dict[str, str]:
+    headers = {"X-API-Key": "test-key"}
+    if header is not None:
+        headers["MCP-Protocol-Version"] = header
+    return headers
+
+
+def _rpc(method: str, params: dict[str, object] | None = None) -> dict[str, object]:
+    return {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
+
+
+def _build_pre_structured_registry() -> MCPToolRegistry:
+    registry = MCPToolRegistry()
+
+    @registry.tool(output_schema={"type": "object", "properties": {"score": {"type": "number"}}})
+    async def analyze(text: str = "") -> dict:
+        """Analyze text and return a score."""
+        return {"score": 0.95}
+
+    @registry.tool(output_schema={"type": "object"})
+    async def gen_schema() -> AsyncGenerator[dict, None]:
+        """Yield items with an output schema."""
+        yield {"n": 1}
+
+    @registry.tool()
+    async def raw_wire() -> dict[str, object]:
+        """Return wire format with structuredContent and no content."""
+        return {"structuredContent": {"k": "v"}}
+
+    return registry
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header", [_OLD_VERSION, None])
+async def test_pre_structured_version_gets_text_only_over_stateless_http(header: str | None) -> None:
+    """tools/list omits outputSchema and tools/call omits structuredContent before 2025-06-18."""
+    app = FastAPI()
+    app.include_router(create_mcp_router(_build_pre_structured_registry()), prefix="/mcp")
+    headers = _old_headers(header)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        listed = await client.post("/mcp", json=_rpc("tools/list"), headers=headers)
+        analyzed = await client.post(
+            "/mcp", json=_rpc("tools/call", {"name": "analyze", "arguments": {"text": "x"}}), headers=headers
+        )
+        raw = await client.post("/mcp", json=_rpc("tools/call", {"name": "raw_wire", "arguments": {}}), headers=headers)
+
+    tools = listed.json()["result"]["tools"]
+    assert tools
+    assert all("outputSchema" not in tool for tool in tools)
+    analyze_result = analyzed.json()["result"]
+    assert analyze_result["content"][0]["text"] == '{"score": 0.95}'
+    assert "structuredContent" not in analyze_result
+    raw_result = raw.json()["result"]
+    assert raw_result["content"] == [{"type": "text", "text": '{"k": "v"}'}]
+    assert "structuredContent" not in raw_result
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header", [_OLD_VERSION, None])
+async def test_pre_structured_version_generator_returns_text_only_without_session(header: str | None) -> None:
+    """A generator tool with output_schema returns text only without a session before 2025-06-18."""
+    app = FastAPI()
+    app.include_router(create_mcp_router(_build_pre_structured_registry()), prefix="/mcp")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            "/mcp",
+            json=_rpc("tools/call", {"name": "gen_schema", "arguments": {}}),
+            headers=_old_headers(header),
+        )
+
+    result = response.json()["result"]
+    assert "structuredContent" not in result
+    assert result["content"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_pre_structured_version_generator_returns_text_only_with_session() -> None:
+    """A stateful generator tool with output_schema returns text only on a session initialized at 2025-03-26."""
+    app = _stream_app(_build_pre_structured_registry(), InMemorySessionStore())
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        init = await client.post(
+            "/mcp",
+            headers=_old_headers(_OLD_VERSION),
+            json=_rpc("initialize", {"protocolVersion": _OLD_VERSION, "capabilities": {}}),
+        )
+        session_id = init.headers["mcp-session-id"]
+        response = await client.post(
+            "/mcp",
+            json=_rpc("tools/call", {"name": "gen_schema", "arguments": {}}),
+            headers={**_old_headers(_OLD_VERSION), "Mcp-Session-Id": session_id},
+        )
+
+    result = response.json()["result"]
+    assert "structuredContent" not in result
+    assert result["content"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_handle_tools_call_default_version_gives_text_only() -> None:
+    """handle_tools_call without negotiated_version returns text and no structuredContent."""
+    result = await handle_tools_call(
+        _build_pre_structured_registry(),
+        {"name": "analyze", "arguments": {}},
+        request=cast(Request, None),
+        background_tasks=cast(BackgroundTasks, None),
+    )
+
+    assert result["content"] == [{"type": "text", "text": '{"score": 0.95}'}]
+    assert "structuredContent" not in result
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_handle_tools_call_structured_version_keeps_structured_content() -> None:
+    """handle_tools_call at 2025-06-18 keeps structuredContent alongside text."""
+    result = await handle_tools_call(
+        _build_pre_structured_registry(),
+        {"name": "analyze", "arguments": {}},
+        request=cast(Request, None),
+        background_tasks=cast(BackgroundTasks, None),
+        negotiated_version="2025-06-18",
+    )
+
+    assert result["structuredContent"] == {"score": 0.95}
+    assert result["content"] == [{"type": "text", "text": '{"score": 0.95}'}]

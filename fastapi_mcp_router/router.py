@@ -107,6 +107,7 @@ from fastapi_mcp_router.types import (
     TextContent,
     any_json_output_supported,
     icons_supported,
+    structured_output_supported,
 )
 
 logger = logging.getLogger(__name__)
@@ -175,6 +176,8 @@ _LISTEN_POLL_SECONDS = 1.0
 # Attribute on the router from create_mcp_router() holding the callable that cancels running tasks.
 _CANCEL_TASKS_ATTR = "_mcp_cancel_tasks"
 """Seconds between listen-session queue polls; module-level so tests can shorten it."""
+_TASK_SHUTDOWN_POLL_SECONDS = 1.0
+"""Seconds between shutdown-event checks per running task; module-level so tests can shorten it."""
 _LISTEN_KEEPALIVE_SECONDS = 30.0
 """Seconds between listen keepalive comments, which also refresh the session TTL."""
 _DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER = 10
@@ -1608,9 +1611,12 @@ def create_mcp_router(
         shutdown_event: Optional asyncio.Event that signals SSE generators to
             exit gracefully. When set, both legacy SSE generators
             (store_event_stream and event_stream) break their loops and yield
-            a ``: server-shutdown`` comment before returning. If None
-            (default), generators run until client disconnect. MCPRouter
-            creates and manages this automatically via its shutdown() method.
+            a ``: server-shutdown`` comment before returning. Running
+            tasks-extension tasks are cancelled within about one poll interval
+            (1 second) of the event being set; the event may be set from, and
+            tasks may run on, any event loop. If None (default), generators
+            run until client disconnect. MCPRouter creates and manages this
+            automatically via its shutdown() method.
         request_state_secret: HMAC key signing the requestState returned with
             stateless input_required results. A str is encoded as UTF-8 and the
             key must be at least 32 bytes. If None, a random key is generated
@@ -1780,7 +1786,6 @@ def create_mcp_router(
         if _TASKS_EXTENSION in extensions_snapshot
         else None
     )
-    _shutdown_watcher: asyncio.Task[None] | None = None
 
     _tracer: Any = get_tracer(enable_telemetry)
     _meter: Any = get_meter(enable_telemetry)
@@ -2903,17 +2908,16 @@ def create_mcp_router(
             run = task_run
 
             async def _start_task() -> None:
-                nonlocal _shutdown_watcher
                 if run.record is not None:
                     return
                 if shutdown_event is not None and shutdown_event.is_set():
                     raise MCPError(code=-32603, message="Server is shutting down")
                 run.record = run.manager.create(run.owner)
-                # The event binds to the first loop that waits on it, so the watcher serves one loop only;
-                # MCPRouter.shutdown() cancels tasks directly and works on any loop.
-                if shutdown_event is not None and (_shutdown_watcher is None or _shutdown_watcher.done()):
-                    _shutdown_watcher = asyncio.ensure_future(_cancel_tasks_on_shutdown(run.manager, shutdown_event))
                 run.record.runner = run.runner
+                if shutdown_event is not None:
+                    poller = asyncio.ensure_future(_cancel_task_on_shutdown(run.manager, run.record))
+                    _running_calls.add(poller)
+                    poller.add_done_callback(_running_calls.discard)
                 run.escalated.set()
 
             start_task = _start_task
@@ -3003,10 +3007,18 @@ def create_mcp_router(
             stamped.setdefault("cacheScope", "private")
         return stamped
 
-    async def _cancel_tasks_on_shutdown(manager: _TaskManager, event: asyncio.Event) -> None:
-        """Cancel every live task runner once the router's shutdown event is set."""
-        await event.wait()
-        manager.cancel_all()
+    async def _cancel_task_on_shutdown(manager: _TaskManager, record: _TaskRecord) -> None:
+        """Cancel one task like tasks/cancel once the shutdown event is set.
+
+        Polls the event instead of awaiting it, so it works from any event loop.
+        """
+        runner = record.runner
+        while runner is not None and not runner.done():
+            if shutdown_event is not None and shutdown_event.is_set():
+                if manager.mark_cancelled(record):
+                    runner.cancel()
+                return
+            await asyncio.sleep(_TASK_SHUTDOWN_POLL_SECONDS)
 
     def _settle_task(record: _TaskRecord, runner: asyncio.Task[dict[str, object]]) -> None:
         """Map the finished handler of an escalated task to its terminal status.
@@ -4986,7 +4998,9 @@ class MCPRouter(APIRouter):
                 ToolAnnotations allows extra fields.
             output_schema: JSON schema describing structured tool output. When set,
                 outputSchema is included in tools/list and call_tool returns
-                structuredContent alongside the backward-compatible text content.
+                structuredContent alongside the backward-compatible text content,
+                for protocol versions 2025-06-18 and later; earlier versions get
+                text content only.
                 The schema may describe any JSON value (object, array, string,
                 number, boolean, null), and structuredContent is the tool's
                 return value unchanged.
@@ -5343,7 +5357,8 @@ def handle_tools_list(
         page_size: Maximum number of tools to return in this page.
         protocol_version: Negotiated MCP protocol version string. Controls
             whether icons are emitted on each tool (requires "2025-11-25" or
-            later) and omits a non-object outputSchema before "2026-07-28".
+            later), omits outputSchema before "2025-06-18", and omits a
+            non-object outputSchema before "2026-07-28".
             Defaults to None, which omits icons.
         tasks_enabled: Emit execution.taskSupport on tools that are not
             "forbidden". Defaults to False, which leaves the output unchanged.
@@ -5401,20 +5416,25 @@ def _invalid_arguments_as_result(protocol_version: str) -> bool:
 
 
 def _gate_structured_content(wire: dict[str, object], protocol_version: str) -> dict[str, object]:
-    """Drop a non-object structuredContent for versions that require an object.
+    """Drop structuredContent the negotiated version does not allow.
 
-    Specs before "2026-07-28" type structuredContent as an object; the text
-    content block already carries the value, so it is kept as the only output.
-    When the wire dict has no "content", a text block is built from the dropped
-    value (the string itself, else its JSON encoding).
+    Before "2025-06-18" structuredContent does not exist, so it is dropped
+    whatever its type. Before "2026-07-28" it must be an object, so a non-object
+    value is dropped. The text content block already carries the value, so it is
+    kept as the only output. When the wire dict has no "content", a text block is
+    built from the dropped value (the string itself, else its JSON encoding).
     """
-    if "structuredContent" in wire and not isinstance(wire["structuredContent"], dict):
-        if not any_json_output_supported(protocol_version):
-            gated = {key: value for key, value in wire.items() if key != "structuredContent"}
-            if "content" not in gated:
-                gated["content"] = _structured_result(wire["structuredContent"])["content"]
-            return gated
-    return wire
+    if "structuredContent" not in wire:
+        return wire
+    value = wire["structuredContent"]
+    if structured_output_supported(protocol_version) and (
+        isinstance(value, dict) or any_json_output_supported(protocol_version)
+    ):
+        return wire
+    gated = {key: item for key, item in wire.items() if key != "structuredContent"}
+    if "content" not in gated:
+        gated["content"] = _structured_result(value)["content"]
+    return gated
 
 
 async def handle_tools_call(
@@ -5475,7 +5495,8 @@ async def handle_tools_call(
             connection, used to gate image/audio/resource_link content
             blocks when a tool returns content-block model instances.
             Defaults to the oldest supported version (most restrictive
-            gating) when not explicitly provided.
+            gating) when not explicitly provided. Versions before
+            "2025-06-18" never get structuredContent, only text.
         tool_context: Optional ToolContext injected into tools that declare a
             ``ToolContext`` parameter. A detached context is used when None.
         excluded_tools: Optional collection of tool names hidden from this
@@ -5489,7 +5510,8 @@ async def handle_tools_call(
           argument validation failures when negotiated_version is
           "2025-11-25" or later (no structuredContent in that case)
         - structuredContent: Present for output_schema tools; a non-object
-          value is omitted (text content only) before "2026-07-28"
+          value is omitted (text content only) before "2026-07-28", and
+          structuredContent is omitted entirely before "2025-06-18"
 
         Success result structure:
         {
