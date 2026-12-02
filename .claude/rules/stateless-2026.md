@@ -13,7 +13,7 @@ paths:
   - "tests/test_capabilities.py"
 ---
 
-# Stateless 2026-07-28 core, MRTR, listen, tasks, telemetry
+# Stateless 2026-07-28 core, MRTR, listen, tasks, telemetry, output schema
 
 ## Request handling
 
@@ -48,4 +48,7 @@ paths:
 
 - `enable_telemetry=True` (default) emits spans when `opentelemetry-api` is installed (`fastapi-mcp-router[otel]`).
 - `tools/call` uses `traceparent`/`tracestate` from `params._meta` as the span parent (`extract_trace_context=False` disables). `baggage` needs `extract_baggage=True`, which also needs `extract_trace_context` and `enable_telemetry`.
+
+## Output schema
+
 - Legacy versions omit an `outputSchema` whose top-level `type` is not `object` (typeless schemas are kept) and return text-only results for non-object values.
