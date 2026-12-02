@@ -19,6 +19,7 @@ from pydantic import Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from fastapi_mcp_router import (
+    TASKS_EXTENSION,
     AudioContent,
     EmbeddedResource,
     ImageContent,
@@ -102,7 +103,7 @@ mcp = MCPRouter(
     sampling_enabled=True,
     completion_handler=_complete,
     request_state_secret=_REQUEST_STATE_SECRET,
-    extensions={"io.modelcontextprotocol/tasks": {}},
+    extensions={TASKS_EXTENSION: {}},
 )
 
 

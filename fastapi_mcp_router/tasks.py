@@ -20,11 +20,14 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
-from typing import Literal
+from typing import Final, Literal
 
 from fastapi_mcp_router.exceptions import MCPError, TaskExistsError
 
 logger = logging.getLogger(__name__)
+
+# Extension key that enables the tasks methods when present in `extensions`.
+TASKS_EXTENSION: Final = "io.modelcontextprotocol/tasks"
 
 TaskStatus = Literal["working", "input_required", "completed", "failed", "cancelled"]
 

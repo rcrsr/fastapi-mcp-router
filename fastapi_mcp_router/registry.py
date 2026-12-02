@@ -491,8 +491,11 @@ class MCPToolRegistry:
                 (-32021 when the client has not declared the tasks extension) on
                 a stateless request with the extension enabled. It does not force
                 the handler to call start_task(): a handler that never does
-                returns a plain result, and with the extension disabled or on a
-                legacy protocol version the tool runs synchronously.
+                returns a plain result, and on a legacy protocol version the tool
+                runs synchronously. A router built from this registry by
+                create_mcp_router logs one warning per tool when the tasks
+                extension is not enabled: at construction for tools already
+                registered, on the first tools/call for tools registered later.
 
         Returns:
             Decorator function that returns original function unchanged

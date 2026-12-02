@@ -460,9 +460,20 @@ async def train_model(dataset: str, progress: ProgressCallback) -> dict:
 | `total` | `int` | Total units |
 | `message` | `str \| None` | Optional status text |
 
-On `2026-07-28` requests, see [ToolContext on 2026-07-28](#toolcontext-on-2026-07-28). In stateful mode on earlier versions, each call emits a `notifications/progress` SSE event only when the client supplied a `progressToken` in the request `_meta`; otherwise the call is a no-op. In stateless mode (no session store) on earlier versions, progress calls are silently dropped (a no-op callback is injected). Tools without `progress` in their signature are unaffected.
+On `2026-07-28` requests, see [ToolContext](#toolcontext). In stateful mode on earlier versions, each call emits a `notifications/progress` SSE event only when the client supplied a `progressToken` in the request `_meta`; otherwise the call is a no-op. In stateless mode (no session store) on earlier versions, progress calls are silently dropped (a no-op callback is injected). Tools without `progress` in their signature are unaffected.
 
-## ToolContext on 2026-07-28
+## ToolContext
+
+What each `ToolContext` operation does depends on the request mode:
+
+| Mode | progress / log | sample / elicit | elicit_url / list_roots | start_task | Handler runs |
+|------|----------------|-----------------|-------------------------|------------|--------------|
+| Legacy with `session_store` | Sent through the session or the POST stream | Sends a request to the client and waits. Needs the client capability, and `sampling_enabled` for `sample`, else `-32601`. Times out after 60 s (sample) or 30 s (elicit) | `-32601` | No-op | Once |
+| Legacy without a store | No-op | `-32601` | `-32601` | No-op | Once |
+| `2026-07-28` (MRTR) | Sent on the POST's SSE stream only with a `progressToken` / `logLevel` | `input_required` plus `requestState`; `-32021` when the capability is undeclared | Same as sample / elicit | Bound only when tasks are enabled, the tool is not `forbidden`, and the client declared the extension | k+1 runs for k sequential rounds; asks batched with `asyncio.gather` count as one round |
+| After `start_task()` | No-op | Parks the task in `input_required` until `tasks/update` | Same | No-op on a second call | Once from escalation on; code before the call re-runs each round |
+
+### On 2026-07-28 requests
 
 On `2026-07-28` requests there is no session, so `ToolContext` is bound from the request itself (the class is the same):
 
@@ -472,6 +483,8 @@ On `2026-07-28` requests there is no session, so `ToolContext` is bound from the
 - **Cancellation:** once a progress or log frame has been sent, a client disconnect before the final response cancels the running tool and nothing is flushed. A disconnect before the first frame is not observed: the tool runs to completion and its result is discarded. JSON-only clients run the tool inline.
 
 The first progress or log message commits the response to SSE (HTTP 200); a call that finishes before any message gets a plain JSON response.
+
+- **Re-run detection:** `ToolContext` has no `ctx.is_retry` or `ctx.round`; the handler cannot tell which run it is on. Code before an ask re-runs on every round. To keep side effects from repeating, put them after the last ask. Calling `ctx.start_task()` before the side effects also works, but only when tasks are enabled, the tool is not `task_support="forbidden"`, and the client declared the extension; otherwise it does nothing. FastAPI `Depends()` dependencies also re-run on every round. `task_support="required"` does not escalate automatically.
 
 ### Asking the client for input (2026-07-28)
 
@@ -528,11 +541,13 @@ The tasks extension (`io.modelcontextprotocol/tasks`) lets a tool turn a long-ru
 
 ### Enabling tasks
 
-Add the extension key to `extensions` and mark the tool with `task_support`:
+Add `TASKS_EXTENSION` to `extensions` and mark the tool with `task_support`:
 
 ```python
+from fastapi_mcp_router import TASKS_EXTENSION, MCPRouter, ToolContext
+
 router = MCPRouter(
-    extensions={"io.modelcontextprotocol/tasks": {}},
+    extensions={TASKS_EXTENSION: {}},
 )
 
 
@@ -544,8 +559,11 @@ async def build_report(ctx: ToolContext, topic: str) -> str:
 ```
 
 - **`task_support`:** `"forbidden"` (default), `"optional"`, or `"required"`. Any other value, or a non-`"forbidden"` value on a tool without a `ToolContext` parameter, raises `ValueError` at registration. `tools/list` shows `execution: {"taskSupport": ...}` only on `2026-07-28` requests, with tasks enabled, for tools that are not `"forbidden"`.
-- **`"required"` is a client-declaration check only:** It does not force the handler to call `start_task()`. A `"required"` handler that never calls it returns a plain result, and with the extension disabled or on a legacy protocol version the tool runs synchronously.
-- **Client declaration:** The client declares support with `_meta` `clientCapabilities.extensions` containing `io.modelcontextprotocol/tasks`. Calling a `"required"` tool without it returns `-32021` (HTTP 400) with `data.requiredCapabilities`; `tasks/*` calls without it do the same.
+- **`"required"` is a client-declaration check only:** It does not force the handler to call `start_task()`. A `"required"` handler that never calls it returns a plain result, and on a legacy protocol version the tool runs synchronously.
+- **Misconfiguration fails early:** `MCPRouter.tool` raises `ValueError` when `task_support` is not `"forbidden"` and `TASKS_EXTENSION` is not in `extensions`.
+- **Factory warning:** `create_mcp_router` cannot reject a registry it did not build, so when the extension is not enabled it logs one warning per tool per router for every tool with a `task_support` other than `"forbidden"`. Tools already registered warn at construction (including tools `tool_filter` hides, since the filter depends on the connection); tools registered later warn on their first `tools/call`.
+- **`"required"` does not auto-escalate:** Code before `start_task()` can use multi round-trip retries (`sample()`, `elicit()`), so the router cannot know up front that a call should become a task; the handler decides by calling `start_task()`.
+- **Client declaration:** The client declares support with `_meta` `clientCapabilities.extensions` containing `TASKS_EXTENSION` (`io.modelcontextprotocol/tasks`). Calling a `"required"` tool without it returns `-32021` (HTTP 400) with `data.requiredCapabilities`; `tasks/*` calls without it do the same.
 - **Not advertised as `capabilities.tasks`:** The extension appears only under `capabilities.extensions`; the legacy `initialize` result omits it. `tasks/get`, `tasks/update`, and `tasks/cancel` exist only on stateless versions and only when the key is in `extensions`; otherwise they return `-32601` (HTTP 404).
 
 ### start_task semantics
