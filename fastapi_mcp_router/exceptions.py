@@ -175,3 +175,11 @@ class _InputRequired(BaseException):
     not swallow it. Carries no data: the router reads the recorded input
     requests from the per-request context where it runs the handler.
     """
+
+
+class TaskExistsError(ValueError):
+    """A ``TaskStore.create`` call found a record with the same task id.
+
+    Raised by task stores so the router can tell a duplicate id, which leaves nothing
+    to clean up, from any other failure, which may have left a partial record.
+    """

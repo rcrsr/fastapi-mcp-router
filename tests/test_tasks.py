@@ -5,6 +5,7 @@ import contextlib
 import gc
 import json
 import threading
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Literal, cast
@@ -18,6 +19,7 @@ from fastapi_mcp_router import (
     MCPError,
     MCPRouter,
     MCPToolRegistry,
+    TaskExistsError,
     TaskRecord,
     ToolContext,
     ToolError,
@@ -247,14 +249,33 @@ async def test_first_terminal_write_wins(supervisor):
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_cancel_marks_cancelled_then_cancels_runner(supervisor):
-    record, runner = await _start(supervisor)
+async def test_cancel_marks_cancelled_then_cancels_runner():
+    store = InMemoryTaskStore()
+    supervisor, _ = _new_supervisor(store=store)
+    status_seen_by_runner: list[str] = []
+    task_ids: list[str] = []
+
+    async def run() -> dict[str, object]:
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            stored = await store.get(task_ids[0])
+            assert stored is not None
+            status_seen_by_runner.append(stored.status)
+            raise
+        return {}
+
+    runner = asyncio.ensure_future(run())
+    record = await supervisor.start("a", runner)
+    task_ids.append(record.task_id)
+    await asyncio.sleep(0)
 
     await supervisor.cancel(record.task_id, "a")
     await asyncio.sleep(0)
 
     assert (await supervisor.get(record.task_id, "a")).status == "cancelled"
     assert runner.cancelled()
+    assert status_seen_by_runner == ["cancelled"]
 
 
 @pytest.mark.unit
@@ -493,7 +514,10 @@ async def test_on_change_fires_working_once_when_a_parked_waiter_is_cancelled():
     with pytest.raises(asyncio.TimeoutError):
         await asyncio.wait_for(supervisor.await_input(record.task_id, "k", _REQUEST), timeout=0.01)
 
+    assert len(events) == 2
+    assert events[0][0] == "input_required"
     assert set(events[0][2]) == {"k"}
+    assert events[1][0] == "working"
     assert events[1][2] == {}
     runner.cancel()
 
@@ -565,6 +589,7 @@ async def test_on_change_fires_per_non_terminal_task_on_cancel_all_and_cancel_al
     await supervisor.cancel_all()
     await asyncio.sleep(0)
 
+    assert len(events) == 2
     assert all(e[2] == {} and e[3] is None and e[4] is None for e in events)
     assert first_runner.cancelled()
     assert second_runner.cancelled()
@@ -1896,11 +1921,11 @@ async def test_failed_cleanup_is_logged_without_task_id_and_original_error_raise
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_duplicate_id_value_error_does_not_touch_the_foreign_record():
-    store = _RaisingCreateTaskStore(ValueError("exists"), store_first=False, foreign=True)
+    store = _RaisingCreateTaskStore(TaskExistsError("exists"), store_first=False, foreign=True)
     supervisor = _supervisor_over(store)
     runner = _idle_runner()
 
-    with pytest.raises(ValueError, match="exists"):
+    with pytest.raises(TaskExistsError, match="exists"):
         await supervisor.start("a", runner)
 
     assert store.created_id is not None
@@ -1979,3 +2004,44 @@ async def test_caller_cancellation_during_router_task_create_cancels_the_record(
 
         await asyncio.wait_for(wait_cancelled(), timeout=2)
         assert any(r.task_id == store.created_id and r.status == "cancelled" for r in store.updates)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_start_cancels_the_orphan_record_on_a_non_duplicate_value_error():
+    class _FailingStore(InMemoryTaskStore):
+        async def create(self, record: TaskRecord, max_active: int | None) -> bool:
+            await super().create(record, max_active)
+            raise ValueError("backend rejected the write")
+
+    store = _FailingStore()
+    supervisor, _ = _new_supervisor(store=store)
+
+    async def run() -> dict[str, object]:
+        await asyncio.sleep(60)
+        return {}
+
+    runner = asyncio.ensure_future(run())
+    with pytest.raises(ValueError, match="backend rejected"):
+        await supervisor.start("a", runner)
+
+    stored = next(iter(store._records.values()))
+    assert stored.status == "cancelled"
+    runner.cancel()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_in_memory_store_prunes_empty_owner_buckets_and_rejects_duplicate_ids():
+    store = InMemoryTaskStore()
+    record = TaskRecord(
+        task_id="t1", owner="a", created_at="x", last_updated_at="x", expires_at=time.time() + 60, status="completed"
+    )
+    await store.create(record, 1)
+
+    with pytest.raises(TaskExistsError):
+        await store.create(record, 1)
+    store._drop("t1")
+
+    assert store._finished == {}
+    assert store._by_owner == {}

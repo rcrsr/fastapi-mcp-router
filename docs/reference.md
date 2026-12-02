@@ -958,7 +958,7 @@ Frozen dataclass: the JSON-serializable snapshot of one task, as persisted by a 
 | `expires_at` | `float` | Unix epoch seconds after which the task no longer exists |
 | `status` | `"working" \| "input_required" \| "completed" \| "failed" \| "cancelled"` | Current status (default `"working"`) |
 | `input_requests` | `dict[str, dict[str, object]]` | Outstanding input requests keyed by request key |
-| `input_responses` | `dict[str, object]` | Validated answers keyed the same way; cleared when the key is asked again or the task ends |
+| `input_responses` | `dict[str, object]` | Validated answers keyed the same way; kept after the handler reads one, cleared when the key is asked again or the task ends |
 | `result` | `dict[str, object] \| None` | Final result once completed |
 | `error` | `dict[str, object] \| None` | Error object once failed |
 | `revision` | `int` | Compare-and-set counter (default `0`), incremented by every successful update |
@@ -985,7 +985,7 @@ async TaskStore.update(record: TaskRecord) -> TaskRecord | None
 
 | Method | Description |
 |--------|-------------|
-| `create` | Atomically drops expired records, then stores a new record at revision 0. When `max_active` is set and the record's owner already holds that many non-terminal records (anonymous callers share one count), nothing is stored and it returns `False`. Otherwise it returns `True` and enforces the retention bound: at most `2 * max_active` records per owner, evicting that owner's terminal records in finish order, never a non-terminal one. Raises `ValueError` if the `task_id` already exists. If cancelled, the record must be either visible to a subsequent `get` or never stored |
+| `create` | Atomically drops expired records, then stores a new record at revision 0. When `max_active` is set and the record's owner already holds that many non-terminal records (anonymous callers share one count), nothing is stored and it returns `False`. Otherwise it returns `True` and enforces the retention bound: at most `2 * max_active` records per owner, evicting that owner's terminal records in finish order, never a non-terminal one. With `max_active=None` nothing bounds retention except the TTL. Raises `TaskExistsError` (a `ValueError` subclass) if the `task_id` already exists; the router re-raises it untouched, while any other exception is treated as a possibly partial write and the record is cancelled. If cancelled, the record must be either visible to a subsequent `get` or never stored |
 | `get` | Returns a copy of the record, or `None` when absent or expired (`now >= expires_at`). No owner check |
 | `update` | Compare-and-set on `record.revision`. Replaces only `status`, `last_updated_at`, `input_requests`, `input_responses`, `result`, and `error`. Returns the stored record at `revision + 1`, or `None` when the record is absent, expired, terminal, or the revision differs. A terminal record is never changed |
 
@@ -1018,7 +1018,7 @@ from fastapi_mcp_router import InMemoryTaskStore
 
 In-process `TaskStore`, used when `task_store` is not given. Takes no constructor arguments.
 
-It holds no asyncio primitives and its methods never suspend, so each call is atomic within one event loop. It stores and returns copies of records, judges expiry with `time.time()`, and keeps all state in process memory, so everything is lost on restart. The retention bound is enforced in `create`, which tracks each owner's finish order privately.
+It holds no asyncio primitives and its methods never suspend, so each call is atomic within one event loop. It stores and returns copies of records, judges expiry with `time.time()`, and keeps all state in process memory, so everything is lost on restart. The retention bound is enforced in `create`, which tracks each owner's finish order privately. Without `max_tasks_per_caller` nothing bounds retention except the TTL.
 
 ---
 

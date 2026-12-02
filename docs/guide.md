@@ -577,7 +577,9 @@ A handler becomes a task only by calling `await ctx.start_task()`. A handler tha
 
 ### Task stores
 
-Task records live in a `TaskStore`. By default each router creates an `InMemoryTaskStore`; pass `task_store=` (which requires the tasks extension in `extensions`, otherwise `ValueError`) to keep records elsewhere. A store implements `create`, `get`, and `update` (compare-and-set on `TaskRecord.revision`); see the [reference](reference.md#taskstore).
+Task records live in a `TaskStore`. By default each router creates an `InMemoryTaskStore`; pass `task_store=` (which requires the tasks extension in `extensions`, otherwise `ValueError`) to keep records elsewhere. A store implements `create`, `get`, and `update` (compare-and-set on `TaskRecord.revision`); see the [reference](reference.md#taskstore). `create` raises `TaskExistsError` for a duplicate `task_id`; `TaskStatus` is exported for typing records.
+
+A task is bound to its owner, the caller identity described under session binding: `oauth:{oauth_client_id}`, then `conn:{connection_id}`, then an unsalted SHA-256 digest of the Bearer token or API key. The owner is persisted in custom stores, so treat that digest as sensitive. Set `request.state.connection_id` or `request.state.oauth_client_id` in `auth_validator` to isolate tasks per caller: anonymous callers share one owner and can read and cancel each other's tasks, and the router logs a warning once when a task is created for one.
 
 The store holds task state only. The running handler, pending input, cancellation delivery, and `notifications/tasks` stay in the process that runs the handler. With a shared custom store, any worker can answer `tasks/get`, but `tasks/update` and `tasks/cancel` must still reach the worker running the handler (until a later change). `max_tasks_per_caller` is counted per store, so a shared store enforces it across workers. For session persistence, see [Session Stores](#session-stores).
 

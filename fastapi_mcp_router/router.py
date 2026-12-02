@@ -104,6 +104,7 @@ from fastapi_mcp_router.tasks import (
     _TaskSupervisor,
     _validate_elicitation_response,
     _validate_input,
+    task_log_tag,
 )
 from fastapi_mcp_router.telemetry import get_meter, get_tracer, trace_context_from_meta
 from fastapi_mcp_router.types import (
@@ -1081,11 +1082,6 @@ def _request_hash(method: str, params: dict[str, object]) -> str:
     return _sha256_hex(json.dumps({"method": method, "params": params}, sort_keys=True, separators=(",", ":")))
 
 
-def _task_log_tag(task_id: str) -> str:
-    """Return a short non-reversible tag for a task id, so logs never carry the id that isolates callers."""
-    return _sha256_hex(task_id)[:8]
-
-
 def _principal_hash(caller: str | None, secret: bytes) -> str | None:
     """Return the keyed HMAC-SHA256 of the caller identity, so low-entropy ids cannot be confirmed by guessing."""
     if caller is None:
@@ -1195,6 +1191,38 @@ def _session_owner_mismatch(session: object, caller: str | None) -> bool:
     if caller is None:
         return True
     return not hmac.compare_digest(str(stored).encode(), caller.encode())
+
+
+_anonymous_tasks_warned = False
+
+
+async def _cancel_pending_next(pending: asyncio.Future[tuple[int, dict]] | None) -> None:
+    """Cancel an outstanding subscriber ``__anext__`` and wait for it, so the generator can be closed.
+
+    Args:
+        pending: The in-flight ``__anext__`` future, or None.
+    """
+    if pending is not None:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+def _warn_if_tasks_anonymous(caller: str | None) -> None:
+    """Warn once per process when a task is created for an anonymous caller.
+
+    Anonymous callers share one owner, so they can read and cancel each other's tasks.
+
+    Args:
+        caller: Identity from ``_caller_identity``.
+    """
+    global _anonymous_tasks_warned
+    if caller is None and not _anonymous_tasks_warned:
+        _anonymous_tasks_warned = True
+        logger.warning(
+            "Task created for an anonymous caller; anonymous callers share one task owner. "
+            "Set request.state.connection_id or request.state.oauth_client_id (for example in an "
+            "auth_validator) to isolate tasks per caller"
+        )
 
 
 def _warn_if_owner_unset(session: McpSessionData, caller: str | None) -> None:
@@ -1596,7 +1624,7 @@ def create_mcp_router(
         try:
             json.dumps(message, allow_nan=False)
         except (TypeError, ValueError):
-            logger.error("Task %s notification is not serializable; skipping", _task_log_tag(record.task_id))
+            logger.error("Task %s notification is not serializable; skipping", task_log_tag(record.task_id))
             return None
         return message
 
@@ -1607,12 +1635,10 @@ def create_mcp_router(
                 (i for i, queued in enumerate(feed) if queued["params"]["status"] not in _TERMINAL_STATUSES), None
             )
             if victim is None and message["params"]["status"] not in _TERMINAL_STATUSES:
-                logger.warning("Task notification feed full for task %s; dropping notification", _task_log_tag(task_id))
+                logger.warning("Task notification feed full for task %s; dropping notification", task_log_tag(task_id))
                 return
             if victim is not None:
-                logger.warning(
-                    "Task notification feed full for task %s; dropping oldest update", _task_log_tag(task_id)
-                )
+                logger.warning("Task notification feed full for task %s; dropping oldest update", task_log_tag(task_id))
                 del feed[victim]
         feed.append(message)
 
@@ -1628,7 +1654,7 @@ def create_mcp_router(
             for feed in feeds:
                 _push_to_feed(feed, message, record.task_id)
         except Exception:
-            logger.exception("Failed to queue task notification for task %s", _task_log_tag(record.task_id))
+            logger.exception("Failed to queue task notification for task %s", task_log_tag(record.task_id))
 
     def _task_supervisor_ref() -> _TaskSupervisor:
         return cast(_TaskSupervisor, _task_supervisor)
@@ -1834,7 +1860,7 @@ def create_mcp_router(
                     """
                     Generate SSE events merging event_subscriber and dequeue_messages.
 
-                    Polls session_store.dequeue_messages() every 1s and
+                    Polls session_store.dequeue_messages() every tick (``_SSE_POLL_SECONDS``) and
                     delivers application events from event_subscriber. Sends a
                     keepalive comment every 30s when no events arrive.
 
@@ -1847,23 +1873,31 @@ def create_mcp_router(
 
                     sub_gen = event_subscriber(store_sid, store_last_event_id) if event_subscriber is not None else None
                     event_counter = 0
-                    keepalive_ticks = 0  # 1 tick = 1s; keepalive every 30 ticks
+                    keepalive_ticks = 0  # 1 tick = _SSE_POLL_SECONDS; keepalive every _SSE_KEEPALIVE_TICKS
+                    pending_next: asyncio.Future[tuple[int, dict]] | None = None
 
                     try:
                         while shutdown_event is None or not shutdown_event.is_set():
-                            # Wait up to 1s for next subscriber event
+                            # Wait up to one tick for the next subscriber event. One pending
+                            # __anext__ survives idle ticks: cancelling it would close the generator.
                             if sub_gen is not None:
-                                try:
-                                    ev_id, payload = await asyncio.wait_for(sub_gen.__anext__(), timeout=1.0)
-                                    yield f"id: {ev_id}\nevent: message\ndata: {json.dumps(payload)}\n\n"
-                                    keepalive_ticks = 0
-                                except TimeoutError:
+                                if pending_next is None:
+                                    pending_next = asyncio.ensure_future(sub_gen.__anext__())
+                                await asyncio.wait({pending_next}, timeout=_SSE_POLL_SECONDS)
+                                if not pending_next.done():
                                     keepalive_ticks += 1
-                                except StopAsyncIteration:
-                                    sub_gen = None
-                                    keepalive_ticks += 1
+                                else:
+                                    finished, pending_next = pending_next, None
+                                    try:
+                                        ev_id, payload = finished.result()
+                                    except StopAsyncIteration:
+                                        sub_gen = None
+                                        keepalive_ticks += 1
+                                    else:
+                                        yield f"id: {ev_id}\nevent: message\ndata: {json.dumps(payload)}\n\n"
+                                        keepalive_ticks = 0
                             else:
-                                await asyncio.sleep(1)
+                                await asyncio.sleep(_SSE_POLL_SECONDS)
                                 keepalive_ticks += 1
 
                             # poll dequeue_messages every 1s
@@ -1888,19 +1922,20 @@ def create_mcp_router(
                                 keepalive_ticks = 0
 
                         # Shutdown requested — notify client and close stream.
+                        await _cancel_pending_next(pending_next)
+                        pending_next = None
                         yield ": server-shutdown\n\n"
-                        if sub_gen is not None:
-                            await sub_gen.aclose()
 
                     except asyncio.CancelledError:
                         logger.info("SSE stream cancelled for session_store session: %s", store_sid)
-                        if sub_gen is not None:
-                            await sub_gen.aclose()
                         raise
                     except Exception:
                         logger.exception("SSE stream fatal error for session %s", store_sid)
+                        await _cancel_pending_next(pending_next)
+                        pending_next = None
                         if sub_gen is not None:
                             await sub_gen.aclose()
+                            sub_gen = None
                         error_payload = json.dumps(
                             {
                                 "jsonrpc": "2.0",
@@ -1909,6 +1944,11 @@ def create_mcp_router(
                             }
                         )
                         yield f"event: error\ndata: {error_payload}\n\n"
+                    finally:
+                        # Also runs on GeneratorExit when the stream is closed at a yield.
+                        await _cancel_pending_next(pending_next)
+                        if sub_gen is not None:
+                            await sub_gen.aclose()
 
                 return StreamingResponse(
                     store_event_stream(),
@@ -2077,6 +2117,7 @@ def create_mcp_router(
                 # Acquire the application-event generator if subscriber provided.
                 sid = session_data.session_id if session_data else session_label
                 gen = event_subscriber(sid, last_event_id) if event_subscriber is not None else None
+                pending_next: asyncio.Future[tuple[int, dict]] | None = None
 
                 try:
                     if gen is None:
@@ -2092,33 +2133,42 @@ def create_mcp_router(
                     else:
                         # deliver events; keepalive fires every 30s between events.
                         # Poll every 1s so shutdown_event is checked promptly.
+                        # One pending __anext__ survives idle ticks: cancelling it would close the generator.
                         keepalive_ticks = 0
                         while shutdown_event is None or not shutdown_event.is_set():
-                            try:
-                                event_id, payload = await asyncio.wait_for(gen.__anext__(), timeout=_SSE_POLL_SECONDS)
-                                yield f"id: {event_id}\nevent: message\ndata: {json.dumps(payload)}\n\n"
-                                keepalive_ticks = 0
-                            except TimeoutError:
+                            if pending_next is None:
+                                pending_next = asyncio.ensure_future(gen.__anext__())
+                            await asyncio.wait({pending_next}, timeout=_SSE_POLL_SECONDS)
+                            if not pending_next.done():
                                 keepalive_ticks += 1
                                 # 30s elapsed without an event — send keepalive.
                                 if keepalive_ticks >= _SSE_KEEPALIVE_TICKS:
                                     yield ": keepalive\n\n"
                                     keepalive_ticks = 0
+                                continue
+                            finished, pending_next = pending_next, None
+                            try:
+                                event_id, payload = finished.result()
                             except StopAsyncIteration:
                                 # empty or exhausted generator — close stream cleanly.
                                 break
+                            yield f"id: {event_id}\nevent: message\ndata: {json.dumps(payload)}\n\n"
+                            keepalive_ticks = 0
 
                     # Shutdown requested — notify client and close stream.
                     if shutdown_event is not None and shutdown_event.is_set():
+                        await _cancel_pending_next(pending_next)
+                        pending_next = None
                         yield ": server-shutdown\n\n"
-                        if gen is not None:
-                            await gen.aclose()
                 except asyncio.CancelledError:
                     # client disconnected — log session ID, do not crash.
                     logger.info("SSE stream cancelled for session: %s", session_label)
+                    raise
+                finally:
+                    # Also runs on GeneratorExit when the stream is closed at a yield.
+                    await _cancel_pending_next(pending_next)
                     if gen is not None:
                         await gen.aclose()
-                    raise
 
             # Return streaming response with Mcp-Session-Id header
             return StreamingResponse(
@@ -2869,13 +2919,18 @@ def create_mcp_router(
         async def finish_guarded(
             status: TaskStatus, *, result: dict[str, object] | None = None, error: dict[str, object] | None = None
         ) -> bool:
-            """Write the terminal state; a store error is logged, never left on the runner."""
+            """Write the terminal state; a store error is logged, never left on the runner.
+
+            The write runs on the runner itself and is not shielded: a second cancellation
+            during it abandons the write, and the shutdown or expiry watcher, which runs its own
+            terminal write, then records the cancellation.
+            """
             try:
                 await supervisor.finish(cast(str, task_run.task_id), status, result=result, error=error)
             except Exception as e:
                 logger.error(
                     "Task %s terminal write (%s) failed: %s",
-                    _task_log_tag(cast(str, task_run.task_id)),
+                    task_log_tag(cast(str, task_run.task_id)),
                     status,
                     type(e).__name__,
                     exc_info=e,
@@ -2901,7 +2956,7 @@ def create_mcp_router(
         except Exception as e:
             if task_run.task_id is None:
                 raise
-            logger.error("Task %s handler failed: %s", _task_log_tag(task_run.task_id), type(e).__name__, exc_info=e)
+            logger.error("Task %s handler failed: %s", task_log_tag(task_run.task_id), type(e).__name__, exc_info=e)
             await finish_guarded("failed", error=internal_error)
             return {}
         if task_run.task_id is None:
@@ -2951,7 +3006,7 @@ def create_mcp_router(
         except Exception as e:
             logger.warning(
                 "Task %s not readable after creation (%s); answering with the created record",
-                _task_log_tag(task_run.task_id),
+                task_log_tag(task_run.task_id),
                 type(e).__name__,
             )
         # The handler may already have parked on input; the pinned wire shape is "working".
@@ -3278,6 +3333,7 @@ def create_mcp_router(
                         if called_tool.task_support == "required":
                             _require_tasks_declared(params)
                         if called_tool.task_support != "forbidden" and _client_declares_tasks(params):
+                            _warn_if_tasks_anonymous(caller)
                             task_run = _TaskRun(supervisor=_task_supervisor, owner=caller)
 
                     return await _run_with_input_requests("tools/call", params, caller, stream, _call_tool, task_run)
@@ -3876,8 +3932,10 @@ def create_mcp_router(
         agreed ids (owned, unexpired; others are silently omitted), a current
         state notification follows per agreed task, then one per status change.
         Task notifications travel an in-process per-stream feed, not the session
-        store, so they are per-process; delivery is best-effort and a full feed
-        drops the newest notification.
+        store, so they are per-process; delivery is best-effort. A full feed sheds
+        its oldest non-terminal notification to make room, so a terminal status is
+        never lost; only when every queued notification is terminal is a new
+        non-terminal one dropped.
 
         Args:
             request: FastAPI Request object.
@@ -5244,6 +5302,9 @@ def handle_tools_list(
             later), omits outputSchema before "2025-06-18", and omits a
             non-object outputSchema before "2026-07-28".
             Defaults to None, which omits icons.
+            None also treats structured output as supported, so outputSchema is
+            emitted, whereas ``handle_tools_call`` defaults to "2025-03-26" and
+            drops structuredContent; pass the negotiated version to both.
         tasks_enabled: Emit execution.taskSupport on tools that are not
             "forbidden". Defaults to False, which leaves the output unchanged.
 
@@ -5350,6 +5411,11 @@ async def handle_tools_call(
     (including NaN) yields an isError result.
 
     For stateless mode or non-generator tools, behaviour is unchanged.
+
+    ``negotiated_version`` defaults to "2025-03-26", which predates structured
+    output, so structuredContent is dropped unless the caller passes a version
+    of "2025-06-18" or later. ``handle_tools_list`` instead treats an absent
+    version as supporting structured output.
 
     Tool execution errors (ToolError) return a result with isError: true,
     allowing the LLM to see the error and potentially recover. Protocol

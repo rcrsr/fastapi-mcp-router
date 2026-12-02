@@ -10,6 +10,8 @@ terminal and stop.
 
 import asyncio
 import copy
+import hashlib
+import heapq
 import logging
 import time
 import uuid
@@ -17,9 +19,10 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from typing import Literal
 
-from fastapi_mcp_router.exceptions import MCPError
+from fastapi_mcp_router.exceptions import MCPError, TaskExistsError
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +52,8 @@ class TaskRecord:
         expires_at: Unix epoch seconds after which the task no longer exists.
         status: Current task status.
         input_requests: Outstanding input requests keyed by request key.
-        input_responses: Validated answers to input requests, keyed the same way. Cleared
+        input_responses: Validated answers to input requests, keyed the same way. Kept after
+            the handler reads an answer, so a record write never races the handler; cleared
             when the same key is asked again or the task ends.
         result: Final result once completed.
         error: Error object once failed.
@@ -96,7 +100,10 @@ class TaskStore(ABC):
         already holds that many non-terminal records, nothing is stored. Anonymous callers
         share one count. Otherwise the record is stored at revision 0 and the retention
         bound applies: at most ``2 * max_active`` records per owner are kept, evicting that
-        owner's terminal records in finish order, never a non-terminal one.
+        owner's terminal records in finish order, never a non-terminal one. With
+        ``max_active=None`` nothing bounds retention except the TTL.
+
+        If cancelled, the record must be either visible to a subsequent `get` or never stored.
 
         Args:
             record: Record to store.
@@ -106,9 +113,8 @@ class TaskStore(ABC):
             True when stored, False when the owner is at the cap.
 
         Raises:
-            ValueError: If a record with the same task_id already exists.
-
-        If cancelled, the record must be either visible to a subsequent `get` or never stored.
+            TaskExistsError: If a record with the same task_id already exists. Any other
+                exception is treated as a possibly partial write and the record is cancelled.
         """
 
     @abstractmethod
@@ -132,41 +138,59 @@ class TaskStore(ABC):
 
 
 class InMemoryTaskStore(TaskStore):
-    """In-process task store. Holds no asyncio primitives and its methods never suspend."""
+    """In-process task store. Holds no asyncio primitives and its methods never suspend.
+
+    Without a ``max_active`` cap nothing bounds retention except the TTL.
+    """
 
     def __init__(self) -> None:
         """Initialize an empty store."""
         self._records: dict[str, TaskRecord] = {}
+        self._by_owner: dict[str | None, set[str]] = {}
         self._finished: dict[str | None, list[str]] = {}
+        self._expiries: list[tuple[float, str]] = []
 
     def _drop(self, task_id: str) -> None:
         record = self._records.pop(task_id)
+        owned = self._by_owner.get(record.owner)
+        if owned is not None:
+            owned.discard(task_id)
+            if not owned:
+                del self._by_owner[record.owner]
         finished = self._finished.get(record.owner)
         if finished is not None and task_id in finished:
             finished.remove(task_id)
+            if not finished:
+                del self._finished[record.owner]
 
     def _mark_finished(self, record: TaskRecord) -> None:
         self._finished.setdefault(record.owner, []).append(record.task_id)
 
+    def _purge_expired(self, now: float) -> None:
+        while self._expiries and now >= self._expiries[0][0]:
+            _, task_id = heapq.heappop(self._expiries)
+            record = self._records.get(task_id)
+            if record is not None and now >= record.expires_at:
+                self._drop(task_id)
+
     async def create(self, record: TaskRecord, max_active: int | None) -> bool:
         """Store a copy of the record at revision 0; see ``TaskStore.create``."""
-        now = time.time()
-        for task_id in [r.task_id for r in self._records.values() if now >= r.expires_at]:
-            self._drop(task_id)
+        self._purge_expired(time.time())
         if record.task_id in self._records:
-            raise ValueError(f"Task {record.task_id} already exists.")
-        owned = [r for r in self._records.values() if r.owner == record.owner]
+            raise TaskExistsError("A task with this id already exists.")
+        owned = [self._records[task_id] for task_id in self._by_owner.get(record.owner, ())]
         if max_active is not None and sum(1 for r in owned if not r.is_terminal) >= max_active:
             return False
         stored = replace(copy.deepcopy(record), revision=0)
         self._records[stored.task_id] = stored
+        self._by_owner.setdefault(stored.owner, set()).add(stored.task_id)
+        heapq.heappush(self._expiries, (stored.expires_at, stored.task_id))
         if stored.is_terminal:
             self._mark_finished(stored)
         if max_active is not None:
-            finished = self._finished.get(stored.owner, [])
             held = len(owned) + 1
-            while held > 2 * max_active and finished:
-                self._drop(finished[0])
+            while held > 2 * max_active and self._finished.get(stored.owner):
+                self._drop(self._finished[stored.owner][0])
                 held -= 1
         return True
 
@@ -455,6 +479,33 @@ def _task_detail(record: TaskRecord) -> dict[str, object]:
 _MAX_WRITE_ATTEMPTS = 100
 
 
+def task_log_tag(task_id: str) -> str:
+    """Return a short, non-reversible tag for logging a task id without exposing the id."""
+    return hashlib.sha256(task_id.encode()).hexdigest()[:8]
+
+
+def _resolve(future: asyncio.Future[None]) -> None:
+    """Resolve an input wait unless it already finished."""
+    if not future.done():
+        future.set_result(None)
+
+
+def _call_on_owner_loop(loop: asyncio.AbstractEventLoop, callback: Callable[[], object]) -> None:
+    """Run ``callback`` on the loop that owns the object it touches.
+
+    Runs inline when ``loop`` is the running loop, otherwise schedules it thread-safely.
+    A closed owner loop has nothing left to touch, so the call is dropped.
+    """
+    try:
+        running: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if loop is running:
+        callback()
+    elif not loop.is_closed():
+        loop.call_soon_threadsafe(callback)
+
+
 @dataclass
 class _Runtime:
     """Process-local handles of one escalated task; every piece of task state lives in the store."""
@@ -510,7 +561,8 @@ class _TaskSupervisor:
         Raises:
             MCPError: -32000 when the owner already holds the maximum number of non-terminal tasks.
             Exception: Store ``create`` exceptions propagate unchanged, after a best-effort
-                cancellation of the record they may have left behind (not for ``ValueError``).
+                cancellation of the record they may have left behind (not for ``TaskExistsError``,
+                which means the id belongs to another record).
         """
         now = _now_iso()
         record = TaskRecord(
@@ -522,7 +574,7 @@ class _TaskSupervisor:
         )
         try:
             created = await self._store.create(record, self._max_tasks_per_caller)
-        except ValueError:
+        except TaskExistsError:
             raise
         except (asyncio.CancelledError, Exception):
             cleanup = asyncio.ensure_future(self._cancel_orphan(record.task_id))
@@ -612,7 +664,10 @@ class _TaskSupervisor:
             if runtime.pending.get(key) is future:
                 del runtime.pending[key]
             if requested:
-                await self._drop_request(task_id, key)
+                try:
+                    await self._drop_request(task_id, key)
+                except Exception:
+                    logger.exception("Failed to clear an input request for task %s", task_log_tag(task_id))
 
     async def answer(self, task_id: str, owner: str | None, input_responses: dict[str, object]) -> None:
         """Deliver answers to pending input requests (tasks/update).
@@ -652,8 +707,8 @@ class _TaskSupervisor:
         if stored is None or runtime is None:
             return
         for key, future in list(runtime.pending.items()):
-            if key in stored.input_responses and key not in stored.input_requests and not future.done():
-                future.set_result(None)
+            if key in stored.input_responses and key not in stored.input_requests:
+                _call_on_owner_loop(future.get_loop(), partial(_resolve, future))
 
     async def cancel(self, task_id: str, owner: str | None) -> None:
         """Cancel a task (tasks/cancel); a no-op when it is already terminal.
@@ -672,7 +727,7 @@ class _TaskSupervisor:
             # A shared store may already hold another process's terminal write; the local runner still stops.
             runtime = self._runtimes.get(task_id)
             if runtime is not None:
-                runtime.runner.cancel()
+                _call_on_owner_loop(runtime.runner.get_loop(), runtime.runner.cancel)
 
     async def finish(
         self,
@@ -712,13 +767,19 @@ class _TaskSupervisor:
         return stored is not None
 
     async def cancel_all(self) -> None:
-        """Cancel every supervised task and its runner, for router shutdown. Safe to call repeatedly."""
-        for task_id, runtime in list(self._runtimes.items()):
-            try:
-                await self.finish(task_id, "cancelled")
-            except Exception:
-                logger.exception("Failed to record task cancellation at shutdown")
-            runtime.runner.cancel()
+        """Cancel every supervised task and its runner, for router shutdown. Safe to call repeatedly.
+
+        Runners are cancelled before the ``cancelled`` writes, which then run concurrently.
+        """
+        entries = list(self._runtimes.items())
+        for _, runtime in entries:
+            _call_on_owner_loop(runtime.runner.get_loop(), runtime.runner.cancel)
+        results = await asyncio.gather(
+            *(self.finish(task_id, "cancelled") for task_id, _ in entries), return_exceptions=True
+        )
+        for result in results:
+            if isinstance(result, Exception):
+                logger.error("Failed to record task cancellation at shutdown", exc_info=result)
 
     async def _write(self, task_id: str, compute: Callable[[TaskRecord], TaskRecord | None]) -> TaskRecord | None:
         """Apply ``compute`` to the stored record with compare-and-set, retrying on conflict.
@@ -739,7 +800,7 @@ class _TaskSupervisor:
                 self._on_change(stored)
                 return stored
             await asyncio.sleep(0)
-        raise RuntimeError(f"Task {task_id} write lost the compare-and-set {_MAX_WRITE_ATTEMPTS} times in a row")
+        raise RuntimeError(f"Task write lost the compare-and-set {_MAX_WRITE_ATTEMPTS} times in a row")
 
     async def _drop_request(self, task_id: str, key: str) -> None:
         """Remove ``key`` from the stored requests if it is still there, returning to working when none remain."""
@@ -767,8 +828,10 @@ class _TaskSupervisor:
             if shutting_down or time.time() >= runtime.expires_at:
                 try:
                     await self.finish(task_id, "cancelled")
+                except Exception:
+                    logger.exception("Failed to record task cancellation for task %s", task_log_tag(task_id))
                 finally:
-                    runtime.runner.cancel()
+                    _call_on_owner_loop(runtime.runner.get_loop(), runtime.runner.cancel)
                 return
             await asyncio.sleep(_TASK_SHUTDOWN_POLL_SECONDS)
 
@@ -785,5 +848,5 @@ class _TaskSupervisor:
     def _cancel_pending(runtime: _Runtime) -> None:
         """Cancel every input wait of a task that can no longer receive answers."""
         for future in runtime.pending.values():
-            future.cancel()
+            _call_on_owner_loop(future.get_loop(), future.cancel)
         runtime.pending.clear()
