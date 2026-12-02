@@ -15,7 +15,7 @@ import json
 from typing import cast
 from unittest.mock import AsyncMock, patch
 
-import httpx
+import httpx2
 import pytest
 from fastapi import FastAPI
 
@@ -63,11 +63,11 @@ def _make_stateful_app(
     return app
 
 
-async def _initialize_session(client: httpx.AsyncClient) -> str:
+async def _initialize_session(client: httpx2.AsyncClient) -> str:
     """Send initialize request and return the Mcp-Session-Id header value.
 
     Args:
-        client: Configured httpx.AsyncClient for the stateful app.
+        client: Configured httpx2.AsyncClient for the stateful app.
 
     Returns:
         Session ID string from the Mcp-Session-Id response header.
@@ -149,8 +149,8 @@ async def test_stateful_progress_enqueued_as_notification() -> None:
     store = InMemorySessionStore()
     app = _make_stateful_app(registry, store)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
 
         resp = await client.post(
@@ -199,8 +199,8 @@ async def test_stateful_progress_without_token_emits_nothing() -> None:
     store = InMemorySessionStore()
     app = _make_stateful_app(registry, store)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
 
         resp = await client.post(
@@ -234,8 +234,8 @@ async def test_stateful_progress_echoes_integer_token_unchanged() -> None:
     store = InMemorySessionStore()
     app = _make_stateful_app(registry, store)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
 
         resp = await client.post(
@@ -281,8 +281,8 @@ async def test_stateless_progress_dropped_tool_continues() -> None:
         return {"result": "complete"}
 
     app = _make_stateless_app(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json={
@@ -320,8 +320,8 @@ async def test_tool_without_progress_stateless_unaffected() -> None:
         return {"echo": value}
 
     app = _make_stateless_app(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json={
@@ -355,8 +355,8 @@ async def test_tool_without_progress_stateful_unaffected() -> None:
     store = InMemorySessionStore()
     app = _make_stateful_app(registry, store)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
 
         resp = await client.post(
@@ -398,8 +398,8 @@ async def test_progress_error_does_not_break_tool() -> None:
     store = InMemorySessionStore()
     app = _make_stateful_app(registry, store)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
 
         with patch.object(store, "enqueue_message", new_callable=AsyncMock) as mock_enqueue:
@@ -456,8 +456,8 @@ async def test_cancelled_notification_stores_token() -> None:
     store = InMemorySessionStore()
     app = _make_stateful_app(registry, store)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
 
         call = asyncio.create_task(
@@ -506,8 +506,8 @@ async def test_cancelled_notification_stateless_returns_202() -> None:
     registry = MCPToolRegistry()
     app = _make_stateless_app(registry)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         cancel_resp = await client.post(
             "/mcp",
             json={
@@ -549,8 +549,8 @@ async def test_progress_callback_raises_cancelled_error_when_token_cancelled() -
     store = InMemorySessionStore()
     app = _make_stateful_app(registry, store)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
 
         # Call the tool with id 3; the progress token is unrelated to cancellation
@@ -615,8 +615,8 @@ async def test_progress_callback_no_cancelled_error_when_not_cancelled() -> None
     store = InMemorySessionStore()
     app = _make_stateful_app(registry, store)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
 
         resp = await client.post(
@@ -678,7 +678,7 @@ def _make_cancel_probe_registry(
     return registry
 
 
-async def _cancel(client: httpx.AsyncClient, session_id: str, request_id: str | int) -> None:
+async def _cancel(client: httpx2.AsyncClient, session_id: str, request_id: str | int) -> None:
     """Post notifications/cancelled for request_id within a session."""
     resp = await client.post(
         "/mcp",
@@ -689,7 +689,7 @@ async def _cancel(client: httpx.AsyncClient, session_id: str, request_id: str | 
 
 
 async def _call_probe(
-    client: httpx.AsyncClient,
+    client: httpx2.AsyncClient,
     session_id: str,
     request_id: str | int,
     token: str | None = None,
@@ -708,7 +708,7 @@ async def _call_probe(
 
 
 async def _call_probe_cancelled_in_flight(
-    client: httpx.AsyncClient,
+    client: httpx2.AsyncClient,
     session_id: str,
     request_id: str | int,
     started: asyncio.Event,
@@ -717,7 +717,7 @@ async def _call_probe_cancelled_in_flight(
     cancel_id: str | int | None = None,
     cancel_session_id: str | None = None,
     extra_headers: dict[str, str] | None = None,
-) -> httpx.Response:
+) -> httpx2.Response:
     """Start a gated probe_tool call, cancel while it is in flight, then release it."""
     call = asyncio.create_task(
         client.post(
@@ -746,8 +746,8 @@ async def test_cancelling_token_value_does_not_cancel_request() -> None:
     store = InMemorySessionStore()
     app = _make_stateful_app(_make_cancel_probe_registry(seen, started, release), store)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
         resp = await _call_probe_cancelled_in_flight(client, session_id, 5, started, release, cancel_id="tok")
 
@@ -764,8 +764,8 @@ async def test_cancellation_is_scoped_to_session() -> None:
     store = InMemorySessionStore()
     app = _make_stateful_app(_make_cancel_probe_registry(seen, started, release), store)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_a = await _initialize_session(client)
         session_b = await _initialize_session(client)
         resp = await _call_probe_cancelled_in_flight(
@@ -795,8 +795,8 @@ async def test_reused_id_not_precancelled_after_uncancelled_call() -> None:
 
     app = _make_stateful_app(registry, store)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
         headers = {**_HEADERS, "Mcp-Session-Id": session_id}
         first = asyncio.create_task(
@@ -830,8 +830,8 @@ async def test_cancelled_request_without_token_raises_and_emits_nothing() -> Non
     store = InMemorySessionStore()
     app = _make_stateful_app(_make_cancel_probe_registry(seen, started, release), store)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
         await _call_probe_cancelled_in_flight(client, session_id, 11, started, release)
 
@@ -848,8 +848,8 @@ async def test_cancelled_request_id_zero_is_cancelled() -> None:
     store = InMemorySessionStore()
     app = _make_stateful_app(_make_cancel_probe_registry(seen, started, release), store)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
         await _call_probe_cancelled_in_flight(client, session_id, 0, started, release)
 
@@ -879,8 +879,8 @@ async def test_cancellation_through_ctx_report_progress() -> None:
     store = InMemorySessionStore()
     app = _make_stateful_app(registry, store)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
         call = asyncio.create_task(
             client.post(
@@ -912,8 +912,8 @@ async def test_cancellation_on_sse_tools_call_path() -> None:
     store = InMemorySessionStore()
     app = _make_stateful_app(_make_cancel_probe_registry(seen, started, release), store)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
         resp = await _call_probe_cancelled_in_flight(
             client, session_id, 13, started, release, extra_headers={"Accept": "text/event-stream"}
@@ -942,7 +942,7 @@ async def test_cancelled_json_mode_call_returns_202_instead_of_raising() -> None
     store = InMemorySessionStore()
     app = _make_stateful_app(registry, store)
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         session_id = await _initialize_session(client)
         headers = {**_HEADERS, "Mcp-Session-Id": session_id}
         call = asyncio.create_task(
@@ -983,7 +983,7 @@ async def test_server_task_cancellation_of_json_mode_call_propagates() -> None:
     store = InMemorySessionStore()
     app = _make_stateful_app(registry, store)
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         session_id = await _initialize_session(client)
         request_task = asyncio.ensure_future(
             client.post(
@@ -1035,7 +1035,7 @@ async def test_cancel_before_call_does_not_precancel_later_call_with_same_id() -
     store = InMemorySessionStore()
     app = _make_stateful_app(_make_cancel_probe_registry(seen), store)
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         session_id = await _initialize_session(client)
         await _cancel(client, session_id, 21)
         await _call_probe(client, session_id, 21)
@@ -1051,7 +1051,7 @@ async def test_cancelling_string_id_does_not_cancel_integer_id() -> None:
     started, release = asyncio.Event(), asyncio.Event()
     app = _make_stateful_app(_make_cancel_probe_registry(seen, started, release), InMemorySessionStore())
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         session_id = await _initialize_session(client)
         await _call_probe_cancelled_in_flight(client, session_id, 31, started, release, cancel_id="31")
         started.clear()
@@ -1070,7 +1070,7 @@ async def test_cancel_with_non_scalar_id_is_ignored(bad_id: object) -> None:
     started, release = asyncio.Event(), asyncio.Event()
     app = _make_stateful_app(_make_cancel_probe_registry(seen, started, release), InMemorySessionStore())
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         session_id = await _initialize_session(client)
         await _call_probe_cancelled_in_flight(client, session_id, 1, started, release, cancel_id=cast("int", bad_id))
 
@@ -1096,7 +1096,7 @@ async def test_progress_token_must_be_string_or_non_bool_int(token: object, expe
     store = InMemorySessionStore()
     app = _make_stateful_app(registry, store)
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         session_id = await _initialize_session(client)
         resp = await client.post(
             "/mcp",

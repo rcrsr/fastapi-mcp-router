@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
-import httpx
+import httpx2
 import pytest
 from fastapi import FastAPI, Request
 
@@ -74,8 +74,8 @@ async def test_delete_valid_session_returns_204() -> None:
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         init_resp = await client.post(
             "/mcp",
             json={
@@ -113,8 +113,8 @@ async def test_session_stores_negotiated_not_raw_protocol_version() -> None:
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         init_resp = await client.post(
             "/mcp",
             json={
@@ -158,8 +158,8 @@ async def test_stateful_session_does_not_downgrade_on_missing_header() -> None:
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         init_resp = await client.post(
             "/mcp",
             json={
@@ -195,8 +195,8 @@ async def test_delete_unknown_session_returns_404() -> None:
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.delete(
             "/mcp", headers={"Mcp-Session-Id": "nonexistent-session-id", "X-API-Key": "test-key"}
         )
@@ -213,8 +213,8 @@ async def test_delete_without_session_store_returns_404() -> None:
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.delete("/mcp", headers={"Mcp-Session-Id": "any-id", "X-API-Key": "test-key"})
         assert resp.status_code == 404
 
@@ -292,8 +292,8 @@ async def test_callback_based_session_api_still_works() -> None:
 
     app.include_router(router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         init_resp = await client.post(
             "/mcp",
             json={
@@ -475,8 +475,8 @@ def _build_session_store_app(*, legacy_sse: bool = False) -> FastAPI:
 async def test_post_after_delete_session_returns_404(accept: str) -> None:
     """POST with a session ID terminated via DELETE returns 404 for either Accept header."""
     app = _build_session_store_app()
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         init_resp = await client.post(
             "/mcp",
             json={
@@ -512,8 +512,8 @@ async def test_post_after_delete_session_returns_404(accept: str) -> None:
 async def test_get_unknown_session_with_legacy_sse_returns_404() -> None:
     """GET with an unknown Mcp-Session-Id on a session_store router returns 404."""
     app = _build_session_store_app(legacy_sse=True)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.get(
             "/mcp",
             headers={"X-API-Key": "test-key", "Mcp-Session-Id": "unknown-session-id"},
@@ -583,19 +583,19 @@ def _build_owner_app(
     return app
 
 
-def _client(app: Callable[..., Awaitable[None]]) -> httpx.AsyncClient:
+def _client(app: Callable[..., Awaitable[None]]) -> httpx2.AsyncClient:
     """Build an in-process client for an ASGI app."""
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+    return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test")
 
 
-async def _init(client: httpx.AsyncClient, headers: dict[str, str]) -> str:
+async def _init(client: httpx2.AsyncClient, headers: dict[str, str]) -> str:
     """Initialize a session and return its id."""
     resp = await client.post("/mcp", json=_INIT_BODY, headers=headers)
     assert resp.status_code == 200
     return resp.headers["Mcp-Session-Id"]
 
 
-async def _list(client: httpx.AsyncClient, sid: str, headers: dict[str, str]) -> httpx.Response:
+async def _list(client: httpx2.AsyncClient, sid: str, headers: dict[str, str]) -> httpx2.Response:
     """POST tools/list on a session."""
     return await client.post(
         "/mcp",

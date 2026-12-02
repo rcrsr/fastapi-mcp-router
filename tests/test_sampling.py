@@ -15,7 +15,7 @@ import asyncio
 from typing import cast
 from unittest.mock import patch
 
-import httpx
+import httpx2
 import pytest
 from fastapi import FastAPI
 
@@ -64,11 +64,11 @@ def _make_sampling_app(
     return app
 
 
-async def _initialize_session(client: httpx.AsyncClient) -> str:
+async def _initialize_session(client: httpx2.AsyncClient) -> str:
     """Send initialize request and return the Mcp-Session-Id header value.
 
     Args:
-        client: Configured httpx.AsyncClient for the stateful app.
+        client: Configured httpx2.AsyncClient for the stateful app.
 
     Returns:
         Session ID string from the Mcp-Session-Id response header.
@@ -335,8 +335,8 @@ async def test_sampling_tool_in_stateless_router_raises_mcp_error() -> None:
         return {"ok": True}
 
     app = _make_stateless_app(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json={
@@ -386,8 +386,8 @@ async def test_sampling_tool_with_sampling_disabled_raises_mcp_error() -> None:
     )
     app.include_router(router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
 
         resp = await client.post(
@@ -449,8 +449,8 @@ async def test_sampling_full_roundtrip_via_http() -> None:
     )
     app.include_router(router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
         session_id_holder.append(session_id)
 
@@ -639,7 +639,7 @@ async def test_sampling_http_reply_without_matching_session_header_is_ignored_wi
         return {"sampled": True}
 
     app = _make_sampling_app(registry, store)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         session_id = await _initialize_session(client)
         other_session_id = await _initialize_session(client)
         session_id_holder.append(session_id)

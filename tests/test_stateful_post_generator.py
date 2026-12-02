@@ -10,7 +10,7 @@ body as a JSON array. Non-generator tools follow the existing code path.
 import json
 from collections.abc import AsyncGenerator
 
-import httpx
+import httpx2
 import pytest
 from fastapi import FastAPI
 
@@ -49,7 +49,7 @@ def _make_stateful_app(registry: MCPToolRegistry) -> FastAPI:
     return app
 
 
-async def _initialize_session(client: httpx.AsyncClient) -> str:
+async def _initialize_session(client: httpx2.AsyncClient) -> str:
     """Send MCP initialize and return the Mcp-Session-Id header value.
 
     Args:
@@ -70,7 +70,7 @@ async def _initialize_session(client: httpx.AsyncClient) -> str:
 
 
 async def _call_tool(
-    client: httpx.AsyncClient,
+    client: httpx2.AsyncClient,
     session_id: str,
     tool_name: str,
     arguments: dict,
@@ -119,8 +119,8 @@ async def test_stateful_post_generator_three_items_collected() -> None:
         yield {"type": "text", "text": "third"}
 
     app = _make_stateful_app(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
         body = await _call_tool(client, session_id, "three_items", {})
 
@@ -150,8 +150,8 @@ async def test_stateful_post_generator_zero_items_returns_empty_list() -> None:
         yield  # make this an async generator
 
     app = _make_stateful_app(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
         body = await _call_tool(client, session_id, "empty_gen", {})
 
@@ -178,8 +178,8 @@ async def test_stateful_post_plain_value_tool_unchanged() -> None:
         return {"echo": value}
 
     app = _make_stateful_app(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
         body = await _call_tool(client, session_id, "plain_tool", {"value": "hello"})
 
@@ -210,8 +210,8 @@ async def test_stateful_post_generator_raises_mid_iteration_returns_is_error() -
         raise ValueError("mid-iteration crash")
 
     app = _make_stateful_app(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
         body = await _call_tool(client, session_id, "crashing_gen", {})
 

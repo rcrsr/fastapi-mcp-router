@@ -25,7 +25,7 @@ from datetime import UTC, datetime
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
-import httpx
+import httpx2
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI, Request
@@ -47,11 +47,11 @@ class StatefulSession:
 
     Attributes:
         app: FastAPI app with session callbacks configured.
-        client: httpx.AsyncClient backed by ASGITransport for the app.
+        client: httpx2.AsyncClient backed by ASGITransport for the app.
     """
 
     app: FastAPI
-    client: httpx.AsyncClient
+    client: httpx2.AsyncClient
 
 
 @pytest_asyncio.fixture(name="session_client")
@@ -124,8 +124,8 @@ async def session_client_fixture() -> AsyncGenerator[StatefulSession]:
     )
     fastapi_app.include_router(mcp_router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=fastapi_app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as async_client:
+    transport = httpx2.ASGITransport(app=fastapi_app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as async_client:
         yield StatefulSession(app=fastapi_app, client=async_client)
 
 
@@ -134,7 +134,7 @@ async def session_client_fixture() -> AsyncGenerator[StatefulSession]:
 # ---------------------------------------------------------------------------
 
 
-async def _create_session(client: httpx.AsyncClient) -> str:
+async def _create_session(client: httpx2.AsyncClient) -> str:
     """Send an initialize POST request and return the Mcp-Session-Id header value.
 
     Args:
@@ -181,9 +181,9 @@ async def _run_sse_capture(
         SseCapture instance populated with status_code, headers, and chunks.
     """
     capture = SseCapture(app)
-    transport = httpx.ASGITransport(app=capture)
+    transport = httpx2.ASGITransport(app=capture)
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         task = asyncio.create_task(client.get("/mcp", headers=headers))
 
         # capture.status_code remains None on timeout; test assertion will fail clearly
@@ -296,8 +296,8 @@ async def test_sse_api_key_returns_405_in_stateful_mode() -> None:
     )
     fastapi_app.include_router(mcp_router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=fastapi_app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=fastapi_app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.get(
             "/mcp",
             headers={"X-API-Key": "test-key"},
@@ -558,8 +558,8 @@ async def test_sse_session_getter_returns_none_after_create_returns_500() -> Non
     )
     fastapi_app.include_router(mcp_router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=fastapi_app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=fastapi_app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.get(
             "/mcp",
             headers={"Authorization": "Bearer test-token"},
@@ -642,7 +642,7 @@ def _build_store_app(event_subscriber: EventSubscriber | None = None) -> tuple[F
     return app, store
 
 
-async def _init_store_session(client: httpx.AsyncClient) -> str:
+async def _init_store_session(client: httpx2.AsyncClient) -> str:
     """Send initialize POST and return session ID for a session_store app.
 
     Args:
@@ -675,8 +675,8 @@ async def _init_store_session(client: httpx.AsyncClient) -> str:
 async def test_sse_stream_survives_transient_dequeue_failure() -> None:
     """SSE stream continues after a transient MCPError from dequeue_messages."""
     app, _store = _build_store_app()
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _init_store_session(client)
 
     original_dequeue = InMemorySessionStore.dequeue_messages
@@ -715,8 +715,8 @@ async def test_store_stream_idle_subscriber_still_delivers_later_event(monkeypat
         yield 1, {"late": True}
 
     app, _store = _build_store_app(event_subscriber)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _init_store_session(client)
 
     monkeypatch.setattr("fastapi_mcp_router.router._SSE_POLL_SECONDS", 0.01)
@@ -740,8 +740,8 @@ async def test_store_stream_idle_subscriber_still_delivers_later_event(monkeypat
 async def test_sse_stream_yields_error_event_on_fatal_failure() -> None:
     """SSE stream yields event: error with JSON-RPC payload on non-MCPError exception."""
     app, _store = _build_store_app()
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _init_store_session(client)
 
     async def fatal_dequeue(self: InMemorySessionStore, sid: str) -> list[dict]:

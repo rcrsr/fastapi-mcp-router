@@ -2,7 +2,7 @@
 
 import inspect
 
-import httpx
+import httpx2
 import pytest
 from fastapi import Depends, FastAPI
 
@@ -123,8 +123,8 @@ async def test_resources_list_returns_correct_structure() -> None:
         return "note"
 
     app = _make_app_with_resource_registry(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post("/mcp", json=_rpc("resources/list"), headers=_MCP_HEADERS)
 
     assert resp.status_code == 200
@@ -155,8 +155,8 @@ async def test_resources_list_omits_mime_type_when_unset() -> None:
         return "note"
 
     app = _make_app_with_resource_registry(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post("/mcp", json=_rpc("resources/list"), headers=_MCP_HEADERS)
 
     assert resp.status_code == 200
@@ -183,8 +183,8 @@ async def test_resources_read_returns_text_content() -> None:
         return f"value:{key}"
 
     app = _make_app_with_resource_registry(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=_rpc("resources/read", {"uri": "data://hello"}),
@@ -216,8 +216,8 @@ async def test_initialize_includes_resources_capability_when_registered() -> Non
         return f"cfg:{key}"
 
     app = _make_app_with_resource_registry(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=_rpc(
@@ -247,8 +247,8 @@ async def test_initialize_includes_resources_capability_when_registered() -> Non
 async def test_initialize_omits_resources_capability_when_no_registry() -> None:
     """AC-26: initialize response omits capabilities.resources when no resource_registry is provided."""
     app = _make_app_without_resource_registry()
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=_rpc(
@@ -274,8 +274,8 @@ async def test_initialize_omits_resources_capability_when_empty_registry() -> No
     """AC-26: initialize response omits capabilities.resources when registry has no resources."""
     empty_registry = ResourceRegistry()
     app = _make_app_with_resource_registry(empty_registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=_rpc(
@@ -300,8 +300,8 @@ async def test_initialize_omits_resources_capability_when_empty_registry() -> No
 async def test_resources_list_returns_32601_when_no_registry() -> None:
     """AC-26: resources/list returns error code -32601 when no resource_registry is configured."""
     app = _make_app_without_resource_registry()
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post("/mcp", json=_rpc("resources/list"), headers=_MCP_HEADERS)
 
     assert resp.status_code == 200
@@ -314,8 +314,8 @@ async def test_resources_list_returns_32601_when_no_registry() -> None:
 async def test_resources_read_returns_32601_when_no_registry() -> None:
     """AC-26: resources/read returns error code -32601 when no resource_registry is configured."""
     app = _make_app_without_resource_registry()
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=_rpc("resources/read", {"uri": "file://test.txt"}),
@@ -447,8 +447,8 @@ async def test_resources_read_unknown_uri_returns_32602() -> None:
         return f"known:{id}"
 
     app = _make_app_with_resource_registry(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=_rpc("resources/read", {"uri": "unknown://does-not-exist"}),
@@ -695,8 +695,8 @@ async def test_resource_depends_injected_via_http_endpoint() -> None:
         return f"{tenant}:{key}"
 
     app = _make_app_with_resource_registry(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=_rpc("resources/read", {"uri": "tenant://config"}),
@@ -789,8 +789,8 @@ async def test_resource_depends_exception_returns_error_via_http() -> None:
         return f"broken:{id}"
 
     app = _make_app_with_resource_registry(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=_rpc("resources/read", {"uri": "broken://anything"}),
@@ -825,8 +825,8 @@ async def test_resources_templates_list_returns_correct_structure() -> None:
         return f"note:{id}"
 
     app = _make_app_with_resource_registry(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post("/mcp", json=_rpc("resources/templates/list"), headers=_MCP_HEADERS)
 
     assert resp.status_code == 200
@@ -847,8 +847,8 @@ async def test_resources_templates_list_returns_correct_structure() -> None:
 async def test_resources_templates_list_returns_32601_when_no_registry() -> None:
     """No resource registry configured returns -32601 naming resources/templates/list."""
     app = _make_app_without_resource_registry()
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post("/mcp", json=_rpc("resources/templates/list"), headers=_MCP_HEADERS)
 
     assert resp.status_code == 200
@@ -874,8 +874,8 @@ async def test_resources_templates_list_paginates_beyond_default_page_size() -> 
         _register(i)
 
     app = _make_app_with_resource_registry(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         first = await client.post("/mcp", json=_rpc("resources/templates/list"), headers=_MCP_HEADERS)
         first_result = first.json()["result"]
         assert len(first_result["resourceTemplates"]) == 100
@@ -903,8 +903,8 @@ async def test_resources_templates_list_omits_mime_type_when_unset() -> None:
         return f"plain:{id}"
 
     app = _make_app_with_resource_registry(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         templates_resp = await client.post("/mcp", json=_rpc("resources/templates/list"), headers=_MCP_HEADERS)
 
     templates_template = templates_resp.json()["result"]["resourceTemplates"][0]
@@ -929,8 +929,8 @@ async def test_resources_list_omits_resource_templates_key() -> None:
         return f"note:{id}"
 
     app = _make_app_with_resource_registry(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         templates_resp = await client.post("/mcp", json=_rpc("resources/templates/list"), headers=_MCP_HEADERS)
         resources_resp = await client.post("/mcp", json=_rpc("resources/list"), headers=_MCP_HEADERS)
 
@@ -973,9 +973,9 @@ async def test_resources_list_emits_icons_when_negotiated_version_supports_them(
     _register_resource_with_icon(registry)
 
     app = _make_app_with_resource_registry(registry)
-    transport = httpx.ASGITransport(app=app)
+    transport = httpx2.ASGITransport(app=app)
     headers = {**_MCP_HEADERS, "MCP-Protocol-Version": "2025-11-25"}
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post("/mcp", json=_rpc("resources/list"), headers=headers)
 
     result = resp.json()["result"]
@@ -991,9 +991,9 @@ async def test_resources_list_omits_icons_below_negotiated_version(protocol_vers
     _register_resource_with_icon(registry)
 
     app = _make_app_with_resource_registry(registry)
-    transport = httpx.ASGITransport(app=app)
+    transport = httpx2.ASGITransport(app=app)
     headers = {**_MCP_HEADERS, "MCP-Protocol-Version": protocol_version}
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post("/mcp", json=_rpc("resources/list"), headers=headers)
 
     result = resp.json()["result"]
@@ -1008,9 +1008,9 @@ async def test_resources_templates_list_emits_icons_when_negotiated_version_supp
     _register_resource_with_icon(registry)
 
     app = _make_app_with_resource_registry(registry)
-    transport = httpx.ASGITransport(app=app)
+    transport = httpx2.ASGITransport(app=app)
     headers = {**_MCP_HEADERS, "MCP-Protocol-Version": "2025-11-25"}
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post("/mcp", json=_rpc("resources/templates/list"), headers=headers)
 
     result = resp.json()["result"]
@@ -1026,9 +1026,9 @@ async def test_resources_templates_list_omits_icons_below_negotiated_version(pro
     _register_resource_with_icon(registry)
 
     app = _make_app_with_resource_registry(registry)
-    transport = httpx.ASGITransport(app=app)
+    transport = httpx2.ASGITransport(app=app)
     headers = {**_MCP_HEADERS, "MCP-Protocol-Version": protocol_version}
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post("/mcp", json=_rpc("resources/templates/list"), headers=headers)
 
     result = resp.json()["result"]
@@ -1084,9 +1084,9 @@ async def test_resources_list_omits_icons_when_no_protocol_version_header_sent()
     _register_resource_with_icon(registry)
 
     app = _make_app_with_resource_registry(registry)
-    transport = httpx.ASGITransport(app=app)
+    transport = httpx2.ASGITransport(app=app)
     headers = {k: v for k, v in _MCP_HEADERS.items() if k != "MCP-Protocol-Version"}
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post("/mcp", json=_rpc("resources/list"), headers=headers)
 
     result = resp.json()["result"]
@@ -1230,8 +1230,8 @@ async def test_resources_list_wire_excludes_templated_uris_from_resources() -> N
         return id
 
     app = _make_app_with_resource_registry(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         listed = await client.post("/mcp", json=_rpc("resources/list"), headers=_MCP_HEADERS)
         templates = await client.post("/mcp", json=_rpc("resources/templates/list"), headers=_MCP_HEADERS)
 
@@ -1253,8 +1253,8 @@ async def test_resources_read_unknown_uri_includes_uri_in_error_data() -> None:
         return f"known:{id}"
 
     app = _make_app_with_resource_registry(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=_rpc("resources/read", {"uri": "unknown://missing"}),

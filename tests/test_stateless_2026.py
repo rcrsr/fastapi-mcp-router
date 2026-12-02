@@ -11,7 +11,7 @@ import json
 from collections.abc import AsyncGenerator, Mapping, MutableMapping
 from typing import Annotated, Any
 
-import httpx
+import httpx2
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
@@ -77,20 +77,20 @@ def _body(method: str, params: object = None, request_id: object = 7) -> dict[st
 
 
 async def _post(
-    client: httpx.AsyncClient,
+    client: httpx2.AsyncClient,
     method: str,
     params: object = None,
     headers: Mapping[str, str] | None = None,
     name: str | None = None,
-) -> httpx.Response:
+) -> httpx2.Response:
     request_headers = {**AUTH, **(_headers(method, name) if headers is None else headers)}
     return await client.post(
         "/mcp", json=_body(method, _params() if params is None else params), headers=request_headers
     )
 
 
-def _client(app: FastAPI) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test", headers=AUTH)
+def _client(app: FastAPI) -> httpx2.AsyncClient:
+    return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test", headers=AUTH)
 
 
 def _build_app(
@@ -152,7 +152,7 @@ def tool_registry_fixture(registry: MCPToolRegistry) -> MCPToolRegistry:
 
 
 @pytest_asyncio.fixture(name="stateless_client")
-async def stateless_client_fixture(tool_registry: MCPToolRegistry) -> AsyncGenerator[httpx.AsyncClient]:
+async def stateless_client_fixture(tool_registry: MCPToolRegistry) -> AsyncGenerator[httpx2.AsyncClient]:
     async with _client(_build_app(tool_registry, resources=True, prompts=True, completion=True)) as client:
         yield client
 
@@ -194,7 +194,7 @@ async def stateless_client_fixture(tool_registry: MCPToolRegistry) -> AsyncGener
     ],
 )
 async def test_validation_failure_is_400_with_code_and_echoed_id(
-    stateless_client: httpx.AsyncClient, headers: dict[str, str], params: dict[str, object], code: int
+    stateless_client: httpx2.AsyncClient, headers: dict[str, str], params: dict[str, object], code: int
 ) -> None:
     response = await stateless_client.post(
         "/mcp", json=_body("tools/list", params, request_id="req-9"), headers=headers
@@ -208,7 +208,7 @@ async def test_validation_failure_is_400_with_code_and_echoed_id(
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_unsupported_version_error_data_lists_supported_and_requested(
-    stateless_client: httpx.AsyncClient,
+    stateless_client: httpx2.AsyncClient,
 ) -> None:
     headers = _headers("tools/list", **{"MCP-Protocol-Version": "2027-01-01"})
     params = {"_meta": {META_VERSION: "2027-01-01", META_CAPS: {}}}
@@ -234,7 +234,7 @@ async def test_unsupported_version_error_data_lists_supported_and_requested(
     ],
 )
 async def test_missing_or_different_mcp_name_is_header_mismatch(
-    stateless_client: httpx.AsyncClient, method: str, params: dict[str, object], header_name: str | None
+    stateless_client: httpx2.AsyncClient, method: str, params: dict[str, object], header_name: str | None
 ) -> None:
     headers = _headers(method, header_name)
 
@@ -265,7 +265,7 @@ async def test_missing_or_different_mcp_name_is_header_mismatch(
     ],
 )
 async def test_mcp_param_header_failures_are_header_mismatch(
-    stateless_client: httpx.AsyncClient, arguments: dict[str, object], extra_headers: dict[str, str]
+    stateless_client: httpx2.AsyncClient, arguments: dict[str, object], extra_headers: dict[str, str]
 ) -> None:
     headers = _headers("tools/call", "regional", **extra_headers)
 
@@ -277,7 +277,7 @@ async def test_mcp_param_header_failures_are_header_mismatch(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_mcp_param_headers_match_raw_json_and_base64_values(stateless_client: httpx.AsyncClient) -> None:
+async def test_mcp_param_headers_match_raw_json_and_base64_values(stateless_client: httpx2.AsyncClient) -> None:
     encoded = base64.b64encode("zürich".encode()).decode()
     headers = _headers(
         "tools/call", "regional", **{"mcp-param-region": f"=?base64?{encoded}?=", "MCP-PARAM-COUNT": " 3 "}
@@ -296,7 +296,7 @@ async def test_mcp_param_headers_match_raw_json_and_base64_values(stateless_clie
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_request_without_client_info_succeeds(stateless_client: httpx.AsyncClient) -> None:
+async def test_request_without_client_info_succeeds(stateless_client: httpx2.AsyncClient) -> None:
     response = await _post(stateless_client, "tools/list")
 
     assert response.status_code == 200
@@ -307,7 +307,7 @@ async def test_request_without_client_info_succeeds(stateless_client: httpx.Asyn
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_server_discover_reports_versions_capabilities_and_server_info(
-    stateless_client: httpx.AsyncClient,
+    stateless_client: httpx2.AsyncClient,
 ) -> None:
     response = await _post(stateless_client, "server/discover")
 
@@ -342,7 +342,7 @@ async def test_server_discover_reports_versions_capabilities_and_server_info(
     ],
 )
 async def test_results_carry_result_type_and_cacheable_ones_carry_ttl(
-    stateless_client: httpx.AsyncClient, method: str, params: dict[str, object], name: str | None, cacheable: bool
+    stateless_client: httpx2.AsyncClient, method: str, params: dict[str, object], name: str | None, cacheable: bool
 ) -> None:
     response = await _post(stateless_client, method, _params(**params), _headers(method, name))
 
@@ -355,7 +355,7 @@ async def test_results_carry_result_type_and_cacheable_ones_carry_ttl(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_legacy_tools_list_result_has_no_stateless_fields(stateless_client: httpx.AsyncClient) -> None:
+async def test_legacy_tools_list_result_has_no_stateless_fields(stateless_client: httpx2.AsyncClient) -> None:
     response = await stateless_client.post(
         "/mcp", json=_body("tools/list"), headers={"MCP-Protocol-Version": "2025-11-25"}
     )
@@ -368,7 +368,7 @@ async def test_legacy_tools_list_result_has_no_stateless_fields(stateless_client
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_legacy_server_discover_is_method_not_found_at_http_200(stateless_client: httpx.AsyncClient) -> None:
+async def test_legacy_server_discover_is_method_not_found_at_http_200(stateless_client: httpx2.AsyncClient) -> None:
     response = await stateless_client.post(
         "/mcp", json=_body("server/discover"), headers={"MCP-Protocol-Version": "2025-11-25"}
     )
@@ -379,7 +379,7 @@ async def test_legacy_server_discover_is_method_not_found_at_http_200(stateless_
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_unknown_tool_name_is_invalid_params_at_http_200(stateless_client: httpx.AsyncClient) -> None:
+async def test_unknown_tool_name_is_invalid_params_at_http_200(stateless_client: httpx2.AsyncClient) -> None:
     response = await _post(
         stateless_client, "tools/call", _params(name="missing", arguments={}), _headers("tools/call", "missing")
     )
@@ -390,7 +390,7 @@ async def test_unknown_tool_name_is_invalid_params_at_http_200(stateless_client:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_resources_list_without_resource_registry_is_http_404(client: httpx.AsyncClient) -> None:
+async def test_resources_list_without_resource_registry_is_http_404(client: httpx2.AsyncClient) -> None:
     response = await _post(client, "resources/list")
 
     assert response.status_code == 404
@@ -403,7 +403,7 @@ async def test_resources_list_without_resource_registry_is_http_404(client: http
 @pytest.mark.parametrize(
     "method", ["initialize", "ping", "logging/setLevel", "resources/subscribe", "resources/unsubscribe"]
 )
-async def test_non_stateless_methods_are_http_404(stateless_client: httpx.AsyncClient, method: str) -> None:
+async def test_non_stateless_methods_are_http_404(stateless_client: httpx2.AsyncClient, method: str) -> None:
     response = await _post(stateless_client, method)
 
     assert response.status_code == 404
@@ -412,7 +412,7 @@ async def test_non_stateless_methods_are_http_404(stateless_client: httpx.AsyncC
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_notification_is_accepted_with_202(stateless_client: httpx.AsyncClient) -> None:
+async def test_notification_is_accepted_with_202(stateless_client: httpx2.AsyncClient) -> None:
     body = {"jsonrpc": "2.0", "method": "notifications/initialized", "params": _params()}
 
     response = await stateless_client.post("/mcp", json=body, headers=_headers("notifications/initialized"))
@@ -425,7 +425,7 @@ async def test_notification_is_accepted_with_202(stateless_client: httpx.AsyncCl
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_lowercase_and_uppercase_header_names_are_accepted(stateless_client: httpx.AsyncClient) -> None:
+async def test_lowercase_and_uppercase_header_names_are_accepted(stateless_client: httpx2.AsyncClient) -> None:
     lower = {"mcp-protocol-version": VERSION, "mcp-method": "tools/list"}
     upper = {"MCP-PROTOCOL-VERSION": VERSION, "MCP-METHOD": "tools/list"}
 
@@ -438,7 +438,7 @@ async def test_lowercase_and_uppercase_header_names_are_accepted(stateless_clien
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_method_header_value_is_case_sensitive(stateless_client: httpx.AsyncClient) -> None:
+async def test_method_header_value_is_case_sensitive(stateless_client: httpx2.AsyncClient) -> None:
     response = await _post(stateless_client, "tools/list", None, _headers("TOOLS/LIST"))
 
     assert response.status_code == 400
@@ -447,7 +447,7 @@ async def test_method_header_value_is_case_sensitive(stateless_client: httpx.Asy
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_surrounding_whitespace_in_header_values_is_accepted(stateless_client: httpx.AsyncClient) -> None:
+async def test_surrounding_whitespace_in_header_values_is_accepted(stateless_client: httpx2.AsyncClient) -> None:
     headers = {"MCP-Protocol-Version": f" {VERSION} ", "Mcp-Method": " tools/list "}
 
     response = await _post(stateless_client, "tools/list", None, headers)
@@ -503,7 +503,7 @@ async def test_get_and_delete_with_stateless_header_are_405_allow_post(tool_regi
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_get_without_legacy_sse_is_405(client: httpx.AsyncClient) -> None:
+async def test_get_without_legacy_sse_is_405(client: httpx2.AsyncClient) -> None:
     response = await client.get("/mcp", headers={"MCP-Protocol-Version": VERSION})
 
     assert response.status_code == 405
@@ -535,7 +535,7 @@ async def test_legacy_delete_still_returns_204(tool_registry: MCPToolRegistry) -
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_tools_list_keeps_registration_order_across_calls(
-    client: httpx.AsyncClient, registry: MCPToolRegistry
+    client: httpx2.AsyncClient, registry: MCPToolRegistry
 ) -> None:
     @registry.tool()
     async def zeta() -> str:
@@ -651,13 +651,13 @@ def _call_params(name: str, meta: dict[str, object] | None = None) -> dict[str, 
 
 
 async def _call_tool(
-    client: httpx.AsyncClient, name: str, accept: str, meta: dict[str, object] | None = None
-) -> httpx.Response:
+    client: httpx2.AsyncClient, name: str, accept: str, meta: dict[str, object] | None = None
+) -> httpx2.Response:
     headers = {**_headers("tools/call", name), "Accept": accept}
     return await client.post("/mcp", json=_body("tools/call", _call_params(name, meta)), headers=headers)
 
 
-def _frames(response: httpx.Response) -> list[dict[str, Any]]:
+def _frames(response: httpx2.Response) -> list[dict[str, Any]]:
     return [json.loads(line[len("data: ") :]) for line in response.text.splitlines() if line.startswith("data: ")]
 
 
@@ -700,7 +700,7 @@ def context_registry_fixture(registry: MCPToolRegistry) -> MCPToolRegistry:
 
 
 @pytest_asyncio.fixture(name="context_client")
-async def context_client_fixture(context_registry: MCPToolRegistry) -> AsyncGenerator[httpx.AsyncClient]:
+async def context_client_fixture(context_registry: MCPToolRegistry) -> AsyncGenerator[httpx2.AsyncClient]:
     async with _client(_build_app(context_registry)) as client:
         yield client
 
@@ -708,7 +708,7 @@ async def context_client_fixture(context_registry: MCPToolRegistry) -> AsyncGene
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_progress_with_token_and_sse_streams_notifications_then_result(
-    context_client: httpx.AsyncClient,
+    context_client: httpx2.AsyncClient,
 ) -> None:
     response = await _call_tool(context_client, "work", SSE_ACCEPT, {META_TOKEN: "tok-1"})
 
@@ -726,7 +726,7 @@ async def test_progress_with_token_and_sse_streams_notifications_then_result(
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_progress_with_json_only_accept_emits_no_frames_and_tool_completes(
-    context_client: httpx.AsyncClient,
+    context_client: httpx2.AsyncClient,
 ) -> None:
     response = await _call_tool(context_client, "work", JSON_ACCEPT, {META_TOKEN: "tok-1"})
 
@@ -740,7 +740,7 @@ async def test_progress_with_json_only_accept_emits_no_frames_and_tool_completes
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_progress_without_token_is_a_json_response_even_with_sse_accept(
-    context_client: httpx.AsyncClient,
+    context_client: httpx2.AsyncClient,
 ) -> None:
     response = await _call_tool(context_client, "work", SSE_ACCEPT)
 
@@ -750,7 +750,7 @@ async def test_progress_without_token_is_a_json_response_even_with_sse_accept(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_progress_callback_parameter_receives_progress(context_client: httpx.AsyncClient) -> None:
+async def test_progress_callback_parameter_receives_progress(context_client: httpx2.AsyncClient) -> None:
     response = await _call_tool(context_client, "callback_work", SSE_ACCEPT, {META_TOKEN: 5})
 
     frames = _frames(response)
@@ -769,7 +769,7 @@ async def test_progress_callback_parameter_receives_progress(context_client: htt
     ],
 )
 async def test_log_notifications_are_emitted_at_or_above_log_level(
-    context_client: httpx.AsyncClient, log_level: str, expected_levels: list[str]
+    context_client: httpx2.AsyncClient, log_level: str, expected_levels: list[str]
 ) -> None:
     response = await _call_tool(context_client, "chatty", SSE_ACCEPT, {META_LOG: log_level})
 
@@ -782,7 +782,7 @@ async def test_log_notifications_are_emitted_at_or_above_log_level(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_log_notifications_are_dropped_when_log_level_is_absent(context_client: httpx.AsyncClient) -> None:
+async def test_log_notifications_are_dropped_when_log_level_is_absent(context_client: httpx2.AsyncClient) -> None:
     response = await _call_tool(context_client, "chatty", SSE_ACCEPT)
 
     assert response.headers["content-type"].startswith("application/json")
@@ -793,7 +793,7 @@ async def test_log_notifications_are_dropped_when_log_level_is_absent(context_cl
 @pytest.mark.asyncio
 @pytest.mark.parametrize("accept", [SSE_ACCEPT, JSON_ACCEPT])
 async def test_undeclared_sampling_is_missing_capability_error_with_http_400(
-    context_client: httpx.AsyncClient, accept: str
+    context_client: httpx2.AsyncClient, accept: str
 ) -> None:
     response = await _call_tool(context_client, "sampler", accept)
 
@@ -807,7 +807,7 @@ async def test_undeclared_sampling_is_missing_capability_error_with_http_400(
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_declared_elicitation_is_input_required_and_no_request_frame_is_written(
-    context_client: httpx.AsyncClient,
+    context_client: httpx2.AsyncClient,
 ) -> None:
     meta: dict[str, object] = {META_CAPS: {"elicitation": {}}, META_TOKEN: "tok"}
     response = await _call_tool(context_client, "asker", SSE_ACCEPT, meta)
@@ -901,8 +901,8 @@ async def test_disconnect_mid_call_cancels_the_tool_without_running_later_steps(
 async def test_stateless_request_without_credentials_is_401(tool_registry: MCPToolRegistry, method: str) -> None:
     params = _params(name="echo", arguments={"message": "hi"}) if method == "tools/call" else _params()
     name = "echo" if method == "tools/call" else None
-    transport = httpx.ASGITransport(app=_build_app(tool_registry))
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=_build_app(tool_registry))
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.post("/mcp", json=_body(method, params), headers=_headers(method, name))
 
     assert response.status_code == 401
@@ -979,7 +979,7 @@ def test_non_ascii_digit_version_is_not_stateless() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_debug_header_log_redacts_mcp_param_values(
-    stateless_client: httpx.AsyncClient, caplog: pytest.LogCaptureFixture
+    stateless_client: httpx2.AsyncClient, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level("DEBUG", logger="fastapi_mcp_router.router")
     params = _params(name="regional", arguments={"region": "zz-secret"})

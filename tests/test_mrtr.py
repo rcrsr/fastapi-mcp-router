@@ -15,7 +15,7 @@ import time
 from collections.abc import AsyncGenerator, Mapping, MutableMapping
 from typing import Any, cast
 
-import httpx
+import httpx2
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
@@ -165,12 +165,12 @@ def _build_app(secret: str | bytes | None = SECRET, registry: MCPToolRegistry | 
     return app
 
 
-def _client(app: FastAPI) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+def _client(app: FastAPI) -> httpx2.AsyncClient:
+    return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test")
 
 
 @pytest_asyncio.fixture(name="client")
-async def client_fixture() -> AsyncGenerator[httpx.AsyncClient]:
+async def client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
     async with _client(_build_app()) as client:
         yield client
 
@@ -180,7 +180,7 @@ def _meta(caps: Mapping[str, object] | None = None, **extra: object) -> dict[str
 
 
 async def _rpc(
-    client: httpx.AsyncClient,
+    client: httpx2.AsyncClient,
     method: str,
     name: str | None,
     *,
@@ -191,7 +191,7 @@ async def _rpc(
     api_key: str = API_KEY,
     accept: str = JSON_ACCEPT,
     meta: Mapping[str, object] | None = None,
-) -> httpx.Response:
+) -> httpx2.Response:
     params: dict[str, object] = {"_meta": {**_meta(caps), **(meta or {})}}
     if name is not None:
         params["name"] = name
@@ -208,17 +208,17 @@ async def _rpc(
     return await client.post("/mcp", json=body, headers=headers)
 
 
-async def _call(client: httpx.AsyncClient, name: str, **kwargs: Any) -> httpx.Response:
+async def _call(client: httpx2.AsyncClient, name: str, **kwargs: Any) -> httpx2.Response:
     return await _rpc(client, "tools/call", name, **kwargs)
 
 
-def _result(response: httpx.Response) -> dict[str, Any]:
+def _result(response: httpx2.Response) -> dict[str, Any]:
     body = response.json()
     assert "error" not in body, body
     return body["result"]
 
 
-def _frames(response: httpx.Response) -> list[dict[str, Any]]:
+def _frames(response: httpx2.Response) -> list[dict[str, Any]]:
     return [json.loads(line[len("data: ") :]) for line in response.text.splitlines() if line.startswith("data: ")]
 
 
@@ -269,7 +269,7 @@ def _tampered_state(token: str, **changes: object) -> str:
     ],
 )
 async def test_missing_answer_returns_input_required_and_retry_completes(
-    client: httpx.AsyncClient,
+    client: httpx2.AsyncClient,
     tool: str,
     method: str,
     key: str,
@@ -296,7 +296,7 @@ async def test_missing_answer_returns_input_required_and_retry_completes(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_gathered_requests_are_batched_into_one_round_in_issue_order(client: httpx.AsyncClient) -> None:
+async def test_gathered_requests_are_batched_into_one_round_in_issue_order(client: httpx2.AsyncClient) -> None:
     result = _result(await _call(client, "batch"))
 
     assert result["resultType"] == "input_required"
@@ -307,7 +307,7 @@ async def test_gathered_requests_are_batched_into_one_round_in_issue_order(clien
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_batched_answers_complete_on_retry(client: httpx.AsyncClient) -> None:
+async def test_batched_answers_complete_on_retry(client: httpx2.AsyncClient) -> None:
     first = _result(await _call(client, "batch"))
     answers = {key: _accepted(f"n{i}") for i, key in enumerate(first["inputRequests"], start=1)}
 
@@ -321,7 +321,7 @@ async def test_batched_answers_complete_on_retry(client: httpx.AsyncClient) -> N
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_multi_round_carries_earlier_answers_in_state(client: httpx.AsyncClient) -> None:
+async def test_multi_round_carries_earlier_answers_in_state(client: httpx2.AsyncClient) -> None:
     round1 = _result(await _call(client, "two_steps"))
     round2 = _result(
         await _call(client, "two_steps", responses={"step1": _accepted("A")}, state=round1["requestState"])
@@ -342,7 +342,7 @@ async def test_multi_round_carries_earlier_answers_in_state(client: httpx.AsyncC
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_wrong_key_answer_asks_again_for_the_missing_key(client: httpx.AsyncClient) -> None:
+async def test_wrong_key_answer_asks_again_for_the_missing_key(client: httpx2.AsyncClient) -> None:
     result = _result(await _call(client, "ask", responses={"wrong": _accepted("Ada")}))
 
     assert result["resultType"] == "input_required"
@@ -351,7 +351,7 @@ async def test_wrong_key_answer_asks_again_for_the_missing_key(client: httpx.Asy
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_missing_second_answer_asks_only_for_what_is_missing(client: httpx.AsyncClient) -> None:
+async def test_missing_second_answer_asks_only_for_what_is_missing(client: httpx2.AsyncClient) -> None:
     round1 = _result(await _call(client, "two_steps"))
 
     result = _result(
@@ -364,7 +364,7 @@ async def test_missing_second_answer_asks_only_for_what_is_missing(client: httpx
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_extra_answers_are_ignored_and_not_carried_into_new_state(client: httpx.AsyncClient) -> None:
+async def test_extra_answers_are_ignored_and_not_carried_into_new_state(client: httpx2.AsyncClient) -> None:
     responses = {"step1": _accepted("A"), "unrelated": _accepted("Z")}
 
     result = _result(await _call(client, "two_steps", responses=responses))
@@ -379,7 +379,7 @@ async def test_extra_answers_are_ignored_and_not_carried_into_new_state(client: 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_prompts_get_returns_input_required_then_messages_on_retry(client: httpx.AsyncClient) -> None:
+async def test_prompts_get_returns_input_required_then_messages_on_retry(client: httpx2.AsyncClient) -> None:
     first = _result(await _rpc(client, "prompts/get", "intro"))
     retry = _result(
         await _rpc(client, "prompts/get", "intro", responses={"who": _accepted("Ada")}, state=first["requestState"])
@@ -394,7 +394,7 @@ async def test_prompts_get_returns_input_required_then_messages_on_retry(client:
 @pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["prompts/list", "tools/list"])
-async def test_list_methods_are_never_input_required(client: httpx.AsyncClient, method: str) -> None:
+async def test_list_methods_are_never_input_required(client: httpx2.AsyncClient, method: str) -> None:
     result = _result(await _rpc(client, method, None))
 
     assert result["resultType"] == "complete"
@@ -422,7 +422,7 @@ async def test_list_methods_are_never_input_required(client: httpx.AsyncClient, 
     ],
 )
 async def test_invalid_request_state_is_rejected_with_one_message(
-    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, case: str
+    client: httpx2.AsyncClient, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     first = _result(await _call(client, "ask_about", arguments={"topic": "x"}))
     token = first["requestState"]
@@ -463,7 +463,7 @@ async def test_invalid_request_state_is_rejected_with_one_message(
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_request_state_exactly_at_ttl_is_accepted(
-    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+    client: httpx2.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     first = _result(await _call(client, "ask"))
     issued = decode_request_state(first["requestState"], SECRET)["issuedAt"]
@@ -626,7 +626,7 @@ async def test_random_secret_warns_once_across_input_required_responses(caplog: 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_handler_catching_exception_still_yields_input_required(client: httpx.AsyncClient) -> None:
+async def test_handler_catching_exception_still_yields_input_required(client: httpx2.AsyncClient) -> None:
     result = _result(await _call(client, "swallower"))
 
     assert result["resultType"] == "input_required"
@@ -640,7 +640,7 @@ async def test_handler_catching_exception_still_yields_input_required(client: ht
 @pytest.mark.asyncio
 @pytest.mark.parametrize("responses", [None, [], "x", 5])
 async def test_input_responses_that_is_not_an_object_is_invalid_params(
-    client: httpx.AsyncClient, responses: object
+    client: httpx2.AsyncClient, responses: object
 ) -> None:
     params: dict[str, object] = {"name": "ask", "arguments": {}, "_meta": _meta(), "inputResponses": responses}
     headers = {"MCP-Protocol-Version": VERSION, "Mcp-Method": "tools/call", "Mcp-Name": "ask", "X-API-Key": API_KEY}
@@ -656,7 +656,7 @@ async def test_input_responses_that_is_not_an_object_is_invalid_params(
 @pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("state", [None, 5, {}, ["x"]])
-async def test_request_state_that_is_not_a_string_is_invalid_params(client: httpx.AsyncClient, state: object) -> None:
+async def test_request_state_that_is_not_a_string_is_invalid_params(client: httpx2.AsyncClient, state: object) -> None:
     params: dict[str, object] = {"name": "ask", "arguments": {}, "_meta": _meta(), "requestState": state}
     headers = {"MCP-Protocol-Version": VERSION, "Mcp-Method": "tools/call", "Mcp-Name": "ask", "X-API-Key": API_KEY}
 
@@ -694,7 +694,7 @@ async def test_request_state_that_is_not_a_string_is_invalid_params(client: http
     ],
 )
 async def test_invalid_consumed_answer_is_invalid_params(
-    client: httpx.AsyncClient, tool: str, key: str, answer: object, message: str
+    client: httpx2.AsyncClient, tool: str, key: str, answer: object, message: str
 ) -> None:
     caps = {**ALL_CAPS, "elicitation": {"form": {}, "url": {}}}
 
@@ -734,7 +734,7 @@ def test_secret_of_exactly_32_bytes_is_accepted(secret: str | bytes) -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_empty_input_responses_is_treated_as_a_first_call(client: httpx.AsyncClient) -> None:
+async def test_empty_input_responses_is_treated_as_a_first_call(client: httpx2.AsyncClient) -> None:
     result = _result(await _call(client, "ask", responses={}))
 
     assert result["resultType"] == "input_required"
@@ -743,7 +743,7 @@ async def test_empty_input_responses_is_treated_as_a_first_call(client: httpx.As
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_missing_arguments_are_equivalent_to_empty_arguments_for_state_binding(
-    client: httpx.AsyncClient,
+    client: httpx2.AsyncClient,
 ) -> None:
     first = _result(await _call(client, "ask"))
 
@@ -757,7 +757,7 @@ async def test_missing_arguments_are_equivalent_to_empty_arguments_for_state_bin
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_undeclared_capability_is_missing_capability_error_and_records_nothing(
-    client: httpx.AsyncClient,
+    client: httpx2.AsyncClient,
 ) -> None:
     response = await _call(client, "ask", caps={})
 
@@ -769,7 +769,7 @@ async def test_undeclared_capability_is_missing_capability_error_and_records_not
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_sse_committed_call_delivers_input_required_as_final_frame(client: httpx.AsyncClient) -> None:
+async def test_sse_committed_call_delivers_input_required_as_final_frame(client: httpx2.AsyncClient) -> None:
     response = await _call(client, "progress_then_ask", accept=SSE_ACCEPT, meta={"progressToken": "tok"})
 
     assert response.headers["content-type"].startswith("text/event-stream")
@@ -900,7 +900,7 @@ def test_non_positive_ttl_is_rejected_at_construction(ttl: int) -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_oversized_request_state_is_rejected_before_decoding(client: httpx.AsyncClient) -> None:
+async def test_oversized_request_state_is_rejected_before_decoding(client: httpx2.AsyncClient) -> None:
     response = await _call(client, "ask", responses={"name": _accepted("Ada")}, state="v1." + "a" * 70_000)
 
     error = response.json()["error"]
@@ -910,7 +910,7 @@ async def test_oversized_request_state_is_rejected_before_decoding(client: httpx
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_issuing_an_oversized_request_state_is_an_internal_error(client: httpx.AsyncClient) -> None:
+async def test_issuing_an_oversized_request_state_is_an_internal_error(client: httpx2.AsyncClient) -> None:
     first = _result(await _call(client, "two_steps"))
 
     response = await _call(
@@ -922,7 +922,7 @@ async def test_issuing_an_oversized_request_state_is_an_internal_error(client: h
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_principal_hash_is_keyed_not_a_plain_digest(client: httpx.AsyncClient) -> None:
+async def test_principal_hash_is_keyed_not_a_plain_digest(client: httpx2.AsyncClient) -> None:
     first = _result(await _call(client, "ask"))
 
     payload = decode_request_state(first["requestState"], SECRET)
@@ -944,7 +944,7 @@ URL_REQUEST = {
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_url_elicitation_input_request_has_exact_url_params(client: httpx.AsyncClient) -> None:
+async def test_url_elicitation_input_request_has_exact_url_params(client: httpx2.AsyncClient) -> None:
     result = _result(await _call(client, "pay", caps=URL_CAPS))
 
     assert result["resultType"] == "input_required"
@@ -954,7 +954,7 @@ async def test_url_elicitation_input_request_has_exact_url_params(client: httpx.
 @pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["accept", "decline", "cancel"])
-async def test_url_elicitation_handler_sees_only_the_action(client: httpx.AsyncClient, action: str) -> None:
+async def test_url_elicitation_handler_sees_only_the_action(client: httpx2.AsyncClient, action: str) -> None:
     first = _result(await _call(client, "pay", caps=URL_CAPS))
 
     retry = _result(
@@ -974,7 +974,7 @@ async def test_url_elicitation_handler_sees_only_the_action(client: httpx.AsyncC
 @pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("caps", [{}, {"elicitation": {}}, FORM_CAPS], ids=["none", "empty", "form-only"])
-async def test_url_elicitation_requires_url_capability(client: httpx.AsyncClient, caps: dict[str, object]) -> None:
+async def test_url_elicitation_requires_url_capability(client: httpx2.AsyncClient, caps: dict[str, object]) -> None:
     response = await _call(client, "pay", caps=caps)
 
     assert response.status_code == 400
@@ -985,7 +985,7 @@ async def test_url_elicitation_requires_url_capability(client: httpx.AsyncClient
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_form_elicitation_requires_form_capability_when_only_url_declared(client: httpx.AsyncClient) -> None:
+async def test_form_elicitation_requires_form_capability_when_only_url_declared(client: httpx2.AsyncClient) -> None:
     response = await _call(client, "ask", caps=URL_CAPS)
 
     assert response.status_code == 400
@@ -996,7 +996,7 @@ async def test_form_elicitation_requires_form_capability_when_only_url_declared(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_form_and_url_capabilities_serve_both_modes(client: httpx.AsyncClient) -> None:
+async def test_form_and_url_capabilities_serve_both_modes(client: httpx2.AsyncClient) -> None:
     caps: dict[str, object] = {"elicitation": {"form": {}, "url": {}}}
 
     result = _result(await _call(client, "form_and_url", caps=caps))
@@ -1054,7 +1054,7 @@ async def test_changed_url_invalidates_the_carried_answer() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_url_elicitation_over_sse_sends_no_completion_or_request_frames(client: httpx.AsyncClient) -> None:
+async def test_url_elicitation_over_sse_sends_no_completion_or_request_frames(client: httpx2.AsyncClient) -> None:
     response = await _call(client, "progress_then_pay", caps=URL_CAPS, accept=SSE_ACCEPT, meta={"progressToken": "tok"})
 
     frames = _frames(response)

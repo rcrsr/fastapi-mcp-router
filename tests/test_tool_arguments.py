@@ -4,7 +4,7 @@ import json
 from collections.abc import AsyncGenerator
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
@@ -21,7 +21,7 @@ _WRONG_TYPE: dict[str, object] = {"count": "not-an-int", "label": "x"}
 
 
 @pytest_asyncio.fixture(name="args_client")
-async def args_client_fixture() -> AsyncGenerator[httpx.AsyncClient]:
+async def args_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
     """Client for an app with typed, schema-declared and failing tools."""
     registry = MCPToolRegistry()
 
@@ -47,19 +47,19 @@ async def args_client_fixture() -> AsyncGenerator[httpx.AsyncClient]:
 
     app = FastAPI()
     app.include_router(create_mcp_router(registry, session_store=InMemorySessionStore()), prefix="/mcp")
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         yield client
 
 
 async def _call(
-    client: httpx.AsyncClient,
+    client: httpx2.AsyncClient,
     version: str,
     name: str,
     arguments: dict[str, object],
     *,
     accept: str = "application/json",
-) -> httpx.Response:
+) -> httpx2.Response:
     if version == _STATELESS_VERSION:
         params: dict[str, object] = {
             "_meta": {_META_VERSION: version, _META_CAPS: {}},
@@ -89,7 +89,7 @@ async def _call(
     return await client.post("/mcp", json=body, headers=headers)
 
 
-def _decode(response: httpx.Response) -> dict[str, Any]:
+def _decode(response: httpx2.Response) -> dict[str, Any]:
     if response.headers["content-type"].startswith("text/event-stream"):
         frames = [json.loads(line[len("data: ") :]) for line in response.text.splitlines() if line.startswith("data: ")]
         return frames[-1]
@@ -101,7 +101,7 @@ def _decode(response: httpx.Response) -> dict[str, Any]:
 @pytest.mark.parametrize("version", ["2025-03-26", "2025-06-18"])
 @pytest.mark.parametrize("arguments", [_MISSING, _WRONG_TYPE], ids=["missing", "type-mismatch"])
 async def test_invalid_arguments_are_protocol_error_on_older_versions(
-    args_client: httpx.AsyncClient, version: str, arguments: dict[str, object]
+    args_client: httpx2.AsyncClient, version: str, arguments: dict[str, object]
 ) -> None:
     body = _decode(await _call(args_client, version, "typed", arguments))
 
@@ -113,7 +113,7 @@ async def test_invalid_arguments_are_protocol_error_on_older_versions(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("arguments", [_MISSING, _WRONG_TYPE], ids=["missing", "type-mismatch"])
 async def test_invalid_arguments_are_tool_error_on_2025_11_25(
-    args_client: httpx.AsyncClient, arguments: dict[str, object]
+    args_client: httpx2.AsyncClient, arguments: dict[str, object]
 ) -> None:
     body = _decode(await _call(args_client, "2025-11-25", "typed", arguments))
 
@@ -127,7 +127,7 @@ async def test_invalid_arguments_are_tool_error_on_2025_11_25(
 @pytest.mark.parametrize("accept", ["application/json", "text/event-stream"], ids=["json", "sse"])
 @pytest.mark.parametrize("arguments", [_MISSING, _WRONG_TYPE], ids=["missing", "type-mismatch"])
 async def test_invalid_arguments_are_tool_error_on_stateless_version(
-    args_client: httpx.AsyncClient, accept: str, arguments: dict[str, object]
+    args_client: httpx2.AsyncClient, accept: str, arguments: dict[str, object]
 ) -> None:
     response = await _call(args_client, _STATELESS_VERSION, "typed", arguments, accept=accept)
     result = _decode(response)["result"]
@@ -140,7 +140,7 @@ async def test_invalid_arguments_are_tool_error_on_stateless_version(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_body_raised_invalid_params_stays_protocol_error(args_client: httpx.AsyncClient) -> None:
+async def test_body_raised_invalid_params_stays_protocol_error(args_client: httpx2.AsyncClient) -> None:
     body = _decode(await _call(args_client, "2025-11-25", "raises_invalid_params", {}))
 
     assert body["error"]["code"] == -32602
@@ -149,7 +149,7 @@ async def test_body_raised_invalid_params_stays_protocol_error(args_client: http
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_input_schema_tool_missing_argument_is_tool_error(args_client: httpx.AsyncClient) -> None:
+async def test_input_schema_tool_missing_argument_is_tool_error(args_client: httpx2.AsyncClient) -> None:
     body = _decode(await _call(args_client, "2025-11-25", "schema_tool", {}))
 
     assert body["result"]["isError"] is True
@@ -159,7 +159,7 @@ async def test_input_schema_tool_missing_argument_is_tool_error(args_client: htt
 @pytest.mark.asyncio
 @pytest.mark.parametrize("version", ["2025-11-25", _STATELESS_VERSION])
 async def test_body_type_error_is_internal_error_not_invalid_params(
-    args_client: httpx.AsyncClient, version: str
+    args_client: httpx2.AsyncClient, version: str
 ) -> None:
     body = _decode(await _call(args_client, version, "raises_type_error", {}))
 
@@ -179,7 +179,7 @@ async def test_body_type_error_is_internal_error_not_invalid_params(
     ids=["2025-11-25-json", "stateless-json", "stateless-sse"],
 )
 async def test_unknown_tool_is_protocol_error_invalid_params(
-    args_client: httpx.AsyncClient, version: str, accept: str
+    args_client: httpx2.AsyncClient, version: str, accept: str
 ) -> None:
     body = _decode(await _call(args_client, version, "does_not_exist", {}, accept=accept))
 

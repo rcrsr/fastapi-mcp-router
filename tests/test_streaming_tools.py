@@ -11,7 +11,7 @@ enqueues each dict to the session store for delivery via SSE.
 import json
 from collections.abc import AsyncGenerator
 
-import httpx
+import httpx2
 import pytest
 from fastapi import FastAPI
 
@@ -54,11 +54,11 @@ def _make_stateful_app(
     return app
 
 
-async def _initialize_session(client: httpx.AsyncClient) -> str:
+async def _initialize_session(client: httpx2.AsyncClient) -> str:
     """Send initialize request and return the Mcp-Session-Id header value.
 
     Args:
-        client: Configured httpx.AsyncClient for the stateful app.
+        client: Configured httpx2.AsyncClient for the stateful app.
 
     Returns:
         Session ID string from the Mcp-Session-Id response header.
@@ -118,8 +118,8 @@ async def test_stateless_generator_tool_collects_all_dicts() -> None:
         yield {"step": 3, "value": "c"}
 
     app = _make_stateless_app(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json={
@@ -166,8 +166,8 @@ async def test_dict_returning_tool_unchanged() -> None:
         yield {"streamed": True}
 
     app = _make_stateless_app(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp_plain = await client.post(
             "/mcp",
             json={
@@ -222,8 +222,8 @@ async def test_empty_generator_returns_empty_content() -> None:
         yield  # make it an async generator
 
     app = _make_stateless_app(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json={
@@ -261,8 +261,8 @@ async def test_generator_exception_produces_tool_error() -> None:
         raise ValueError("mid-stream failure")
 
     app = _make_stateless_app(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json={
@@ -301,8 +301,8 @@ async def test_generator_non_dict_yield_produces_tool_error() -> None:
         yield "not a dict"  # type: ignore[misc]
 
     app = _make_stateless_app(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json={
@@ -340,8 +340,8 @@ async def test_generator_raises_produces_tool_error() -> None:
         yield  # make it an async generator
 
     app = _make_stateless_app(registry)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json={
@@ -381,8 +381,8 @@ async def test_stateful_generator_collects_dicts_in_response() -> None:
     store = InMemorySessionStore()
     app = _make_stateful_app(registry, store)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         # Initialize session to get session ID
         session_id = await _initialize_session(client)
 
@@ -428,8 +428,8 @@ async def test_stateful_generator_exception_returns_is_error_response() -> None:
     store = InMemorySessionStore()
     app = _make_stateful_app(registry, store)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
 
         resp = await client.post(

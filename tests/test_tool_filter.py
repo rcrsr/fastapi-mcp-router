@@ -5,7 +5,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Annotated, Any
 
-import httpx
+import httpx2
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
@@ -83,12 +83,12 @@ def _build_app(counter: _Fixture, transport: _Transport) -> FastAPI:
 
 
 @pytest_asyncio.fixture(name="client_for")
-async def client_for_fixture(counter: _Fixture) -> AsyncIterator[Callable[[_Transport], httpx.AsyncClient]]:
-    clients: list[httpx.AsyncClient] = []
+async def client_for_fixture(counter: _Fixture) -> AsyncIterator[Callable[[_Transport], httpx2.AsyncClient]]:
+    clients: list[httpx2.AsyncClient] = []
 
-    def make(transport: _Transport) -> httpx.AsyncClient:
-        client = httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=_build_app(counter, transport)), base_url="http://test"
+    def make(transport: _Transport) -> httpx2.AsyncClient:
+        client = httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=_build_app(counter, transport)), base_url="http://test"
         )
         clients.append(client)
         return client
@@ -114,7 +114,7 @@ def _call_request(
     return headers, body
 
 
-def _decode(response: httpx.Response) -> dict[str, Any]:
+def _decode(response: httpx2.Response) -> dict[str, Any]:
     if response.headers["content-type"].startswith("text/event-stream"):
         frames = [json.loads(line[len("data: ") :]) for line in response.text.splitlines() if line.startswith("data: ")]
         return frames[-1]
@@ -122,7 +122,7 @@ def _decode(response: httpx.Response) -> dict[str, Any]:
 
 
 async def _call(
-    client: httpx.AsyncClient,
+    client: httpx2.AsyncClient,
     transport: _Transport,
     auth: dict[str, str],
     name: str,
@@ -142,7 +142,7 @@ async def _call(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", TRANSPORTS, ids=lambda t: t.name)
 async def test_bearer_call_to_excluded_tool_matches_unknown_tool(
-    transport: _Transport, counter: _Fixture, client_for: Callable[[_Transport], httpx.AsyncClient]
+    transport: _Transport, counter: _Fixture, client_for: Callable[[_Transport], httpx2.AsyncClient]
 ) -> None:
     client = client_for(transport)
     region = "eu" if transport.stateless else None
@@ -160,7 +160,7 @@ async def test_bearer_call_to_excluded_tool_matches_unknown_tool(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", TRANSPORTS, ids=lambda t: t.name)
 async def test_api_key_call_to_filtered_tool_succeeds(
-    transport: _Transport, counter: _Fixture, client_for: Callable[[_Transport], httpx.AsyncClient]
+    transport: _Transport, counter: _Fixture, client_for: Callable[[_Transport], httpx2.AsyncClient]
 ) -> None:
     client = client_for(transport)
     region = "eu" if transport.stateless else None
@@ -176,7 +176,7 @@ async def test_api_key_call_to_filtered_tool_succeeds(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", TRANSPORTS, ids=lambda t: t.name)
 async def test_excluded_tool_with_non_object_arguments_matches_unknown_tool(
-    transport: _Transport, counter: _Fixture, client_for: Callable[[_Transport], httpx.AsyncClient]
+    transport: _Transport, counter: _Fixture, client_for: Callable[[_Transport], httpx2.AsyncClient]
 ) -> None:
     client = client_for(transport)
 
@@ -192,7 +192,7 @@ async def test_excluded_tool_with_non_object_arguments_matches_unknown_tool(
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_bearer_tools_list_still_hides_excluded_tool(
-    counter: _Fixture, client_for: Callable[[_Transport], httpx.AsyncClient]
+    counter: _Fixture, client_for: Callable[[_Transport], httpx2.AsyncClient]
 ) -> None:
     transport = TRANSPORTS[0]
     client = client_for(transport)
@@ -207,7 +207,7 @@ async def test_bearer_tools_list_still_hides_excluded_tool(
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_stateless_missing_param_header_differs_by_caller(
-    counter: _Fixture, client_for: Callable[[_Transport], httpx.AsyncClient]
+    counter: _Fixture, client_for: Callable[[_Transport], httpx2.AsyncClient]
 ) -> None:
     transport = TRANSPORTS[3]
     client = client_for(transport)
@@ -265,7 +265,7 @@ async def test_stateless_tools_call_runs_tool_filter_once(sse: bool, counter: _F
     )
     transport = _Transport("stateless", stateless=True, store=False, sse=sse)
     headers, body = _call_request(transport, BEARER, "visible")
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post("/mcp", json=body, headers=headers)
 
     assert response.status_code == 200

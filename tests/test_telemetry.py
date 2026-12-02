@@ -11,7 +11,7 @@ injected by patching get_tracer and get_meter before router creation.
 
 from unittest.mock import MagicMock, patch
 
-import httpx
+import httpx2
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
@@ -289,8 +289,8 @@ async def test_tools_call_span_has_correct_attributes(
         mcp_router = create_mcp_router(telemetry_registry, enable_telemetry=True)
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
-        transport = httpx.ASGITransport(app=fastapi_app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        transport = httpx2.ASGITransport(app=fastapi_app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
             response = await client.post(
                 "/mcp",
                 json=_tools_call_body("echo", {"message": "hello"}),
@@ -330,8 +330,8 @@ async def test_enable_telemetry_false_suppresses_spans(
         mcp_router = create_mcp_router(telemetry_registry, enable_telemetry=False)
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
-        transport = httpx.ASGITransport(app=fastapi_app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        transport = httpx2.ASGITransport(app=fastapi_app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
             response = await client.post(
                 "/mcp",
                 json=_tools_call_body("echo", {"message": "hello"}),
@@ -370,8 +370,8 @@ async def test_request_counter_incremented_with_rpc_method(
         mcp_router = create_mcp_router(telemetry_registry, enable_telemetry=True)
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
-        transport = httpx.ASGITransport(app=fastapi_app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        transport = httpx2.ASGITransport(app=fastapi_app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
             response = await client.post(
                 "/mcp",
                 json=_tools_call_body("echo", {"message": "world"}),
@@ -410,8 +410,8 @@ async def test_request_counter_incremented_for_initialize(
         mcp_router = create_mcp_router(telemetry_registry, enable_telemetry=True)
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
-        transport = httpx.ASGITransport(app=fastapi_app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        transport = httpx2.ASGITransport(app=fastapi_app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
             response = await client.post(
                 "/mcp",
                 json={
@@ -450,8 +450,8 @@ async def test_span_creation_failure_does_not_break_request(
         mcp_router = create_mcp_router(telemetry_registry, enable_telemetry=True)
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
-        transport = httpx.ASGITransport(app=fastapi_app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        transport = httpx2.ASGITransport(app=fastapi_app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
             response = await client.post(
                 "/mcp",
                 json=_tools_call_body("echo", {"message": "resilience"}),
@@ -494,8 +494,8 @@ async def test_noop_tracer_produces_no_errors(
         mcp_router = create_mcp_router(telemetry_registry, enable_telemetry=True)
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
-        transport = httpx.ASGITransport(app=fastapi_app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        transport = httpx2.ASGITransport(app=fastapi_app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
             response = await client.post(
                 "/mcp",
                 json=_tools_call_body("echo", {"message": "noop"}),
@@ -531,8 +531,8 @@ async def test_tracer_receives_start_as_current_span_call_per_tools_call(
         mcp_router = create_mcp_router(telemetry_registry, enable_telemetry=True)
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
-        transport = httpx.ASGITransport(app=fastapi_app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        transport = httpx2.ASGITransport(app=fastapi_app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
             await client.post(
                 "/mcp",
                 json=_tools_call_body("echo", {"message": "first"}),
@@ -570,8 +570,8 @@ async def test_non_tools_call_methods_do_not_create_span(
         mcp_router = create_mcp_router(telemetry_registry, enable_telemetry=True)
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
-        transport = httpx.ASGITransport(app=fastapi_app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        transport = httpx2.ASGITransport(app=fastapi_app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
             await client.post(
                 "/mcp",
                 json={
@@ -726,8 +726,8 @@ async def _post_trace_probe(
         app.include_router(
             create_mcp_router(registry, enable_telemetry=enable_telemetry, **(router_options or {})), prefix="/mcp"
         )
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        transport = httpx2.ASGITransport(app=app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
             bodies = [body]
             if second_without_meta:
                 bodies.append({**body, "params": {"name": "probe", "arguments": {}}, "id": 2})

@@ -12,7 +12,7 @@ from collections.abc import AsyncGenerator, Awaitable
 from datetime import datetime
 from typing import Any, cast
 
-import httpx
+import httpx2
 import pytest
 import pytest_asyncio
 from fastapi import BackgroundTasks, FastAPI, Request
@@ -30,11 +30,11 @@ _HEADERS = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
 
 
 @pytest_asyncio.fixture(name="output_schema_client")
-async def output_schema_client_fixture() -> AsyncGenerator[httpx.AsyncClient]:
+async def output_schema_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
     """Create an AsyncClient for an app with both a schema tool and a plain tool.
 
     Yields:
-        httpx.AsyncClient configured with ASGITransport and base_url http://test.
+        httpx2.AsyncClient configured with ASGITransport and base_url http://test.
     """
     registry = MCPToolRegistry()
 
@@ -52,8 +52,8 @@ async def output_schema_client_fixture() -> AsyncGenerator[httpx.AsyncClient]:
     mcp_router = create_mcp_router(registry)
     fastapi_app.include_router(mcp_router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=fastapi_app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as async_client:
+    transport = httpx2.ASGITransport(app=fastapi_app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as async_client:
         yield async_client
 
 
@@ -104,7 +104,7 @@ def test_no_output_schema_stores_none() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_tools_list_includes_output_schema(
-    output_schema_client: httpx.AsyncClient,
+    output_schema_client: httpx2.AsyncClient,
 ) -> None:
     """AC-68: tools/list includes outputSchema key for tools that set output_schema."""
     payload = {
@@ -134,7 +134,7 @@ async def test_tools_list_includes_output_schema(
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_tools_list_omits_output_schema_when_not_set(
-    output_schema_client: httpx.AsyncClient,
+    output_schema_client: httpx2.AsyncClient,
 ) -> None:
     """AC-68 complement: tools/list omits outputSchema key for tools without output_schema."""
     payload = {
@@ -165,7 +165,7 @@ async def test_tools_list_omits_output_schema_when_not_set(
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_tools_call_returns_structured_content_when_output_schema_set(
-    output_schema_client: httpx.AsyncClient,
+    output_schema_client: httpx2.AsyncClient,
 ) -> None:
     """AC-69: tools/call returns structuredContent at top level when output_schema present."""
     payload = {
@@ -194,7 +194,7 @@ async def test_tools_call_returns_structured_content_when_output_schema_set(
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_tools_call_structured_content_includes_backward_compat_text(
-    output_schema_client: httpx.AsyncClient,
+    output_schema_client: httpx2.AsyncClient,
 ) -> None:
     """AC-69: tools/call includes backward-compatible text content alongside structuredContent."""
     payload = {
@@ -230,7 +230,7 @@ async def test_tools_call_structured_content_includes_backward_compat_text(
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_tools_call_returns_text_content_when_no_output_schema(
-    output_schema_client: httpx.AsyncClient,
+    output_schema_client: httpx2.AsyncClient,
 ) -> None:
     """AC-70: tools/call returns text content without structuredContent when no output_schema."""
     payload = {
@@ -304,21 +304,21 @@ def _build_value_app() -> FastAPI:
 
 
 @pytest_asyncio.fixture(name="value_client")
-async def value_client_fixture() -> AsyncGenerator[httpx.AsyncClient]:
+async def value_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
     """Client for an app with schema-bearing tools returning arbitrary JSON values."""
-    transport = httpx.ASGITransport(app=_build_value_app())
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=_build_value_app())
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         yield client
 
 
 def _stateless_call(
-    client: httpx.AsyncClient,
+    client: httpx2.AsyncClient,
     name: str,
     arguments: dict[str, object] | None = None,
     *,
     accept: str = "application/json",
     extra_params: dict[str, object] | None = None,
-) -> Awaitable[httpx.Response]:
+) -> Awaitable[httpx2.Response]:
     params: dict[str, object] = {
         "_meta": {_META_VERSION: _STATELESS_VERSION, _META_CAPS: {"elicitation": {}}},
         "name": name,
@@ -336,7 +336,7 @@ def _stateless_call(
     return client.post("/mcp", json=body, headers=headers)
 
 
-def _final_result(response: httpx.Response) -> dict[str, Any]:
+def _final_result(response: httpx2.Response) -> dict[str, Any]:
     if response.headers["content-type"].startswith("text/event-stream"):
         frames = [json.loads(line[len("data: ") :]) for line in response.text.splitlines() if line.startswith("data: ")]
         return frames[-1]["result"]
@@ -352,7 +352,7 @@ def _expected_text(value: object) -> str:
 @pytest.mark.parametrize("value", _VALUES, ids=_VALUE_IDS)
 @pytest.mark.parametrize("mode", ["legacy-json", "stateless-json", "stateless-sse"])
 async def test_structured_content_is_the_return_value_unchanged(
-    value_client: httpx.AsyncClient, mode: str, value: object
+    value_client: httpx2.AsyncClient, mode: str, value: object
 ) -> None:
     """Any JSON value, including falsy ones and None, is returned as structuredContent with its type kept."""
     if mode == "legacy-json":
@@ -387,7 +387,7 @@ async def test_structured_content_is_the_return_value_unchanged(
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_non_object_output_schema_appears_unchanged_in_stateless_tools_list(
-    value_client: httpx.AsyncClient,
+    value_client: httpx2.AsyncClient,
 ) -> None:
     """A non-object output_schema is advertised verbatim on 2026-07-28."""
     body = {
@@ -406,7 +406,7 @@ async def test_non_object_output_schema_appears_unchanged_in_stateless_tools_lis
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_non_object_output_schema_is_omitted_from_legacy_tools_list(value_client: httpx.AsyncClient) -> None:
+async def test_non_object_output_schema_is_omitted_from_legacy_tools_list(value_client: httpx2.AsyncClient) -> None:
     """Legacy specs require an object outputSchema: an explicit non-object type is omitted, a typeless one is kept."""
     payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
 
@@ -435,7 +435,7 @@ async def test_object_output_schema_with_defs_is_emitted_intact() -> None:
 
     app = FastAPI()
     app.include_router(create_mcp_router(registry), prefix="/mcp")
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, headers=_HEADERS)
 
     assert response.json()["result"]["tools"][0]["outputSchema"] == schema
@@ -444,7 +444,7 @@ async def test_object_output_schema_with_defs_is_emitted_intact() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_tool_without_output_schema_returning_list_has_no_structured_content(
-    value_client: httpx.AsyncClient,
+    value_client: httpx2.AsyncClient,
 ) -> None:
     """Without output_schema a list result is not wrapped in structuredContent."""
     payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "plain_list", "arguments": {}}}
@@ -457,7 +457,7 @@ async def test_tool_without_output_schema_returning_list_has_no_structured_conte
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_input_required_round_has_no_structured_content_and_retry_returns_the_list(
-    value_client: httpx.AsyncClient,
+    value_client: httpx2.AsyncClient,
 ) -> None:
     """MRTR: the input_required round omits structuredContent; the retry returns the list as structuredContent."""
     first = _final_result(await _stateless_call(value_client, "ask_then_list"))
@@ -543,18 +543,18 @@ def _build_serialization_registry() -> MCPToolRegistry:
 
 
 @pytest_asyncio.fixture(name="serialization_client")
-async def serialization_client_fixture() -> AsyncGenerator[httpx.AsyncClient]:
+async def serialization_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
     """Client for a stateless-capable app with serialization-sensitive tools."""
     app = FastAPI()
     app.include_router(
         create_mcp_router(_build_serialization_registry(), request_state_secret=_REQUEST_STATE_SECRET),
         prefix="/mcp",
     )
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         yield client
 
 
-async def _call_in_mode(client: httpx.AsyncClient, mode: str, name: str) -> dict[str, Any]:
+async def _call_in_mode(client: httpx2.AsyncClient, mode: str, name: str) -> dict[str, Any]:
     if mode == "legacy-json":
         payload = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": name, "arguments": {}}}
         response = await client.post("/mcp", json=payload, headers=_HEADERS)
@@ -572,7 +572,7 @@ async def _call_in_mode(client: httpx.AsyncClient, mode: str, name: str) -> dict
 @pytest.mark.parametrize("tool_name", ["returns_datetime", "returns_nan", "gen_bad"])
 @pytest.mark.parametrize("mode", _MODES)
 async def test_non_serializable_output_schema_result_is_tool_error(
-    serialization_client: httpx.AsyncClient, mode: str, tool_name: str
+    serialization_client: httpx2.AsyncClient, mode: str, tool_name: str
 ) -> None:
     """A result json cannot encode becomes an isError result, not a JSON-RPC error."""
     result = await _call_in_mode(serialization_client, mode, tool_name)
@@ -586,7 +586,7 @@ async def test_non_serializable_output_schema_result_is_tool_error(
 @pytest.mark.parametrize("tool_name", ["plain_datetime", "plain_nan", "raw_wire"])
 @pytest.mark.parametrize("mode", _MODES)
 async def test_non_serializable_plain_result_is_tool_error(
-    serialization_client: httpx.AsyncClient, mode: str, tool_name: str
+    serialization_client: httpx2.AsyncClient, mode: str, tool_name: str
 ) -> None:
     """A tool without output_schema returning unencodable data becomes an isError result."""
     result = await _call_in_mode(serialization_client, mode, tool_name)
@@ -600,7 +600,7 @@ async def test_non_serializable_plain_result_is_tool_error(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", _MODES)
 async def test_generator_with_output_schema_returns_structured_list(
-    serialization_client: httpx.AsyncClient, mode: str
+    serialization_client: httpx2.AsyncClient, mode: str
 ) -> None:
     """Without a session store, collected yields are structuredContent with their JSON text."""
     result = await _call_in_mode(serialization_client, mode, "gen_items")
@@ -614,7 +614,7 @@ async def test_generator_with_output_schema_returns_structured_list(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_generator_without_output_schema_keeps_plain_content(serialization_client: httpx.AsyncClient) -> None:
+async def test_generator_without_output_schema_keeps_plain_content(serialization_client: httpx2.AsyncClient) -> None:
     """A generator without output_schema still returns its yields as content blocks."""
     result = await _call_in_mode(serialization_client, "legacy-json", "gen_plain")
 
@@ -639,7 +639,7 @@ async def test_stateful_generator_with_output_schema(tool_name: str) -> None:
         auth_validator=auth_validator,
     )
     app.include_router(router, prefix="/mcp")
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         init = await client.post(
             "/mcp", json={"jsonrpc": "2.0", "method": "initialize", "id": 1, "params": {}}, headers=_HEADERS
         )
@@ -666,7 +666,7 @@ async def test_stateful_plain_generator_non_serializable_is_tool_error() -> None
     """A stateful session POST collecting an unencodable plain generator returns isError."""
     app = _stream_app(_build_serialization_registry(), InMemorySessionStore())
     session_id = await _initialize(app)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json={
@@ -713,7 +713,7 @@ async def test_passthrough_non_object_structured_content_without_content(mode: s
 
     app = FastAPI()
     app.include_router(create_mcp_router(registry), prefix="/mcp")
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         if mode == "legacy":
             payload = {
                 "jsonrpc": "2.0",
@@ -780,7 +780,7 @@ async def test_pre_structured_version_gets_text_only_over_stateless_http(header:
     app = FastAPI()
     app.include_router(create_mcp_router(_build_pre_structured_registry()), prefix="/mcp")
     headers = _old_headers(header)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         listed = await client.post("/mcp", json=_rpc("tools/list"), headers=headers)
         analyzed = await client.post(
             "/mcp", json=_rpc("tools/call", {"name": "analyze", "arguments": {"text": "x"}}), headers=headers
@@ -805,7 +805,7 @@ async def test_pre_structured_version_generator_returns_text_only_without_sessio
     """A generator tool with output_schema returns text only without a session before 2025-06-18."""
     app = FastAPI()
     app.include_router(create_mcp_router(_build_pre_structured_registry()), prefix="/mcp")
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post(
             "/mcp",
             json=_rpc("tools/call", {"name": "gen_schema", "arguments": {}}),
@@ -822,7 +822,7 @@ async def test_pre_structured_version_generator_returns_text_only_without_sessio
 async def test_pre_structured_version_generator_returns_text_only_with_session() -> None:
     """A stateful generator tool with output_schema returns text only on a session initialized at 2025-03-26."""
     app = _stream_app(_build_pre_structured_registry(), InMemorySessionStore())
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         init = await client.post(
             "/mcp",
             headers=_old_headers(_OLD_VERSION),

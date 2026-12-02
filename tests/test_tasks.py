@@ -10,7 +10,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 
-import httpx
+import httpx2
 import pytest
 from fastapi import FastAPI
 
@@ -623,22 +623,22 @@ _TASKS_KEY = "io.modelcontextprotocol/tasks"
 _DECLARED: dict[str, object] = {"extensions": {_TASKS_KEY: {}}}
 
 
-def _tasks_client(extensions: dict[str, dict[str, object]] | None) -> httpx.AsyncClient:
+def _tasks_client(extensions: dict[str, dict[str, object]] | None) -> httpx2.AsyncClient:
     router = create_mcp_router(MCPToolRegistry(), extensions=extensions)
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+    return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test")
 
 
 async def _task_rpc(
-    client: httpx.AsyncClient,
+    client: httpx2.AsyncClient,
     method: str,
     *,
     caps: dict[str, object] | None = None,
     name_header: str | None = "t-1",
     extra: dict[str, object] | None = None,
     version: str = _VERSION,
-) -> httpx.Response:
+) -> httpx2.Response:
     params: dict[str, object] = {"_meta": {_META_VERSION: version, _META_CAPS: _DECLARED if caps is None else caps}}
     params.update({"taskId": "t-1"} if extra is None else extra)
     headers = {"MCP-Protocol-Version": version, "Mcp-Method": method, "X-API-Key": "k"}
@@ -648,7 +648,7 @@ async def _task_rpc(
     return await client.post("/mcp", json=body, headers=headers)
 
 
-def _error(response: httpx.Response) -> dict[str, Any]:
+def _error(response: httpx2.Response) -> dict[str, Any]:
     return response.json()["error"]
 
 
@@ -794,7 +794,7 @@ _FULL_CAPS: dict[str, object] = {**_DECLARED, "elicitation": {}}
 
 
 async def _rpc(
-    client: httpx.AsyncClient,
+    client: httpx2.AsyncClient,
     method: str,
     params: dict[str, object],
     *,
@@ -802,7 +802,7 @@ async def _rpc(
     caps: dict[str, object] | None = None,
     api_key: str = "k",
     accept: str | None = None,
-) -> httpx.Response:
+) -> httpx2.Response:
     meta = {_META_VERSION: _VERSION, _META_CAPS: _DECLARED if caps is None else caps}
     meta.update(cast(dict[str, object], params.get("_meta", {})))
     body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": {**params, "_meta": meta}}
@@ -814,11 +814,11 @@ async def _rpc(
 
 def _tool_client(
     registry: MCPToolRegistry, extensions: dict[str, dict[str, object]] | None, **router_kwargs: Any
-) -> httpx.AsyncClient:
+) -> httpx2.AsyncClient:
     router = create_mcp_router(registry, extensions=extensions, **router_kwargs)
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+    return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test")
 
 
 class _RecordingTaskStore(InMemoryTaskStore):
@@ -854,17 +854,17 @@ class _CompletedWriteFailsTaskStore(InMemoryTaskStore):
         return await super().update(record)
 
 
-async def _call(client: httpx.AsyncClient, tool: str, **kwargs: Any) -> httpx.Response:
+async def _call(client: httpx2.AsyncClient, tool: str, **kwargs: Any) -> httpx2.Response:
     arguments = kwargs.pop("arguments", {})
     return await _rpc(client, "tools/call", {"name": tool, "arguments": arguments}, name=tool, **kwargs)
 
 
-async def _get_task(client: httpx.AsyncClient, task_id: str, **kwargs: Any) -> dict[str, Any]:
+async def _get_task(client: httpx2.AsyncClient, task_id: str, **kwargs: Any) -> dict[str, Any]:
     response = await _rpc(client, "tasks/get", {"taskId": task_id}, name=task_id, **kwargs)
     return response.json()["result"]
 
 
-async def _wait_for_status(client: httpx.AsyncClient, task_id: str, status: str, **kwargs: Any) -> dict[str, Any]:
+async def _wait_for_status(client: httpx2.AsyncClient, task_id: str, status: str, **kwargs: Any) -> dict[str, Any]:
     detail: dict[str, Any] = {}
     for _ in range(200):
         detail = await _get_task(client, task_id, **kwargs)
@@ -1206,7 +1206,7 @@ async def test_router_shutdown_requests_handler_cancellation_before_returning():
 
     app = FastAPI()
     app.include_router(mcp, prefix="/mcp")
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         await _call(client, "work")
         await mcp.shutdown()
 
@@ -1233,7 +1233,7 @@ async def test_router_shutdown_cancels_running_task_handlers():
 
     app = FastAPI()
     app.include_router(mcp, prefix="/mcp")
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         task_id = (await _call(client, "work")).json()["result"]["taskId"]
         await mcp.shutdown()
         detail = await _wait_for_status(client, task_id, "cancelled")
@@ -1329,7 +1329,7 @@ async def test_foreign_caller_cannot_see_the_task():
 @pytest.mark.asyncio
 async def test_caller_cancelled_in_the_escalation_turn_leaves_the_task_running_to_completion():
     gate = asyncio.Event()
-    holder: dict[str, asyncio.Future[httpx.Response]] = {}
+    holder: dict[str, asyncio.Future[httpx2.Response]] = {}
     store = _RecordingTaskStore()
     handler_cancelled = asyncio.Event()
     registry = MCPToolRegistry()
@@ -1442,7 +1442,7 @@ async def test_start_task_over_the_cap_fails_the_call_with_the_cap_error():
     router = create_mcp_router(_escalating_registry(gate), extensions={_TASKS_KEY: {}}, max_tasks_per_caller=1)
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         first = await _call(client, "work")
         second = await _call(client, "work")
         gate.set()
@@ -1463,7 +1463,7 @@ async def test_start_task_after_shutdown_is_refused():
 
     app = FastAPI()
     app.include_router(mcp, prefix="/mcp")
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         await mcp.shutdown()
         response = await _call(client, "work")
 
@@ -1493,8 +1493,8 @@ def test_shutdown_event_cancels_tasks_across_event_loops_without_leaking_pollers
         create_mcp_router(registry, extensions={_TASKS_KEY: {}}, shutdown_event=caller_event), prefix="/mcp"
     )
 
-    def new_client() -> httpx.AsyncClient:
-        return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+    def new_client() -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test")
 
     async def first_loop() -> list[asyncio.Task[Any]]:
         with contextlib.suppress(TimeoutError):

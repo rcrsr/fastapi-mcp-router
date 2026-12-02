@@ -17,7 +17,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-import httpx
+import httpx2
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI, Request
@@ -53,22 +53,22 @@ def app_fixture(registry: MCPToolRegistry) -> FastAPI:
 
 
 @pytest_asyncio.fixture(name="client")
-async def client_fixture(app: FastAPI) -> AsyncGenerator[httpx.AsyncClient]:
+async def client_fixture(app: FastAPI) -> AsyncGenerator[httpx2.AsyncClient]:
     """Create an AsyncClient for the stateless app with no auth headers.
 
     Args:
         app: FastAPI app provided by the app fixture.
 
     Yields:
-        httpx.AsyncClient configured with ASGITransport and base_url http://test.
+        httpx2.AsyncClient configured with ASGITransport and base_url http://test.
     """
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as async_client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as async_client:
         yield async_client
 
 
 @pytest_asyncio.fixture(name="auth_client")
-async def auth_client_fixture(registry: MCPToolRegistry) -> AsyncGenerator[httpx.AsyncClient]:
+async def auth_client_fixture(registry: MCPToolRegistry) -> AsyncGenerator[httpx2.AsyncClient]:
     """Create an AsyncClient for an app with X-API-Key auth validation (stateless).
 
     The app accepts requests with X-API-Key: test-key. No session callbacks
@@ -78,7 +78,7 @@ async def auth_client_fixture(registry: MCPToolRegistry) -> AsyncGenerator[httpx
         registry: Empty MCPToolRegistry provided by the registry fixture.
 
     Yields:
-        httpx.AsyncClient configured with ASGITransport and base_url http://test.
+        httpx2.AsyncClient configured with ASGITransport and base_url http://test.
     """
 
     async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
@@ -89,15 +89,15 @@ async def auth_client_fixture(registry: MCPToolRegistry) -> AsyncGenerator[httpx
     mcp_router = create_mcp_router(registry, auth_validator=auth_validator)
     fastapi_app.include_router(mcp_router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=fastapi_app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as async_client:
+    transport = httpx2.ASGITransport(app=fastapi_app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as async_client:
         yield async_client
 
 
 @pytest_asyncio.fixture(name="session_client")
 async def session_client_fixture(
     registry: MCPToolRegistry,
-) -> AsyncGenerator[httpx.AsyncClient]:
+) -> AsyncGenerator[httpx2.AsyncClient]:
     """Create an AsyncClient for an app with Bearer auth and session callbacks (stateful).
 
     The app accepts Bearer tokens and maintains sessions in an in-memory dict.
@@ -108,7 +108,7 @@ async def session_client_fixture(
         registry: Empty MCPToolRegistry provided by the registry fixture.
 
     Yields:
-        httpx.AsyncClient configured with ASGITransport and base_url http://test.
+        httpx2.AsyncClient configured with ASGITransport and base_url http://test.
     """
     session_store: dict[str, McpSessionData] = {}
 
@@ -167,8 +167,8 @@ async def session_client_fixture(
     )
     fastapi_app.include_router(mcp_router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=fastapi_app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as async_client:
+    transport = httpx2.ASGITransport(app=fastapi_app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as async_client:
         yield async_client
 
 

@@ -10,7 +10,7 @@ from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-import httpx
+import httpx2
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI, Request
@@ -132,7 +132,7 @@ def compat_registry_fixture() -> MCPToolRegistry:
 @pytest_asyncio.fixture(name="compat_client")
 async def compat_client_fixture(
     compat_registry: MCPToolRegistry,
-) -> AsyncGenerator[httpx.AsyncClient]:
+) -> AsyncGenerator[httpx2.AsyncClient]:
     """Create an AsyncClient for the stateless MCPToolRegistry + create_mcp_router() app.
 
     Replicates the conftest 'client' fixture pattern using the legacy API
@@ -142,20 +142,20 @@ async def compat_client_fixture(
         compat_registry: Registry with echo tool provided by compat_registry_fixture.
 
     Yields:
-        httpx.AsyncClient configured with ASGITransport and base_url http://test.
+        httpx2.AsyncClient configured with ASGITransport and base_url http://test.
     """
     fastapi_app = FastAPI()
     mcp_router = create_mcp_router(compat_registry)
     fastapi_app.include_router(mcp_router, prefix="/mcp")
-    transport = httpx.ASGITransport(app=fastapi_app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as async_client:
+    transport = httpx2.ASGITransport(app=fastapi_app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as async_client:
         yield async_client
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_mcptoolregistry_create_mcp_router_tool_call_succeeds(
-    compat_client: httpx.AsyncClient,
+    compat_client: httpx2.AsyncClient,
 ) -> None:
     """Test MCPToolRegistry + create_mcp_router() tool call returns expected result.
 
@@ -196,7 +196,7 @@ async def test_mcptoolregistry_create_mcp_router_tool_call_succeeds(
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_mcptoolregistry_create_mcp_router_tools_list_unchanged(
-    compat_client: httpx.AsyncClient,
+    compat_client: httpx2.AsyncClient,
 ) -> None:
     """Test tools/list returns the registered echo tool via the legacy API.
 
@@ -232,7 +232,7 @@ async def test_mcptoolregistry_create_mcp_router_tools_list_unchanged(
 
 
 @pytest_asyncio.fixture(name="session_client")
-async def session_client_fixture() -> AsyncGenerator[httpx.AsyncClient]:
+async def session_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
     """Replicate the conftest session_client fixture using the legacy create_mcp_router() API.
 
     Existing test patterns that create session_client fixtures via
@@ -240,7 +240,7 @@ async def session_client_fixture() -> AsyncGenerator[httpx.AsyncClient]:
     The Bearer auth + session callbacks path exercises the stateful mode.
 
     Yields:
-        httpx.AsyncClient configured with ASGITransport and base_url http://test.
+        httpx2.AsyncClient configured with ASGITransport and base_url http://test.
     """
     registry = MCPToolRegistry()
 
@@ -306,15 +306,15 @@ async def session_client_fixture() -> AsyncGenerator[httpx.AsyncClient]:
     )
     fastapi_app.include_router(mcp_router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=fastapi_app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as async_client:
+    transport = httpx2.ASGITransport(app=fastapi_app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as async_client:
         yield async_client
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_session_client_fixture_pattern_tool_call_succeeds(
-    session_client: httpx.AsyncClient,
+    session_client: httpx2.AsyncClient,
 ) -> None:
     """Test the conftest session_client fixture pattern works post-refactor.
 

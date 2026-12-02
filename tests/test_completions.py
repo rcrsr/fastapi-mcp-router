@@ -8,7 +8,7 @@ AC-92: completion/complete with no matches returns values=[], hasMore=False
 EC-26: No completion handler registered -> MCPError -32601
 """
 
-import httpx
+import httpx2
 import pytest
 from fastapi import FastAPI
 
@@ -82,8 +82,8 @@ async def test_completion_complete_returns_values() -> None:
         return {"values": expected_values, "total": 5, "hasMore": False}
 
     app = _make_app(completion_handler=handler)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=_completion_request(
@@ -112,8 +112,8 @@ async def test_completion_complete_caps_values_at_100() -> None:
         return {"values": all_values, "total": 150, "hasMore": True}
 
     app = _make_app(completion_handler=handler)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=_completion_request(
@@ -148,8 +148,8 @@ async def test_completion_complete_with_prompt_ref() -> None:
         return {"values": ["opt1", "opt2"], "total": 2, "hasMore": False}
 
     app = _make_app(completion_handler=handler)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=_completion_request(
@@ -180,8 +180,8 @@ async def test_completion_complete_with_resource_ref() -> None:
         return {"values": ["res_a", "res_b"], "total": 2, "hasMore": False}
 
     app = _make_app(completion_handler=handler)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=_completion_request(
@@ -211,8 +211,8 @@ async def test_completion_complete_handler_receives_correct_ref_and_argument() -
         return {"values": [], "total": 0, "hasMore": False}
 
     app = _make_app(completion_handler=handler)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         await client.post(
             "/mcp",
             json=_completion_request(
@@ -243,8 +243,8 @@ async def test_completion_complete_empty_values() -> None:
         return {"values": [], "total": 0, "hasMore": False}
 
     app = _make_app(completion_handler=handler)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=_completion_request(
@@ -272,8 +272,8 @@ async def test_completion_complete_empty_values() -> None:
 async def test_completion_complete_no_handler_returns_32601() -> None:
     """EC-26: completion/complete with no handler registered returns JSON-RPC -32601."""
     app = _make_app(completion_handler=None)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
             json=_completion_request(

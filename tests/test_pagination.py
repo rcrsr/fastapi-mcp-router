@@ -22,7 +22,7 @@ import base64
 import json
 from collections.abc import Callable
 
-import httpx
+import httpx2
 import pytest
 from fastapi import FastAPI
 
@@ -140,7 +140,7 @@ def _rpc_body(method: str, cursor: str | None = None) -> dict[str, object]:
     return body
 
 
-async def _initialize(client: httpx.AsyncClient, extra_headers: dict[str, str] | None = None) -> str:
+async def _initialize(client: httpx2.AsyncClient, extra_headers: dict[str, str] | None = None) -> str:
     """Send an initialize request and return the assigned Mcp-Session-Id.
 
     Args:
@@ -184,8 +184,8 @@ async def _initialize(client: httpx.AsyncClient, extra_headers: dict[str, str] |
 async def test_list_method_first_page_includes_next_cursor(method: str, result_key: str) -> None:
     """First page of >100 items includes nextCursor and defaults to 100 items."""
     app = _build_stateless_app()
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(
         transport=transport, base_url="http://test", headers={"X-API-Key": "test-key"}
     ) as client:
         response = await client.post("/mcp", json=_rpc_body(method))
@@ -208,8 +208,8 @@ async def test_list_method_first_page_includes_next_cursor(method: str, result_k
 async def test_list_method_final_page_omits_next_cursor_key(method: str, result_key: str) -> None:
     """Final page's result dict has no 'nextCursor' key at all (never null)."""
     app = _build_stateless_app()
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(
         transport=transport, base_url="http://test", headers={"X-API-Key": "test-key"}
     ) as client:
         first = await client.post("/mcp", json=_rpc_body(method))
@@ -231,8 +231,8 @@ async def test_list_method_final_page_omits_next_cursor_key(method: str, result_
 async def test_valid_cursor_returns_next_batch_without_overlap() -> None:
     """A valid cursor returns the next batch after the cursor position."""
     app = _build_stateless_app()
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(
         transport=transport, base_url="http://test", headers={"X-API-Key": "test-key"}
     ) as client:
         first = await client.post("/mcp", json=_rpc_body("tools/list"))
@@ -261,8 +261,8 @@ async def test_valid_cursor_returns_next_batch_without_overlap_for_other_list_me
 ) -> None:
     """A valid cursor advances resources/list, prompts/list, and templates/list too."""
     app = _build_stateless_app()
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(
         transport=transport, base_url="http://test", headers={"X-API-Key": "test-key"}
     ) as client:
         first = await client.post("/mcp", json=_rpc_body(method))
@@ -288,8 +288,8 @@ async def test_valid_cursor_returns_next_batch_without_overlap_for_other_list_me
 async def test_malformed_cursor_returns_invalid_params_without_leaking_offset() -> None:
     """A garbage cursor returns -32602 with a message naming an invalid cursor."""
     app = _build_stateless_app()
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(
         transport=transport, base_url="http://test", headers={"X-API-Key": "test-key"}
     ) as client:
         response = await client.post("/mcp", json=_rpc_body("tools/list", cursor="not-a-valid-cursor!!"))
@@ -307,8 +307,8 @@ async def test_wrong_length_cursor_returns_invalid_params() -> None:
     """A structurally-valid-base64 but wrong-length cursor is rejected as malformed."""
     bad_cursor = base64.urlsafe_b64encode(b"short").decode("ascii")
     app = _build_stateless_app()
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(
         transport=transport, base_url="http://test", headers={"X-API-Key": "test-key"}
     ) as client:
         response = await client.post("/mcp", json=_rpc_body("resources/list", cursor=bad_cursor))
@@ -326,8 +326,8 @@ async def test_wrong_length_cursor_returns_invalid_params() -> None:
 async def test_malformed_cursor_returns_invalid_params_on_every_list_method(method: str) -> None:
     """Every paginated list method rejects a garbage cursor with -32602 and no offset leak."""
     app = _build_stateless_app()
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(
         transport=transport, base_url="http://test", headers={"X-API-Key": "test-key"}
     ) as client:
         response = await client.post("/mcp", json=_rpc_body(method, cursor="not-a-valid-cursor!!"))
@@ -387,8 +387,8 @@ async def test_sse_streams_single_authoritative_frame_carrying_next_cursor() -> 
     app = _build_stateful_app(store)
 
     capture = SseCapture(app)
-    transport = httpx.ASGITransport(app=capture)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=capture)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize(client, extra_headers={"Accept": "application/json"})
 
         response = await client.post(
@@ -421,8 +421,8 @@ async def test_sse_final_page_frame_omits_next_cursor_key() -> None:
     app = _build_stateful_app(store)
 
     capture = SseCapture(app)
-    transport = httpx.ASGITransport(app=capture)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=capture)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize(client, extra_headers={"Accept": "application/json"})
 
         first = await client.post(
@@ -465,8 +465,8 @@ async def test_sse_streams_resources_list_single_authoritative_frame() -> None:
     app = _build_stateful_app(store)
 
     capture = SseCapture(app)
-    transport = httpx.ASGITransport(app=capture)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=capture)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize(client, extra_headers={"Accept": "application/json"})
 
         response = await client.post(
@@ -511,8 +511,8 @@ async def test_tools_list_omits_title_and_icons_when_unset() -> None:
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(
         transport=transport, base_url="http://test", headers={"X-API-Key": "test-key"}
     ) as client:
         response = await client.post("/mcp", json=_rpc_body("tools/list"))
@@ -537,8 +537,8 @@ async def test_tools_list_includes_icons_when_negotiated_version_supports_them()
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(
         transport=transport,
         base_url="http://test",
         headers={"X-API-Key": "test-key", "MCP-Protocol-Version": "2025-11-25"},
@@ -565,8 +565,8 @@ async def test_tools_list_omits_icons_for_versions_below_2025_11_25(protocol_ver
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(
         transport=transport,
         base_url="http://test",
         headers={"X-API-Key": "test-key", "MCP-Protocol-Version": protocol_version},
