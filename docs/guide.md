@@ -500,6 +500,24 @@ async def greet(ctx: ToolContext) -> str:
 - **Signed, not encrypted:** `requestState` carries the consumed answers in readable form, so elicited content is visible to anything that sees the token. Tokens are not single-use: a token can be replayed until it expires, so handlers must treat replayed answers as possibly stale. Set `request_state_ttl_seconds` on `create_mcp_router()` or `MCPRouter` to shorten or lengthen the lifetime.
 - **Legacy:** `ctx.list_roots()` raises `-32601` outside a `2026-07-28` request. Sampling and elicitation on earlier versions behave as before.
 
+### Listening for notifications (2026-07-28)
+
+With a `session_store`, a `2026-07-28` client opens `subscriptions/listen` to receive notifications on a long-lived SSE stream (POST with `Accept: text/event-stream`). `params.notifications` selects what to receive:
+
+```json
+{"jsonrpc": "2.0", "id": 7, "method": "subscriptions/listen",
+ "params": {"notifications": {"toolsListChanged": true, "resourceSubscriptions": ["file:///data/report.txt"]}}}
+```
+
+- **Filter keys:** `toolsListChanged`, `promptsListChanged`, `resourcesListChanged` (booleans) and `resourceSubscriptions` (up to 100 URIs).
+- **Ack:** The first frame is `notifications/subscriptions/acknowledged`, listing what the server honors. A feature the server does not offer is dropped from the ack.
+- **Tagging:** Every frame carries `_meta["io.modelcontextprotocol/subscriptionId"]` equal to the request id.
+- **Triggering:** `notify_tools_list_changed()`, `notify_resources_list_changed()`, `notify_prompts_list_changed()`, and `notify_resource_updated(uri)` reach matching streams.
+- **Shutdown:** When the router's shutdown event is set the stream ends with a `complete` result. A disconnect or an expired session also ends it, and the internal session is deleted. Under uvicorn, lifespan shutdown runs after connections drain, so set `--timeout-graceful-shutdown` (or signal shutdown before the drain) for listen streams to close promptly.
+- **Stream cap:** Each caller may hold `max_listen_streams_per_caller` streams (default 10, per worker); beyond that the request returns HTTP 429.
+- **Polling latency:** The stream polls its session queue once per second, so notifications can arrive about a second after the `notify_*` call.
+- **Sessions:** Each stream appears in `list_sessions()` with `protocol_version` `2026-07-28`.
+
 ## SSE Event Delivery
 
 Supply an `EventSubscriber` callback for application-driven server-to-client events (requires `legacy_sse=True`):
@@ -859,5 +877,6 @@ Without `opentelemetry-api` installed, all tracing is a silent no-op. The librar
 - **Transport**: Streamable HTTP (POST with JSON or SSE response). Legacy SSE GET via `legacy_sse=True`.
 - **Header**: `MCP-Protocol-Version` required on every POST request
 - **Responses**: Legacy versions answer all JSON-RPC responses with HTTP 200. On 2026-07-28, validation errors are HTTP 400, an unroutable method is 404, and other JSON-RPC errors stay 200 (see the reference)
+- **Listening**: On 2026-07-28 with a `session_store`, `subscriptions/listen` streams notifications over SSE (see [Listening for notifications](#listening-for-notifications-2026-07-28))
 - **Notifications and client responses**: Return HTTP 202 Accepted with an empty body
 - **Observability**: Optional OTel spans and counters via `fastapi-mcp-router[otel]`

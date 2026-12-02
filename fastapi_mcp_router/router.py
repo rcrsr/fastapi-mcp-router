@@ -22,6 +22,9 @@ Key features:
 - MCP protocol version negotiation across 2025-11-25, 2025-06-18, and
   2025-03-26, with clamping to the highest mutually supported version
 - Stateless 2026-07-28 serving with per-request validation and server/discover
+- subscriptions/listen on 2026-07-28 (requires a session_store): a long-lived
+  SSE stream delivering the subscribed list-changed and resource-updated
+  notifications, backed by an internal session deleted when the stream ends
 - Tool registration via MCPToolRegistry
 - Comprehensive error handling for protocol and business logic errors
 
@@ -155,6 +158,20 @@ _META_PROTOCOL_VERSION = f"{_META_PREFIX}protocolVersion"
 _META_CLIENT_CAPABILITIES = f"{_META_PREFIX}clientCapabilities"
 _META_LOG_LEVEL = f"{_META_PREFIX}logLevel"
 _META_SERVER_INFO = f"{_META_PREFIX}serverInfo"
+
+# subscriptions/listen notification filter keys -> the list_changed method each enables.
+_LISTEN_LIST_CHANGED_KEYS: dict[str, str] = {
+    "toolsListChanged": "notifications/tools/list_changed",
+    "promptsListChanged": "notifications/prompts/list_changed",
+    "resourcesListChanged": "notifications/resources/list_changed",
+}
+_LISTEN_ACK_METHOD = "notifications/subscriptions/acknowledged"
+_META_SUBSCRIPTION_ID = f"{_META_PREFIX}subscriptionId"
+_LISTEN_POLL_SECONDS = 1.0
+"""Seconds between listen-session queue polls; module-level so tests can shorten it."""
+_LISTEN_KEEPALIVE_SECONDS = 30.0
+"""Seconds between listen keepalive comments, which also refresh the session TTL."""
+_DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER = 10
 
 # Capability name -> stateless methods it makes routable. The single source for
 # both the routable method set and the server/discover capabilities.
@@ -1408,6 +1425,7 @@ def create_mcp_router(
     shutdown_event: asyncio.Event | None = None,
     request_state_secret: str | bytes | None = None,
     request_state_ttl_seconds: int = _DEFAULT_REQUEST_STATE_TTL_SECONDS,
+    max_listen_streams_per_caller: int | None = _DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER,
 ) -> APIRouter:
     """
     Create FastAPI router for MCP protocol.
@@ -1485,6 +1503,11 @@ def create_mcp_router(
         request_state_ttl_seconds: Seconds a requestState token stays valid
             (default 300). Tokens are signed, not encrypted, and not single-use,
             so a token can be replayed until it expires.
+        max_listen_streams_per_caller: Maximum concurrently open
+            subscriptions/listen streams per caller (default 10); None means
+            unlimited. Anonymous callers share one count. Over the limit the
+            request fails with -32000 at HTTP 429. The count is per process
+            (per worker), not shared across workers.
 
     Returns:
         Configured APIRouter with POST endpoint at route "". When included
@@ -1498,6 +1521,7 @@ def create_mcp_router(
             "authorization_servers" keys.
         ValueError: If request_state_secret is shorter than 32 bytes.
         ValueError: If request_state_ttl_seconds is not greater than 0.
+        ValueError: If max_listen_streams_per_caller is not a positive int or None.
 
     Example:
         >>> from fastapi import FastAPI, HTTPException
@@ -1555,6 +1579,14 @@ def create_mcp_router(
     state_ttl = request_state_ttl_seconds
     if request_state_ttl_seconds <= 0:
         raise ValueError("request_state_ttl_seconds must be greater than 0.")
+    if max_listen_streams_per_caller is not None and (
+        isinstance(max_listen_streams_per_caller, bool)
+        or not isinstance(max_listen_streams_per_caller, int)
+        or max_listen_streams_per_caller <= 0
+    ):
+        raise ValueError("max_listen_streams_per_caller must be a positive int or None.")
+    # Open listen streams per caller key; in-process only, so the cap applies per worker.
+    open_listen_streams: dict[str | None, int] = {}
 
     if oauth_resource_metadata is not None:
         missing = [key for key in ("resource", "authorization_servers") if key not in oauth_resource_metadata]
@@ -2662,15 +2694,36 @@ def create_mcp_router(
         }
         return {cap: methods for cap, methods in _STATELESS_FEATURE_METHODS.items() if offered[cap]}
 
+    def _offered_capabilities() -> dict[str, object]:
+        """Return the capability objects for every offered feature.
+
+        The single source for the initialize and server/discover capabilities.
+        With a session store, tools, prompts, and resources advertise the
+        list-changed notifications (and resource subscriptions) that
+        subscriptions/listen and the stateful streams deliver.
+
+        Returns:
+            Mapping of capability name to its capability object.
+        """
+        with_store: dict[str, dict[str, object]] = {
+            "tools": {"listChanged": True},
+            "prompts": {"listChanged": True},
+            "resources": {"subscribe": True, "listChanged": True},
+        }
+        return {
+            cap: dict(with_store.get(cap, {})) if session_store is not None else {} for cap in _stateless_features()
+        }
+
     def _stateless_capabilities() -> dict[str, object]:
         """Return the capabilities advertised by server/discover."""
-        return {cap: {} for cap in _stateless_features()}
+        return _offered_capabilities()
 
     def _stateless_routable_methods() -> frozenset[str]:
         """Return every method a stateless request may be routed to."""
-        return frozenset(
-            {"server/discover"} | {method for methods in _stateless_features().values() for method in methods}
-        )
+        methods = {"server/discover"} | {method for methods in _stateless_features().values() for method in methods}
+        if session_store is not None:
+            methods.add("subscriptions/listen")
+        return frozenset(methods)
 
     def _stamp_stateless_result(method: str, result: dict) -> dict:
         """Add resultType, and ttlMs/cacheScope for cacheable methods, to a stateless result.
@@ -2854,14 +2907,10 @@ def create_mcp_router(
             )
             result = handle_initialize(params, protocol_version, server_info)
             capabilities = dict(cast(dict[str, object], result["capabilities"]))
-            if session_store is not None:
-                capabilities["tools"] = {"listChanged": True}
-            if resource_registry is not None and resource_registry.has_resources():
-                capabilities["resources"] = (
-                    {"subscribe": True, "listChanged": True} if session_store is not None else {}
-                )
-            if prompt_registry is not None and prompt_registry.has_prompts():
-                capabilities["prompts"] = {"listChanged": True} if session_store is not None else {}
+            offered_capabilities = _offered_capabilities()
+            for cap in ("tools", "resources", "prompts"):
+                if cap in offered_capabilities:
+                    capabilities[cap] = offered_capabilities[cap]
             if session_store is not None:
                 capabilities["logging"] = {}
             return {**result, "capabilities": capabilities}
@@ -3506,6 +3555,190 @@ def create_mcp_router(
 
         return _CancellingStreamingResponse(stream.frames(), media_type="text/event-stream", headers=_sse_headers(None))
 
+    async def _serve_subscriptions_listen(
+        request: Request,
+        params: dict,
+        request_id: object,
+        caller: str | None,
+    ) -> Response:
+        """Serve a stateless subscriptions/listen request as a long-lived SSE stream.
+
+        Persists an internal listen session, acknowledges the honored
+        subscriptions, then relays matching notifications from that session's
+        queue until the server shuts down, the client disconnects, or the
+        session expires.
+
+        Args:
+            request: FastAPI Request object.
+            params: Parsed params from the body.
+            request_id: JSON-RPC request ID, echoed as the subscription ID.
+            caller: Identity from ``_caller_identity``, or None for anonymous.
+
+        Returns:
+            A JSON-RPC error response for invalid requests, otherwise the SSE stream.
+        """
+        if session_store is None:
+            raise MCPError(-32601, "Method not found: subscriptions/listen")
+        store = session_store
+
+        if not _is_wire_id(request_id):
+            return json_rpc_error(None, -32600, "Invalid request: id must be a string or integer", status_code=400)
+        notifications = params.get("notifications")
+        if not isinstance(notifications, dict):
+            return json_rpc_error(request_id, -32602, "Invalid params: notifications must be an object")
+        honored: dict[str, object] = {}
+        for key in _LISTEN_LIST_CHANGED_KEYS:
+            if key in notifications:
+                if not isinstance(notifications[key], bool):
+                    return json_rpc_error(request_id, -32602, f"Invalid params: {key} must be a boolean")
+                if notifications[key]:
+                    honored[key] = True
+        uris = notifications.get("resourceSubscriptions")
+        if "resourceSubscriptions" in notifications:
+            if not isinstance(uris, list) or not all(isinstance(uri, str) for uri in uris):
+                return json_rpc_error(
+                    request_id, -32602, "Invalid params: resourceSubscriptions must be an array of strings"
+                )
+            if len(uris) > _SUBSCRIPTIONS_MAX:
+                return json_rpc_error(request_id, -32602, f"Subscription limit exceeded (max {_SUBSCRIPTIONS_MAX})")
+        if "text/event-stream" not in request.headers.get("Accept", ""):
+            return json_rpc_error(
+                request_id, -32600, "subscriptions/listen requires Accept: text/event-stream", status_code=400
+            )
+
+        features = _stateless_features()
+        # Only offered features are honored; the ack reports exactly what will be delivered.
+        for key, list_method in _LISTEN_LIST_CHANGED_KEYS.items():
+            feature = list_method.split("/")[1]
+            if feature not in features:
+                honored.pop(key, None)
+        if "resources" in features and uris:
+            honored["resourceSubscriptions"] = list(uris)
+        wanted_methods = {_LISTEN_LIST_CHANGED_KEYS[key] for key in honored if key in _LISTEN_LIST_CHANGED_KEYS}
+        watched_uris = frozenset(cast(list[str], honored.get("resourceSubscriptions", ())))
+
+        meta = params["_meta"]
+        client_info = meta.get(f"{_META_PREFIX}clientInfo")
+
+        async def _discard_listen_session(session_id: str) -> None:
+            # The listen session id is deliberately kept out of error logs.
+            try:
+                await store.delete(session_id)
+            except Exception:
+                logger.exception("Failed to delete listen session")
+
+        if (
+            max_listen_streams_per_caller is not None
+            and open_listen_streams.get(caller, 0) >= max_listen_streams_per_caller
+        ):
+            return json_rpc_error(request_id, -32000, "Too many open subscriptions/listen streams", status_code=429)
+        # Reserve the slot before the first await so concurrent opens cannot overshoot the cap.
+        open_listen_streams[caller] = open_listen_streams.get(caller, 0) + 1
+
+        def _release_slot() -> None:
+            remaining = open_listen_streams[caller] - 1
+            if remaining > 0:
+                open_listen_streams[caller] = remaining
+            else:
+                open_listen_streams.pop(caller, None)
+
+        created_id: str | None = None
+        try:
+            listen_session = await store.create(
+                protocol_version=request.headers["MCP-Protocol-Version"].strip(),
+                client_info=client_info if isinstance(client_info, dict) else {},
+                capabilities=meta[_META_CLIENT_CAPABILITIES],
+            )
+            created_id = listen_session.session_id
+            listen_session.owner = caller
+            listen_session.subscriptions = set(watched_uris)
+            await store.update(listen_session)
+        except MCPError as e:
+            _release_slot()
+            if created_id is not None:
+                await _discard_listen_session(created_id)
+            logger.warning("MCP protocol error: %s (code: %s)", e.message, e.code)
+            return json_rpc_error(request_id, e.code, e.message, e.data)
+        except BaseException:
+            _release_slot()
+            if created_id is not None:
+                await _discard_listen_session(created_id)
+            raise
+        listen_id = listen_session.session_id
+        logger.debug("Opened listen stream")
+
+        def _frame(message: dict) -> str:
+            return f"data: {json.dumps(message, allow_nan=False)}\n\n"
+
+        def _with_subscription_id(message: dict) -> dict:
+            raw_params = message.get("params")
+            raw_meta = raw_params.get("_meta") if isinstance(raw_params, dict) else None
+            stamped_params = {
+                **(raw_params if isinstance(raw_params, dict) else {}),
+                "_meta": {**(raw_meta if isinstance(raw_meta, dict) else {}), _META_SUBSCRIPTION_ID: request_id},
+            }
+            return {**message, "params": stamped_params}
+
+        def _deliverable(message: dict) -> bool:
+            method = message.get("method")
+            if method == "notifications/resources/updated":
+                message_params = message.get("params")
+                return isinstance(message_params, dict) and message_params.get("uri") in watched_uris
+            return method in wanted_methods
+
+        async def _frames() -> AsyncGenerator[str]:
+            yield _frame(
+                _with_subscription_id(
+                    {"jsonrpc": "2.0", "method": _LISTEN_ACK_METHOD, "params": {"notifications": honored}}
+                )
+            )
+            last_keepalive = time.monotonic()
+            # Refresh at least twice per store TTL so a short TTL cannot expire a live stream.
+            store_ttl = getattr(store, "ttl_seconds", None)
+            refresh_seconds = _LISTEN_KEEPALIVE_SECONDS
+            if isinstance(store_ttl, int | float) and store_ttl > 0:
+                refresh_seconds = min(refresh_seconds, store_ttl / 2)
+            try:
+                while shutdown_event is None or not shutdown_event.is_set():
+                    for message in await store.dequeue_messages(listen_id):
+                        if _deliverable(message):
+                            yield _frame(_with_subscription_id(message))
+                    if time.monotonic() - last_keepalive >= refresh_seconds:
+                        last_keepalive = time.monotonic()
+                        if await store.get(listen_id) is None:
+                            break
+                        yield ": keepalive\n\n"
+                    await asyncio.sleep(_LISTEN_POLL_SECONDS)
+            except MCPError as e:
+                logger.warning("Listen stream ended by store error: %s (code: %s)", e.message, e.code)
+                yield _frame({"jsonrpc": "2.0", "id": request_id, "error": {"code": e.code, "message": e.message}})
+                return
+            yield _frame(
+                {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": {"resultType": "complete", "_meta": {_META_SUBSCRIPTION_ID: request_id}},
+                }
+            )
+
+        async def _cleanup() -> None:
+            await _discard_listen_session(listen_id)
+
+        class _ListenStreamingResponse(StreamingResponse):
+            """Deletes the listen session however the response ends."""
+
+            async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+                try:
+                    await super().__call__(scope, receive, send)
+                finally:
+                    # If the response is never invoked, the slot and session leak; the store TTL bounds the session.
+                    _release_slot()
+                    cleanup = asyncio.ensure_future(_cleanup())
+                    _running_calls.add(cleanup)
+                    cleanup.add_done_callback(_running_calls.discard)
+
+        return _ListenStreamingResponse(_frames(), media_type="text/event-stream", headers=_sse_headers(None))
+
     async def _handle_stateless(
         request: Request,
         background_tasks: BackgroundTasks,
@@ -3518,9 +3751,10 @@ def create_mcp_router(
     ) -> Response:
         """Serve one stateless (2026-07-28 and later) request.
 
-        Never reads or creates a session and never returns Mcp-Session-Id.
-        Validation failures are HTTP 400; a method outside the routable set
-        is HTTP 404 with -32601.
+        Never returns Mcp-Session-Id. Only subscriptions/listen touches the
+        session store, creating an internal session for the life of its
+        stream. Validation failures are HTTP 400; a method outside the
+        routable set is HTTP 404 with -32601.
 
         Args:
             request: FastAPI Request object.
@@ -3560,6 +3794,8 @@ def create_mcp_router(
             return json_rpc_error(request_id, -32601, f"Method not found: {method}", status_code=404)
 
         stateless_version = request.headers["MCP-Protocol-Version"].strip()
+        if method == "subscriptions/listen":
+            return await _serve_subscriptions_listen(request, params, request_id, caller)
         if method == "tools/call":
             return await _serve_stateless_tools_call(
                 request, background_tasks, params, request_id, is_oauth_connection, stateless_version, excluded, caller
@@ -3945,6 +4181,8 @@ class MCPRouter(APIRouter):
         enable_telemetry: bool = True,
         request_state_secret: str | bytes | None = None,
         request_state_ttl_seconds: int = _DEFAULT_REQUEST_STATE_TTL_SECONDS,
+        completion_handler: Callable[..., Awaitable[object]] | None = None,
+        max_listen_streams_per_caller: int | None = _DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER,
     ) -> None:
         """Initialize MCPRouter with MCP configuration.
 
@@ -3974,12 +4212,18 @@ class MCPRouter(APIRouter):
                 explicitly for multi-worker or Lambda deployments.
             request_state_ttl_seconds: Seconds a requestState token stays valid
                 (default 300). Tokens are not single-use.
+            completion_handler: Optional async callable serving completion/complete
+                requests; passed through to create_mcp_router.
+            max_listen_streams_per_caller: Maximum concurrently open
+                subscriptions/listen streams per caller (default 10, None for
+                unlimited); per process, not shared across workers.
 
         Raises:
             ValueError: If stateful=True and session_store is None.
             ValueError: If sampling_enabled=True and stateful is False.
             ValueError: If request_state_secret is shorter than 32 bytes.
             ValueError: If request_state_ttl_seconds is not greater than 0.
+            ValueError: If max_listen_streams_per_caller is not a positive int or None.
         """
         if stateful and session_store is None:
             raise ValueError("stateful=True requires session_store to be provided.")
@@ -4017,6 +4261,8 @@ class MCPRouter(APIRouter):
             shutdown_event=self._shutdown_event,
             request_state_secret=request_state_secret,
             request_state_ttl_seconds=request_state_ttl_seconds,
+            completion_handler=completion_handler,
+            max_listen_streams_per_caller=max_listen_streams_per_caller,
         )
         # FastAPI blocks include_router when both prefix and route path are
         # empty strings. Since create_mcp_router() registers routes at ""
@@ -4029,7 +4275,9 @@ class MCPRouter(APIRouter):
         """Signal active SSE streams to close gracefully.
 
         Sets the internal shutdown event, causing all SSE generator loops to
-        exit and yield a ``: server-shutdown`` comment before returning.
+        exit. Legacy SSE streams yield a ``: server-shutdown`` comment before
+        returning; ``subscriptions/listen`` streams end with a ``complete``
+        result frame.
 
         Typical usage inside a FastAPI lifespan handler::
 
@@ -4046,7 +4294,8 @@ class MCPRouter(APIRouter):
         Enqueues a ``notifications/tools/list_changed`` message onto every
         live session's message queue via the configured SessionStore. Each
         call enqueues exactly one notification per session; callers control
-        call frequency. Silently does nothing if no session_store was
+        call frequency. Also reaches 2026-07-28 subscriptions/listen streams
+        that enabled ``toolsListChanged``. Silently does nothing if no session_store was
         configured.
 
         Example:
@@ -4059,7 +4308,9 @@ class MCPRouter(APIRouter):
 
         Enqueues a ``notifications/resources/list_changed`` message onto
         every live session's message queue via the configured SessionStore.
-        Silently does nothing if no session_store was configured.
+        Also reaches 2026-07-28 subscriptions/listen streams that enabled
+        ``resourcesListChanged``. Silently does nothing if no session_store
+        was configured.
 
         Example:
             >>> await mcp.notify_resources_list_changed()
@@ -4071,7 +4322,9 @@ class MCPRouter(APIRouter):
 
         Enqueues a ``notifications/prompts/list_changed`` message onto every
         live session's message queue via the configured SessionStore.
-        Silently does nothing if no session_store was configured.
+        Also reaches 2026-07-28 subscriptions/listen streams that enabled
+        ``promptsListChanged``. Silently does nothing if no session_store
+        was configured.
 
         Example:
             >>> await mcp.notify_prompts_list_changed()
@@ -4083,8 +4336,9 @@ class MCPRouter(APIRouter):
 
         Enqueues a ``notifications/resources/updated`` message, including the
         updated ``uri`` in ``params``, onto the message queue of every session
-        subscribed to that URI. Sessions that never subscribed to ``uri``
-        receive nothing. Silently does nothing if no session_store was
+        subscribed to that URI, including 2026-07-28 subscriptions/listen
+        streams that listed it in ``resourceSubscriptions``. Sessions that
+        never subscribed to ``uri`` receive nothing. Silently does nothing if no session_store was
         configured.
 
         Args:

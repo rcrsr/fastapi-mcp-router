@@ -24,15 +24,12 @@ from fastapi_mcp_router import (
     ImageContent,
     InMemorySessionStore,
     MCPError,
-    MCPToolRegistry,
+    MCPRouter,
     ProgressCallback,
-    PromptRegistry,
-    ResourceRegistry,
     ServerInfo,
     TextContent,
     ToolContext,
     ToolError,
-    create_mcp_router,
 )
 
 # 1x1 red PNG and a 44-byte silent WAV header: the smallest valid payloads.
@@ -98,11 +95,15 @@ def _answer_name(answer: dict) -> str:
     return str(content.get("name", "")) if isinstance(content, dict) else ""
 
 
-# create_mcp_router() is used instead of MCPRouter because only the factory
-# accepts completion_handler (the completion-complete scenario needs it).
-tools = MCPToolRegistry()
-resources = ResourceRegistry()
-prompts = PromptRegistry()
+mcp = MCPRouter(
+    auth_validator=_allow_all,
+    server_info=ServerInfo(name="fastapi-mcp-router-conformance", version="0.0.0"),
+    session_store=InMemorySessionStore(),
+    stateful=True,
+    sampling_enabled=True,
+    completion_handler=_complete,
+    request_state_secret=_REQUEST_STATE_SECRET,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -110,25 +111,25 @@ prompts = PromptRegistry()
 # ---------------------------------------------------------------------------
 
 
-@tools.tool()
+@mcp.tool()
 async def test_simple_text() -> str:
     """Return a plain text response."""
     return "This is a simple text response for testing."
 
 
-@tools.tool()
+@mcp.tool()
 async def test_image_content() -> ImageContent:
     """Return a 1x1 PNG."""
     return ImageContent(data=base64.b64encode(PNG_1X1).decode(), mimeType="image/png")
 
 
-@tools.tool()
+@mcp.tool()
 async def test_audio_content() -> AudioContent:
     """Return a minimal WAV clip."""
     return AudioContent(data=base64.b64encode(WAV_SILENT).decode(), mimeType="audio/wav")
 
 
-@tools.tool()
+@mcp.tool()
 async def test_embedded_resource() -> EmbeddedResource:
     """Return an embedded resource content block."""
     return EmbeddedResource.model_validate(
@@ -142,7 +143,7 @@ async def test_embedded_resource() -> EmbeddedResource:
     )
 
 
-@tools.tool()
+@mcp.tool()
 async def test_multiple_content_types() -> list[TextContent | ImageContent | EmbeddedResource]:
     """Return text, image, and embedded resource blocks in one response."""
     return [
@@ -160,13 +161,13 @@ async def test_multiple_content_types() -> list[TextContent | ImageContent | Emb
     ]
 
 
-@tools.tool()
+@mcp.tool()
 async def test_error_handling() -> str:
     """Always fail so the client sees isError: true."""
     raise ToolError("This tool intentionally returns an error for testing")
 
 
-@tools.tool()
+@mcp.tool()
 async def test_tool_with_progress(progress: ProgressCallback) -> str:
     """Emit three progress notifications 50ms apart."""
     await progress(0, 100, "started")
@@ -177,7 +178,7 @@ async def test_tool_with_progress(progress: ProgressCallback) -> str:
     return "Progress tool completed"
 
 
-@tools.tool()
+@mcp.tool()
 async def test_tool_with_logging(ctx: ToolContext) -> str:
     """Log three messages during execution."""
     await ctx.log("info", "Tool execution started")
@@ -188,7 +189,7 @@ async def test_tool_with_logging(ctx: ToolContext) -> str:
     return "Logging tool completed"
 
 
-@tools.tool()
+@mcp.tool()
 async def test_sampling(prompt: str, ctx: ToolContext) -> str:
     """Ask the client's LLM to answer the prompt."""
     result = await ctx.sample(
@@ -200,7 +201,7 @@ async def test_sampling(prompt: str, ctx: ToolContext) -> str:
     return f"LLM response: {text}"
 
 
-@tools.tool()
+@mcp.tool()
 async def test_elicitation(message: str, ctx: ToolContext) -> str:
     """Request structured input from the client."""
     result = await ctx.elicit(
@@ -217,7 +218,7 @@ async def test_elicitation(message: str, ctx: ToolContext) -> str:
     return f"User response: action={result.get('action')}, content={json.dumps(result.get('content'))}"
 
 
-@tools.tool()
+@mcp.tool()
 async def test_elicitation_sep1034_defaults(ctx: ToolContext) -> str:
     """Elicitation with default values for every primitive type."""
     result = await ctx.elicit(
@@ -242,7 +243,7 @@ async def test_elicitation_sep1034_defaults(ctx: ToolContext) -> str:
     return f"Elicitation completed: action={result.get('action')}, content={json.dumps(result.get('content'))}"
 
 
-@tools.tool()
+@mcp.tool()
 async def test_elicitation_sep1330_enums(ctx: ToolContext) -> str:
     """Elicitation with all five enum schema variants."""
     result = await ctx.elicit(
@@ -293,14 +294,14 @@ async def test_elicitation_sep1330_enums(ctx: ToolContext) -> str:
     return f"Elicitation completed: action={result.get('action')}, content={json.dumps(result.get('content'))}"
 
 
-@tools.tool()
+@mcp.tool()
 async def test_input_required_result_elicitation(ctx: ToolContext) -> str:
     """Ask for the user's name through an input-required round trip."""
     answer = await ctx.elicit("What is your name?", _NAME_SCHEMA, key="user_name")
     return f"Hello, {_answer_name(answer)}!"
 
 
-@tools.tool()
+@mcp.tool()
 async def test_input_required_result_sampling(ctx: ToolContext) -> str:
     """Ask the client's LLM a question through an input-required round trip."""
     result = await ctx.sample(
@@ -313,14 +314,14 @@ async def test_input_required_result_sampling(ctx: ToolContext) -> str:
     return f"LLM response: {text}"
 
 
-@tools.tool()
+@mcp.tool()
 async def test_input_required_result_list_roots(ctx: ToolContext) -> str:
     """Ask the client for its roots through an input-required round trip."""
     result = await ctx.list_roots(key="client_roots")
     return f"Client roots: {json.dumps(result.get('roots'))}"
 
 
-@tools.tool()
+@mcp.tool()
 async def test_input_required_result_request_state(ctx: ToolContext) -> str:
     """Confirm through an input-required round trip; the retry carries signed state."""
     answer = await ctx.elicit(
@@ -331,7 +332,7 @@ async def test_input_required_result_request_state(ctx: ToolContext) -> str:
     return f"state-ok: action={answer.get('action')}"
 
 
-@tools.tool()
+@mcp.tool()
 async def test_input_required_result_multiple_inputs(ctx: ToolContext) -> str:
     """Request an elicitation, a sampling call, and roots in one round."""
     answer, greeting, roots = await asyncio.gather(
@@ -348,7 +349,7 @@ async def test_input_required_result_multiple_inputs(ctx: ToolContext) -> str:
     return f"Hello, {_answer_name(answer)}! {text} roots={json.dumps(roots.get('roots'))}"
 
 
-@tools.tool()
+@mcp.tool()
 async def test_input_required_result_multi_round(ctx: ToolContext) -> str:
     """Ask two questions in sequence, one input-required round each."""
     first = await ctx.elicit("Step 1: What is your name?", _NAME_SCHEMA, key="step1")
@@ -361,14 +362,14 @@ async def test_input_required_result_multi_round(ctx: ToolContext) -> str:
     return f"{_answer_name(first)} likes {color}"
 
 
-@tools.tool()
+@mcp.tool()
 async def test_input_required_result_tampered_state(ctx: ToolContext) -> str:
     """Elicit once; the signed state on the retry is what the suite tampers with."""
     answer = await ctx.elicit("What is your name?", _NAME_SCHEMA, key="user_name")
     return f"Hello, {_answer_name(answer)}!"
 
 
-@tools.tool()
+@mcp.tool()
 async def test_input_required_result_capabilities(ctx: ToolContext) -> str:
     """Request only the input kinds the client declared in its capabilities."""
     try:
@@ -387,14 +388,14 @@ async def test_input_required_result_capabilities(ctx: ToolContext) -> str:
     return f"LLM response: {text}"
 
 
-@tools.tool()
+@mcp.tool()
 async def test_missing_capability(ctx: ToolContext) -> str:
     """Request sampling without the client having declared the capability."""
     await ctx.sample([{"role": "user", "content": {"type": "text", "text": "hello"}}], max_tokens=10)
     return "sampling completed"
 
 
-@tools.tool()
+@mcp.tool()
 async def test_logging_tool(ctx: ToolContext) -> str:
     """Log three info messages (delivered only when the request sets a log level)."""
     await ctx.log("info", "Logging tool started")
@@ -403,7 +404,7 @@ async def test_logging_tool(ctx: ToolContext) -> str:
     return "logging tool completed"
 
 
-@tools.tool()
+@mcp.tool()
 async def test_streaming_elicitation(ctx: ToolContext) -> str:
     """Report progress, then ask the client for input."""
     await ctx.report_progress(0, 100, "waiting for input")
@@ -414,7 +415,7 @@ async def test_streaming_elicitation(ctx: ToolContext) -> str:
     return f"Elicitation completed: action={result.get('action')}"
 
 
-@tools.tool()
+@mcp.tool()
 async def test_custom_header(
     region: Annotated[str, Field(json_schema_extra={"x-mcp-header": "Region"})],
 ) -> str:
@@ -422,17 +423,31 @@ async def test_custom_header(
     return f"region={region}"
 
 
-@tools.tool(name="json_schema_2020_12_tool", input_schema=JSON_SCHEMA_2020_12_FIXTURE)
+@mcp.tool(name="json_schema_2020_12_tool", input_schema=JSON_SCHEMA_2020_12_FIXTURE)
 async def json_schema_2020_12_tool(**kwargs: object) -> str:
     """Tool with JSON Schema 2020-12 features."""
     return json.dumps(kwargs)
 
 
-@tools.tool()
+@mcp.tool()
 async def test_reconnection() -> str:
     """SEP-1699 polling probe. The library does not close the stream mid-call."""
     await asyncio.sleep(0.1)
     return "reconnection tool completed"
+
+
+@mcp.tool()
+async def test_trigger_tool_change() -> str:
+    """Notify subscribers that the tool list changed."""
+    await mcp.notify_tools_list_changed()
+    return "tools/list_changed notification sent"
+
+
+@mcp.tool()
+async def test_trigger_prompt_change() -> str:
+    """Notify subscribers that the prompt list changed."""
+    await mcp.notify_prompts_list_changed()
+    return "prompts/list_changed notification sent"
 
 
 # ---------------------------------------------------------------------------
@@ -440,25 +455,25 @@ async def test_reconnection() -> str:
 # ---------------------------------------------------------------------------
 
 
-@resources.resource(uri_template="test://static-text", name="Static Text", mime_type="text/plain")
+@mcp.resource("test://static-text", name="Static Text", mime_type="text/plain")
 async def static_text() -> str:
     """A static text resource."""
     return "This is the content of the static text resource."
 
 
-@resources.resource(uri_template="test://static-binary", name="Static Binary", mime_type="image/png")
+@mcp.resource("test://static-binary", name="Static Binary", mime_type="image/png")
 async def static_binary() -> bytes:
     """A static binary resource."""
     return PNG_1X1
 
 
-@resources.resource(uri_template="test://template/{id}/data", name="Template Data", mime_type="application/json")
+@mcp.resource("test://template/{id}/data", name="Template Data", mime_type="application/json")
 async def template_data(id: str) -> str:
     """A templated resource."""
     return json.dumps({"id": id, "templateTest": True, "data": f"Data for ID: {id}"})
 
 
-@resources.resource(uri_template="test://watched-resource", name="Watched Resource", mime_type="text/plain")
+@mcp.resource("test://watched-resource", name="Watched Resource", mime_type="text/plain")
 async def watched_resource() -> str:
     """A resource clients can subscribe to."""
     return "watched"
@@ -473,7 +488,7 @@ def _text(text: str) -> dict[str, str]:
     return {"type": "text", "text": text}
 
 
-@prompts.prompt()
+@mcp.prompt()
 async def test_simple_prompt() -> list[dict]:
     """A prompt with no arguments, using the ``content: str`` shorthand.
 
@@ -482,13 +497,13 @@ async def test_simple_prompt() -> list[dict]:
     return [{"role": "user", "content": "This is a simple prompt for testing."}]
 
 
-@prompts.prompt()
+@mcp.prompt()
 async def test_prompt_with_arguments(arg1: str, arg2: str) -> list[dict]:
     """A prompt with two required arguments."""
     return [{"role": "user", "content": _text(f"Prompt with arguments: arg1='{arg1}', arg2='{arg2}'")}]
 
 
-@prompts.prompt()
+@mcp.prompt()
 async def test_prompt_with_embedded_resource(resourceUri: str) -> list[dict]:
     """A prompt that embeds a resource."""
     return [
@@ -507,7 +522,7 @@ async def test_prompt_with_embedded_resource(resourceUri: str) -> list[dict]:
     ]
 
 
-@prompts.prompt()
+@mcp.prompt()
 async def test_prompt_with_image() -> list[dict]:
     """A prompt that includes an image."""
     return [
@@ -523,7 +538,7 @@ async def test_prompt_with_image() -> list[dict]:
     ]
 
 
-@prompts.prompt()
+@mcp.prompt()
 async def test_input_required_result_prompt(ctx: ToolContext) -> list[dict]:
     """A prompt that asks the client for context through an input-required round trip."""
     answer = await ctx.elicit(
@@ -538,18 +553,4 @@ async def test_input_required_result_prompt(ctx: ToolContext) -> list[dict]:
 
 app = FastAPI(title="fastapi-mcp-router conformance fixture")
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]"])
-app.include_router(
-    create_mcp_router(
-        tools,
-        auth_validator=_allow_all,
-        server_info=ServerInfo(name="fastapi-mcp-router-conformance", version="0.0.0"),
-        session_store=InMemorySessionStore(),
-        stateful=True,
-        resource_registry=resources,
-        prompt_registry=prompts,
-        sampling_enabled=True,
-        completion_handler=_complete,
-        request_state_secret=_REQUEST_STATE_SECRET,
-    ),
-    prefix="/mcp",
-)
+app.include_router(mcp, prefix="/mcp")

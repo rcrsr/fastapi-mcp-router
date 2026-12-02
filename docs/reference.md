@@ -27,10 +27,12 @@ MCPRouter(
     rate_limit_dependency: Callable[..., Awaitable[None]] | None = None,
     stateful: bool = False,
     sampling_enabled: bool = False,
+    completion_handler: Callable[..., Awaitable[object]] | None = None,
     legacy_sse: bool = False,
     enable_telemetry: bool = True,
     request_state_secret: str | bytes | None = None,
     request_state_ttl_seconds: int = 300,
+    max_listen_streams_per_caller: int | None = 10,
 )
 ```
 
@@ -50,16 +52,19 @@ All parameters are keyword-only.
 | `rate_limit_dependency` | `Callable \| None` | `None` | FastAPI rate limit dependency |
 | `stateful` | `bool` | `False` | Enable stateful mode |
 | `sampling_enabled` | `bool` | `False` | Enable server-to-client sampling |
+| `completion_handler` | `Callable[..., Awaitable[object]] \| None` | `None` | Async `(ref, argument)` callback serving `completion/complete`; its presence advertises the `completions` capability on `server/discover` |
 | `legacy_sse` | `bool` | `False` | Register GET endpoint for legacy SSE transport |
 | `enable_telemetry` | `bool` | `True` | Emit OTel spans and counters when `opentelemetry-api` is installed |
 | `request_state_secret` | `str \| bytes \| None` | `None` | HMAC key (at least 32 bytes; `str` is UTF-8 encoded) signing `requestState` for `2026-07-28` input-required results. `None` generates a random key per router and logs a warning on the first input-required result; set it for multi-worker and Lambda deployments |
 | `request_state_ttl_seconds` | `int` | `300` | Seconds a `requestState` stays valid. Tokens are signed, not encrypted (elicited content is readable by anyone who sees the token) and not single-use, so handlers must treat replayed answers as possibly stale |
+| `max_listen_streams_per_caller` | `int \| None` | `10` | Maximum open `subscriptions/listen` streams per caller (anonymous callers share one count); `None` is unlimited. Over the limit the request fails with `-32000` at HTTP 429. Counted per process (per worker), not across workers |
 
 **Raises:**
 - `ValueError` if `stateful=True` and `session_store` is `None`
 - `ValueError` if `sampling_enabled=True` and `stateful` is `False`
 - `ValueError` if `request_state_secret` is shorter than 32 bytes
 - `ValueError` if `request_state_ttl_seconds` is not greater than 0
+- `ValueError` if `max_listen_streams_per_caller` is not a positive int or `None`
 
 ### Methods
 
@@ -161,7 +166,7 @@ app = FastAPI(lifespan=lifespan)
 
 #### Notification triggers
 
-All four methods are no-ops when no `session_store` was configured (stateless mode never enqueues notifications). They enqueue a JSON-RPC notification onto every live session's message queue (or, for `notify_resource_updated`, onto the queues of sessions subscribed to that specific URI); delivery happens the next time each session drains its queue (e.g. on the SSE stream or a subsequent `dequeue_messages` call).
+All four methods are no-ops when no `session_store` was configured (stateless mode never enqueues notifications). They enqueue a JSON-RPC notification onto every live session's message queue (or, for `notify_resource_updated`, onto the queues of sessions subscribed to that specific URI); delivery happens the next time each session drains its queue (e.g. on the SSE stream or a subsequent `dequeue_messages` call). Each `2026-07-28` `subscriptions/listen` stream owns such a session, so the notifications also reach those streams, filtered by the keys the stream subscribed to (`toolsListChanged`, `promptsListChanged`, `resourcesListChanged`, or the URIs in `resourceSubscriptions`). See [subscriptions/listen](#subscriptionslisten).
 
 ```python
 async MCPRouter.notify_tools_list_changed() -> None
@@ -235,6 +240,7 @@ create_mcp_router(
     shutdown_event: asyncio.Event | None = None,
     request_state_secret: str | bytes | None = None,
     request_state_ttl_seconds: int = 300,
+    max_listen_streams_per_caller: int | None = 10,
 ) -> APIRouter
 ```
 
@@ -261,6 +267,7 @@ create_mcp_router(
 | `shutdown_event` | `asyncio.Event \| None` | `None` | Signaled to gracefully close active SSE streams (set via `MCPRouter.shutdown()`) |
 | `request_state_secret` | `str \| bytes \| None` | `None` | HMAC key (at least 32 bytes) signing `requestState`; see `MCPRouter` |
 | `request_state_ttl_seconds` | `int` | `300` | Seconds a `requestState` stays valid; see `MCPRouter` |
+| `max_listen_streams_per_caller` | `int \| None` | `10` | Open `subscriptions/listen` streams allowed per caller, per process; see `MCPRouter` |
 
 **Returns:** `APIRouter` — mount with `app.include_router(router, prefix="/mcp")`.
 
@@ -347,7 +354,22 @@ The negotiated version is never the raw client string unless it exactly matches 
 
 Stateless versions are never clamped. The only stateless version is `2026-07-28`; any other stateless-classified version (for example `2026-09-01`, or `draft` with the `_meta` key) is rejected with HTTP 400, code `-32022`, and `data` of `{"supported": [...], "requested": "<version>"}`. `supported` lists every version the server speaks, newest first: `2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26`.
 
-There is no `initialize` handshake and no `Mcp-Session-Id`: the session store is never read or written, and no session header is returned. The version, client capabilities, and routing headers travel with every request. `initialize`, `ping`, `logging/setLevel`, and resource subscriptions are not routable on a stateless version. GET and DELETE on the MCP endpoint (with a stateless `MCP-Protocol-Version` header) return HTTP 405 with `Allow: POST`, without authenticating. A legacy DELETE does authenticate: missing or invalid credentials return 401, and a session owned by a different caller returns 404. On POST, authentication runs first, exactly as for legacy requests.
+There is no `initialize` handshake and no `Mcp-Session-Id`: the session store is not touched, except by `subscriptions/listen` (below), and no session header is returned. The version, client capabilities, and routing headers travel with every request. `initialize`, `ping`, `logging/setLevel`, `resources/subscribe`, and `resources/unsubscribe` are not routable on a stateless version; `subscriptions/listen` replaces the subscribe methods. GET and DELETE on the MCP endpoint (with a stateless `MCP-Protocol-Version` header) return HTTP 405 with `Allow: POST`, without authenticating. A legacy DELETE does authenticate: missing or invalid credentials return 401, and a session owned by a different caller returns 404. On POST, authentication runs first, exactly as for legacy requests.
+
+#### subscriptions/listen
+
+Available on `2026-07-28` only when a `session_store` is configured (otherwise `-32601`). The POST must send `Accept: text/event-stream` (otherwise HTTP 400, `-32600`) and `params.notifications`, an object with these optional keys:
+
+| Key | Type | Effect |
+|-----|------|--------|
+| `toolsListChanged` | `bool` | Deliver `notifications/tools/list_changed` |
+| `promptsListChanged` | `bool` | Deliver `notifications/prompts/list_changed` (honored only when prompts are offered) |
+| `resourcesListChanged` | `bool` | Deliver `notifications/resources/list_changed` |
+| `resourceSubscriptions` | `list[str]` | Deliver `notifications/resources/updated` for these URIs (at most 100; honored only when resources are offered) |
+
+Invalid `notifications` params or more than 100 URIs return `-32602` at HTTP 200 (unlike other stateless validation errors, which return 400). A non-string, non-integer request `id` returns `-32600` at HTTP 400. A caller over `max_listen_streams_per_caller` open streams gets `-32000` at HTTP 429. The first frame is `notifications/subscriptions/acknowledged` whose `params.notifications` lists exactly what the server honors. Every frame carries `_meta["io.modelcontextprotocol/subscriptionId"]` equal to the request id. The stream sends `: keepalive` comments every 30 seconds (or every half store TTL when that is shorter), which also refresh the session TTL. A store error mid-stream ends it with a JSON-RPC error frame. It ends with a `complete` result when the router's shutdown event is set or the session expires. When the client disconnects, the stream just ends (no frame is sent) and the session is deleted.
+
+Each stream creates a `2026-07-28` session in the store, owned by the caller, and deletes it when the stream ends. It appears in `SessionStore.list_sessions()` and is told apart from stateful sessions by `protocol_version`. The router polls the session queue once per second, so delivery can lag a `notify_*` call by about one second.
 
 #### Stateless request validation and errors
 
@@ -393,7 +415,7 @@ Every error response is a JSON-RPC envelope echoing the request `id`.
 }
 ```
 
-`capabilities` lists `tools` and `logging` always, plus `resources`, `prompts`, and `completions` when those features are configured. The same table decides which methods are routable. The server info is the default name/version merged with the router's `server_info`.
+`capabilities` lists `tools` and `logging` always, plus `resources`, `prompts`, and `completions` when those features are configured. When a `session_store` is set, `tools` and `prompts` also carry `listChanged: true`, and `resources` carries `subscribe: true` and `listChanged: true` (on `2026-07-28`, `subscribe` means resource subscriptions through `subscriptions/listen` `resourceSubscriptions`; `resources/subscribe` itself is not routable); the example above shows the shape without a store. The same table decides which methods are routable. The server info is the default name/version merged with the router's `server_info`.
 
 #### x-mcp-header rules
 
@@ -817,7 +839,7 @@ async SessionStore.find_subscribers(uri: str) -> list[str]
 | `delete` | Removes a session |
 | `enqueue_message` | Appends to queue (max 1000; silently drops if full) |
 | `dequeue_messages` | Returns all messages and clears queue atomically |
-| `list_sessions` | Returns the ids of all live (non-expired) sessions. Backs `MCPRouter.notify_tools_list_changed()` / `notify_resources_list_changed()` / `notify_prompts_list_changed()`, which enqueue a notification onto every id this returns |
+| `list_sessions` | Returns the ids of all live (non-expired) sessions. Backs `MCPRouter.notify_tools_list_changed()` / `notify_resources_list_changed()` / `notify_prompts_list_changed()`, which enqueue a notification onto every id this returns. Includes `subscriptions/listen` sessions (distinguish by `protocol_version`) |
 | `find_subscribers` | Returns the ids of live sessions whose subscriptions set contains `uri`. Backs `MCPRouter.notify_resource_updated(uri)` |
 
 ---
@@ -849,7 +871,7 @@ async InMemorySessionStore.list_sessions() -> list[str]
 async InMemorySessionStore.find_subscribers(uri: str) -> list[str]
 ```
 
-`list_sessions()` returns the ids of sessions currently present and unexpired, judged against the current time without mutating or removing expired entries (expired sessions are cleaned up on their next `get()` call). `find_subscribers(uri)` returns the same live-session filter intersected with `uri in session.subscriptions`.
+`list_sessions()` returns the ids of sessions currently present and unexpired, judged against the current time without mutating or removing expired entries (expired sessions are cleaned up on their next `get()` call). Sessions created by `subscriptions/listen` streams appear in this list too; distinguish them by `protocol_version` (`2026-07-28`). `find_subscribers(uri)` returns the same live-session filter intersected with `uri in session.subscriptions`.
 
 **Example:**
 
@@ -1269,7 +1291,7 @@ async RedisSessionStore.list_sessions() -> list[str]
 async RedisSessionStore.find_subscribers(uri: str) -> list[str]
 ```
 
-`list_sessions()` enumerates the `mcp:session:*` namespace via non-blocking `SCAN` (not `KEYS`) and returns every matched id; Redis TTL-based expiration means only unexpired keys exist, so no live/expired filtering is needed. `find_subscribers(uri)` scans the same namespace, fetches and deserializes each session, and returns the ids whose `subscriptions` set contains `uri` — an O(n) operation over the live session count. Both raise `MCPError(-32603)` on Redis errors.
+`list_sessions()` enumerates the `mcp:session:*` namespace via non-blocking `SCAN` (not `KEYS`) and returns every matched id; Redis TTL-based expiration means only unexpired keys exist, so no live/expired filtering is needed. `find_subscribers(uri)` scans the same namespace, fetches and deserializes each session, and returns the ids whose `subscriptions` set contains `uri` — an O(n) operation over the live session count. Both raise `MCPError(-32603)` on Redis errors. Sessions created by `subscriptions/listen` streams appear in this list too; distinguish them by `protocol_version` (`2026-07-28`).
 
 ### SamplingManager
 

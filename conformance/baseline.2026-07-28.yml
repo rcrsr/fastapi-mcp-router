@@ -5,10 +5,4 @@
 # 2026-07-28 work, not a fixture problem. The suite exits 1 when a listed
 # scenario or check starts passing, so remove the entry in the same PR that
 # closes the gap. Fixture: conformance/app.py.
-server:
-  # Subscriptions tranche (#29): subscriptions/listen is not implemented.
-  - server-stateless:sep-2575-server-sends-subscription-ack
-  - server-stateless:sep-2575-server-tags-subscription-id
-  - server-stateless:sep-2575-server-honors-notification-filter
-  - server-stateless:sep-2575-server-sends-prompts-list-changed-on-subscription
-  - server-stateless:sep-2575-server-sends-tools-list-changed-on-subscription
+server: []
