@@ -1294,6 +1294,7 @@ class ToolContext:
         sample: Callable[..., Awaitable[dict]] | None = None,
         elicit: Callable[..., Awaitable[dict]] | None = None,
         list_roots: Callable[..., Awaitable[dict]] | None = None,
+        start_task: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         """Bind the context to request-scoped operations.
 
@@ -1303,12 +1304,24 @@ class ToolContext:
             sample: Async function forwarding a sampling request, or None.
             elicit: Async function receiving (message, requested_schema), or None.
             list_roots: Async function listing client roots, or None.
+            start_task: Async function that turns the call into a task, or None.
         """
         self._progress = progress
         self._log = log
         self._sample = sample
         self._elicit = elicit
         self._list_roots = list_roots
+        self._start_task = start_task
+
+    async def start_task(self) -> None:
+        """Turn this call into a task; a no-op when unbound or ineligible.
+
+        Code before the call re-runs on every multi round-trip retry. After
+        the call, progress and log do nothing and BackgroundTasks are not
+        guaranteed to run. A second call is a no-op.
+        """
+        if self._start_task is not None:
+            await self._start_task()
 
     async def report_progress(self, current: int, total: int, message: str | None = None) -> None:
         """Report progress; a no-op when unbound.

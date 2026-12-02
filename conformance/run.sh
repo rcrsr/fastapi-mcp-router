@@ -77,6 +77,31 @@ run_requirements() {
     "$@"
 }
 
+# Fail when any tasks scenario recorded a FAILURE check, or when none ran: the
+# tasks scenarios are a hard gate even though the baseline tolerates other gaps.
+check_tasks_gate() {
+  local dir="$1" found=0 f
+  for f in "$dir"/server-tasks-*/checks.json; do
+    [ -f "$f" ] || continue
+    found=1
+    if grep -q '"status": *"FAILURE"' "$f"; then
+      echo "ERROR: tasks conformance failure in $f" >&2
+      return 1
+    fi
+  done
+  if [ "$found" -ne 1 ]; then
+    echo "ERROR: no server-tasks-* results found under $dir" >&2
+    return 1
+  fi
+}
+
+# The tasks gate needs the full scenario set, so it is skipped when a scenario
+# selection flag narrows the run.
+GATE=1
+case " $* " in
+  *" --scenario "* | *" --scenario="* | *" --filter "* | *" --filter="*) GATE=0 ;;
+esac
+
 # An explicit --spec-version or --requirements wins over the default loops.
 case " $* " in
   *" --spec-version "*) run_suite --output-dir "$RESULTS" "$@"; exit $? ;;
@@ -89,8 +114,10 @@ case " $* " in
         break
       fi
     done
-    run_requirements "$rev" --output-dir "$RESULTS" "${args[@]}"
-    exit $?
+    rc=0
+    run_requirements "$rev" --output-dir "$RESULTS" "${args[@]}" || rc=1
+    if [ "$GATE" -eq 1 ]; then check_tasks_gate "$RESULTS" || rc=1; fi
+    exit $rc
     ;;
 esac
 
@@ -102,5 +129,6 @@ done
 for rev in $REQUIREMENTS; do
   echo "=== conformance: requirements $rev ==="
   run_requirements "$rev" --output-dir "$RESULTS/requirements-$rev" "$@" || status=1
+  if [ "$GATE" -eq 1 ]; then check_tasks_gate "$RESULTS/requirements-$rev" || status=1; fi
 done
 exit $status

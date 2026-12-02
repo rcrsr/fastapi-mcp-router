@@ -33,6 +33,7 @@ MCPRouter(
     request_state_secret: str | bytes | None = None,
     request_state_ttl_seconds: int = 300,
     max_listen_streams_per_caller: int | None = 10,
+    max_tasks_per_caller: int | None = 100,
     extensions: dict[str, dict[str, object]] | None = None,
 )
 ```
@@ -61,7 +62,8 @@ All parameters are keyword-only.
 | `request_state_secret` | `str \| bytes \| None` | `None` | HMAC key (at least 32 bytes; `str` is UTF-8 encoded) signing `requestState` for `2026-07-28` input-required results. `None` generates a random key per router and logs a warning on the first input-required result; set it for multi-worker and Lambda deployments |
 | `request_state_ttl_seconds` | `int` | `300` | Seconds a `requestState` stays valid. Tokens are signed, not encrypted (elicited content is readable by anyone who sees the token) and not single-use, so handlers must treat replayed answers as possibly stale |
 | `max_listen_streams_per_caller` | `int \| None` | `10` | Maximum open `subscriptions/listen` streams per caller (anonymous callers share one count); `None` is unlimited. Over the limit the request fails with `-32000` at HTTP 429. Counted per process (per worker), not across workers |
-| `extensions` | `dict[str, dict[str, object]] \| None` | `None` | Extension settings keyed by extension identifier, advertised as `capabilities.extensions` in `initialize` and `server/discover`. Deep-copied at construction. `None` or `{}` omits `capabilities.extensions` entirely |
+| `max_tasks_per_caller` | `int \| None` | `100` | Maximum non-terminal tasks one caller may hold when the tasks extension is enabled (anonymous callers share one count); `None` is unlimited. Over the limit `ctx.start_task()` raises `MCPError` `-32000`. Each caller also retains at most twice this many records (finished ones are evicted oldest first, and only active tasks cause rejection). Counted per process |
+| `extensions` | `dict[str, dict[str, object]] \| None` | `None` | Extension settings keyed by extension identifier, advertised as `capabilities.extensions` in `server/discover` and in `initialize` (except the tasks key, which `initialize` omits). Deep-copied at construction. `None` or `{}` omits `capabilities.extensions` entirely |
 
 **Raises:**
 - `ValueError` if `stateful=True` and `session_store` is `None`
@@ -69,6 +71,7 @@ All parameters are keyword-only.
 - `ValueError` if `request_state_secret` is shorter than 32 bytes
 - `ValueError` if `request_state_ttl_seconds` is not greater than 0
 - `ValueError` if `max_listen_streams_per_caller` is not a positive int or `None`
+- `ValueError` if `max_tasks_per_caller` is not a positive int or `None`
 - `ValueError` if `extensions` is not a dict or `None`, a key is not a non-empty string, a value is not a dict, or the mapping is not JSON-serializable
 
 ### Methods
@@ -84,6 +87,7 @@ MCPRouter.tool(
     output_schema: dict | None = None,
     title: str | None = None,
     icons: list[dict] | None = None,
+    task_support: Literal["forbidden", "optional", "required"] = "forbidden",
 ) -> Callable
 ```
 
@@ -98,8 +102,9 @@ Decorator. Registers an async function as an MCP tool. Delegates to internal `MC
 | `output_schema` | `None` | JSON Schema for the structured result; enables `structuredContent` |
 | `title` | `None` | Human-readable tool title |
 | `icons` | `None` | List of icon dicts (`src`, `mimeType`, `sizes`, and optional `theme` of `"light"` or `"dark"`); see [Icon](#icon) |
+| `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`; `"required"` only checks the client declaration and does not force `start_task()`. See [Tasks extension](#tasks-extension-iomodelcontextprotocoltasks) |
 
-**Raises:** `TypeError` if the function is not async.
+**Raises:** `TypeError` if the function is not async. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter.
 
 #### resource()
 
@@ -252,6 +257,7 @@ create_mcp_router(
     request_state_secret: str | bytes | None = None,
     request_state_ttl_seconds: int = 300,
     max_listen_streams_per_caller: int | None = 10,
+    max_tasks_per_caller: int | None = 100,
     extensions: dict[str, dict[str, object]] | None = None,
 ) -> APIRouter
 ```
@@ -282,6 +288,7 @@ create_mcp_router(
 | `request_state_secret` | `str \| bytes \| None` | `None` | HMAC key (at least 32 bytes) signing `requestState`; see `MCPRouter` |
 | `request_state_ttl_seconds` | `int` | `300` | Seconds a `requestState` stays valid; see `MCPRouter` |
 | `max_listen_streams_per_caller` | `int \| None` | `10` | Open `subscriptions/listen` streams allowed per caller, per process; see `MCPRouter` |
+| `max_tasks_per_caller` | `int \| None` | `100` | Non-terminal tasks allowed per caller, per process; see `MCPRouter` |
 | `extensions` | `dict[str, dict[str, object]] \| None` | `None` | Extension capabilities; see `MCPRouter`. Raises `ValueError` for the same invalid inputs |
 
 **Returns:** `APIRouter` — mount with `app.include_router(router, prefix="/mcp")`.
@@ -381,8 +388,9 @@ Available on `2026-07-28` only when a `session_store` is configured (otherwise `
 | `promptsListChanged` | `bool` | Deliver `notifications/prompts/list_changed` (honored only when prompts are offered) |
 | `resourcesListChanged` | `bool` | Deliver `notifications/resources/list_changed` |
 | `resourceSubscriptions` | `list[str]` | Deliver `notifications/resources/updated` for these URIs (at most 100; honored only when resources are offered) |
+| `taskIds` | `list[str]` | Tasks extension only: deliver `notifications/tasks` for these task ids (at most 100). Only the caller's unexpired tasks in this process are agreed; unknown, foreign, and expired ids are silently omitted |
 
-Invalid `notifications` params or more than 100 URIs return `-32602` at HTTP 200 (unlike other stateless validation errors, which return 400). A non-string, non-integer request `id` returns `-32600` at HTTP 400. A caller over `max_listen_streams_per_caller` open streams gets `-32000` at HTTP 429. The first frame is `notifications/subscriptions/acknowledged` whose `params.notifications` lists exactly what the server honors. Every frame carries `_meta["io.modelcontextprotocol/subscriptionId"]` equal to the request id. The stream sends `: keepalive` comments every 30 seconds (or every half store TTL when that is shorter), which also refresh the session TTL. A store error mid-stream ends it with a JSON-RPC error frame. It ends with a `complete` result when the router's shutdown event is set or the session expires. When the client disconnects, the stream just ends (no frame is sent) and the session is deleted.
+Invalid `notifications` params or more than 100 URIs return `-32602` at HTTP 200 (unlike other stateless validation errors, which return 400). With the tasks extension enabled, a `taskIds` key (even `[]`) from a client that did not declare the extension returns `-32021` at HTTP 400; a value that is not an array of strings, or more than 100 ids, returns `-32602` at HTTP 200. Without the tasks extension, `taskIds` is ignored like any unknown key. After the acknowledgement, the stream sends one `notifications/tasks` snapshot per agreed task, then one per later status change. The acknowledgement echoes `taskIds` only when at least one id was agreed. A non-string, non-integer request `id` returns `-32600` at HTTP 400. A caller over `max_listen_streams_per_caller` open streams gets `-32000` at HTTP 429. The first frame is `notifications/subscriptions/acknowledged` whose `params.notifications` lists exactly what the server honors. Every frame carries `_meta["io.modelcontextprotocol/subscriptionId"]` equal to the request id. The stream sends `: keepalive` comments every 30 seconds (or every half store TTL when that is shorter), which also refresh the session TTL. A store error mid-stream ends it with a JSON-RPC error frame. It ends with a `complete` result when the router's shutdown event is set or the session expires. When the client disconnects, the stream just ends (no frame is sent) and the session is deleted.
 
 Each stream creates a `2026-07-28` session in the store, owned by the caller, and deletes it when the stream ends. It appears in `SessionStore.list_sessions()` and is told apart from stateful sessions by `protocol_version`. The router polls the session queue once per second, so delivery can lag a `notify_*` call by about one second.
 
@@ -399,11 +407,11 @@ Validation runs before dispatch, in this order; the first failure wins. Requests
 | 5 | Header version differs from `_meta` version | 400 | `-32020` |
 | 6 | Version not supported | 400 | `-32022`, `data.supported` and `data.requested` |
 | 7 | `Mcp-Method` header missing or different from the body `method` | 400 | `-32020` |
-| 8 | `Mcp-Name` header missing or different from `params.name` (`tools/call`, `prompts/get`) or `params.uri` (`resources/read`) | 400 | `-32020` |
+| 8 | `Mcp-Name` header missing or different from `params.name` (`tools/call`, `prompts/get`) or `params.uri` (`resources/read`) or `params.taskId` (`tasks/get`, `tasks/update`, `tasks/cancel`; tasks extension enabled only) | 400 | `-32020` |
 | 9 | `Mcp-Param-*` header disagrees with its `x-mcp-header` argument (`tools/call` only; skipped for tools excluded by `tool_filter`, which fall through to step 13) | 400 | `-32020` |
 | 10 | `_meta["io.modelcontextprotocol/logLevel"]` present but not a valid level | 400 | `-32602` |
 | 11 | Method not routable (unknown, `initialize`, `ping`, `logging/setLevel`, or a feature that is not configured) | 404 | `-32601` |
-| 12 | Tool needs a client capability that `clientCapabilities` did not declare (raised by `ctx.sample()` / `ctx.elicit()`) | 400 if no SSE frame has been sent yet, otherwise carried in the SSE stream | `-32021`, `data.requiredCapabilities` |
+| 12 | Tool needs a client capability that `clientCapabilities` did not declare (raised by `ctx.sample()` / `ctx.elicit()`, or a `tasks/*` call or `required`-task tool call without the tasks extension declared) | 400 if no SSE frame has been sent yet, otherwise carried in the SSE stream | `-32021`, `data.requiredCapabilities` |
 | 13 | Any other JSON-RPC error (unknown tool name `-32602`, invalid params, `ToolError`, internal error) | 200 | as raised |
 
 Every error response is a JSON-RPC envelope echoing the request `id`.
@@ -452,6 +460,28 @@ On `tools/call`, for every mapped property:
 Any rejection is HTTP 400 with `-32020`.
 
 ---
+
+#### Tasks extension (io.modelcontextprotocol/tasks)
+
+Enabled only when `"io.modelcontextprotocol/tasks"` is a key of `extensions`, and only on stateless versions. It is never advertised as `capabilities.tasks`, and legacy `initialize` omits the key. A client declares it with `_meta` `clientCapabilities.extensions` containing the key.
+
+- **`task_support`:** see `MCPRouter.tool()`. `"required"` is enforced only by the client-declaration check (`-32021`); it does not force the handler to call `start_task()`, and a handler that never calls it returns a plain result. With the extension disabled or on a legacy version the tool runs synchronously. `tools/list` emits `execution: {"taskSupport": value}` only on stateless versions, with tasks enabled, for values other than `"forbidden"`; with tasks disabled the output is unchanged. `MCPToolRegistry.shape_tool(tool, protocol_version, tasks_enabled=False)` and `handle_tools_list(..., tasks_enabled=False)` take the flag.
+- **`ToolContext.start_task()`:** `await ctx.start_task()` turns the call into a task and returns nothing. It is a no-op when unbound (tasks disabled, client did not declare, `"forbidden"` tool) or already called. The `tools/call` response is then `{resultType: "task", taskId, status: "working", createdAt, lastUpdatedAt, ttlMs}`. Code before the call re-runs on multi round-trip retries.
+- **`tasks/get`:** result `{resultType: "complete", taskId, status, createdAt, lastUpdatedAt, ttlMs}` plus `inputRequests` (`input_required`), `result` (`completed`), or `error` (`failed`: `code`, `message`, optional `data`). Timestamps are UTC ISO-8601 with milliseconds and a `Z` suffix.
+- **`tasks/update`:** `params.inputResponses` (object). Result `{resultType: "complete"}`. Unknown or answered keys are ignored; no-op on a finished task. An answer that fails validation for its request is rejected with `-32602` and the task stays `input_required`.
+- **`tasks/cancel`:** Result `{resultType: "complete"}`; no-op on a finished task.
+- **Lifetime and scope:** `ttlMs` is `3600000` (not configurable). Tasks live in process memory, are bound to the creating caller, and are lost on restart; each caller retains at most twice `max_tasks_per_caller` records in total, evicting its oldest finished records first when a new task would exceed that; multi-worker deployments need sticky routing. A `subscriptions/listen` stream that agreed `taskIds` receives `notifications/tasks` frames whose `params` equal the `tasks/get` result without `resultType`, one per status change (including `input_required` and terminal states). Pushes need a `session_store`, are delivered only by the process that holds the task, and are best effort at shutdown. Frame order, not `lastUpdatedAt`, is authoritative.
+
+| Condition | HTTP | Code |
+|---|---|---|
+| `tasks/get`, `tasks/update`, `tasks/cancel` when the extension is not enabled (on legacy versions the methods are not routable at all) | 404 on stateless versions | `-32601` |
+| `tasks/result`, `tasks/list` | 404 | `-32601` |
+| `Mcp-Name` missing or different from `taskId` (checked before routing and the declaration check) | 400 | `-32020` |
+| Client did not declare the extension (any `tasks/*`, or `tools/call` of a `"required"` tool) | 400 | `-32021`, `data.requiredCapabilities` is `{"extensions": {"io.modelcontextprotocol/tasks": {}}}` |
+| `taskId` missing, not a string, or empty; `inputResponses` not an object | 200 | `-32602` |
+| Unknown, expired, or another caller's task | 200 | `-32602` "Unknown task" |
+
+A task failure appears inside `tasks/get` as `error`: `MCPError` from the handler keeps its code, message, and data; an unexpected exception becomes `-32603` "Internal error". `ToolError`, invalid arguments, and non-strict-JSON results complete the task with `result.isError` true.
 
 ## create_prm_router()
 
@@ -540,6 +570,7 @@ MCPToolRegistry.tool(
     output_schema: dict | None = None,
     title: str | None = None,
     icons: list[dict] | None = None,
+    task_support: Literal["forbidden", "optional", "required"] = "forbidden",
 ) -> Callable
 ```
 
@@ -554,8 +585,9 @@ Decorator. Registers an async function as an MCP tool.
 | `output_schema` | `None` | JSON Schema for structured results, passed through unchanged (never generated from return annotations). `structuredContent` may be any JSON value only on `2026-07-28` and later; earlier versions require an object, so an `outputSchema` whose top-level `type` is not `object` is omitted from `tools/list` (a schema without `type` is kept) and a non-object structured result is returned as text content only |
 | `title` | `None` | Human-readable display label for the tool. Distinct from `name`; never defaults to it. Omitted from `tools/list` when not provided |
 | `icons` | `None` | List of icon descriptor dicts (see `Icon`). Each entry is validated via `Icon.model_validate()` at registration time, then stored and re-emitted verbatim. Only emitted in `tools/list` for clients negotiating a protocol version of `2025-11-25` or later |
+| `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`; `"required"` only checks the client declaration and does not force `start_task()`. See [Tasks extension](#tasks-extension-iomodelcontextprotocoltasks) |
 
-**Raises:** `TypeError` if the function is not async.
+**Raises:** `TypeError` if the function is not async. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter.
 
 **Example — title and icons:**
 

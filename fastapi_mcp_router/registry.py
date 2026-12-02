@@ -15,7 +15,7 @@ import re
 import types
 from collections.abc import AsyncGenerator, Callable
 from inspect import Parameter, Signature, iscoroutinefunction, signature
-from typing import TypeVar, get_args, get_origin, get_type_hints
+from typing import Literal, TypeVar, get_args, get_origin, get_type_hints
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
@@ -210,6 +210,9 @@ def _is_sampling_manager_annotation(annotation: object) -> bool:
     return _is_type_or_contains_type(annotation, SamplingManager, "SamplingManager")
 
 
+_TASK_SUPPORT_VALUES = ("forbidden", "optional", "required")
+
+
 def _is_tool_context_annotation(annotation: object) -> bool:
     """Check if an annotation is ToolContext or a union containing it.
 
@@ -314,6 +317,7 @@ class ToolDefinition:
     icons: list[dict[str, object]] | None
     mcp_headers: dict[str, str]
     arguments_model: type[BaseModel] | None
+    task_support: str
 
     def __init__(
         self,
@@ -328,6 +332,7 @@ class ToolDefinition:
         icons: list[dict[str, object]] | None = None,
         mcp_headers: dict[str, str] | None = None,
         arguments_model: type[BaseModel] | None = None,
+        task_support: str = "forbidden",
     ) -> None:
         """Initialize tool definition.
 
@@ -343,6 +348,7 @@ class ToolDefinition:
             icons: Optional list of icon descriptors, verbatim dicts
             mcp_headers: Mapping of input property name to x-mcp-header name
             arguments_model: Internal params model used to validate call arguments
+            task_support: Task augmentation support: "forbidden", "optional" or "required"
         """
         self.name = name
         self.description = description
@@ -355,6 +361,7 @@ class ToolDefinition:
         self.icons = icons
         self.mcp_headers = mcp_headers or {}
         self.arguments_model = arguments_model
+        self.task_support = task_support
 
 
 class MCPToolRegistry:
@@ -445,6 +452,7 @@ class MCPToolRegistry:
         output_schema: dict[str, object] | None = None,
         title: str | None = None,
         icons: list[dict[str, object]] | None = None,
+        task_support: Literal["forbidden", "optional", "required"] = "forbidden",
     ) -> Callable:
         """Register function as MCP tool.
 
@@ -473,12 +481,25 @@ class MCPToolRegistry:
                 stored and re-emitted verbatim (preserving vendor-specific
                 keys). Only emitted in tools/list for clients negotiating a
                 protocol version that supports icons.
+            task_support: Whether the tool may run as a task: "forbidden" (default),
+                "optional" or "required". Anything other than "forbidden" needs a
+                ToolContext parameter, since the handler becomes a task by calling
+                ToolContext.start_task(). Emitted as execution.taskSupport in
+                tools/list only when the router has the tasks extension enabled.
+                "required" is enforced only by the client-declaration check
+                (-32021 when the client has not declared the tasks extension) on
+                a stateless request with the extension enabled. It does not force
+                the handler to call start_task(): a handler that never does
+                returns a plain result, and with the extension disabled or on a
+                legacy protocol version the tool runs synchronously.
 
         Returns:
             Decorator function that returns original function unchanged
 
         Raises:
             TypeError: If decorated function is not async
+            ValueError: If task_support is not a known value, or is not
+                "forbidden" and the function has no ToolContext parameter
             pydantic.ValidationError: If an icon dict fails Icon validation
                 (e.g. src uses a disallowed scheme), or if a known annotation
                 field (e.g. readOnlyHint) fails ToolAnnotations validation
@@ -537,6 +558,17 @@ class MCPToolRegistry:
             if not iscoroutinefunction(func) and not isasyncgenfunction(func):
                 raise TypeError(f"Tool function {func.__name__} must be async. Add 'async def' to function definition.")
 
+            if task_support not in _TASK_SUPPORT_VALUES:
+                raise ValueError(
+                    f"Tool {func.__name__}: task_support must be one of {_TASK_SUPPORT_VALUES}, got {task_support!r}"
+                )
+            if task_support != "forbidden" and not any(
+                _is_tool_context_annotation(param.annotation) for param in signature(func).parameters.values()
+            ):
+                raise ValueError(
+                    f"Tool {func.__name__}: task_support={task_support!r} requires a ToolContext parameter"
+                )
+
             tool_name = name or func.__name__
             tool_description = description or (func.__doc__ or "").strip()
 
@@ -587,6 +619,7 @@ class MCPToolRegistry:
                 icons=icons,
                 mcp_headers=mcp_headers,
                 arguments_model=arguments_model,
+                task_support=task_support,
             )
 
             return func
@@ -824,7 +857,12 @@ class MCPToolRegistry:
         """
         return [self.shape_tool(tool, protocol_version) for tool in self._tools.values()]
 
-    def shape_tool(self, tool: ToolDefinition, protocol_version: str | None = None) -> dict[str, object]:
+    def shape_tool(
+        self,
+        tool: ToolDefinition,
+        protocol_version: str | None = None,
+        tasks_enabled: bool = False,
+    ) -> dict[str, object]:
         """Format a single tool definition for the MCP wire protocol.
 
         Extracted from list_tools so callers that paginate (e.g.
@@ -836,6 +874,10 @@ class MCPToolRegistry:
             protocol_version: Negotiated MCP protocol version string.
                 Controls whether icons are emitted and whether a non-object
                 outputSchema is emitted (only from "2026-07-28" on).
+            tasks_enabled: When True, tools whose task_support is not
+                "forbidden" carry execution.taskSupport. The caller passes True
+                only for stateless protocol versions with the tasks extension
+                enabled; when False the output is unchanged.
 
         Returns:
             Tool definition dict with name, description, inputSchema, and
@@ -867,6 +909,8 @@ class MCPToolRegistry:
             tool_dict["outputSchema"] = tool.output_schema
         if tool.icons is not None and icons_supported(protocol_version):
             tool_dict["icons"] = tool.icons
+        if tasks_enabled and tool.task_support != "forbidden":
+            tool_dict["execution"] = {"taskSupport": tool.task_support}
         return tool_dict
 
     def get_raw_tools(self) -> list[ToolDefinition]:
