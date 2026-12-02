@@ -6,6 +6,9 @@ session flow staying unchanged, and the validation error contracts.
 """
 
 import asyncio
+import contextlib
+import hashlib
+import hmac
 import json
 import logging
 import time
@@ -344,7 +347,8 @@ async def test_extra_answers_are_ignored_and_not_carried_into_new_state(client: 
     result = _result(await _call(client, "two_steps", responses=responses))
 
     assert list(result["inputRequests"]) == ["step2"]
-    assert decode_request_state(result["requestState"], SECRET)["answers"] == {"step1": _accepted("A")}
+    carried = cast("dict[str, dict[str, object]]", decode_request_state(result["requestState"], SECRET)["answers"])
+    assert {key: entry["answer"] for key, entry in carried.items()} == {"step1": _accepted("A")}
 
 
 # --- AC5: prompts ----------------------------------------------------------
@@ -417,7 +421,7 @@ async def test_invalid_request_state_is_rejected_with_one_message(
         arguments = {"topic": "y"}
     elif case == "expired":
         now = time.time()
-        monkeypatch.setattr(time, "time", lambda: now + 3601)
+        monkeypatch.setattr(time, "time", lambda: now + 301)
     elif case == "garbage":
         token = "garbage"
     elif case == "unknown-version":
@@ -440,7 +444,7 @@ async def test_request_state_exactly_at_ttl_is_accepted(
 ) -> None:
     first = _result(await _call(client, "ask"))
     issued = decode_request_state(first["requestState"], SECRET)["issuedAt"]
-    monkeypatch.setattr(time, "time", lambda: float(cast(int, issued)) + 3600)
+    monkeypatch.setattr(time, "time", lambda: float(cast(int, issued)) + 300)
 
     retry = _result(await _call(client, "ask", responses={"name": _accepted("Ada")}, state=first["requestState"]))
 
@@ -740,3 +744,156 @@ async def test_sse_committed_call_delivers_input_required_as_final_frame(client:
     assert frames[0]["method"] == "notifications/progress"
     assert frames[-1]["result"]["resultType"] == "input_required"
     assert list(frames[-1]["result"]["inputRequests"]) == ["name"]
+
+
+# --- answer binding, swallowed signals, limits ------------------------------
+
+
+def _drifting_app() -> FastAPI:
+    registry = MCPToolRegistry()
+    runs: list[int] = []
+
+    @registry.tool()
+    async def drifting(ctx: ToolContext) -> str:
+        """Ask a question whose text changes with every run."""
+        runs.append(1)
+        answer = await ctx.elicit(f"Delete {len(runs)}?", NAME_SCHEMA, key="confirm")
+        return f"deleted {answer['content']['name']}"
+
+    @registry.tool()
+    async def drifting_first(ctx: ToolContext) -> str:
+        """Ask a first question that changes once the second has been reached."""
+        runs.append(1)
+        first = await ctx.elicit(f"a{len(runs) // 3}", NAME_SCHEMA, key="a")
+        runs.append(1)
+        second = await ctx.elicit("b", NAME_SCHEMA, key="b")
+        return f"{first['content']['name']}+{second['content']['name']}"
+
+    @registry.tool()
+    async def same_key_twice(ctx: ToolContext) -> str:
+        """Reuse one key for two different questions."""
+        with contextlib.suppress(BaseException):
+            await ctx.elicit("x?", NAME_SCHEMA, key="k")
+        await ctx.elicit("y?", NAME_SCHEMA, key="k")
+        return "unreachable"
+
+    @registry.tool()
+    async def gather_swallower(ctx: ToolContext) -> str:
+        """Gather an elicitation with return_exceptions so the signal is swallowed."""
+        results = await asyncio.gather(ctx.elicit("Your name?", NAME_SCHEMA, key="name"), return_exceptions=True)
+        return f"done {len(results)}"
+
+    return _build_app(registry=registry)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_fresh_answer_for_a_changed_question_is_not_applied() -> None:
+    async with _client(_drifting_app()) as client:
+        first = _result(await _call(client, "drifting"))
+
+        retry = _result(
+            await _call(client, "drifting", responses={"confirm": _accepted("A")}, state=first["requestState"])
+        )
+
+    assert retry["resultType"] == "input_required"
+    assert retry["inputRequests"]["confirm"]["params"]["message"] == "Delete 2?"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_carried_answer_for_a_changed_question_is_asked_again() -> None:
+    async with _client(_drifting_app()) as client:
+        first = _result(await _call(client, "drifting_first"))
+        second = _result(
+            await _call(client, "drifting_first", responses={"a": _accepted("A")}, state=first["requestState"])
+        )
+        third = _result(
+            await _call(client, "drifting_first", responses={"b": _accepted("B")}, state=second["requestState"])
+        )
+
+    assert list(second["inputRequests"]) == ["b"]
+    assert third["resultType"] == "input_required"
+    assert list(third["inputRequests"]) == ["a"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_same_key_with_different_params_in_one_run_is_invalid_params() -> None:
+    async with _client(_drifting_app()) as client:
+        body = (await _call(client, "same_key_twice")).json()
+
+    assert body["error"]["code"] == -32602
+    assert "two different requests" in body["error"]["message"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_handler_swallowing_signal_with_gather_still_yields_input_required() -> None:
+    async with _client(_drifting_app()) as client:
+        result = _result(await _call(client, "gather_swallower"))
+
+    assert result["resultType"] == "input_required"
+    assert list(result["inputRequests"]) == ["name"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_configured_ttl_expires_request_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    tools = MCPToolRegistry()
+    _register_tools(tools)
+    app = FastAPI()
+    app.include_router(
+        create_mcp_router(tools, request_state_secret=SECRET, request_state_ttl_seconds=10), prefix="/mcp"
+    )
+    async with _client(app) as client:
+        first = _result(await _call(client, "ask"))
+        now = time.time()
+        monkeypatch.setattr(time, "time", lambda: now + 11)
+
+        response = await _call(client, "ask", responses={"name": _accepted("Ada")}, state=first["requestState"])
+
+    assert response.json()["error"]["message"] == "Invalid or expired requestState"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ttl", [0, -1])
+def test_non_positive_ttl_is_rejected_at_construction(ttl: int) -> None:
+    with pytest.raises(ValueError, match="request_state_ttl_seconds"):
+        create_mcp_router(MCPToolRegistry(), request_state_ttl_seconds=ttl)
+    with pytest.raises(ValueError, match="request_state_ttl_seconds"):
+        MCPRouter(request_state_ttl_seconds=ttl)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_oversized_request_state_is_rejected_before_decoding(client: httpx.AsyncClient) -> None:
+    response = await _call(client, "ask", responses={"name": _accepted("Ada")}, state="v1." + "a" * 70_000)
+
+    error = response.json()["error"]
+    assert error["code"] == -32602
+    assert error["message"] == "Invalid or expired requestState"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_issuing_an_oversized_request_state_is_an_internal_error(client: httpx.AsyncClient) -> None:
+    first = _result(await _call(client, "two_steps"))
+
+    response = await _call(
+        client, "two_steps", responses={"step1": _accepted("x" * 70_000)}, state=first["requestState"]
+    )
+
+    assert response.json()["error"]["code"] == -32603
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_principal_hash_is_keyed_not_a_plain_digest(client: httpx.AsyncClient) -> None:
+    first = _result(await _call(client, "ask"))
+
+    payload = decode_request_state(first["requestState"], SECRET)
+
+    caller = "sha256:" + hashlib.sha256(f"api_key:{API_KEY}".encode()).hexdigest()
+    assert payload["principalHash"] == hmac.new(SECRET, caller.encode(), hashlib.sha256).hexdigest()
+    assert payload["principalHash"] != hashlib.sha256(caller.encode()).hexdigest()

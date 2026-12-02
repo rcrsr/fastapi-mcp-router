@@ -30,6 +30,7 @@ MCPRouter(
     legacy_sse: bool = False,
     enable_telemetry: bool = True,
     request_state_secret: str | bytes | None = None,
+    request_state_ttl_seconds: int = 300,
 )
 ```
 
@@ -52,11 +53,13 @@ All parameters are keyword-only.
 | `legacy_sse` | `bool` | `False` | Register GET endpoint for legacy SSE transport |
 | `enable_telemetry` | `bool` | `True` | Emit OTel spans and counters when `opentelemetry-api` is installed |
 | `request_state_secret` | `str \| bytes \| None` | `None` | HMAC key (at least 32 bytes; `str` is UTF-8 encoded) signing `requestState` for `2026-07-28` input-required results. `None` generates a random key per router and logs a warning on the first input-required result; set it for multi-worker and Lambda deployments |
+| `request_state_ttl_seconds` | `int` | `300` | Seconds a `requestState` stays valid. Tokens are signed, not encrypted (elicited content is readable by anyone who sees the token) and not single-use, so handlers must treat replayed answers as possibly stale |
 
 **Raises:**
 - `ValueError` if `stateful=True` and `session_store` is `None`
 - `ValueError` if `sampling_enabled=True` and `stateful` is `False`
 - `ValueError` if `request_state_secret` is shorter than 32 bytes
+- `ValueError` if `request_state_ttl_seconds` is not greater than 0
 
 ### Methods
 
@@ -231,6 +234,7 @@ create_mcp_router(
     enable_telemetry: bool = True,
     shutdown_event: asyncio.Event | None = None,
     request_state_secret: str | bytes | None = None,
+    request_state_ttl_seconds: int = 300,
 ) -> APIRouter
 ```
 
@@ -256,6 +260,7 @@ create_mcp_router(
 | `enable_telemetry` | `bool` | `True` | Emit OTel spans and counters when `opentelemetry-api` is installed |
 | `shutdown_event` | `asyncio.Event \| None` | `None` | Signaled to gracefully close active SSE streams (set via `MCPRouter.shutdown()`) |
 | `request_state_secret` | `str \| bytes \| None` | `None` | HMAC key (at least 32 bytes) signing `requestState`; see `MCPRouter` |
+| `request_state_ttl_seconds` | `int` | `300` | Seconds a `requestState` stays valid; see `MCPRouter` |
 
 **Returns:** `APIRouter` — mount with `app.include_router(router, prefix="/mcp")`.
 

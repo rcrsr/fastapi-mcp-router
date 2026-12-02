@@ -484,15 +484,20 @@ async def greet(ctx: ToolContext) -> str:
         {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
         key="user_name",
     )
+    if answer["action"] != "accept":
+        return "No name given."
     return f"Hello, {answer['content']['name']}!"
 ```
 
 - **`key=`:** Each call takes an optional keyword-only `key` that names the request in `inputRequests` and `inputResponses`. Without it the key is `"<method>#<n>"`, counted from 1 per method on each run (for example `elicitation/create#1`). Use explicit keys when call order can change.
 - **Batching:** Calls made together with `asyncio.gather` are all recorded in one run, so they come back as one result with several `inputRequests`.
-- **Re-run semantics:** The handler re-runs from the start on every retry. Answers already given are returned immediately from the signed `requestState` or the current `inputResponses`; the current `inputResponses` wins on a key clash. Keep code before these calls idempotent, since it executes once per round.
-- **Validation:** Every answer is validated each time it is consumed (elicitation answers against the requested schema). Invalid `inputResponses` or `requestState` return `-32602`; a `requestState` that fails its signature, was issued for a different method, tool, arguments, or caller, or is older than one hour returns `-32602` "Invalid or expired requestState".
+- **Re-run semantics:** The handler re-runs from the start on every retry, including `Depends()` resolution and `BackgroundTasks` injection, so `k` sequential asks run it `k+1` times and repeat any work before each ask on every later round. Ask for input before any side effect or background task, and keep the questions deterministic for the given arguments and answers. Answers already given are returned immediately from the signed `requestState` or the current `inputResponses`; the current `inputResponses` wins on a key clash.
+- **Answer binding:** Each answer applies only to the request (method and params) it was given for. If the handler asks a different question under the same key on a retry, the stale answer is ignored and the request is issued again. Asking one key twice with different params in one run raises `-32602`.
+- **Size limit:** A `requestState` longer than 64 KiB is rejected with `-32602`; a new one that would exceed it fails with `-32603`.
+- **Validation:** Every answer is validated each time it is consumed (elicitation answers against the requested schema). Invalid `inputResponses` or `requestState` return `-32602`; a `requestState` that fails its signature, was issued for a different method, tool, arguments, or caller, or is older than `request_state_ttl_seconds` (default 300) returns `-32602` "Invalid or expired requestState".
 - **Capabilities:** Requests are only emitted for capabilities declared in `_meta` `clientCapabilities`; otherwise the call raises `MCPError` `-32021`.
 - **Secret:** `requestState` is signed with HMAC-SHA256. Pass `request_state_secret` (a `str` or `bytes` of at least 32 bytes) to `create_mcp_router()` or `MCPRouter`. Without it each router instance generates a random secret and logs a warning on the first input-required result, so a retry fails if it lands on another worker, a new Lambda container, or after a restart. Set the same secret on every worker in multi-worker and Lambda deployments. There is no key rotation.
+- **Signed, not encrypted:** `requestState` carries the consumed answers in readable form, so elicited content is visible to anything that sees the token. Tokens are not single-use: a token can be replayed until it expires, so handlers must treat replayed answers as possibly stale. Set `request_state_ttl_seconds` on `create_mcp_router()` or `MCPRouter` to shorten or lengthen the lifetime.
 - **Legacy:** `ctx.list_roots()` raises `-32601` outside a `2026-07-28` request. Sampling and elicitation on earlier versions behave as before.
 
 ## SSE Event Delivery

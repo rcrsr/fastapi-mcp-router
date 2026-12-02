@@ -121,8 +121,11 @@ CompletionHandler = Callable[[dict, dict], Awaitable[dict[str, object]]]
 
 _ELICITATION_TIMEOUT = 30.0
 
-# requestState tokens older than this are rejected.
-_REQUEST_STATE_TTL_SECONDS = 3600
+# Default lifetime of a requestState token; older tokens are rejected.
+_DEFAULT_REQUEST_STATE_TTL_SECONDS = 300
+# Longest requestState accepted or issued, checked before any decoding.
+_MAX_REQUEST_STATE_CHARS = 64 * 1024
+_REQUEST_STATE_VERSION = 2
 _MIN_REQUEST_STATE_SECRET_BYTES = 32
 _INVALID_REQUEST_STATE = "Invalid or expired requestState"
 
@@ -1097,12 +1100,18 @@ class _InputRound:
 
     Attributes:
         answers: Answers by key: those carried in requestState, overridden by inputResponses.
-        consumed: Answers the handler actually asked for, carried into the next requestState.
+        consumed: Answers the handler actually asked for, each with the hash of the
+            request it answered, carried into the next requestState.
         pending: Input requests the handler made that have no answer yet, by key.
         counts: Default-key counters per input-request method.
+        expected: Request hash each answer was given for, by key; an answer whose
+            current request hashes differently is treated as unanswered.
+        asked: Request hash of each key asked so far in this run.
     """
 
     answers: dict[str, object]
+    expected: dict[str, str] = field(default_factory=dict)
+    asked: dict[str, str] = field(default_factory=dict)
     consumed: dict[str, object] = field(default_factory=dict)
     pending: dict[str, dict[str, object]] = field(default_factory=dict)
     counts: dict[str, int] = field(default_factory=dict)
@@ -1137,8 +1146,16 @@ def _arguments_hash(arguments: object) -> str:
     return _sha256_hex(canonical)
 
 
-def _principal_hash(caller: str | None) -> str | None:
-    return None if caller is None else _sha256_hex(caller)
+def _request_hash(method: str, params: dict[str, object]) -> str:
+    """Hash canonical JSON of one input request, so an answer binds to the question it answered."""
+    return _sha256_hex(json.dumps({"method": method, "params": params}, sort_keys=True, separators=(",", ":")))
+
+
+def _principal_hash(caller: str | None, secret: bytes) -> str | None:
+    """Return the keyed HMAC-SHA256 of the caller identity, so low-entropy ids cannot be confirmed by guessing."""
+    if caller is None:
+        return None
+    return hmac.new(secret, caller.encode(), hashlib.sha256).hexdigest()
 
 
 def _answers_from_request_state(
@@ -1148,7 +1165,8 @@ def _answers_from_request_state(
     name: str,
     arguments: object,
     caller: str | None,
-) -> dict[str, object]:
+    ttl_seconds: int,
+) -> tuple[dict[str, dict[str, object]], dict[str, str]]:
     """Verify a requestState token against this request and return its consumed answers.
 
     Args:
@@ -1158,34 +1176,43 @@ def _answers_from_request_state(
         name: Tool or prompt name of this request.
         arguments: Arguments of this request (None when absent).
         caller: Identity from ``_caller_identity``, or None for anonymous.
+        ttl_seconds: Longest age, in seconds, a token may have.
 
     Returns:
-        The answers the earlier run consumed, by key.
+        The answers the earlier run consumed, by key, each an object with the
+        ``hash`` of the request it answered and the ``answer``; and the ``hash``
+        of each request the earlier run left pending, by key.
 
     Raises:
-        MCPError: -32602 for any bad signature, format, version, binding mismatch
-            (method, name, arguments, caller), or a token older than the TTL. One
-            message covers every cause so a probe learns nothing.
+        MCPError: -32602 for any oversized token, bad signature, format, version,
+            binding mismatch (method, name, arguments, caller), or a token older
+            than the TTL. One message covers every cause so a probe learns nothing.
     """
+    if len(token) > _MAX_REQUEST_STATE_CHARS:
+        raise MCPError(code=-32602, message=_INVALID_REQUEST_STATE)
     try:
         payload = decode_request_state(token, secret)
     except ValueError as e:
         raise MCPError(code=-32602, message=_INVALID_REQUEST_STATE) from e
     issued_at = payload.get("issuedAt")
     answers = payload.get("answers")
+    pending = payload.get("pending")
     bound = (
-        payload.get("version") == 1
+        payload.get("version") == _REQUEST_STATE_VERSION
         and payload.get("method") == method
         and payload.get("name") == name
         and payload.get("argumentsHash") == _arguments_hash(arguments)
-        and payload.get("principalHash") == _principal_hash(caller)
+        and payload.get("principalHash") == _principal_hash(caller, secret)
         and isinstance(issued_at, int)
         and not isinstance(issued_at, bool)
         and isinstance(answers, dict)
+        and all(isinstance(e, dict) and isinstance(e.get("hash"), str) and "answer" in e for e in answers.values())
+        and isinstance(pending, dict)
+        and all(isinstance(h, str) for h in pending.values())
     )
-    if not bound or time.time() - cast(int, issued_at) > _REQUEST_STATE_TTL_SECONDS:
+    if not bound or time.time() - cast(int, issued_at) > ttl_seconds:
         raise MCPError(code=-32602, message=_INVALID_REQUEST_STATE)
-    return cast("dict[str, object]", answers)
+    return cast("dict[str, dict[str, object]]", answers), cast("dict[str, str]", pending)
 
 
 def _caller_identity(request: Request, api_key: str | None, bearer_token: str | None) -> str | None:
@@ -1380,6 +1407,7 @@ def create_mcp_router(
     enable_telemetry: bool = True,
     shutdown_event: asyncio.Event | None = None,
     request_state_secret: str | bytes | None = None,
+    request_state_ttl_seconds: int = _DEFAULT_REQUEST_STATE_TTL_SECONDS,
 ) -> APIRouter:
     """
     Create FastAPI router for MCP protocol.
@@ -1454,6 +1482,9 @@ def create_mcp_router(
             per router and a warning is logged on the first input_required
             result: set an explicit secret when running multiple workers or
             Lambda, where requests of one call may reach different processes.
+        request_state_ttl_seconds: Seconds a requestState token stays valid
+            (default 300). Tokens are signed, not encrypted, and not single-use,
+            so a token can be replayed until it expires.
 
     Returns:
         Configured APIRouter with POST endpoint at route "". When included
@@ -1466,6 +1497,7 @@ def create_mcp_router(
         ValueError: If oauth_resource_metadata is missing "resource" or
             "authorization_servers" keys.
         ValueError: If request_state_secret is shorter than 32 bytes.
+        ValueError: If request_state_ttl_seconds is not greater than 0.
 
     Example:
         >>> from fastapi import FastAPI, HTTPException
@@ -1520,6 +1552,9 @@ def create_mcp_router(
     if len(state_secret) < _MIN_REQUEST_STATE_SECRET_BYTES:
         raise ValueError(f"request_state_secret must be at least {_MIN_REQUEST_STATE_SECRET_BYTES} bytes.")
     _secret_warning_pending = request_state_secret is None
+    state_ttl = request_state_ttl_seconds
+    if request_state_ttl_seconds <= 0:
+        raise ValueError("request_state_ttl_seconds must be greater than 0.")
 
     if oauth_resource_metadata is not None:
         missing = [key for key in ("resource", "authorization_servers") if key not in oauth_resource_metadata]
@@ -2557,10 +2592,16 @@ def create_mcp_router(
                     data={"requiredCapabilities": {capability: {}}},
                 )
             resolved = key if key is not None else input_round.default_key(method)
-            if resolved in input_round.answers:
+            request_hash = _request_hash(method, request_params)
+            if input_round.asked.setdefault(resolved, request_hash) != request_hash:
+                raise MCPError(
+                    code=-32602,
+                    message=f"Input request key {resolved!r} was used for two different requests",
+                )
+            if resolved in input_round.answers and input_round.expected.get(resolved, request_hash) == request_hash:
                 answer = input_round.answers[resolved]
                 validated = validate(answer)
-                input_round.consumed[resolved] = answer
+                input_round.consumed[resolved] = {"hash": request_hash, "answer": answer}
                 return validated
             input_round.pending[resolved] = {"method": method, "params": request_params}
             raise _InputRequired
@@ -2665,7 +2706,10 @@ def create_mcp_router(
         answers, and runs the handler. When the handler asks for input that has no
         answer yet it is stopped, and an ``input_required`` result is returned with
         the requests it made and a freshly signed requestState holding only the
-        answers it consumed. The retry re-runs the handler from the start.
+        answers it consumed. An answer applies only to the request (method and
+        params) it was given for; a changed question is asked again. An
+        ``input_required`` result is also returned when the handler returns
+        normally but swallowed the internal signal. The retry re-runs the handler from the start.
 
         Args:
             method: ``tools/call`` or ``prompts/get``.
@@ -2679,8 +2723,9 @@ def create_mcp_router(
             The handler's result, or the ``input_required`` result.
 
         Raises:
-            MCPError: -32602 for bad inputResponses, requestState, or a consumed
-                answer that fails validation; -32021 when a needed client
+            MCPError: -32602 for bad inputResponses, requestState, a consumed
+                answer that fails validation, or one key asked with two different
+                requests; -32603 when the new requestState would be oversized; -32021 when a needed client
                 capability was not declared; whatever the handler raises.
         """
         nonlocal _secret_warning_pending
@@ -2694,16 +2739,29 @@ def create_mcp_router(
         arguments = params.get("arguments")
 
         answers: dict[str, object] = {}
+        expected: dict[str, str] = {}
+        issued_pending: dict[str, str] = {}
         if isinstance(state, str):
-            answers.update(_answers_from_request_state(state, state_secret, method, name, arguments, caller))
+            carried, issued_pending = _answers_from_request_state(
+                state, state_secret, method, name, arguments, caller, state_ttl
+            )
+            for carried_key, entry in carried.items():
+                answers[carried_key] = entry["answer"]
+                expected[carried_key] = cast(str, entry["hash"])
         answers.update(input_responses)
+        expected.update({k: h for k, h in issued_pending.items() if k in input_responses})
 
-        input_round = _InputRound(answers=answers)
+        input_round = _InputRound(answers=answers, expected=expected)
         context, progress = _build_stateless_tool_context(params, stream, name, input_round)
         try:
-            return await handler(context, progress)
+            result = await handler(context, progress)
         except _InputRequired:
             pass
+        else:
+            # A handler that swallowed the signal (e.g. gather(return_exceptions=True))
+            # still leaves its requests pending; they must reach the client.
+            if not input_round.pending:
+                return result
         if _secret_warning_pending:
             _secret_warning_pending = False
             logger.warning(
@@ -2712,16 +2770,19 @@ def create_mcp_router(
             )
         new_state = encode_request_state(
             {
-                "version": 1,
+                "version": _REQUEST_STATE_VERSION,
                 "method": method,
                 "name": name,
                 "argumentsHash": _arguments_hash(arguments),
-                "principalHash": _principal_hash(caller),
+                "principalHash": _principal_hash(caller, state_secret),
                 "issuedAt": int(time.time()),
                 "answers": input_round.consumed,
+                "pending": {k: input_round.asked[k] for k in input_round.pending},
             },
             state_secret,
         )
+        if len(new_state) > _MAX_REQUEST_STATE_CHARS:
+            raise MCPError(code=-32603, message="requestState would exceed the maximum size")
         return {"resultType": "input_required", "inputRequests": input_round.pending, "requestState": new_state}
 
     async def _dispatch_method(
@@ -3883,6 +3944,7 @@ class MCPRouter(APIRouter):
         legacy_sse: bool = False,
         enable_telemetry: bool = True,
         request_state_secret: str | bytes | None = None,
+        request_state_ttl_seconds: int = _DEFAULT_REQUEST_STATE_TTL_SECONDS,
     ) -> None:
         """Initialize MCPRouter with MCP configuration.
 
@@ -3910,11 +3972,14 @@ class MCPRouter(APIRouter):
             request_state_secret: HMAC key (at least 32 bytes) signing stateless
                 requestState tokens. Defaults to a random per-router key; set it
                 explicitly for multi-worker or Lambda deployments.
+            request_state_ttl_seconds: Seconds a requestState token stays valid
+                (default 300). Tokens are not single-use.
 
         Raises:
             ValueError: If stateful=True and session_store is None.
             ValueError: If sampling_enabled=True and stateful is False.
             ValueError: If request_state_secret is shorter than 32 bytes.
+            ValueError: If request_state_ttl_seconds is not greater than 0.
         """
         if stateful and session_store is None:
             raise ValueError("stateful=True requires session_store to be provided.")
@@ -3951,6 +4016,7 @@ class MCPRouter(APIRouter):
             enable_telemetry=enable_telemetry,
             shutdown_event=self._shutdown_event,
             request_state_secret=request_state_secret,
+            request_state_ttl_seconds=request_state_ttl_seconds,
         )
         # FastAPI blocks include_router when both prefix and route path are
         # empty strings. Since create_mcp_router() registers routes at ""

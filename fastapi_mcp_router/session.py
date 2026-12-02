@@ -1349,6 +1349,10 @@ class ToolContext:
     ) -> dict:
         """Request an LLM completion from the client.
 
+        On a stateless 2026-07-28 request the handler re-runs from the start on
+        every retry: ask for input before any side effect or background task, and
+        keep the questions deterministic for the given arguments and answers.
+
         Args:
             messages: Sampling messages.
             max_tokens: Maximum tokens to generate.
@@ -1382,6 +1386,10 @@ class ToolContext:
     async def elicit(self, message: str, requested_schema: dict, *, key: str | None = None) -> dict:
         """Ask the client for structured user input.
 
+        On a stateless 2026-07-28 request the handler re-runs from the start on
+        every retry: ask for input before any side effect or background task, and
+        keep the questions deterministic for the given arguments and answers.
+
         Args:
             message: Prompt shown to the user.
             requested_schema: JSON schema forwarded unchanged.
@@ -1403,6 +1411,10 @@ class ToolContext:
 
     async def list_roots(self, *, key: str | None = None) -> dict:
         """Ask the client for its filesystem roots.
+
+        On a stateless 2026-07-28 request the handler re-runs from the start on
+        every retry: ask for input before any side effect or background task, and
+        keep the questions deterministic for the given arguments and answers.
 
         Args:
             key: Optional stable key identifying this request across stateless retries.
