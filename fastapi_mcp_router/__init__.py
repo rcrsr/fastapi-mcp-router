@@ -16,6 +16,7 @@ from fastapi_mcp_router.registry import MCPToolRegistry
 from fastapi_mcp_router.resources import ResourceRegistry
 from fastapi_mcp_router.router import AuthValidator, MCPRouter, ToolFilter, create_mcp_router, create_prm_router
 from fastapi_mcp_router.session import InMemorySessionStore, SessionStore, ToolContext
+from fastapi_mcp_router.tasks import InMemoryTaskStore, TaskRecord, TaskStore
 from fastapi_mcp_router.types import (
     AudioContent,
     EmbeddedResource,
@@ -39,6 +40,7 @@ __all__ = [
     "Icon",
     "ImageContent",
     "InMemorySessionStore",
+    "InMemoryTaskStore",
     "MCPError",
     "MCPRouter",
     "MCPToolRegistry",
@@ -49,6 +51,8 @@ __all__ = [
     "ServerIcon",
     "ServerInfo",
     "SessionStore",
+    "TaskRecord",
+    "TaskStore",
     "TextContent",
     "ToolAnnotations",
     "ToolContext",

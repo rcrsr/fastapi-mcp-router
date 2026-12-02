@@ -402,6 +402,8 @@ Keys follow the pattern `mcp:session:{id}` (JSON) and `mcp:queue:{id}` (list). R
 
 **Custom SessionStore** — implement the `SessionStore` ABC with its 8 abstract async methods: `create`, `get`, `update`, `delete`, `enqueue_message`, `dequeue_messages`, `list_sessions`, `find_subscribers`. `update()` must persist `Session.owner`; a store that drops it leaves sessions unbound and removes the ownership check.
 
+**Task records** are not session data. The tasks extension keeps them in a separate `TaskStore`; see [Task stores](#task-stores).
+
 ### Session Lifecycle
 
 1. Client sends `initialize` via POST (with or without `Accept: text/event-stream`)
@@ -566,12 +568,18 @@ A handler becomes a task only by calling `await ctx.start_task()`. A handler tha
 
 ### Limits
 
-- **Lifetime:** A finished task keeps its result or error for up to one hour unless evicted by the retention bound below. A task lives one hour (`ttlMs` is `3600000`; there is no setting). After that it is cancelled if still running and dropped, and the id becomes unknown. Expired tasks are swept on every `tools/call` escalation and every `tasks/*` call, so an idle router holds them until the next task request arrives.
-- **Per process:** Tasks are stored in process memory, with no session store or Redis. With several workers or Lambda containers, route every `tasks/*` call to the process that created the task (sticky routing); otherwise it returns `-32602` "Unknown task". A restart loses all tasks.
-- **Task cap:** Each caller may hold `max_tasks_per_caller` non-terminal tasks (default 100, per process; `None` is unlimited). Past the cap `ctx.start_task()` raises `MCPError` `-32000` "Too many active tasks", which fails that `tools/call`. Finished tasks do not count toward the cap, but they are retained until the lifetime ends: one caller keeps at most twice `max_tasks_per_caller` records in total, and a new task past that evicts the caller's oldest finished records first. A caller is rejected only when its active count reaches the cap. With `None` there is no bound.
+- **Lifetime:** A finished task keeps its result or error for up to one hour unless evicted by the retention bound below. A task lives one hour (`ttlMs` is `3600000`; there is no setting). After that it is cancelled if still running and dropped, and the id becomes unknown. The store treats a task as absent once it expires, and a running task's watcher cancels its handler then; no `cancelled` notification is sent for an expired task.
+- **Per process by default:** The default `InMemoryTaskStore` keeps tasks in process memory, with no session store or Redis. With several workers or Lambda containers, route every `tasks/*` call to the process that created the task (sticky routing); otherwise it returns `-32602` "Unknown task". A restart loses all tasks. See [Task stores](#task-stores) for sharing state through a custom store.
+- **Task cap:** Each caller may hold `max_tasks_per_caller` non-terminal tasks (default 100, counted per task store, so per process with the default; `None` is unlimited). Past the cap `ctx.start_task()` raises `MCPError` `-32000` "Too many active tasks", which fails that `tools/call`. Finished tasks do not count toward the cap, but they are retained until the lifetime ends: one caller keeps at most twice `max_tasks_per_caller` records in the store, and a new task past that evicts the caller's oldest finished records first. A caller is rejected only when its active count reaches the cap. With `None` there is no bound.
 - **Caller binding:** A task is bound to the caller that created it (the same identity rules as [Session Ownership](#session-ownership)). An unknown, expired, or other caller's `taskId` returns `-32602` "Unknown task". Anonymous callers (no resolvable identity) share one namespace, so their tasks are isolated only by the unguessable task id, as with unbound sessions.
 - **Shutdown:** `MCPRouter.shutdown()` cancels running task handlers. Setting a `shutdown_event` you passed to the router does the same, on any event loop.
 - **Notifications:** `tasks/result` and `tasks/list` return `-32601`. Clients poll `tasks/get`, or pass `notifications.taskIds` to `subscriptions/listen` to receive `notifications/tasks` pushes. Pushes need a `session_store`, come from the process that holds the task, and are best effort at shutdown. Frame order, not `lastUpdatedAt`, is authoritative.
+
+### Task stores
+
+Task records live in a `TaskStore`. By default each router creates an `InMemoryTaskStore`; pass `task_store=` (which requires the tasks extension in `extensions`, otherwise `ValueError`) to keep records elsewhere. A store implements `create`, `get`, and `update` (compare-and-set on `TaskRecord.revision`); see the [reference](reference.md#taskstore).
+
+The store holds task state only. The running handler, pending input, cancellation delivery, and `notifications/tasks` stay in the process that runs the handler. With a shared custom store, any worker can answer `tasks/get`, but `tasks/update` and `tasks/cancel` must still reach the worker running the handler (until a later change). `max_tasks_per_caller` is counted per store, so a shared store enforces it across workers. For session persistence, see [Session Stores](#session-stores).
 
 ## SSE Event Delivery
 

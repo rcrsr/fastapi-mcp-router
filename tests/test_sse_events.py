@@ -473,7 +473,7 @@ async def test_sse_client_disconnect_logged(caplog: Any) -> None:
 async def test_sse_keepalive_only_when_no_subscriber() -> None:
     """SSE stream sends only keepalives when event_subscriber is None.
 
-    Patches asyncio.sleep to return immediately, then verifies the stream
+    Patches _SSE_POLL_SECONDS to 1 ms, then verifies the stream
     contains a keepalive and no application event lines.
     """
     fastapi_app, _ = _build_stateful_app(event_subscriber=None)
@@ -482,14 +482,7 @@ async def test_sse_keepalive_only_when_no_subscriber() -> None:
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _create_session(client)
 
-    real_sleep = asyncio.sleep
-
-    async def fast_sleep(delay: float, *args: Any, **kwargs: Any) -> None:
-        if delay >= 10:
-            return
-        await real_sleep(delay)
-
-    with patch("asyncio.sleep", new=fast_sleep):
+    with patch("fastapi_mcp_router.router._SSE_POLL_SECONDS", 0.001):
         capture = await _run_sse_capture(
             fastapi_app,
             headers={

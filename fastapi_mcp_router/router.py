@@ -93,7 +93,18 @@ from fastapi_mcp_router.session import (
     _normalise_log_level,
     _sampling_params,
 )
-from fastapi_mcp_router.tasks import _TERMINAL_STATUSES, _TaskManager, _TaskRecord
+from fastapi_mcp_router.tasks import (
+    _TERMINAL_STATUSES,
+    InMemoryTaskStore,
+    TaskRecord,
+    TaskStatus,
+    TaskStore,
+    _create_task_result,
+    _task_detail,
+    _TaskSupervisor,
+    _validate_elicitation_response,
+    _validate_input,
+)
 from fastapi_mcp_router.telemetry import get_meter, get_tracer, trace_context_from_meta
 from fastapi_mcp_router.types import (
     AudioContent,
@@ -176,10 +187,12 @@ _LISTEN_POLL_SECONDS = 1.0
 # Attribute on the router from create_mcp_router() holding the callable that cancels running tasks.
 _CANCEL_TASKS_ATTR = "_mcp_cancel_tasks"
 """Seconds between listen-session queue polls; module-level so tests can shorten it."""
-_TASK_SHUTDOWN_POLL_SECONDS = 1.0
-"""Seconds between shutdown-event checks per running task; module-level so tests can shorten it."""
 _LISTEN_KEEPALIVE_SECONDS = 30.0
 """Seconds between listen keepalive comments, which also refresh the session TTL."""
+_SSE_POLL_SECONDS = 1.0
+"""Seconds per legacy SSE stream tick; shutdown is noticed within one tick. Module-level so tests can shorten it."""
+_SSE_KEEPALIVE_TICKS = 30
+"""Ticks of ``_SSE_POLL_SECONDS`` between legacy SSE keepalive comments."""
 _DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER = 10
 _DEFAULT_MAX_TASKS_PER_CALLER = 100
 
@@ -714,68 +727,6 @@ def _as_content_blocks(
     return None
 
 
-_ELICITATION_ACTIONS = frozenset({"accept", "decline", "cancel"})
-
-
-def _validate_elicitation_response(client_response: object, requested_schema: dict) -> dict[str, object]:
-    """Validate a client elicitation answer and normalise it to action and content.
-
-    Args:
-        client_response: The client's answer: a dict with ``action`` and optional ``content``.
-        requested_schema: JSON Schema the accepted content must satisfy.
-
-    Returns:
-        Dict with ``action`` and ``content``.
-
-    Raises:
-        MCPError: -32602 if the answer is not an object, the action is unknown, or an
-            accepted answer lacks required content or has content that does not match the schema.
-    """
-    if not isinstance(client_response, dict):
-        raise MCPError(code=-32602, message="Elicitation response must be an object")
-    action = client_response.get("action", "cancel")
-    content = client_response.get("content")
-    if not isinstance(action, str) or action not in _ELICITATION_ACTIONS:
-        raise MCPError(
-            code=-32602,
-            message="Elicitation action must be one of: accept, decline, cancel",
-        )
-    # Validate content against requestedSchema only for accept action
-    if action == "accept":
-        if content is None:
-            if requested_schema.get("required"):
-                raise MCPError(
-                    code=-32602,
-                    message="Elicitation accept response requires content for the requested schema",
-                )
-        else:
-            _validate_elicitation_content(content, requested_schema)
-    return {"action": action, "content": content}
-
-
-def _validate_url_elicitation_response(answer: object) -> dict[str, object]:
-    """Validate a client URL-mode elicitation answer and reduce it to the action.
-
-    Args:
-        answer: The client's answer: a dict with ``action``. Any ``content`` is ignored.
-
-    Returns:
-        Dict with ``action`` only.
-
-    Raises:
-        MCPError: -32602 if the answer is not an object or the action is unknown.
-    """
-    if not isinstance(answer, dict):
-        raise MCPError(code=-32602, message="Elicitation response must be an object")
-    action = answer.get("action", "cancel")
-    if not isinstance(action, str) or action not in _ELICITATION_ACTIONS:
-        raise MCPError(
-            code=-32602,
-            message="Elicitation action must be one of: accept, decline, cancel",
-        )
-    return {"action": action}
-
-
 class ElicitationManager:
     """Server-to-client elicitation request manager.
 
@@ -1064,104 +1015,6 @@ class _CommitStream(_RequestStream):
         return await super().send(message, timeout=timeout)
 
 
-def _validate_elicitation_content(content: object, schema: dict) -> None:
-    """Validate elicitation content against a JSON Schema (limited checks).
-
-    Checks the top-level ``type``; required field presence for object schemas;
-    and enum/const membership (``enum`` or ``oneOf``/``anyOf`` ``const``) for
-    string properties and array items, keeping bool and number distinct
-    (``True`` never matches ``1``; ``1.0`` matches ``1``). Full JSON Schema
-    validation requires an external library not in scope.
-
-    Args:
-        content: The content value returned by the client.
-        schema: JSON Schema dict with optional ``type`` and ``properties``.
-
-    Raises:
-        MCPError: -32602 if content type or required properties do not match,
-            or if a field value is outside its allowed values.
-    """
-
-    def is_allowed(value: object, allowed: list) -> bool:
-        """Return True if an allowed value equals ``value`` and both or neither are bool."""
-        return any(isinstance(a, bool) == isinstance(value, bool) and a == value for a in allowed)
-
-    def allowed_values(field_schema: dict) -> list | None:
-        """Return values allowed via ``enum`` or ``oneOf``/``anyOf`` ``const``, or None."""
-        enum = field_schema.get("enum")
-        if isinstance(enum, list):
-            return enum
-        for key in ("oneOf", "anyOf"):
-            entries = field_schema.get(key)
-            if isinstance(entries, list):
-                consts = [e["const"] for e in entries if isinstance(e, dict) and "const" in e]
-                if consts:
-                    return consts
-        return None
-
-    schema_type = schema.get("type")
-    if schema_type == "object":
-        if not isinstance(content, dict):
-            raise MCPError(
-                code=-32602,
-                message=f"Elicitation content must be an object, got {type(content).__name__}",
-            )
-        required = schema.get("required", [])
-        if isinstance(required, list):
-            for field_name in required:
-                if field_name not in content:
-                    raise MCPError(
-                        code=-32602,
-                        message=f"Elicitation content missing required field: {field_name}",
-                    )
-        properties = schema.get("properties")
-        if isinstance(properties, dict):
-            for field_name, value in content.items():
-                prop = properties.get(field_name)
-                if not isinstance(prop, dict):
-                    continue
-                if prop.get("type") == "array" and isinstance(prop.get("items"), dict):
-                    allowed = allowed_values(prop["items"])
-                    multi = True
-                elif prop.get("type") == "string":
-                    allowed = allowed_values(prop)
-                    multi = False
-                else:
-                    continue
-                if allowed is None:
-                    continue
-                values = value if multi and isinstance(value, list) else [value]
-                if (multi and not isinstance(value, list)) or any(not is_allowed(v, allowed) for v in values):
-                    raise MCPError(
-                        code=-32602,
-                        message=(f"Elicitation content field {field_name!r} has a value outside the allowed values"),
-                    )
-    elif schema_type == "array":
-        if not isinstance(content, list):
-            raise MCPError(
-                code=-32602,
-                message=f"Elicitation content must be an array, got {type(content).__name__}",
-            )
-    elif schema_type == "string":
-        if not isinstance(content, str):
-            raise MCPError(
-                code=-32602,
-                message=f"Elicitation content must be a string, got {type(content).__name__}",
-            )
-    elif schema_type == "number":
-        if not isinstance(content, (int, float)):
-            raise MCPError(
-                code=-32602,
-                message=f"Elicitation content must be a number, got {type(content).__name__}",
-            )
-    elif schema_type == "boolean":
-        if not isinstance(content, bool):
-            raise MCPError(
-                code=-32602,
-                message=f"Elicitation content must be a boolean, got {type(content).__name__}",
-            )
-
-
 @dataclass
 class _InputRound:
     """Answers available to, and input requests recorded by, one stateless handler run.
@@ -1195,32 +1048,22 @@ class _TaskRun:
     """Escalation state of one stateless tools/call that may turn into a task.
 
     Attributes:
-        manager: Task manager that owns the record created on escalation.
+        supervisor: Task supervisor that owns the task created on escalation.
         owner: Caller identity the task is bound to.
         escalated: Set once the handler called ``ToolContext.start_task``.
-        record: The task record; None until the handler escalates.
+        task_id: Identifier of the created task; None until the handler escalates.
+        created: The record as created, kept to answer with when the store cannot be read back.
+        start_lock: Serializes concurrent ``start_task`` calls so one task is created.
         runner: The asyncio task running the handler.
     """
 
-    manager: _TaskManager
+    supervisor: _TaskSupervisor
     owner: str | None
     escalated: asyncio.Event = field(default_factory=asyncio.Event)
-    record: _TaskRecord | None = None
+    task_id: str | None = None
+    created: TaskRecord | None = None
+    start_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     runner: asyncio.Task[dict[str, object]] | None = None
-
-
-def _validate_sampling_response(answer: object) -> dict[str, object]:
-    """Return a sampling answer unchanged once it is known to be a JSON object."""
-    if not isinstance(answer, dict):
-        raise MCPError(code=-32602, message="Sampling response must be an object")
-    return answer
-
-
-def _validate_roots_response(answer: object) -> dict[str, object]:
-    """Return a roots answer unchanged once it is known to carry a roots list."""
-    if not isinstance(answer, dict) or not isinstance(answer.get("roots"), list):
-        raise MCPError(code=-32602, message="Roots response must be an object with a roots list")
-    return answer
 
 
 def _sha256_hex(text: str) -> str:
@@ -1533,6 +1376,7 @@ def create_mcp_router(
     request_state_ttl_seconds: int = _DEFAULT_REQUEST_STATE_TTL_SECONDS,
     max_listen_streams_per_caller: int | None = _DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER,
     max_tasks_per_caller: int | None = _DEFAULT_MAX_TASKS_PER_CALLER,
+    task_store: TaskStore | None = None,
 ) -> APIRouter:
     """
     Create FastAPI router for MCP protocol.
@@ -1635,7 +1479,11 @@ def create_mcp_router(
             when the tasks extension is enabled (default 100); None means
             unlimited. Anonymous callers share one count. Over the limit
             ``ctx.start_task()`` raises MCPError -32000, which fails the call.
-            The count is per process (per worker).
+            The cap is enforced by the task store, so it is shared by every
+            router that uses the same store.
+        task_store: Where task records live when the tasks extension is
+            enabled. Defaults to an in-process store, which makes tasks
+            per-process. Requires the tasks extension in ``extensions``.
 
     Returns:
         Configured APIRouter with POST endpoint at route "". When included
@@ -1651,6 +1499,7 @@ def create_mcp_router(
         ValueError: If request_state_ttl_seconds is not greater than 0.
         ValueError: If max_listen_streams_per_caller is not a positive int or None.
         ValueError: If max_tasks_per_caller is not a positive int or None.
+        ValueError: If task_store is given without the tasks extension.
 
     Example:
         >>> from fastapi import FastAPI, HTTPException
@@ -1734,12 +1583,15 @@ def create_mcp_router(
             raise ValueError(f"Invalid server_info icon: {e}") from e
 
     extensions_snapshot = _snapshot_extensions(extensions)
-    # Per-stream task notification feeds, keyed by task id. In-process only: task state is per-process too.
+    if task_store is not None and _TASKS_EXTENSION not in extensions_snapshot:
+        raise ValueError(f"task_store requires the {_TASKS_EXTENSION} extension.")
+    # Per-stream task notification feeds, keyed by task id. In-process only: each stream feeds on this
+    # router's own writes.
     task_feeds: dict[str, list[list[dict]]] = {}
 
-    def _task_notification(record: _TaskRecord) -> dict | None:
+    def _task_notification(record: TaskRecord) -> dict | None:
         """Build the notifications/tasks message for a record, or None when it is not strict JSON."""
-        params = {key: value for key, value in _task_manager_ref().detailed(record).items() if key != "resultType"}
+        params = {key: value for key, value in _task_detail(record).items() if key != "resultType"}
         message = {"jsonrpc": "2.0", "method": _TASKS_NOTIFICATION_METHOD, "params": params}
         try:
             json.dumps(message, allow_nan=False)
@@ -1764,8 +1616,8 @@ def create_mcp_router(
                 del feed[victim]
         feed.append(message)
 
-    def _on_task_change(record: _TaskRecord) -> None:
-        # Runs synchronously inside the manager; it must never raise.
+    def _on_task_change(record: TaskRecord) -> None:
+        # Runs synchronously inside the supervisor after a successful store write; it must never raise.
         try:
             feeds = task_feeds.get(record.task_id)
             if not feeds:
@@ -1778,11 +1630,16 @@ def create_mcp_router(
         except Exception:
             logger.exception("Failed to queue task notification for task %s", _task_log_tag(record.task_id))
 
-    def _task_manager_ref() -> _TaskManager:
-        return cast(_TaskManager, _task_manager)
+    def _task_supervisor_ref() -> _TaskSupervisor:
+        return cast(_TaskSupervisor, _task_supervisor)
 
-    _task_manager = (
-        _TaskManager(max_tasks_per_caller, on_change=_on_task_change)
+    _task_supervisor = (
+        _TaskSupervisor(
+            task_store if task_store is not None else InMemoryTaskStore(),
+            max_tasks_per_caller=max_tasks_per_caller,
+            shutdown_event=shutdown_event,
+            on_change=_on_task_change,
+        )
         if _TASKS_EXTENSION in extensions_snapshot
         else None
     )
@@ -2026,7 +1883,7 @@ def create_mcp_router(
                                 keepalive_ticks = 0
 
                             # Send keepalive every 30s
-                            if keepalive_ticks >= 30:
+                            if keepalive_ticks >= _SSE_KEEPALIVE_TICKS:
                                 yield ": keepalive\n\n"
                                 keepalive_ticks = 0
 
@@ -2224,30 +2081,27 @@ def create_mcp_router(
                 try:
                     if gen is None:
                         # keepalive-only stream when no subscriber provided.
+                        # Poll per tick rather than awaiting the event, so it may be bound to any loop.
+                        keepalive_ticks = 0
                         while shutdown_event is None or not shutdown_event.is_set():
-                            if shutdown_event is not None:
-                                try:
-                                    await asyncio.wait_for(shutdown_event.wait(), timeout=30)
-                                    # Shutdown event fired.
-                                    break
-                                except TimeoutError:
-                                    pass
-                            else:
-                                await asyncio.sleep(30)
-                            yield ": keepalive\n\n"
+                            await asyncio.sleep(_SSE_POLL_SECONDS)
+                            keepalive_ticks += 1
+                            if keepalive_ticks >= _SSE_KEEPALIVE_TICKS:
+                                yield ": keepalive\n\n"
+                                keepalive_ticks = 0
                     else:
                         # deliver events; keepalive fires every 30s between events.
                         # Poll every 1s so shutdown_event is checked promptly.
                         keepalive_ticks = 0
                         while shutdown_event is None or not shutdown_event.is_set():
                             try:
-                                event_id, payload = await asyncio.wait_for(gen.__anext__(), timeout=1.0)
+                                event_id, payload = await asyncio.wait_for(gen.__anext__(), timeout=_SSE_POLL_SECONDS)
                                 yield f"id: {event_id}\nevent: message\ndata: {json.dumps(payload)}\n\n"
                                 keepalive_ticks = 0
                             except TimeoutError:
                                 keepalive_ticks += 1
                                 # 30s elapsed without an event — send keepalive.
-                                if keepalive_ticks >= 30:
+                                if keepalive_ticks >= _SSE_KEEPALIVE_TICKS:
                                     yield ": keepalive\n\n"
                                     keepalive_ticks = 0
                             except StopAsyncIteration:
@@ -2779,7 +2633,7 @@ def create_mcp_router(
         client_caps = cast(dict[str, object], meta[_META_CLIENT_CAPABILITIES])
 
         async def _emit(message: dict) -> None:
-            if task_run is not None and task_run.record is not None:
+            if task_run is not None and task_run.task_id is not None:
                 return
             if stream is not None and not await stream.send(message, timeout=_STREAM_SEND_TIMEOUT):
                 logger.warning("Stream closed or full; dropped %s for tools/call %s", message["method"], tool_name)
@@ -2809,7 +2663,6 @@ def create_mcp_router(
             method: str,
             key: str | None,
             request_params: dict[str, object],
-            validate: Callable[[object], dict[str, object]],
             *,
             mode: Literal["form", "url"] | None = None,
         ) -> dict[str, object]:
@@ -2837,9 +2690,9 @@ def create_mcp_router(
                     data={"requiredCapabilities": {capability: {"url": {}}}},
                 )
             resolved = key if key is not None else input_round.default_key(method)
-            if task_run is not None and task_run.record is not None:
-                answer = await task_run.manager.await_input(
-                    task_run.record, resolved, {"method": method, "params": request_params}, validate
+            if task_run is not None and task_run.task_id is not None:
+                answer = await task_run.supervisor.await_input(
+                    task_run.task_id, resolved, {"method": method, "params": request_params}
                 )
                 return cast(dict[str, object], answer)
             request_hash = _request_hash(method, request_params)
@@ -2850,9 +2703,9 @@ def create_mcp_router(
                 )
             if resolved in input_round.answers and input_round.expected.get(resolved, request_hash) == request_hash:
                 answer = input_round.answers[resolved]
-                validated = validate(answer)
+                validated = _validate_input({"method": method, "params": request_params}, answer)
                 input_round.consumed[resolved] = {"hash": request_hash, "answer": answer}
-                return validated
+                return cast(dict[str, object], validated)
             input_round.pending[resolved] = {"method": method, "params": request_params}
             raise _InputRequired
 
@@ -2874,9 +2727,7 @@ def create_mcp_router(
                 max_tokens=max_tokens,
                 stop_sequences=stop_sequences,
             )
-            return await _answer_or_signal(
-                "sampling", "sampling/createMessage", key, request_params, _validate_sampling_response
-            )
+            return await _answer_or_signal("sampling", "sampling/createMessage", key, request_params)
 
         async def _elicit(message: str, requested_schema: dict, *, key: str | None = None) -> dict:
             request_params: dict[str, object] = {"message": message, "requestedSchema": requested_schema}
@@ -2885,7 +2736,6 @@ def create_mcp_router(
                 "elicitation/create",
                 key,
                 request_params,
-                lambda answer: _validate_elicitation_response(answer, requested_schema),
                 mode="form",
             )
 
@@ -2896,29 +2746,26 @@ def create_mcp_router(
                 "elicitation/create",
                 key,
                 request_params,
-                _validate_url_elicitation_response,
                 mode="url",
             )
 
         async def _list_roots(*, key: str | None = None) -> dict:
-            return await _answer_or_signal("roots", "roots/list", key, {}, _validate_roots_response)
+            return await _answer_or_signal("roots", "roots/list", key, {})
 
         start_task: Callable[[], Awaitable[None]] | None = None
         if task_run is not None:
             run = task_run
 
             async def _start_task() -> None:
-                if run.record is not None:
-                    return
-                if shutdown_event is not None and shutdown_event.is_set():
-                    raise MCPError(code=-32603, message="Server is shutting down")
-                run.record = run.manager.create(run.owner)
-                run.record.runner = run.runner
-                if shutdown_event is not None:
-                    poller = asyncio.ensure_future(_cancel_task_on_shutdown(run.manager, run.record))
-                    _running_calls.add(poller)
-                    poller.add_done_callback(_running_calls.discard)
-                run.escalated.set()
+                async with run.start_lock:
+                    if run.task_id is not None:
+                        return
+                    if shutdown_event is not None and shutdown_event.is_set():
+                        raise MCPError(code=-32603, message="Server is shutting down")
+                    created = await run.supervisor.start(run.owner, cast(asyncio.Task[dict[str, object]], run.runner))
+                    run.created = created
+                    run.task_id = created.task_id
+                    run.escalated.set()
 
             start_task = _start_task
 
@@ -2983,7 +2830,7 @@ def create_mcp_router(
         methods = {"server/discover"} | {method for methods in _stateless_features().values() for method in methods}
         if session_store is not None:
             methods.add("subscriptions/listen")
-        if _task_manager is not None:
+        if _task_supervisor is not None:
             methods.update(_TASK_METHODS)
         return frozenset(methods)
 
@@ -3007,69 +2854,74 @@ def create_mcp_router(
             stamped.setdefault("cacheScope", "private")
         return stamped
 
-    async def _cancel_task_on_shutdown(manager: _TaskManager, record: _TaskRecord) -> None:
-        """Cancel one task like tasks/cancel once the shutdown event is set.
+    async def _run_task_handler(
+        task_run: _TaskRun, handler_call: Callable[[], Awaitable[dict[str, object]]]
+    ) -> dict[str, object]:
+        """Run the handler and, once it escalated into a task, write the task's terminal state.
 
-        Polls the event instead of awaiting it, so it works from any event loop.
+        The terminal write happens inside the runner, before it finishes, so a finished runner
+        always means a terminal record (or an earlier terminal write won). Before escalation
+        the handler's outcome passes straight through; afterwards no exception is left on the
+        runner, because the task record is where the outcome goes.
         """
-        runner = record.runner
-        while runner is not None and not runner.done():
-            if shutdown_event is not None and shutdown_event.is_set():
-                if manager.mark_cancelled(record):
-                    runner.cancel()
-                return
-            await asyncio.sleep(_TASK_SHUTDOWN_POLL_SECONDS)
+        supervisor = task_run.supervisor
 
-    def _settle_task(record: _TaskRecord, runner: asyncio.Task[dict[str, object]]) -> None:
-        """Map the finished handler of an escalated task to its terminal status.
-
-        Runs as the runner's done callback, so every outcome, including an
-        unexpected exception, ends in a terminal status. A cancelled runner is
-        cancelled, never failed; the first terminal write wins.
-        """
-        manager = cast(_TaskManager, _task_manager)
-        if runner.cancelled():
-            manager.mark_cancelled(record)
-            return
-        error = runner.exception()
-        if error is None:
+        async def finish_guarded(
+            status: TaskStatus, *, result: dict[str, object] | None = None, error: dict[str, object] | None = None
+        ) -> bool:
+            """Write the terminal state; a store error is logged, never left on the runner."""
             try:
-                manager.complete(record, _stamp_stateless_result("tools/call", runner.result()))
+                await supervisor.finish(cast(str, task_run.task_id), status, result=result, error=error)
             except Exception as e:
                 logger.error(
-                    "Task %s result could not be recorded: %s",
-                    _task_log_tag(record.task_id),
+                    "Task %s terminal write (%s) failed: %s",
+                    _task_log_tag(cast(str, task_run.task_id)),
+                    status,
                     type(e).__name__,
                     exc_info=e,
                 )
-                manager.fail(record, -32603, "Internal error")
-        elif isinstance(error, MCPError):
-            manager.fail(record, error.code, error.message, error.data)
-        else:
-            logger.error(
-                "Task %s handler failed: %s", _task_log_tag(record.task_id), type(error).__name__, exc_info=error
-            )
-            manager.fail(record, -32603, "Internal error")
+                return False
+            return True
 
-    def _settle_if_escalated(task_run: _TaskRun) -> Callable[[asyncio.Task[dict[str, object]]], None]:
-        """Build a done callback that settles the task only if the handler escalated."""
+        internal_error: dict[str, object] = {"code": -32603, "message": "Internal error"}
+        try:
+            result = await handler_call()
+        except asyncio.CancelledError:
+            if task_run.task_id is not None:
+                await finish_guarded("cancelled")
+            raise
+        except MCPError as e:
+            if task_run.task_id is None:
+                raise
+            error: dict[str, object] = {"code": e.code, "message": e.message}
+            if e.data is not None:
+                error["data"] = e.data
+            await finish_guarded("failed", error=error)
+            return {}
+        except Exception as e:
+            if task_run.task_id is None:
+                raise
+            logger.error("Task %s handler failed: %s", _task_log_tag(task_run.task_id), type(e).__name__, exc_info=e)
+            await finish_guarded("failed", error=internal_error)
+            return {}
+        if task_run.task_id is None:
+            return result
+        if not await finish_guarded("completed", result=_stamp_stateless_result("tools/call", result)):
+            await finish_guarded("failed", error=internal_error)
+        return {}
 
-        def callback(finished: asyncio.Task[dict[str, object]]) -> None:
-            if task_run.record is not None:
-                _settle_task(task_run.record, finished)
-
-        return callback
-
-    async def _run_escalatable(task_run: _TaskRun, handler_call: Awaitable[dict[str, object]]) -> dict[str, object]:
+    async def _run_escalatable(
+        task_run: _TaskRun, handler_call: Callable[[], Awaitable[dict[str, object]]]
+    ) -> dict[str, object]:
         """Run a handler in its own task until it finishes or escalates into a task.
 
         Cancelling the caller before escalation cancels the handler. After
         escalation the handler is detached: it is held in ``_running_calls``
-        and on the record, and ends the task through ``_settle_task``.
+        and by the supervisor, and its runner writes the task's terminal state.
 
         Args:
             task_run: Escalation state shared with the bound ToolContext.
-            handler_call: The handler coroutine to run.
+            handler_call: Starts the handler coroutine to run.
 
         Returns:
             The handler's result, or the CreateTaskResult after escalation.
@@ -3077,26 +2929,33 @@ def create_mcp_router(
         Raises:
             Exception: Whatever the handler raised, when it finished before escalating.
         """
-        runner = asyncio.ensure_future(handler_call)
+        runner = asyncio.ensure_future(_run_task_handler(task_run, handler_call))
         task_run.runner = runner
         _running_calls.add(runner)
         runner.add_done_callback(_running_calls.discard)
-        runner.add_done_callback(_settle_if_escalated(task_run))
         escalated = asyncio.ensure_future(task_run.escalated.wait())
         try:
             await asyncio.wait({runner, escalated}, return_when=asyncio.FIRST_COMPLETED)
         except asyncio.CancelledError:
             # An already-escalated handler is detached and must survive the caller.
-            if task_run.record is None:
+            if task_run.task_id is None:
                 runner.cancel()
             raise
         finally:
             escalated.cancel()
-        record = task_run.record
-        if record is None:
+        if task_run.task_id is None:
             return runner.result()
+        record = cast(TaskRecord, task_run.created)
+        try:
+            record = await task_run.supervisor.get(task_run.task_id, task_run.owner)
+        except Exception as e:
+            logger.warning(
+                "Task %s not readable after creation (%s); answering with the created record",
+                _task_log_tag(task_run.task_id),
+                type(e).__name__,
+            )
         # The handler may already have parked on input; the pinned wire shape is "working".
-        return {**task_run.manager.create_result(record), "status": "working"}
+        return {**_create_task_result(record), "status": "working"}
 
     async def _run_with_input_requests(
         method: str,
@@ -3168,14 +3027,14 @@ def create_mcp_router(
             if task_run is None:
                 result = await handler(context, progress)
             else:
-                result = await _run_escalatable(task_run, handler(context, progress))
+                result = await _run_escalatable(task_run, lambda: handler(context, progress))
         except _InputRequired:
             pass
         else:
             # A handler that swallowed the signal (e.g. gather(return_exceptions=True))
             # still leaves its requests pending; they must reach the client.
             # A task already created must be reported to the client, or it is orphaned.
-            if not input_round.pending or (task_run is not None and task_run.record is not None):
+            if not input_round.pending or (task_run is not None and task_run.task_id is not None):
                 return result
         if _secret_warning_pending:
             _secret_warning_pending = False
@@ -3214,14 +3073,14 @@ def create_mcp_router(
                 data={"requiredCapabilities": {"extensions": {_TASKS_EXTENSION: {}}}},
             )
 
-    def _handle_task_method(manager: _TaskManager, method: str, params: dict, caller: str | None) -> dict:
+    async def _handle_task_method(supervisor: _TaskSupervisor, method: str, params: dict, caller: str | None) -> dict:
         """Serve tasks/get, tasks/update, or tasks/cancel for a stateless request.
 
         Checks run in order: the client declared the tasks extension, params are
-        well formed, then the manager call.
+        well formed, then the supervisor call.
 
         Args:
-            manager: Task manager of this router.
+            supervisor: Task supervisor of this router.
             method: One of the tasks/* method names.
             params: Parsed params dict, including ``_meta``.
             caller: Identity from ``_caller_identity``; tasks are bound to it.
@@ -3238,14 +3097,14 @@ def create_mcp_router(
         if not isinstance(task_id, str) or not task_id:
             raise MCPError(code=-32602, message="Invalid params: taskId must be a non-empty string")
         if method == "tasks/get":
-            return manager.detailed(manager.get(task_id, caller))
+            return _task_detail(await supervisor.get(task_id, caller))
         if method == "tasks/cancel":
-            manager.cancel(task_id, caller)
+            await supervisor.cancel(task_id, caller)
             return {}
         input_responses = params.get("inputResponses")
         if not isinstance(input_responses, dict):
             raise MCPError(code=-32602, message="Invalid params: inputResponses must be an object")
-        manager.update(task_id, caller, input_responses)
+        await supervisor.answer(task_id, caller, input_responses)
         return {}
 
     async def _dispatch_method(
@@ -3347,11 +3206,15 @@ def create_mcp_router(
                 excluded_tools=excluded,
                 cursor=str(list_cursor) if list_cursor is not None else None,
                 protocol_version=protocol_version,
-                tasks_enabled=_task_manager is not None and protocol_version in _STATELESS_PROTOCOL_VERSIONS,
+                tasks_enabled=_task_supervisor is not None and protocol_version in _STATELESS_PROTOCOL_VERSIONS,
             )
 
-        if method in _TASK_METHODS and _task_manager is not None and protocol_version in _STATELESS_PROTOCOL_VERSIONS:
-            return _handle_task_method(_task_manager, method, params, caller)
+        if (
+            method in _TASK_METHODS
+            and _task_supervisor is not None
+            and protocol_version in _STATELESS_PROTOCOL_VERSIONS
+        ):
+            return await _handle_task_method(_task_supervisor, method, params, caller)
 
         if method == "tools/call":
             logger.info("Handling tools/call request: %s", params.get("name"))
@@ -3411,11 +3274,11 @@ def create_mcp_router(
 
                     task_run: _TaskRun | None = None
                     called_tool = registry.get_tool(str(tool_name))
-                    if _task_manager is not None and called_tool is not None and tool_name not in (excluded or ()):
+                    if _task_supervisor is not None and called_tool is not None and tool_name not in (excluded or ()):
                         if called_tool.task_support == "required":
                             _require_tasks_declared(params)
                         if called_tool.task_support != "forbidden" and _client_declares_tasks(params):
-                            task_run = _TaskRun(manager=_task_manager, owner=caller)
+                            task_run = _TaskRun(supervisor=_task_supervisor, owner=caller)
 
                     return await _run_with_input_requests("tools/call", params, caller, stream, _call_tool, task_run)
 
@@ -4050,7 +3913,7 @@ def create_mcp_router(
             if len(uris) > _SUBSCRIPTIONS_MAX:
                 return json_rpc_error(request_id, -32602, f"Subscription limit exceeded (max {_SUBSCRIPTIONS_MAX})")
         requested_task_ids: list[str] = []
-        if _task_manager is not None and "taskIds" in notifications:
+        if _task_supervisor is not None and "taskIds" in notifications:
             try:
                 _require_tasks_declared(params)
             except MCPError as e:
@@ -4102,19 +3965,25 @@ def create_mcp_router(
             else:
                 open_listen_streams.pop(caller, None)
 
+        def _unregister_task_feed(task_id: str) -> None:
+            feeds = task_feeds.get(task_id)
+            if feeds is None:
+                return
+            # Identity, not equality: idle feeds on the same task compare equal.
+            feeds[:] = [feed for feed in feeds if feed is not task_feed]
+            if not feeds:
+                del task_feeds[task_id]
+
         def _unregister_feed() -> None:
-            for task_id in agreed_task_ids:
-                feeds = task_feeds.get(task_id)
-                if feeds is None:
-                    continue
-                # Identity, not equality: idle feeds on the same task compare equal.
-                feeds[:] = [feed for feed in feeds if feed is not task_feed]
-                if not feeds:
-                    del task_feeds[task_id]
+            for task_id in requested_task_ids:
+                _unregister_task_feed(task_id)
 
         created_id: str | None = None
         task_feed: list[dict] = []
         agreed_task_ids: list[str] = []
+        # Register before the first await so no change made while ownership is being read is missed.
+        for task_id in requested_task_ids:
+            task_feeds.setdefault(task_id, []).append(task_feed)
         try:
             listen_session = await store.create(
                 protocol_version=request.headers["MCP-Protocol-Version"].strip(),
@@ -4125,14 +3994,23 @@ def create_mcp_router(
             listen_session.owner = caller
             listen_session.subscriptions = set(watched_uris)
             await store.update(listen_session)
-            # No await from here to the first yield: agreement, registration and snapshots are atomic.
+            owned_records: dict[str, TaskRecord] = {}
             for task_id in requested_task_ids:
                 try:
-                    record = _task_manager_ref().get(task_id, caller)
+                    owned_records[task_id] = await _task_supervisor_ref().get(task_id, caller)
                 except MCPError:
                     continue
-                agreed_task_ids.append(task_id)
-                task_feeds.setdefault(task_id, []).append(task_feed)
+            # No await from here to the first yield: agreement, purging and snapshots are atomic.
+            agreed_task_ids.extend(owned_records)
+            for task_id in requested_task_ids:
+                if task_id not in owned_records:
+                    _unregister_task_feed(task_id)
+            task_feed[:] = [m for m in task_feed if m["params"]["taskId"] in owned_records]
+            # A change queued during the reads is at least as new as the snapshot, so it replaces it.
+            changed = {m["params"]["taskId"] for m in task_feed}
+            for task_id, record in owned_records.items():
+                if task_id in changed:
+                    continue
                 snapshot = _task_notification(record)
                 if snapshot is not None:
                     _push_to_feed(task_feed, snapshot, task_id)
@@ -4276,7 +4154,7 @@ def create_mcp_router(
         if tool_filter and method == "tools/call":
             excluded = frozenset(tool_filter(is_oauth_connection) or ())
         rejection = _stateless_rejection(
-            request.headers, method, params, registry, excluded, tasks_enabled=_task_manager is not None
+            request.headers, method, params, registry, excluded, tasks_enabled=_task_supervisor is not None
         )
         if rejection is not None:
             code, message, data = rejection
@@ -4630,8 +4508,8 @@ def create_mcp_router(
                 message="Internal error",
             )
 
-    if _task_manager is not None:
-        setattr(router, _CANCEL_TASKS_ATTR, _task_manager.cancel_all)
+    if _task_supervisor is not None:
+        setattr(router, _CANCEL_TASKS_ATTR, _task_supervisor.cancel_all)
     return router
 
 
@@ -4691,6 +4569,7 @@ class MCPRouter(APIRouter):
         completion_handler: Callable[..., Awaitable[object]] | None = None,
         max_listen_streams_per_caller: int | None = _DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER,
         max_tasks_per_caller: int | None = _DEFAULT_MAX_TASKS_PER_CALLER,
+        task_store: TaskStore | None = None,
     ) -> None:
         """Initialize MCPRouter with MCP configuration.
 
@@ -4735,8 +4614,11 @@ class MCPRouter(APIRouter):
                 subscriptions/listen streams per caller (default 10, None for
                 unlimited); per process, not shared across workers.
             max_tasks_per_caller: Maximum non-terminal tasks one caller may hold
-                (default 100, None for unlimited); per process. Over the limit
-                ``ctx.start_task()`` raises MCPError -32000.
+                (default 100, None for unlimited); enforced by the task store.
+                Over the limit ``ctx.start_task()`` raises MCPError -32000.
+            task_store: Where task records live when the tasks extension is
+                enabled (default: an in-process store). Requires the tasks
+                extension in ``extensions``.
 
         Raises:
             ValueError: If stateful=True and session_store is None.
@@ -4745,6 +4627,7 @@ class MCPRouter(APIRouter):
             ValueError: If request_state_ttl_seconds is not greater than 0.
             ValueError: If max_listen_streams_per_caller is not a positive int or None.
             ValueError: If max_tasks_per_caller is not a positive int or None.
+            ValueError: If task_store is given without the tasks extension.
         """
         if stateful and session_store is None:
             raise ValueError("stateful=True requires session_store to be provided.")
@@ -4788,6 +4671,7 @@ class MCPRouter(APIRouter):
             completion_handler=completion_handler,
             max_listen_streams_per_caller=max_listen_streams_per_caller,
             max_tasks_per_caller=max_tasks_per_caller,
+            task_store=task_store,
         )
         # FastAPI blocks include_router when both prefix and route path are
         # empty strings. Since create_mcp_router() registers routes at ""
@@ -4795,7 +4679,7 @@ class MCPRouter(APIRouter):
         # The user-supplied prefix (e.g. prefix="/mcp") is applied later by
         # app.include_router(mcp, prefix="/mcp") as expected.
         self.routes.extend(inner.routes)
-        self._cancel_tasks: Callable[[], None] | None = getattr(inner, _CANCEL_TASKS_ATTR, None)
+        self._cancel_tasks: Callable[[], Awaitable[None]] | None = getattr(inner, _CANCEL_TASKS_ATTR, None)
 
     async def shutdown(self) -> None:
         """Signal active SSE streams to close gracefully.
@@ -4803,11 +4687,11 @@ class MCPRouter(APIRouter):
         Sets the internal shutdown event, causing all SSE generator loops to
         exit. Legacy SSE streams yield a ``: server-shutdown`` comment before
         returning; ``subscriptions/listen`` streams end with a ``complete``
-        result frame. Running tasks of the tasks extension are cancelled
-        synchronously before this returns, so each handler receives
-        ``CancelledError`` on its next event-loop turn; the resulting
-        ``notifications/tasks`` updates are best-effort because the streams
-        are ending. This works from any event loop.
+        result frame. Running tasks of the tasks extension are marked cancelled
+        in the task store and their runners cancelled before this returns, so
+        each handler receives ``CancelledError`` on its next event-loop turn;
+        the resulting ``notifications/tasks`` updates are best-effort because
+        the streams are ending.
 
         Typical usage inside a FastAPI lifespan handler::
 
@@ -4818,7 +4702,7 @@ class MCPRouter(APIRouter):
         """
         self._shutdown_event.set()
         if self._cancel_tasks is not None:
-            self._cancel_tasks()
+            await self._cancel_tasks()
 
     async def notify_tools_list_changed(self) -> None:
         """Notify all live sessions that the tool list has changed.

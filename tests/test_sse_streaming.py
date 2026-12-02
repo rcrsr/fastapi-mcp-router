@@ -579,25 +579,17 @@ async def test_sse_session_getter_returns_none_after_create_returns_500() -> Non
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_sse_keepalive_yield_fires_with_patched_sleep(session_client: StatefulSession) -> None:
-    """SSE stream emits keepalive comment when the 30-second sleep is patched to return immediately.
+    """SSE stream emits keepalive comment when the poll tick is patched to 1 ms.
 
-    Patches asyncio.sleep selectively: skips the 30-second keepalive wait but
-    preserves the short settle sleep in _run_sse_capture so the task is not
-    cancelled before the generator yields the keepalive comment.
+    Shortens _SSE_POLL_SECONDS so the 30-tick keepalive fires within the
+    settle window of _run_sse_capture.
 
     Args:
         session_client: Stateful fixture bundle with app and AsyncClient.
     """
     session_id = await _create_session(session_client.client)
 
-    real_sleep = asyncio.sleep
-
-    async def fast_sleep(delay: float) -> None:
-        if delay >= 10:
-            return  # skip long keepalive waits
-        await real_sleep(delay)
-
-    with patch("asyncio.sleep", new=fast_sleep):
+    with patch("fastapi_mcp_router.router._SSE_POLL_SECONDS", 0.001):
         capture = await _run_sse_capture(
             session_client.app,
             headers={

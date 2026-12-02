@@ -18,7 +18,8 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from fastapi_mcp_router import InMemorySessionStore, MCPError, MCPRouter, ToolContext
+from fastapi_mcp_router import InMemorySessionStore, InMemoryTaskStore, MCPError, MCPRouter, TaskRecord, ToolContext
+from fastapi_mcp_router import tasks as tasks_module
 from fastapi_mcp_router.session import Session
 from fastapi_mcp_router.tasks import _TASK_TTL_MS
 
@@ -149,6 +150,7 @@ def _build(
     max_streams: int | None = 10,
     tasks: bool = False,
     gates: dict[str, asyncio.Event] | None = None,
+    task_store: InMemoryTaskStore | None = None,
 ) -> tuple[MCPRouter, FastAPI, InMemorySessionStore | None]:
     session_store = custom_store if custom_store is not None else InMemorySessionStore() if store else None
 
@@ -160,6 +162,7 @@ def _build(
         completion_handler=complete if completion else None,
         max_listen_streams_per_caller=max_streams,
         extensions={TASKS_KEY: {}} if tasks else None,
+        task_store=task_store,
     )
 
     @mcp.tool()
@@ -1067,7 +1070,9 @@ async def test_expired_task_id_is_omitted_from_the_ack(monkeypatch: pytest.Monke
     mcp, app, _ = _build(tasks=True, gates=gates)
 
     offset = {"s": 0.0}
-    fake_time = SimpleNamespace(monotonic=lambda: time.monotonic() + offset["s"])
+    fake_time = SimpleNamespace(
+        monotonic=lambda: time.monotonic() + offset["s"], time=lambda: time.time() + offset["s"]
+    )
     monkeypatch.setattr("fastapi_mcp_router.tasks.time", fake_time)
 
     async with _client(app) as client:
@@ -1103,6 +1108,159 @@ async def test_already_completed_task_yields_exactly_one_completed_snapshot() ->
 
     assert _ack_task_ids(stream) == [task_id]
     assert _statuses(stream) == ["completed"]
+
+
+class _FlakyTerminalTaskStore(InMemoryTaskStore):
+    """Loses the first terminal update, as a compare-and-set conflict would."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.refused = 0
+
+    async def update(self, record: TaskRecord) -> TaskRecord | None:
+        if record.is_terminal and not self.refused:
+            self.refused += 1
+            return None
+        return await super().update(record)
+
+
+class _SuspendingGetTaskStore(InMemoryTaskStore):
+    """Once armed, the next get reads the record, then suspends until released."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.armed = False
+        self.suspended = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def get(self, task_id: str) -> TaskRecord | None:
+        record = await super().get(task_id)
+        if self.armed:
+            self.armed = False
+            self.suspended.set()
+            await self.release.wait()
+        return record
+
+
+def _terminal_statuses(stream: _Stream) -> list[object]:
+    return [status for status in _statuses(stream) if status in {"completed", "failed", "cancelled"}]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_failed_first_terminal_write_is_retried_and_notifies_exactly_once() -> None:
+    gates = {"a": asyncio.Event()}
+    store = _FlakyTerminalTaskStore()
+    mcp, app, _ = _build(tasks=True, gates=gates, task_store=store)
+
+    async with _client(app) as client:
+        task_id = await _create_task(client, "work", {"name": "a"})
+        async with _listening(mcp, app, {"taskIds": [task_id]}, caps=DECLARED_CAPS) as stream:
+            await stream.wait_frames(2)
+            gates["a"].set()
+            await _wait_for_status(client, task_id, "completed")
+            await _settle()
+
+    assert store.refused == 1
+    assert _statuses(stream) == ["working", "completed"]
+
+
+class _SuspendFirstTerminalTaskStore(InMemoryTaskStore):
+    """Suspends the first terminal update before it applies, so a cancel can land inside it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.suspended = asyncio.Event()
+        self.release = asyncio.Event()
+        self._seen = False
+
+    async def update(self, record: TaskRecord) -> TaskRecord | None:
+        if record.is_terminal and not self._seen:
+            self._seen = True
+            self.suspended.set()
+            await self.release.wait()
+        return await super().update(record)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_cancel_landing_inside_the_handlers_completed_write_notifies_one_cancelled_status() -> None:
+    gates = {"a": asyncio.Event()}
+    store = _SuspendFirstTerminalTaskStore()
+    mcp, app, _ = _build(tasks=True, gates=gates, task_store=store)
+
+    async with _client(app) as client:
+        task_id = await _create_task(client, "work", {"name": "a"})
+        async with _listening(mcp, app, {"taskIds": [task_id]}, caps=DECLARED_CAPS) as stream:
+            await stream.wait_frames(2)
+            gates["a"].set()
+            await asyncio.wait_for(store.suspended.wait(), timeout=WAIT_SECONDS)
+            await _task_rpc(client, "tasks/cancel", {"taskId": task_id}, task_id)
+            store.release.set()
+            await _settle()
+            final = (await _get_task(client, task_id))["status"]
+
+    assert final == "cancelled"
+    assert _terminal_statuses(stream) == ["cancelled"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_change_made_while_ownership_is_being_read_is_not_missed() -> None:
+    gates = {"a": asyncio.Event()}
+    store = _SuspendingGetTaskStore()
+    mcp, app, _ = _build(tasks=True, gates=gates, task_store=store)
+
+    async with _client(app) as client:
+        task_id = await _create_task(client, "work", {"name": "a"})
+        store.armed = True
+        stream = _start_stream(app, _listen_body({"taskIds": [task_id]}, 1, DECLARED_CAPS))
+        await asyncio.wait_for(store.suspended.wait(), timeout=WAIT_SECONDS)
+        gates["a"].set()
+        await _wait_for_status(client, task_id, "completed")
+        store.release.set()
+        await stream.wait_frames(2)
+        await _settle()
+        await mcp.shutdown()
+        await stream.wait_done()
+
+    assert _ack_task_ids(stream) == [task_id]
+    assert _statuses(stream) == ["completed"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_expired_task_cancels_its_runner_without_a_notification(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tasks_module, "_TASK_SHUTDOWN_POLL_SECONDS", 0.01)
+    gate = asyncio.Event()
+    handler_cancelled = asyncio.Event()
+    mcp, app, _ = _build(tasks=True)
+
+    @mcp.tool(task_support="optional")
+    async def linger(ctx: ToolContext) -> str:
+        """Become a task and wait until cancelled."""
+        await ctx.start_task()
+        try:
+            await gate.wait()
+        except asyncio.CancelledError:
+            handler_cancelled.set()
+            raise
+        return "done"
+
+    offset = {"s": 0.0}
+    monkeypatch.setattr(tasks_module, "time", SimpleNamespace(time=lambda: time.time() + offset["s"]))
+
+    async with _client(app) as client:
+        task_id = await _create_task(client, "linger")
+        async with _listening(mcp, app, {"taskIds": [task_id]}, caps=DECLARED_CAPS) as stream:
+            await stream.wait_frames(2)
+            offset["s"] = _TASK_TTL_MS / 1000
+            await asyncio.wait_for(handler_cancelled.wait(), timeout=WAIT_SECONDS)
+            response = await _task_rpc(client, "tasks/get", {"taskId": task_id}, task_id)
+            await _settle()
+
+    assert response.json()["error"]["code"] == -32602
+    assert _statuses(stream) == ["working"]
 
 
 @pytest.mark.integration

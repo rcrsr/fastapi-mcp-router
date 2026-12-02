@@ -1,29 +1,33 @@
-"""In-process task manager for the MCP tasks extension.
+"""Task records, stores, and the supervisor for the MCP tasks extension.
 
-Tracks long-running tool calls that a handler escalated into tasks. Records
-live in memory, are bound to the caller that created them, and expire after
-``_TASK_TTL_MS``; every operation first sweeps expired records. There are no
-awaits between a status check and the matching write, so the first terminal
-write (complete, fail, cancel) wins.
-
-With a per-caller cap, one owner retains at most ``_RETENTION_FACTOR`` times that
-cap in records; finished records beyond it are evicted oldest first.
+A ``TaskStore`` holds every task record and is the single source of task state.
+``_TaskSupervisor`` applies the tasks/* operations to a store with compare-and-set
+writes, and keeps only process-local handles: the runner of each escalated task,
+the futures its handler waits on for input, and a watcher that cancels the task on
+shutdown or expiry. The first terminal write wins; later writes find the record
+terminal and stop.
 """
 
 import asyncio
+import copy
+import logging
 import time
 import uuid
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Literal
 
 from fastapi_mcp_router.exceptions import MCPError
 
+logger = logging.getLogger(__name__)
+
 TaskStatus = Literal["working", "input_required", "completed", "failed", "cancelled"]
 
 _TASK_TTL_MS = 3_600_000
-_RETENTION_FACTOR = 2
+_TASK_SHUTDOWN_POLL_SECONDS = 1.0
+"""Seconds between shutdown and expiry checks per running task; module-level so tests can shorten it."""
 _TERMINAL_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled"})
 _UNKNOWN_TASK_MESSAGE = "Unknown task"
 
@@ -33,23 +37,36 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-@dataclass
-class _TaskRecord:
-    """Mutable state of one task, owned by the manager."""
+@dataclass(frozen=True)
+class TaskRecord:
+    """JSON-serializable snapshot of one task, as persisted by a ``TaskStore``.
+
+    Attributes:
+        task_id: Unique task identifier.
+        owner: Caller that created the task; None for anonymous callers.
+        created_at: Creation time, ISO-8601 with milliseconds and a Z suffix.
+        last_updated_at: Time of the last status change, same format.
+        expires_at: Unix epoch seconds after which the task no longer exists.
+        status: Current task status.
+        input_requests: Outstanding input requests keyed by request key.
+        input_responses: Validated answers to input requests, keyed the same way. Cleared
+            when the same key is asked again or the task ends.
+        result: Final result once completed.
+        error: Error object once failed.
+        revision: Compare-and-set counter, incremented by every successful update.
+    """
 
     task_id: str
     owner: str | None
     created_at: str
     last_updated_at: str
-    created_monotonic: float
+    expires_at: float
     status: TaskStatus = "working"
     input_requests: dict[str, dict[str, object]] = field(default_factory=dict)
-    pending: dict[str, asyncio.Future[object]] = field(default_factory=dict)
-    validators: dict[str, Callable[[object], object]] = field(default_factory=dict)
+    input_responses: dict[str, object] = field(default_factory=dict)
     result: dict[str, object] | None = None
     error: dict[str, object] | None = None
-    runner: asyncio.Task[dict[str, object]] | None = None
-    finished_seq: int = 0
+    revision: int = 0
 
     @property
     def is_terminal(self) -> bool:
@@ -57,335 +74,716 @@ class _TaskRecord:
         return self.status in _TERMINAL_STATUSES
 
 
-class _TaskManager:
-    """Stores task records and applies the tasks/* operations to them."""
+class TaskStore(ABC):
+    """Abstract base class for MCP task record persistence.
+
+    Implementations must be safe for concurrent async access. All methods
+    are async to allow I/O-bound backends (Redis, database) without interface
+    changes. Backend exceptions propagate to the caller.
+
+    Example::
+
+        class RedisTaskStore(TaskStore):
+            async def get(self, task_id):
+                ...
+    """
+
+    @abstractmethod
+    async def create(self, record: TaskRecord, max_active: int | None) -> bool:
+        """Store a new record, enforcing the per-owner active-task cap.
+
+        Atomically drops expired records first. When ``max_active`` is set and the owner
+        already holds that many non-terminal records, nothing is stored. Anonymous callers
+        share one count. Otherwise the record is stored at revision 0 and the retention
+        bound applies: at most ``2 * max_active`` records per owner are kept, evicting that
+        owner's terminal records in finish order, never a non-terminal one.
+
+        Args:
+            record: Record to store.
+            max_active: Most non-terminal records one owner may hold; None is unlimited.
+
+        Returns:
+            True when stored, False when the owner is at the cap.
+
+        Raises:
+            ValueError: If a record with the same task_id already exists.
+
+        If cancelled, the record must be either visible to a subsequent `get` or never stored.
+        """
+
+    @abstractmethod
+    async def get(self, task_id: str) -> TaskRecord | None:
+        """Return a copy of the record, or None when absent or expired. No owner check."""
+
+    @abstractmethod
+    async def update(self, record: TaskRecord) -> TaskRecord | None:
+        """Compare-and-set on ``record.revision``.
+
+        Replaces only status, last_updated_at, input_requests, input_responses, result, and
+        error; task_id, owner, created_at, and expires_at never change.
+
+        Args:
+            record: Desired state, carrying the revision it was read at.
+
+        Returns:
+            The stored record at revision + 1, or None when the record is absent, expired,
+            terminal, or its revision differs.
+        """
+
+
+class InMemoryTaskStore(TaskStore):
+    """In-process task store. Holds no asyncio primitives and its methods never suspend."""
+
+    def __init__(self) -> None:
+        """Initialize an empty store."""
+        self._records: dict[str, TaskRecord] = {}
+        self._finished: dict[str | None, list[str]] = {}
+
+    def _drop(self, task_id: str) -> None:
+        record = self._records.pop(task_id)
+        finished = self._finished.get(record.owner)
+        if finished is not None and task_id in finished:
+            finished.remove(task_id)
+
+    def _mark_finished(self, record: TaskRecord) -> None:
+        self._finished.setdefault(record.owner, []).append(record.task_id)
+
+    async def create(self, record: TaskRecord, max_active: int | None) -> bool:
+        """Store a copy of the record at revision 0; see ``TaskStore.create``."""
+        now = time.time()
+        for task_id in [r.task_id for r in self._records.values() if now >= r.expires_at]:
+            self._drop(task_id)
+        if record.task_id in self._records:
+            raise ValueError(f"Task {record.task_id} already exists.")
+        owned = [r for r in self._records.values() if r.owner == record.owner]
+        if max_active is not None and sum(1 for r in owned if not r.is_terminal) >= max_active:
+            return False
+        stored = replace(copy.deepcopy(record), revision=0)
+        self._records[stored.task_id] = stored
+        if stored.is_terminal:
+            self._mark_finished(stored)
+        if max_active is not None:
+            finished = self._finished.get(stored.owner, [])
+            held = len(owned) + 1
+            while held > 2 * max_active and finished:
+                self._drop(finished[0])
+                held -= 1
+        return True
+
+    async def get(self, task_id: str) -> TaskRecord | None:
+        """Return a copy of the record; see ``TaskStore.get``."""
+        record = self._records.get(task_id)
+        if record is None or time.time() >= record.expires_at:
+            return None
+        return copy.deepcopy(record)
+
+    async def update(self, record: TaskRecord) -> TaskRecord | None:
+        """Compare-and-set on revision; see ``TaskStore.update``."""
+        stored = self._records.get(record.task_id)
+        if stored is None or time.time() >= stored.expires_at:
+            return None
+        if stored.is_terminal or stored.revision != record.revision:
+            return None
+        updated = replace(
+            stored,
+            status=record.status,
+            last_updated_at=record.last_updated_at,
+            input_requests=copy.deepcopy(record.input_requests),
+            input_responses=copy.deepcopy(record.input_responses),
+            result=copy.deepcopy(record.result),
+            error=copy.deepcopy(record.error),
+            revision=stored.revision + 1,
+        )
+        self._records[updated.task_id] = updated
+        if updated.is_terminal:
+            self._mark_finished(updated)
+        return copy.deepcopy(updated)
+
+
+_ELICITATION_ACTIONS = frozenset({"accept", "decline", "cancel"})
+
+
+def _validate_elicitation_response(client_response: object, requested_schema: dict) -> dict[str, object]:
+    """Validate a client elicitation answer and normalise it to action and content.
+
+    Args:
+        client_response: The client's answer: a dict with ``action`` and optional ``content``.
+        requested_schema: JSON Schema the accepted content must satisfy.
+
+    Returns:
+        Dict with ``action`` and ``content``.
+
+    Raises:
+        MCPError: -32602 if the answer is not an object, the action is unknown, or an
+            accepted answer lacks required content or has content that does not match the schema.
+    """
+    if not isinstance(client_response, dict):
+        raise MCPError(code=-32602, message="Elicitation response must be an object")
+    action = client_response.get("action", "cancel")
+    content = client_response.get("content")
+    if not isinstance(action, str) or action not in _ELICITATION_ACTIONS:
+        raise MCPError(
+            code=-32602,
+            message="Elicitation action must be one of: accept, decline, cancel",
+        )
+    # Validate content against requestedSchema only for accept action
+    if action == "accept":
+        if content is None:
+            if requested_schema.get("required"):
+                raise MCPError(
+                    code=-32602,
+                    message="Elicitation accept response requires content for the requested schema",
+                )
+        else:
+            _validate_elicitation_content(content, requested_schema)
+    return {"action": action, "content": content}
+
+
+def _validate_url_elicitation_response(answer: object) -> dict[str, object]:
+    """Validate a client URL-mode elicitation answer and reduce it to the action.
+
+    Args:
+        answer: The client's answer: a dict with ``action``. Any ``content`` is ignored.
+
+    Returns:
+        Dict with ``action`` only.
+
+    Raises:
+        MCPError: -32602 if the answer is not an object or the action is unknown.
+    """
+    if not isinstance(answer, dict):
+        raise MCPError(code=-32602, message="Elicitation response must be an object")
+    action = answer.get("action", "cancel")
+    if not isinstance(action, str) or action not in _ELICITATION_ACTIONS:
+        raise MCPError(
+            code=-32602,
+            message="Elicitation action must be one of: accept, decline, cancel",
+        )
+    return {"action": action}
+
+
+def _validate_elicitation_content(content: object, schema: dict) -> None:
+    """Validate elicitation content against a JSON Schema (limited checks).
+
+    Checks the top-level ``type``; required field presence for object schemas;
+    and enum/const membership (``enum`` or ``oneOf``/``anyOf`` ``const``) for
+    string properties and array items, keeping bool and number distinct
+    (``True`` never matches ``1``; ``1.0`` matches ``1``). Full JSON Schema
+    validation requires an external library not in scope.
+
+    Args:
+        content: The content value returned by the client.
+        schema: JSON Schema dict with optional ``type`` and ``properties``.
+
+    Raises:
+        MCPError: -32602 if content type or required properties do not match,
+            or if a field value is outside its allowed values.
+    """
+
+    def is_allowed(value: object, allowed: list) -> bool:
+        """Return True if an allowed value equals ``value`` and both or neither are bool."""
+        return any(isinstance(a, bool) == isinstance(value, bool) and a == value for a in allowed)
+
+    def allowed_values(field_schema: dict) -> list | None:
+        """Return values allowed via ``enum`` or ``oneOf``/``anyOf`` ``const``, or None."""
+        enum = field_schema.get("enum")
+        if isinstance(enum, list):
+            return enum
+        for key in ("oneOf", "anyOf"):
+            entries = field_schema.get(key)
+            if isinstance(entries, list):
+                consts = [e["const"] for e in entries if isinstance(e, dict) and "const" in e]
+                if consts:
+                    return consts
+        return None
+
+    schema_type = schema.get("type")
+    if schema_type == "object":
+        if not isinstance(content, dict):
+            raise MCPError(
+                code=-32602,
+                message=f"Elicitation content must be an object, got {type(content).__name__}",
+            )
+        required = schema.get("required", [])
+        if isinstance(required, list):
+            for field_name in required:
+                if field_name not in content:
+                    raise MCPError(
+                        code=-32602,
+                        message=f"Elicitation content missing required field: {field_name}",
+                    )
+        properties = schema.get("properties")
+        if isinstance(properties, dict):
+            for field_name, value in content.items():
+                prop = properties.get(field_name)
+                if not isinstance(prop, dict):
+                    continue
+                if prop.get("type") == "array" and isinstance(prop.get("items"), dict):
+                    allowed = allowed_values(prop["items"])
+                    multi = True
+                elif prop.get("type") == "string":
+                    allowed = allowed_values(prop)
+                    multi = False
+                else:
+                    continue
+                if allowed is None:
+                    continue
+                values = value if multi and isinstance(value, list) else [value]
+                if (multi and not isinstance(value, list)) or any(not is_allowed(v, allowed) for v in values):
+                    raise MCPError(
+                        code=-32602,
+                        message=(f"Elicitation content field {field_name!r} has a value outside the allowed values"),
+                    )
+    elif schema_type == "array":
+        if not isinstance(content, list):
+            raise MCPError(
+                code=-32602,
+                message=f"Elicitation content must be an array, got {type(content).__name__}",
+            )
+    elif schema_type == "string":
+        if not isinstance(content, str):
+            raise MCPError(
+                code=-32602,
+                message=f"Elicitation content must be a string, got {type(content).__name__}",
+            )
+    elif schema_type == "number":
+        if not isinstance(content, (int, float)):
+            raise MCPError(
+                code=-32602,
+                message=f"Elicitation content must be a number, got {type(content).__name__}",
+            )
+    elif schema_type == "boolean":
+        if not isinstance(content, bool):
+            raise MCPError(
+                code=-32602,
+                message=f"Elicitation content must be a boolean, got {type(content).__name__}",
+            )
+
+
+def _validate_sampling_response(answer: object) -> dict[str, object]:
+    """Return a sampling answer unchanged once it is known to be a JSON object."""
+    if not isinstance(answer, dict):
+        raise MCPError(code=-32602, message="Sampling response must be an object")
+    return answer
+
+
+def _validate_roots_response(answer: object) -> dict[str, object]:
+    """Return a roots answer unchanged once it is known to carry a roots list."""
+    if not isinstance(answer, dict) or not isinstance(answer.get("roots"), list):
+        raise MCPError(code=-32602, message="Roots response must be an object with a roots list")
+    return answer
+
+
+def _validate_input(request: Mapping[str, object], answer: object) -> object:
+    """Validate and normalise a client answer for an input request.
+
+    Dispatches on the request ``method`` and, for elicitation, on the params ``mode``.
+
+    Args:
+        request: Input request object with ``method`` and ``params``.
+        answer: The client's answer.
+
+    Returns:
+        The validated, normalised answer.
+
+    Raises:
+        MCPError: -32602 when the answer is invalid; -32603 when the request itself
+            is malformed, has an unknown method, or an unknown elicitation mode.
+    """
+    method = request.get("method")
+    params = request.get("params")
+    if method == "sampling/createMessage":
+        return _validate_sampling_response(answer)
+    if method == "roots/list":
+        return _validate_roots_response(answer)
+    if method == "elicitation/create" and isinstance(params, dict):
+        mode = params.get("mode", "form")
+        if mode == "url":
+            return _validate_url_elicitation_response(answer)
+        requested_schema = params.get("requestedSchema")
+        if mode == "form" and isinstance(requested_schema, dict):
+            return _validate_elicitation_response(answer, requested_schema)
+    logger.error("Cannot validate answer for malformed or unsupported input request: method=%r", method)
+    raise MCPError(code=-32603, message="Internal error")
+
+
+def _create_task_result(record: TaskRecord) -> dict[str, object]:
+    """Build the CreateTaskResult wire object.
+
+    Args:
+        record: The new task.
+
+    Returns:
+        Result with resultType "task".
+    """
+    return {
+        "resultType": "task",
+        "taskId": record.task_id,
+        "status": record.status,
+        "createdAt": record.created_at,
+        "lastUpdatedAt": record.last_updated_at,
+        "ttlMs": _TASK_TTL_MS,
+    }
+
+
+def _task_detail(record: TaskRecord) -> dict[str, object]:
+    """Build the tasks/get result wire object.
+
+    Args:
+        record: Task to describe.
+
+    Returns:
+        Result with resultType "complete" plus the status-specific field.
+    """
+    detail: dict[str, object] = {
+        "resultType": "complete",
+        "taskId": record.task_id,
+        "status": record.status,
+        "createdAt": record.created_at,
+        "lastUpdatedAt": record.last_updated_at,
+        "ttlMs": _TASK_TTL_MS,
+    }
+    if record.status == "input_required":
+        detail["inputRequests"] = dict(record.input_requests)
+    elif record.status == "completed":
+        detail["result"] = record.result
+    elif record.status == "failed":
+        detail["error"] = record.error
+    return detail
+
+
+_MAX_WRITE_ATTEMPTS = 100
+
+
+@dataclass
+class _Runtime:
+    """Process-local handles of one escalated task; every piece of task state lives in the store."""
+
+    runner: asyncio.Task[dict[str, object]]
+    expires_at: float
+    pending: dict[str, asyncio.Future[None]] = field(default_factory=dict)
+    watcher: asyncio.Task[None] | None = None
+
+
+class _TaskSupervisor:
+    """Applies the tasks/* operations to a ``TaskStore`` and supervises escalated runners.
+
+    Every write is a compare-and-set that re-reads and recomputes on conflict and stops
+    once the record is terminal or absent. ``on_change`` fires once per successful write.
+    """
 
     def __init__(
         self,
-        max_tasks_per_caller: int | None = None,
+        store: TaskStore,
         *,
-        on_change: Callable[[_TaskRecord], None] | None = None,
+        max_tasks_per_caller: int | None,
+        shutdown_event: asyncio.Event | None,
+        on_change: Callable[[TaskRecord], None],
     ) -> None:
-        """Initialize an empty manager.
+        """Initialize a supervisor over ``store``.
 
         Args:
+            store: Where every task record lives.
             max_tasks_per_caller: Most non-terminal tasks one owner may hold; None is unlimited.
-                One owner also retains at most twice this many records in total, so finished
-                records are evicted oldest first when a create would exceed that bound.
-            on_change: Called synchronously after each status change once its wire-visible
-                fields are written; not called on create or no-op paths. It must not raise.
+            shutdown_event: When set, running tasks are cancelled. Only ``is_set()`` is called,
+                so the event may belong to any event loop.
+            on_change: Called synchronously with the stored record after each successful write,
+                never on create or for a no-op. It must not raise.
         """
-        self._on_change = on_change
-        self._tasks: dict[str, _TaskRecord] = {}
-        self._by_owner: dict[str | None, dict[str, _TaskRecord]] = {}
-        self._active: dict[str | None, int] = {}
-        self._finish_count = 0
+        self._store = store
         self._max_tasks_per_caller = max_tasks_per_caller
+        self._shutdown_event = shutdown_event
+        self._on_change = on_change
+        self._runtimes: dict[str, _Runtime] = {}
+        self._create_cleanups: set[asyncio.Task[None]] = set()
 
-    def create(self, owner: str | None) -> _TaskRecord:
-        """Create and store a working task before returning it.
-
-        Expired records are swept first so they do not count against the cap. When the
-        owner already retains the maximum number of records, its oldest finished records
-        are evicted to make room.
+    async def start(self, owner: str | None, runner: asyncio.Task[dict[str, object]]) -> TaskRecord:
+        """Create a working task for ``owner`` and supervise its runner.
 
         Args:
-            owner: Caller identity the task is bound to
+            owner: Caller identity the task is bound to.
+            runner: The asyncio task running the handler.
 
         Returns:
-            The stored record, fetchable via ``get`` immediately
+            The stored record at revision 0.
 
         Raises:
-            MCPError: -32000 when the owner already holds the maximum number of non-terminal tasks
+            MCPError: -32000 when the owner already holds the maximum number of non-terminal tasks.
+            Exception: Store ``create`` exceptions propagate unchanged, after a best-effort
+                cancellation of the record they may have left behind (not for ``ValueError``).
         """
-        self._sweep()
-        owned = self._by_owner.get(owner, {})
-        if self._max_tasks_per_caller is not None:
-            if self._active.get(owner, 0) >= self._max_tasks_per_caller:
-                raise MCPError(code=-32000, message="Too many active tasks")
-            retained_max = self._max_tasks_per_caller * _RETENTION_FACTOR
-            if len(owned) >= retained_max:
-                finished = sorted((r for r in owned.values() if r.is_terminal), key=lambda r: r.finished_seq)
-                for old in finished[: len(owned) - retained_max + 1]:
-                    self._drop(old)
         now = _now_iso()
-        record = _TaskRecord(
+        record = TaskRecord(
             task_id=str(uuid.uuid4()),
             owner=owner,
             created_at=now,
             last_updated_at=now,
-            created_monotonic=time.monotonic(),
+            expires_at=time.time() + _TASK_TTL_MS / 1000,
         )
-        self._tasks[record.task_id] = record
-        self._by_owner.setdefault(owner, {})[record.task_id] = record
-        self._active[owner] = self._active.get(owner, 0) + 1
+        try:
+            created = await self._store.create(record, self._max_tasks_per_caller)
+        except ValueError:
+            raise
+        except (asyncio.CancelledError, Exception):
+            cleanup = asyncio.ensure_future(self._cancel_orphan(record.task_id))
+            self._create_cleanups.add(cleanup)
+            cleanup.add_done_callback(self._create_cleanups.discard)
+            await asyncio.shield(cleanup)
+            raise
+        if not created:
+            raise MCPError(code=-32000, message="Too many active tasks")
+        runtime = _Runtime(runner=runner, expires_at=record.expires_at)
+        runtime.watcher = asyncio.ensure_future(self._watch(record.task_id, runtime))
+        self._runtimes[record.task_id] = runtime
+        runner.add_done_callback(lambda _: self._release(record.task_id))
         return record
 
-    def get(self, task_id: str, owner: str | None) -> _TaskRecord:
-        """Look up a task for its owner after sweeping expired records.
+    async def _cancel_orphan(self, task_id: str) -> None:
+        """Best-effort ``cancelled`` write for a record whose creation was interrupted."""
+        try:
+            await self.finish(task_id, "cancelled")
+        except Exception:
+            logger.exception("Failed to cancel a task record left by an interrupted create")
+
+    async def get(self, task_id: str, owner: str | None) -> TaskRecord:
+        """Look up a task for its owner.
 
         Args:
-            task_id: Task identifier
-            owner: Caller identity making the request
+            task_id: Task identifier.
+            owner: Caller identity making the request.
 
         Returns:
-            The task record
+            The stored record.
 
         Raises:
-            MCPError: -32602 when the task is unknown, expired, or owned by another caller
+            MCPError: -32602 when the task is unknown, expired, or owned by another caller.
         """
-        self._sweep()
-        record = self._tasks.get(task_id)
+        record = await self._store.get(task_id)
         if record is None or record.owner != owner:
             raise MCPError(code=-32602, message=_UNKNOWN_TASK_MESSAGE)
         return record
 
-    def update(self, task_id: str, owner: str | None, input_responses: dict[str, object]) -> None:
-        """Deliver answers to parked input requests.
-
-        Unknown or already-answered keys are ignored, and terminal tasks are left untouched.
-        Every answer is validated first; one invalid answer rejects the whole call and
-        leaves all requests pending. When no request remains pending the task returns to working.
+    async def await_input(self, task_id: str, key: str, request: dict[str, object]) -> object:
+        """Park the task in input_required until ``answer`` supplies ``key``.
 
         Args:
-            task_id: Task identifier
-            owner: Caller identity making the request
-            input_responses: Answers keyed by input request key
-
-        Raises:
-            MCPError: -32602 when the task is unknown, expired, or foreign, or an answer is invalid
-        """
-        record = self.get(task_id, owner)
-        if record.is_terminal:
-            return
-        validated: dict[str, object] = {}
-        for key, answer in input_responses.items():
-            future = record.pending.get(key)
-            if future is None or future.done():
-                continue
-            validated[key] = record.validators[key](answer)
-        answered = False
-        for key, value in validated.items():
-            future = record.pending.pop(key)
-            record.validators.pop(key, None)
-            record.input_requests.pop(key, None)
-            future.set_result(value)
-            answered = True
-        if not answered:
-            return
-        if record.status == "input_required" and not record.pending:
-            record.status = "working"
-        record.last_updated_at = _now_iso()
-        self._notify_change(record)
-
-    def cancel(self, task_id: str, owner: str | None) -> None:
-        """Cancel a task; a no-op when it is already terminal.
-
-        Args:
-            task_id: Task identifier
-            owner: Caller identity making the request
-
-        Raises:
-            MCPError: -32602 when the task is unknown, expired, or foreign
-        """
-        record = self.get(task_id, owner)
-        self._cancel_record(record)
-
-    async def await_input(
-        self,
-        record: _TaskRecord,
-        key: str,
-        request: dict[str, object],
-        validate: Callable[[object], object] | None = None,
-    ) -> object:
-        """Park the task in input_required until ``update`` answers ``key``.
-
-        Args:
-            record: Task whose handler needs input
-            key: Input request key
-            request: Request object ({method, params}) shown under inputRequests
-            validate: Validates and normalises the answer in ``update``; it must raise
-                MCPError -32602 for a bad answer. Defaults to accepting any answer.
+            task_id: Task whose handler needs input.
+            key: Input request key.
+            request: Request object ({method, params}) shown under inputRequests.
 
         Returns:
-            The client's validated answer for ``key``
+            The answer stored under ``key``.
 
         Raises:
-            MCPError: -32602 when ``key`` already has a pending request
-            asyncio.CancelledError: When the task is cancelled or expires while waiting
+            MCPError: -32602 when ``key`` already has a pending request.
+            asyncio.CancelledError: When the task is absent or terminal, or ends while waiting.
         """
-        if record.is_terminal:
+        runtime = self._runtimes.get(task_id)
+        if runtime is None:
             raise asyncio.CancelledError
-        existing = record.pending.get(key)
+        existing = runtime.pending.get(key)
         if existing is not None and not existing.done():
             raise MCPError(code=-32602, message=f"Input request key {key!r} is already pending")
-        future: asyncio.Future[object] = asyncio.get_running_loop().create_future()
-        record.pending[key] = future
-        record.validators[key] = validate if validate is not None else (lambda answer: answer)
-        record.input_requests[key] = request
-        record.status = "input_required"
-        record.last_updated_at = _now_iso()
-        self._notify_change(record)
+        future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        runtime.pending[key] = future
+
+        def add_request(current: TaskRecord) -> TaskRecord | None:
+            if key in current.input_requests:
+                raise MCPError(code=-32602, message=f"Input request key {key!r} is already pending")
+            return replace(
+                current,
+                status="input_required",
+                last_updated_at=_now_iso(),
+                input_requests={**current.input_requests, key: request},
+                input_responses={k: v for k, v in current.input_responses.items() if k != key},
+            )
+
+        requested = False
         try:
-            return await future
+            if await self._write(task_id, add_request) is None:
+                raise asyncio.CancelledError
+            requested = True
+            await future
+            record = await self._store.get(task_id)
+            if record is None or key not in record.input_responses:
+                raise asyncio.CancelledError
+            return record.input_responses[key]
         finally:
-            if record.pending.get(key) is future:
-                del record.pending[key]
-                record.validators.pop(key, None)
-                record.input_requests.pop(key, None)
-                if record.status == "input_required" and not record.pending:
-                    record.status = "working"
-                    record.last_updated_at = _now_iso()
-                    self._notify_change(record)
+            if runtime.pending.get(key) is future:
+                del runtime.pending[key]
+            if requested:
+                await self._drop_request(task_id, key)
 
-    def complete(self, record: _TaskRecord, result: dict[str, object]) -> bool:
-        """Mark the task completed with the stamped tools/call result.
+    async def answer(self, task_id: str, owner: str | None, input_responses: dict[str, object]) -> None:
+        """Deliver answers to pending input requests (tasks/update).
+
+        Terminal tasks, and answers for keys that are no longer pending, are ignored. Every
+        answer is validated before anything is written, so one invalid answer rejects the call.
+        The task returns to working once no request remains pending.
 
         Args:
-            record: Task to finish
-            result: The tools/call result
+            task_id: Task identifier.
+            owner: Caller identity making the request.
+            input_responses: Answers keyed by input request key.
 
-        Returns:
-            True if this was the first terminal write
+        Raises:
+            MCPError: -32602 when the task is unknown, expired, or foreign, or an answer is invalid.
         """
+        record = await self.get(task_id, owner)
         if record.is_terminal:
-            return False
-        record.result = result
-        self._finish(record, "completed")
-        return True
+            return
 
-    def fail(self, record: _TaskRecord, code: int, message: str, data: dict[str, object] | None = None) -> bool:
-        """Mark the task failed with a JSON-RPC style error.
+        def record_answers(current: TaskRecord) -> TaskRecord | None:
+            keys = [key for key in input_responses if key in current.input_requests]
+            if not keys:
+                return None
+            validated = {key: _validate_input(current.input_requests[key], input_responses[key]) for key in keys}
+            remaining = {k: v for k, v in current.input_requests.items() if k not in validated}
+            return replace(
+                current,
+                status="working" if not remaining and current.status == "input_required" else current.status,
+                last_updated_at=_now_iso(),
+                input_requests=remaining,
+                input_responses={**current.input_responses, **validated},
+            )
 
-        Args:
-            record: Task to fail
-            code: Error code
-            message: Error message
-            data: Optional error data
+        stored = await self._write(task_id, record_answers)
+        runtime = self._runtimes.get(task_id)
+        if stored is None or runtime is None:
+            return
+        for key, future in list(runtime.pending.items()):
+            if key in stored.input_responses and key not in stored.input_requests and not future.done():
+                future.set_result(None)
 
-        Returns:
-            True if this was the first terminal write
-        """
-        if record.is_terminal:
-            return False
-        error: dict[str, object] = {"code": code, "message": message}
-        if data is not None:
-            error["data"] = data
-        record.error = error
-        self._finish(record, "failed")
-        return True
-
-    def mark_cancelled(self, record: _TaskRecord) -> bool:
-        """Mark the task cancelled without touching its runner.
+    async def cancel(self, task_id: str, owner: str | None) -> None:
+        """Cancel a task (tasks/cancel); a no-op when it is already terminal.
 
         Args:
-            record: Task to cancel
+            task_id: Task identifier.
+            owner: Caller identity making the request.
 
-        Returns:
-            True if this was the first terminal write
+        Raises:
+            MCPError: -32602 when the task is unknown, expired, or foreign.
         """
-        if record.is_terminal:
-            return False
-        self._finish(record, "cancelled")
-        return True
+        await self.get(task_id, owner)
+        try:
+            await self.finish(task_id, "cancelled")
+        finally:
+            # A shared store may already hold another process's terminal write; the local runner still stops.
+            runtime = self._runtimes.get(task_id)
+            if runtime is not None:
+                runtime.runner.cancel()
 
-    def create_result(self, record: _TaskRecord) -> dict[str, object]:
-        """Build the CreateTaskResult wire object.
+    async def finish(
+        self,
+        task_id: str,
+        status: TaskStatus,
+        *,
+        result: dict[str, object] | None = None,
+        error: dict[str, object] | None = None,
+    ) -> bool:
+        """Write a terminal status, clear input state, and cancel pending input waits.
 
         Args:
-            record: The new task
+            task_id: Task to finish.
+            status: Terminal status: completed, failed, or cancelled.
+            result: The tools/call result for a completed task.
+            error: The error object for a failed task.
 
         Returns:
-            Result with resultType "task"
+            True only when this call made the first terminal write.
         """
-        return {
-            "resultType": "task",
-            "taskId": record.task_id,
-            "status": record.status,
-            "createdAt": record.created_at,
-            "lastUpdatedAt": record.last_updated_at,
-            "ttlMs": _TASK_TTL_MS,
-        }
 
-    def detailed(self, record: _TaskRecord) -> dict[str, object]:
-        """Build the tasks/get result wire object.
+        def terminal(current: TaskRecord) -> TaskRecord | None:
+            return replace(
+                current,
+                status=status,
+                last_updated_at=_now_iso(),
+                input_requests={},
+                input_responses={},
+                result=result,
+                error=error,
+            )
 
-        Args:
-            record: Task to describe
+        stored = await self._write(task_id, terminal)
+        runtime = self._runtimes.get(task_id)
+        if runtime is not None:
+            self._cancel_pending(runtime)
+        return stored is not None
+
+    async def cancel_all(self) -> None:
+        """Cancel every supervised task and its runner, for router shutdown. Safe to call repeatedly."""
+        for task_id, runtime in list(self._runtimes.items()):
+            try:
+                await self.finish(task_id, "cancelled")
+            except Exception:
+                logger.exception("Failed to record task cancellation at shutdown")
+            runtime.runner.cancel()
+
+    async def _write(self, task_id: str, compute: Callable[[TaskRecord], TaskRecord | None]) -> TaskRecord | None:
+        """Apply ``compute`` to the stored record with compare-and-set, retrying on conflict.
 
         Returns:
-            Result with resultType "complete" plus the status-specific field
+            The stored record after a successful write, or None when the record is absent,
+            terminal, or ``compute`` returned None.
         """
-        detail: dict[str, object] = {
-            "resultType": "complete",
-            "taskId": record.task_id,
-            "status": record.status,
-            "createdAt": record.created_at,
-            "lastUpdatedAt": record.last_updated_at,
-            "ttlMs": _TASK_TTL_MS,
-        }
-        if record.status == "input_required":
-            detail["inputRequests"] = dict(record.input_requests)
-        elif record.status == "completed":
-            detail["result"] = record.result
-        elif record.status == "failed":
-            detail["error"] = record.error
-        return detail
+        for _ in range(_MAX_WRITE_ATTEMPTS):
+            current = await self._store.get(task_id)
+            if current is None or current.is_terminal:
+                return None
+            desired = compute(current)
+            if desired is None:
+                return None
+            stored = await self._store.update(desired)
+            if stored is not None:
+                self._on_change(stored)
+                return stored
+            await asyncio.sleep(0)
+        raise RuntimeError(f"Task {task_id} write lost the compare-and-set {_MAX_WRITE_ATTEMPTS} times in a row")
 
-    def _finish(self, record: _TaskRecord, status: TaskStatus) -> None:
-        """Apply a terminal status and release any parked input requests."""
-        self._active[record.owner] -= 1
-        self._finish_count += 1
-        record.finished_seq = self._finish_count
-        record.status = status
-        record.last_updated_at = _now_iso()
-        record.input_requests.clear()
-        for future in record.pending.values():
+    async def _drop_request(self, task_id: str, key: str) -> None:
+        """Remove ``key`` from the stored requests if it is still there, returning to working when none remain."""
+
+        def remove(current: TaskRecord) -> TaskRecord | None:
+            if key not in current.input_requests:
+                return None
+            remaining = {k: v for k, v in current.input_requests.items() if k != key}
+            return replace(
+                current,
+                status="working" if not remaining and current.status == "input_required" else current.status,
+                last_updated_at=_now_iso(),
+                input_requests=remaining,
+            )
+
+        await self._write(task_id, remove)
+
+    async def _watch(self, task_id: str, runtime: _Runtime) -> None:
+        """Cancel the task once the shutdown event is set or the task expires.
+
+        Polls instead of awaiting the event, so the event may belong to any event loop.
+        """
+        while not runtime.runner.done():
+            shutting_down = self._shutdown_event is not None and self._shutdown_event.is_set()
+            if shutting_down or time.time() >= runtime.expires_at:
+                try:
+                    await self.finish(task_id, "cancelled")
+                finally:
+                    runtime.runner.cancel()
+                return
+            await asyncio.sleep(_TASK_SHUTDOWN_POLL_SECONDS)
+
+    def _release(self, task_id: str) -> None:
+        """Drop the local handles of a finished runner; never touches the store."""
+        runtime = self._runtimes.pop(task_id, None)
+        if runtime is None:
+            return
+        if runtime.watcher is not None:
+            runtime.watcher.cancel()
+        self._cancel_pending(runtime)
+
+    @staticmethod
+    def _cancel_pending(runtime: _Runtime) -> None:
+        """Cancel every input wait of a task that can no longer receive answers."""
+        for future in runtime.pending.values():
             future.cancel()
-        record.pending.clear()
-        record.validators.clear()
-        self._notify_change(record)
-
-    def _notify_change(self, record: _TaskRecord) -> None:
-        """Report a completed state change to the ``on_change`` hook, if one is set."""
-        if self._on_change is not None:
-            self._on_change(record)
-
-    def cancel_all(self) -> None:
-        """Cancel every non-terminal task and its runner, for router shutdown."""
-        for record in list(self._tasks.values()):
-            self._cancel_record(record)
-
-    def _sweep(self) -> None:
-        """Expire every record past its lifetime, cancelling live runners."""
-        now = time.monotonic()
-        expired: list[_TaskRecord] = []
-        for record in self._tasks.values():
-            if (now - record.created_monotonic) * 1000 < _TASK_TTL_MS:
-                break
-            expired.append(record)
-        for record in expired:
-            self._expire(record)
-
-    def _cancel_record(self, record: _TaskRecord) -> None:
-        """Mark a non-terminal record cancelled and cancel its runner."""
-        if not self.mark_cancelled(record):
-            return
-        if record.runner is not None:
-            record.runner.cancel()
-
-    def _expire(self, record: _TaskRecord) -> None:
-        """Cancel the runner of an expired task and drop its record."""
-        self._cancel_record(record)
-        self._drop(record)
-
-    def _drop(self, record: _TaskRecord) -> None:
-        """Remove a terminal record from the store and its owner's index."""
-        self._tasks.pop(record.task_id, None)
-        owned = self._by_owner.get(record.owner)
-        if owned is None:
-            return
-        owned.pop(record.task_id, None)
-        if not owned:
-            del self._by_owner[record.owner]
-            self._active.pop(record.owner, None)
+        runtime.pending.clear()
