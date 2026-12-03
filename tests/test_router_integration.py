@@ -23,8 +23,8 @@ from fastapi_mcp_router import (
     __version__,
     create_mcp_router,
 )
-from fastapi_mcp_router.router import _SUPPORTED_PROTOCOL_VERSIONS, _negotiate_protocol_version
 from fastapi_mcp_router.session import SamplingManager
+from fastapi_mcp_router.stateless import _SUPPORTED_PROTOCOL_VERSIONS, _negotiate_protocol_version
 from fastapi_mcp_router.types import McpSessionData, ServerInfo
 
 # Test fixtures

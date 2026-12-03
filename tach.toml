@@ -1,5 +1,5 @@
 # Import boundaries between package modules (`uv run tach check --exact`).
-# Leaves (exceptions, protocol, types, telemetry) import nothing internal; router sits at the top.
+# Leaves (exceptions, protocol, types, telemetry, _version) import nothing internal; router sits at the top.
 source_roots = ["."]
 exclude = ["tests", "conformance", "examples", ".venv"]
 
@@ -14,6 +14,9 @@ path = "fastapi_mcp_router.types"
 depends_on = []
 [[modules]]
 path = "fastapi_mcp_router.telemetry"
+depends_on = []
+[[modules]]
+path = "fastapi_mcp_router._version"
 depends_on = []
 
 [[modules]]
@@ -43,7 +46,7 @@ path = "fastapi_mcp_router.methods"
 depends_on = [
   "fastapi_mcp_router.exceptions", "fastapi_mcp_router.protocol", "fastapi_mcp_router.registry",
   "fastapi_mcp_router.resources", "fastapi_mcp_router.session", "fastapi_mcp_router.stateless",
-  "fastapi_mcp_router.types",
+  "fastapi_mcp_router.types", "fastapi_mcp_router._version",
 ]
 
 [[modules]]
@@ -60,4 +63,5 @@ depends_on = [
   "fastapi_mcp_router.exceptions", "fastapi_mcp_router.protocol", "fastapi_mcp_router.types",
   "fastapi_mcp_router.tasks", "fastapi_mcp_router.resources", "fastapi_mcp_router.session",
   "fastapi_mcp_router.registry", "fastapi_mcp_router.prompts", "fastapi_mcp_router.router",
+  "fastapi_mcp_router._version",
 ]

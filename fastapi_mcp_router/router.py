@@ -1142,6 +1142,7 @@ class _ListenState:
         requested_task_ids: Task ids the client asked about, without duplicates.
         task_feed: This stream's in-process task notification feed.
         agreed_task_ids: Requested task ids that are owned and unexpired.
+        agreed_task_set: The agreed task ids as a set, for delivery checks.
         created_id: Id of the listen session once created, else None.
         listen_id: Id of the listen session the stream polls.
     """
@@ -1155,6 +1156,7 @@ class _ListenState:
     requested_task_ids: list[str]
     task_feed: list[dict] = field(default_factory=list)
     agreed_task_ids: list[str] = field(default_factory=list)
+    agreed_task_set: frozenset[str] = frozenset()
     created_id: str | None = None
     listen_id: str = ""
 
@@ -1180,7 +1182,7 @@ class _ListenState:
         if method == "notifications/resources/updated":
             return isinstance(message_params, dict) and message_params.get("uri") in self.watched_uris
         if method == _TASKS_NOTIFICATION_METHOD:
-            return isinstance(message_params, dict) and message_params.get("taskId") in self.agreed_task_ids
+            return isinstance(message_params, dict) and message_params.get("taskId") in self.agreed_task_set
         return method in self.wanted_methods
 
     def frames_for(self, messages: list[dict]) -> list[str]:
@@ -1562,9 +1564,6 @@ class _McpRuntime:
                 self._push_to_feed(feed, message, record.task_id)
         except Exception:
             logger.exception("Failed to queue task notification for task %s", task_log_tag(record.task_id))
-
-    def _task_supervisor_ref(self) -> _TaskSupervisor:
-        return cast(_TaskSupervisor, self._task_supervisor)
 
     def _warn_task_support_mismatch(self, tool_name: str, task_support: str) -> None:
         problem = _task_support_extension_problem(tool_name, task_support, self._task_supervisor is not None)
@@ -2645,10 +2644,6 @@ class _McpRuntime:
             offered["extensions"] = copy.deepcopy(self.extensions_snapshot)
         return offered
 
-    def _stateless_capabilities(self) -> dict[str, object]:
-        """Return the capabilities advertised by server/discover."""
-        return self._offered_capabilities()
-
     def _stateless_routable_methods(self) -> frozenset[str]:
         """Return every method a stateless request may be routed to."""
         methods = {"server/discover"} | {
@@ -3152,7 +3147,7 @@ class _McpRuntime:
     async def _handle_server_discover(self, call: _MethodCall) -> dict | Response:
         """Answer server/discover with the stateless capabilities."""
         logger.info("Handling server/discover request")
-        return handle_server_discover(self._stateless_capabilities(), self.server_info)
+        return handle_server_discover(self._offered_capabilities(), self.server_info)
 
     async def _handle_tools_list(self, call: _MethodCall) -> dict | Response:
         """Answer tools/list, minus the tools the filter hides from this connection."""
@@ -4152,6 +4147,7 @@ class _McpRuntime:
         owned_records = await self._owned_task_records(state)
         # No await from here to the first yield: agreement, purging and snapshots are atomic.
         state.agreed_task_ids.extend(owned_records)
+        state.agreed_task_set = frozenset(state.agreed_task_ids)
         for task_id in state.requested_task_ids:
             if task_id not in owned_records:
                 self._unregister_task_feed(task_id, state.task_feed)
@@ -4170,7 +4166,7 @@ class _McpRuntime:
         owned_records: dict[str, TaskRecord] = {}
         for task_id in state.requested_task_ids:
             try:
-                owned_records[task_id] = await self._task_supervisor_ref().get(task_id, state.caller)
+                owned_records[task_id] = await cast(_TaskSupervisor, self._task_supervisor).get(task_id, state.caller)
             except MCPError:
                 continue
         return owned_records

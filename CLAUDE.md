@@ -51,7 +51,7 @@ Imports flow downward from `router.py` to the leaf modules. `tach.toml` is the s
 - **session.py**: session stores, `SamplingManager`, and `ToolContext`.
 - **tasks.py**: task stores and `_TaskSupervisor`, which runs tasks and syncs cancels and answers across workers through the store.
 - **resources.py**, **prompts.py**: resource and prompt registries.
-- **types.py**, **exceptions.py**, **protocol.py**, **telemetry.py**: leaf modules for models, errors, JSON-RPC formatting, and optional OTel.
+- **types.py**, **exceptions.py**, **protocol.py**, **telemetry.py**, **_version.py**: leaf modules for models, errors, JSON-RPC formatting, optional OTel, and the package version.
 
 `MCPError` is a protocol error (JSON-RPC error codes); `ToolError` is a business error returned as `isError: true` so the LLM can recover.
 

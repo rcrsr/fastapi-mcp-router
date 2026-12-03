@@ -6,7 +6,7 @@ transport, negotiating MCP protocol versions 2025-11-25, 2025-06-18, and
 2025-03-26.
 """
 
-__version__ = "0.4.0"
+from fastapi_mcp_router._version import __version__ as __version__
 
 # Public API exports
 from fastapi_mcp_router.exceptions import MCPError, TaskExistsError, ToolError

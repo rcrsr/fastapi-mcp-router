@@ -24,7 +24,6 @@ from fastapi_mcp_router.registry import MCPToolRegistry
 from fastapi_mcp_router.session import _normalise_log_level
 
 # Longest requestState accepted or issued, checked before any decoding.
-# Longest requestState accepted or issued, checked before any decoding.
 _MAX_REQUEST_STATE_CHARS = 64 * 1024
 
 

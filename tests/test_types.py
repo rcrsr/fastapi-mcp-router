@@ -10,7 +10,9 @@ import json
 import pickle
 import re
 from datetime import datetime
+from importlib.metadata import PackageNotFoundError
 from typing import cast
+from unittest.mock import patch
 from uuid import UUID
 
 import pytest
@@ -543,6 +545,17 @@ def test_handle_initialize_merges_valid_server_icons() -> None:
     result = handle_initialize({}, "2025-06-18", server_info)
     merged_server_info = cast("dict[str, object]", result["serverInfo"])
     assert merged_server_info["icons"] == server_info["icons"]
+
+
+@pytest.mark.unit
+def test_handle_initialize_reports_package_version_without_dist_info() -> None:
+    def _missing(_name: str) -> str:
+        raise PackageNotFoundError(_name)
+
+    with patch("importlib.metadata.version", _missing):
+        result = handle_initialize({}, "2025-06-18")
+    merged_server_info = cast("dict[str, object]", result["serverInfo"])
+    assert merged_server_info["version"] == fastapi_mcp_router.__version__
 
 
 @pytest.mark.unit

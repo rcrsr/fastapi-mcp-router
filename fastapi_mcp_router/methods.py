@@ -9,12 +9,12 @@ HTTP, sessions, or streams.
 """
 
 from collections.abc import AsyncGenerator, Collection, Sequence
-from importlib import metadata
 from typing import cast
 
 from fastapi import BackgroundTasks, Request
 from pydantic import BaseModel, ValidationError
 
+from fastapi_mcp_router._version import __version__
 from fastapi_mcp_router.exceptions import MCPError, ToolError, _InvalidToolArguments
 from fastapi_mcp_router.protocol import paginate
 from fastapi_mcp_router.registry import MCPToolRegistry, _json_text, _structured_result, _unknown_tool_error
@@ -323,7 +323,7 @@ def _merged_server_info(server_info: ServerInfo | None) -> dict[str, object]:
         except ValidationError as e:
             raise MCPError(code=-32602, message=f"Invalid server_info icon: {e}") from e
 
-    default_info: dict[str, object] = {"name": "fastapi-mcp-router", "version": metadata.version("fastapi-mcp-router")}
+    default_info: dict[str, object] = {"name": "fastapi-mcp-router", "version": __version__}
     return {**default_info, **(server_info or {})}
 
 

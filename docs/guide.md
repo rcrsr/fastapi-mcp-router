@@ -4,17 +4,17 @@ This guide explains the concepts, patterns, and features of fastapi-mcp-router. 
 
 ## Architecture
 
-The package contains 10 modules with a strict dependency flow:
+The package contains 13 modules with a strict dependency flow. `tach.toml` lists every allowed import.
 
 ```
-router.py --> registry.py --> exceptions.py
-   |              |
-   |--> session.py --> types.py, exceptions.py
-   |--> resources.py --> exceptions.py
-   |--> prompts.py --> exceptions.py
+router.py --> methods.py --> stateless.py --> registry.py --> session.py
+   |              |               |               |
+   |              |               |--> protocol.py, exceptions.py
+   |              |--> resources.py, types.py, _version.py
+   |--> tasks.py --> exceptions.py
+   |--> prompts.py --> registry.py, session.py
    |--> telemetry.py (leaf, zero internal imports)
-   |--> protocol.py
-   |--> types.py
+   |--> protocol.py, types.py, exceptions.py
 ```
 
 All MCP communication flows through a single prefix (e.g., `/mcp`) using JSON-RPC 2.0 method routing over HTTP. The library supports two modes:
