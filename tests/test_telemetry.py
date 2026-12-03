@@ -17,7 +17,7 @@ import pytest_asyncio
 from fastapi import FastAPI
 from opentelemetry import baggage, context, trace
 
-from fastapi_mcp_router import MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router import MCPToolRegistry, TelemetryConfig, create_mcp_router
 from fastapi_mcp_router.telemetry import trace_context_from_meta
 
 # ---------------------------------------------------------------------------
@@ -81,7 +81,7 @@ def _tools_call_body(tool_name: str, args: dict) -> dict:
 def test_get_tracer_returns_none_when_disabled() -> None:
     """get_tracer(enable=False) returns None regardless of OTel availability.
 
-    Covers AC-11: enable_telemetry=False suppresses all MCP spans.
+    TelemetryConfig(enabled=False) suppresses all MCP spans.
     """
     from fastapi_mcp_router.telemetry import get_tracer
 
@@ -135,7 +135,7 @@ def test_get_tracer_returns_tracer_when_otel_available() -> None:
 def test_get_meter_returns_none_when_disabled() -> None:
     """get_meter(enable=False) returns None regardless of OTel availability.
 
-    Covers AC-11: enable_telemetry=False suppresses all MCP metrics.
+    TelemetryConfig(enabled=False) suppresses all MCP metrics.
     """
     from fastapi_mcp_router.telemetry import get_meter
 
@@ -218,7 +218,7 @@ def test_get_tracer_and_get_meter_callable_without_otel() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Unit test: AC-27 -- enable_telemetry=True, no TracerProvider -> no error
+# Unit test: TelemetryConfig(enabled=True), no TracerProvider -> no error
 # ---------------------------------------------------------------------------
 
 
@@ -226,7 +226,7 @@ def test_get_tracer_and_get_meter_callable_without_otel() -> None:
 def test_get_tracer_with_noop_provider_returns_object() -> None:
     """get_tracer with a mocked NoOp-style provider returns a tracer object without error.
 
-    Covers AC-27: enable_telemetry=True with no real TracerProvider produces no errors.
+    TelemetryConfig(enabled=True) with no real TracerProvider produces no errors.
     The router treats whatever tracer is returned as valid (NonRecordingSpan equivalent).
     """
     from fastapi_mcp_router.telemetry import get_tracer
@@ -286,7 +286,7 @@ async def test_tools_call_span_has_correct_attributes(
 
     with patch("fastapi_mcp_router.router.get_tracer", return_value=mock_tracer):
         fastapi_app = FastAPI()
-        mcp_router = create_mcp_router(telemetry_registry, enable_telemetry=True)
+        mcp_router = create_mcp_router(telemetry_registry, telemetry=TelemetryConfig(enabled=True))
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
         transport = httpx2.ASGITransport(app=fastapi_app)
@@ -306,18 +306,18 @@ async def test_tools_call_span_has_correct_attributes(
 
 
 # ---------------------------------------------------------------------------
-# Integration test: AC-11 -- enable_telemetry=False suppresses spans
+# Integration test: TelemetryConfig(enabled=False) suppresses spans
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_enable_telemetry_false_suppresses_spans(
+async def test_telemetry_config_disabled_suppresses_spans(
     telemetry_registry: MCPToolRegistry,
 ) -> None:
-    """enable_telemetry=False means get_tracer returns None and no span is created.
+    """TelemetryConfig(enabled=False) means get_tracer returns None and no span is created.
 
-    Covers AC-11: enable_telemetry=False suppresses all MCP spans even with
+    TelemetryConfig(enabled=False) suppresses all MCP spans even with
     opentelemetry-api conceptually available.
     """
     mock_trace_module = MagicMock()
@@ -326,8 +326,8 @@ async def test_enable_telemetry_false_suppresses_spans(
 
     with patch("fastapi_mcp_router.telemetry._otel_trace", mock_trace_module):
         fastapi_app = FastAPI()
-        # enable_telemetry=False must prevent get_tracer from calling trace.get_tracer.
-        mcp_router = create_mcp_router(telemetry_registry, enable_telemetry=False)
+        # TelemetryConfig(enabled=False) must prevent get_tracer from calling trace.get_tracer.
+        mcp_router = create_mcp_router(telemetry_registry, telemetry=TelemetryConfig(enabled=False))
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
         transport = httpx2.ASGITransport(app=fastapi_app)
@@ -367,7 +367,7 @@ async def test_request_counter_incremented_with_rpc_method(
         patch("fastapi_mcp_router.router.get_meter", return_value=mock_meter),
     ):
         fastapi_app = FastAPI()
-        mcp_router = create_mcp_router(telemetry_registry, enable_telemetry=True)
+        mcp_router = create_mcp_router(telemetry_registry, telemetry=TelemetryConfig(enabled=True))
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
         transport = httpx2.ASGITransport(app=fastapi_app)
@@ -407,7 +407,7 @@ async def test_request_counter_incremented_for_initialize(
         patch("fastapi_mcp_router.router.get_meter", return_value=mock_meter),
     ):
         fastapi_app = FastAPI()
-        mcp_router = create_mcp_router(telemetry_registry, enable_telemetry=True)
+        mcp_router = create_mcp_router(telemetry_registry, telemetry=TelemetryConfig(enabled=True))
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
         transport = httpx2.ASGITransport(app=fastapi_app)
@@ -447,7 +447,7 @@ async def test_span_creation_failure_does_not_break_request(
 
     with patch("fastapi_mcp_router.router.get_tracer", return_value=broken_tracer):
         fastapi_app = FastAPI()
-        mcp_router = create_mcp_router(telemetry_registry, enable_telemetry=True)
+        mcp_router = create_mcp_router(telemetry_registry, telemetry=TelemetryConfig(enabled=True))
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
         transport = httpx2.ASGITransport(app=fastapi_app)
@@ -466,7 +466,7 @@ async def test_span_creation_failure_does_not_break_request(
 
 
 # ---------------------------------------------------------------------------
-# Integration test: AC-27 -- enable_telemetry=True, NoOp provider -> no errors
+# Integration test: TelemetryConfig(enabled=True), NoOp provider -> no errors
 # ---------------------------------------------------------------------------
 
 
@@ -475,9 +475,9 @@ async def test_span_creation_failure_does_not_break_request(
 async def test_noop_tracer_produces_no_errors(
     telemetry_registry: MCPToolRegistry,
 ) -> None:
-    """enable_telemetry=True with a NoOp-style tracer produces no errors.
+    """TelemetryConfig(enabled=True) with a NoOp-style tracer produces no errors.
 
-    Covers AC-27: NoOp tracer (NonRecordingSpan equivalent) does not raise
+    A NoOp tracer (NonRecordingSpan equivalent) does not raise
     and the JSON-RPC response is still delivered correctly.
     """
     # A NoOp tracer's span has set_attribute as a no-op.
@@ -491,7 +491,7 @@ async def test_noop_tracer_produces_no_errors(
 
     with patch("fastapi_mcp_router.router.get_tracer", return_value=noop_tracer):
         fastapi_app = FastAPI()
-        mcp_router = create_mcp_router(telemetry_registry, enable_telemetry=True)
+        mcp_router = create_mcp_router(telemetry_registry, telemetry=TelemetryConfig(enabled=True))
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
         transport = httpx2.ASGITransport(app=fastapi_app)
@@ -528,7 +528,7 @@ async def test_tracer_receives_start_as_current_span_call_per_tools_call(
 
     with patch("fastapi_mcp_router.router.get_tracer", return_value=mock_tracer):
         fastapi_app = FastAPI()
-        mcp_router = create_mcp_router(telemetry_registry, enable_telemetry=True)
+        mcp_router = create_mcp_router(telemetry_registry, telemetry=TelemetryConfig(enabled=True))
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
         transport = httpx2.ASGITransport(app=fastapi_app)
@@ -567,7 +567,7 @@ async def test_non_tools_call_methods_do_not_create_span(
 
     with patch("fastapi_mcp_router.router.get_tracer", return_value=mock_tracer):
         fastapi_app = FastAPI()
-        mcp_router = create_mcp_router(telemetry_registry, enable_telemetry=True)
+        mcp_router = create_mcp_router(telemetry_registry, telemetry=TelemetryConfig(enabled=True))
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
         transport = httpx2.ASGITransport(app=fastapi_app)
@@ -690,10 +690,10 @@ async def _post_trace_probe(
     *,
     meta: dict | None,
     version: str,
-    enable_telemetry: bool = True,
-    router_options: dict | None = None,
+    telemetry: TelemetryConfig | None = None,
     tracer: MagicMock | None = None,
     second_without_meta: bool = False,
+    seen_baggage: list[object] | None = None,
 ) -> list[int]:
     """Call a tool that reports the current trace id and return the reported ids."""
     registry = MCPToolRegistry()
@@ -701,6 +701,8 @@ async def _post_trace_probe(
     @registry.tool()
     async def probe() -> str:
         """Return the current trace id."""
+        if seen_baggage is not None:
+            seen_baggage.append(baggage.get_baggage("user"))
         return str(_current_trace_id())
 
     params: dict = {"name": "probe", "arguments": {}}
@@ -723,9 +725,7 @@ async def _post_trace_probe(
         patcher.start()
     try:
         app = FastAPI()
-        app.include_router(
-            create_mcp_router(registry, enable_telemetry=enable_telemetry, **(router_options or {})), prefix="/mcp"
-        )
+        app.include_router(create_mcp_router(registry, telemetry=telemetry), prefix="/mcp")
         transport = httpx2.ASGITransport(app=app)
         async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
             bodies = [body]
@@ -764,8 +764,12 @@ async def test_tools_call_without_meta_after_meta_sees_no_trace() -> None:
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_tools_call_meta_ignored_when_telemetry_disabled() -> None:
-    """enable_telemetry=False leaves the tool with no trace context."""
-    ids = await _post_trace_probe(meta={"traceparent": _TRACEPARENT}, version="2025-06-18", enable_telemetry=False)
+    """TelemetryConfig(enabled=False) leaves the tool with no trace context."""
+    ids = await _post_trace_probe(
+        meta={"traceparent": _TRACEPARENT},
+        version="2025-06-18",
+        telemetry=TelemetryConfig(enabled=False),
+    )
 
     assert ids == [0]
 
@@ -775,10 +779,31 @@ async def test_tools_call_meta_ignored_when_telemetry_disabled() -> None:
 async def test_tools_call_meta_ignored_when_extract_trace_context_disabled() -> None:
     """extract_trace_context=False leaves the tool with no trace context."""
     ids = await _post_trace_probe(
-        meta={"traceparent": _TRACEPARENT}, version="2025-06-18", router_options={"extract_trace_context": False}
+        meta={"traceparent": _TRACEPARENT},
+        version="2025-06-18",
+        telemetry=TelemetryConfig(extract_trace_context=False),
     )
 
     assert ids == [0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+@pytest.mark.parametrize(("extract_baggage", "expected"), [(False, None), (True, "alice")])
+async def test_tools_call_meta_baggage_follows_extract_baggage_setting(
+    extract_baggage: bool, expected: str | None
+) -> None:
+    """Baggage reaches the tool only when TelemetryConfig opts in."""
+    seen: list[object] = []
+
+    await _post_trace_probe(
+        meta={"traceparent": _TRACEPARENT, "baggage": "user=alice"},
+        version="2025-06-18",
+        telemetry=TelemetryConfig(extract_baggage=extract_baggage),
+        seen_baggage=seen,
+    )
+
+    assert seen == [expected]
 
 
 @pytest.mark.asyncio

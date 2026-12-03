@@ -97,9 +97,9 @@ from fastapi_mcp_router.tasks import (
     _TERMINAL_STATUSES,
     TASKS_EXTENSION,
     InMemoryTaskStore,
+    TaskConfig,
     TaskRecord,
     TaskStatus,
-    TaskStore,
     _create_task_result,
     _task_detail,
     _TaskSupervisor,
@@ -109,6 +109,8 @@ from fastapi_mcp_router.tasks import (
 )
 from fastapi_mcp_router.telemetry import get_meter, get_tracer, trace_context_from_meta
 from fastapi_mcp_router.types import (
+    _DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER,
+    _MIN_REQUEST_STATE_SECRET_BYTES,
     AudioContent,
     EmbeddedResource,
     EventSubscriber,
@@ -117,6 +119,8 @@ from fastapi_mcp_router.types import (
     McpSessionData,
     ResourceLinkContent,
     ServerInfo,
+    StatelessConfig,
+    TelemetryConfig,
     TextContent,
     any_json_output_supported,
     icons_supported,
@@ -142,12 +146,9 @@ CompletionHandler = Callable[[dict, dict], Awaitable[dict[str, object]]]
 
 _ELICITATION_TIMEOUT = 30.0
 
-# Default lifetime of a requestState token; older tokens are rejected.
-_DEFAULT_REQUEST_STATE_TTL_SECONDS = 300
 # Longest requestState accepted or issued, checked before any decoding.
 _MAX_REQUEST_STATE_CHARS = 64 * 1024
 _REQUEST_STATE_VERSION = 2
-_MIN_REQUEST_STATE_SECRET_BYTES = 32
 _INVALID_REQUEST_STATE = "Invalid or expired requestState"
 
 # Notifications dispatched to a handler; every other notification is ignored.
@@ -195,8 +196,6 @@ _SSE_POLL_SECONDS = 1.0
 """Seconds per legacy SSE stream tick; shutdown is noticed within one tick. Module-level so tests can shorten it."""
 _SSE_KEEPALIVE_TICKS = 30
 """Ticks of ``_SSE_POLL_SECONDS`` between legacy SSE keepalive comments."""
-_DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER = 10
-_DEFAULT_MAX_TASKS_PER_CALLER = 100
 
 # Capability name -> stateless methods it makes routable. The single source for
 # both the routable method set and the server/discover capabilities.
@@ -1395,15 +1394,10 @@ def create_mcp_router(
     sampling_enabled: bool = False,
     completion_handler: Callable[..., Awaitable[object]] | None = None,
     legacy_sse: bool = False,
-    enable_telemetry: bool = True,
-    extract_trace_context: bool = True,
-    extract_baggage: bool = False,
     shutdown_event: asyncio.Event | None = None,
-    request_state_secret: str | bytes | None = None,
-    request_state_ttl_seconds: int = _DEFAULT_REQUEST_STATE_TTL_SECONDS,
-    max_listen_streams_per_caller: int | None = _DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER,
-    max_tasks_per_caller: int | None = _DEFAULT_MAX_TASKS_PER_CALLER,
-    task_store: TaskStore | None = None,
+    stateless: StatelessConfig | None = None,
+    tasks: TaskConfig | None = None,
+    telemetry: TelemetryConfig | None = None,
 ) -> APIRouter:
     """
     Create FastAPI router for MCP protocol.
@@ -1480,14 +1474,6 @@ def create_mcp_router(
         sampling_enabled: If True, enables server-to-client sampling. Requires
             session_store.
         legacy_sse: If True, also registers the legacy SSE GET endpoint.
-        enable_telemetry: If True (default), emits OpenTelemetry spans and metrics
-            when opentelemetry-api is installed.
-        extract_trace_context: If True (default), `traceparent` and `tracestate`
-            in a tools/call `params._meta` become the parent of the tool span.
-            Client-controlled; set False when clients are untrusted.
-        extract_baggage: If True, `baggage` in `params._meta` is extracted too
-            (default False, since it propagates to downstream services). Only
-            applies when `extract_trace_context` and `enable_telemetry` are true.
         shutdown_event: Optional asyncio.Event that signals SSE generators to
             exit gracefully. When set, both legacy SSE generators
             (store_event_stream and event_stream) break their loops and yield
@@ -1497,29 +1483,12 @@ def create_mcp_router(
             tasks may run on, any event loop. If None (default), generators
             run until client disconnect. MCPRouter creates and manages this
             automatically via its shutdown() method.
-        request_state_secret: HMAC key signing the requestState returned with
-            stateless input_required results. A str is encoded as UTF-8 and the
-            key must be at least 32 bytes. If None, a random key is generated
-            per router and a warning is logged on the first input_required
-            result: set an explicit secret when running multiple workers or
-            Lambda, where requests of one call may reach different processes.
-        request_state_ttl_seconds: Seconds a requestState token stays valid
-            (default 300). Tokens are signed, not encrypted, and not single-use,
-            so a token can be replayed until it expires.
-        max_listen_streams_per_caller: Maximum concurrently open
-            subscriptions/listen streams per caller (default 10); None means
-            unlimited. Anonymous callers share one count. Over the limit the
-            request fails with -32000 at HTTP 429. The count is per process
-            (per worker), not shared across workers.
-        max_tasks_per_caller: Maximum non-terminal tasks one caller may hold
-            when the tasks extension is enabled (default 100); None means
-            unlimited. Anonymous callers share one count. Over the limit
-            ``ctx.start_task()`` raises MCPError -32000, which fails the call.
-            The cap is enforced by the task store, so it is shared by every
-            router that uses the same store.
-        task_store: Where task records live when the tasks extension is
-            enabled. Defaults to an in-process store, which makes tasks
-            per-process. Requires TASKS_EXTENSION in ``extensions``.
+        stateless: Stateless request handling settings. None uses StatelessConfig
+            defaults; see StatelessConfig.
+        tasks: Tasks extension settings. None uses TaskConfig defaults; see
+            TaskConfig. Requires TASKS_EXTENSION in ``extensions``.
+        telemetry: OpenTelemetry settings. None uses TelemetryConfig defaults;
+            see TelemetryConfig.
 
     Returns:
         Configured APIRouter with POST endpoint at route "". When included
@@ -1530,11 +1499,8 @@ def create_mcp_router(
         ValueError: If sampling_enabled=True and session_store is None.
         ValueError: If oauth_resource_metadata is missing "resource" or
             "authorization_servers" keys.
-        ValueError: If request_state_secret is shorter than 32 bytes.
-        ValueError: If request_state_ttl_seconds is not greater than 0.
-        ValueError: If max_listen_streams_per_caller is not a positive int or None.
-        ValueError: If max_tasks_per_caller is not a positive int or None.
-        ValueError: If task_store is given without the tasks extension.
+        ValueError: If tasks is given without the tasks extension.
+        ValueError: If stateless.max_listen_streams_per_caller is not the default and session_store is None.
 
     Example:
         >>> from fastapi import FastAPI, HTTPException
@@ -1577,29 +1543,22 @@ def create_mcp_router(
     if sampling_enabled and session_store is None:
         raise ValueError("sampling_enabled=True requires session_store to be provided.")
 
-    if request_state_secret is None:
+    stateless = stateless if stateless is not None else StatelessConfig()
+    telemetry = telemetry if telemetry is not None else TelemetryConfig()
+    if session_store is None and stateless.max_listen_streams_per_caller != _DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER:
+        raise ValueError(
+            "StatelessConfig.max_listen_streams_per_caller requires session_store; "
+            "subscriptions/listen is only served with a session store."
+        )
+    configured_secret = stateless.request_state_secret
+    if configured_secret is None:
         state_secret = secrets.token_bytes(_MIN_REQUEST_STATE_SECRET_BYTES)
-    elif isinstance(request_state_secret, str):
-        state_secret = request_state_secret.encode()
+    elif isinstance(configured_secret, str):
+        state_secret = configured_secret.encode()
     else:
-        state_secret = request_state_secret
-    if len(state_secret) < _MIN_REQUEST_STATE_SECRET_BYTES:
-        raise ValueError(f"request_state_secret must be at least {_MIN_REQUEST_STATE_SECRET_BYTES} bytes.")
-    _secret_warning_pending = request_state_secret is None
+        state_secret = configured_secret
+    _secret_warning_pending = configured_secret is None
     _task_support_warned: set[str] = set()
-    state_ttl = request_state_ttl_seconds
-    if request_state_ttl_seconds <= 0:
-        raise ValueError("request_state_ttl_seconds must be greater than 0.")
-    if max_listen_streams_per_caller is not None and (
-        isinstance(max_listen_streams_per_caller, bool)
-        or not isinstance(max_listen_streams_per_caller, int)
-        or max_listen_streams_per_caller <= 0
-    ):
-        raise ValueError("max_listen_streams_per_caller must be a positive int or None.")
-    if max_tasks_per_caller is not None and (
-        isinstance(max_tasks_per_caller, bool) or not isinstance(max_tasks_per_caller, int) or max_tasks_per_caller <= 0
-    ):
-        raise ValueError("max_tasks_per_caller must be a positive int or None.")
     # Open listen streams per caller key; in-process only, so the cap applies per worker.
     open_listen_streams: dict[str | None, int] = {}
 
@@ -1616,8 +1575,8 @@ def create_mcp_router(
             raise ValueError(f"Invalid server_info icon: {e}") from e
 
     extensions_snapshot = _snapshot_extensions(extensions)
-    if task_store is not None and TASKS_EXTENSION not in extensions_snapshot:
-        raise ValueError(f"task_store requires the {TASKS_EXTENSION} extension.")
+    if tasks is not None and TASKS_EXTENSION not in extensions_snapshot:
+        raise ValueError(f"tasks requires the {TASKS_EXTENSION} extension.")
     # Per-stream task notification feeds, keyed by task id. In-process only: each stream feeds on this
     # router's own writes.
     task_feeds: dict[str, list[list[dict]]] = {}
@@ -1666,8 +1625,8 @@ def create_mcp_router(
 
     _task_supervisor = (
         _TaskSupervisor(
-            task_store if task_store is not None else InMemoryTaskStore(),
-            max_tasks_per_caller=max_tasks_per_caller,
+            tasks.store if tasks is not None and tasks.store is not None else InMemoryTaskStore(),
+            max_tasks_per_caller=(tasks if tasks is not None else TaskConfig()).max_per_caller,
             shutdown_event=shutdown_event,
             on_change=_on_task_change,
         )
@@ -1686,8 +1645,8 @@ def create_mcp_router(
     for registered in registry.get_raw_tools():
         _warn_task_support_mismatch(registered.name, registered.task_support)
 
-    _tracer: Any = get_tracer(enable_telemetry)
-    _meter: Any = get_meter(enable_telemetry)
+    _tracer: Any = get_tracer(telemetry.enabled)
+    _meter: Any = get_meter(telemetry.enabled)
 
     _request_counter: Any = None
     if _meter is not None:
@@ -3084,7 +3043,7 @@ def create_mcp_router(
         issued_pending: dict[str, str] = {}
         if isinstance(state, str):
             carried, issued_pending = _answers_from_request_state(
-                state, state_secret, method, name, arguments, caller, state_ttl
+                state, state_secret, method, name, arguments, caller, stateless.request_state_ttl_seconds
             )
             for carried_key, entry in carried.items():
                 answers[carried_key] = entry["answer"]
@@ -3300,8 +3259,8 @@ def create_mcp_router(
             # The inbound _meta trace context is entered first so the span is parented by it.
             _trace_ctx_cm = trace_context_from_meta(
                 params.get("_meta") if params else None,
-                enable_telemetry and extract_trace_context,
-                extract_baggage,
+                telemetry.enabled and telemetry.extract_trace_context,
+                telemetry.extract_baggage,
             )
             _trace_ctx_cm.__enter__()
             _tracer_any = _tracer
@@ -4027,8 +3986,8 @@ def create_mcp_router(
                 logger.exception("Failed to delete listen session")
 
         if (
-            max_listen_streams_per_caller is not None
-            and open_listen_streams.get(caller, 0) >= max_listen_streams_per_caller
+            stateless.max_listen_streams_per_caller is not None
+            and open_listen_streams.get(caller, 0) >= stateless.max_listen_streams_per_caller
         ):
             return json_rpc_error(request_id, -32000, "Too many open subscriptions/listen streams", status_code=429)
         # Reserve the slot before the first await so concurrent opens cannot overshoot the cap.
@@ -4658,15 +4617,10 @@ class MCPRouter(APIRouter):
         rate_limit_dependency: Callable[..., Awaitable[None]] | None = None,
         sampling_enabled: bool = False,
         legacy_sse: bool = False,
-        enable_telemetry: bool = True,
-        extract_trace_context: bool = True,
-        extract_baggage: bool = False,
-        request_state_secret: str | bytes | None = None,
-        request_state_ttl_seconds: int = _DEFAULT_REQUEST_STATE_TTL_SECONDS,
         completion_handler: Callable[..., Awaitable[object]] | None = None,
-        max_listen_streams_per_caller: int | None = _DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER,
-        max_tasks_per_caller: int | None = _DEFAULT_MAX_TASKS_PER_CALLER,
-        task_store: TaskStore | None = None,
+        stateless: StatelessConfig | None = None,
+        tasks: TaskConfig | None = None,
+        telemetry: TelemetryConfig | None = None,
     ) -> None:
         """Initialize MCPRouter with MCP configuration.
 
@@ -4690,39 +4644,17 @@ class MCPRouter(APIRouter):
             rate_limit_dependency: Optional rate limiting dependency.
             sampling_enabled: If True, enables sampling. Requires session_store.
             legacy_sse: If True, enables legacy SSE transport compatibility mode.
-            enable_telemetry: If True, enables telemetry collection (default True).
-            extract_trace_context: If True (default), `traceparent` and `tracestate`
-                in a tools/call `params._meta` become the parent of the tool span.
-                These values are client-controlled; set False when clients are
-                untrusted.
-            extract_baggage: If True, `baggage` in `params._meta` is extracted too
-                (default False, since it propagates to downstream services).
-                Only applies when `extract_trace_context` and `enable_telemetry`
-                are both true.
-            request_state_secret: HMAC key (at least 32 bytes) signing stateless
-                requestState tokens. Defaults to a random per-router key; set it
-                explicitly for multi-worker or Lambda deployments.
-            request_state_ttl_seconds: Seconds a requestState token stays valid
-                (default 300). Tokens are not single-use.
             completion_handler: Optional async callable serving completion/complete
                 requests; passed through to create_mcp_router.
-            max_listen_streams_per_caller: Maximum concurrently open
-                subscriptions/listen streams per caller (default 10, None for
-                unlimited); per process, not shared across workers.
-            max_tasks_per_caller: Maximum non-terminal tasks one caller may hold
-                (default 100, None for unlimited); enforced by the task store.
-                Over the limit ``ctx.start_task()`` raises MCPError -32000.
-            task_store: Where task records live when the tasks extension is
-                enabled (default: an in-process store). Requires
-                TASKS_EXTENSION in ``extensions``.
+            stateless: Stateless request handling settings. None uses StatelessConfig
+                defaults; see StatelessConfig.
+            tasks: Tasks extension settings. None uses TaskConfig defaults; see
+                TaskConfig.
+            telemetry: OpenTelemetry settings. None uses TelemetryConfig defaults;
+                see TelemetryConfig.
 
         Raises:
-            ValueError: If sampling_enabled=True and session_store is None.
-            ValueError: If request_state_secret is shorter than 32 bytes.
-            ValueError: If request_state_ttl_seconds is not greater than 0.
-            ValueError: If max_listen_streams_per_caller is not a positive int or None.
-            ValueError: If max_tasks_per_caller is not a positive int or None.
-            ValueError: If task_store is given without TASKS_EXTENSION in extensions.
+            ValueError: As create_mcp_router; see its Raises section.
         """
         super().__init__()
 
@@ -4751,16 +4683,11 @@ class MCPRouter(APIRouter):
             prompt_registry=self._prompt_registry,
             sampling_enabled=sampling_enabled,
             legacy_sse=legacy_sse,
-            enable_telemetry=enable_telemetry,
-            extract_trace_context=extract_trace_context,
-            extract_baggage=extract_baggage,
             shutdown_event=self._shutdown_event,
-            request_state_secret=request_state_secret,
-            request_state_ttl_seconds=request_state_ttl_seconds,
             completion_handler=completion_handler,
-            max_listen_streams_per_caller=max_listen_streams_per_caller,
-            max_tasks_per_caller=max_tasks_per_caller,
-            task_store=task_store,
+            stateless=stateless,
+            tasks=tasks,
+            telemetry=telemetry,
         )
         # FastAPI blocks include_router when both prefix and route path are
         # empty strings. Since create_mcp_router() registers routes at ""

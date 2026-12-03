@@ -31,6 +31,7 @@ TASKS_EXTENSION: Final = "io.modelcontextprotocol/tasks"
 
 TaskStatus = Literal["working", "input_required", "completed", "failed", "cancelled"]
 
+_DEFAULT_MAX_TASKS_PER_CALLER = 100
 _TASK_TTL_MS = 3_600_000
 _TASK_SHUTDOWN_POLL_SECONDS = 1.0
 """Seconds between shutdown and expiry checks per running task; module-level so tests can shorten it."""
@@ -41,6 +42,33 @@ _UNKNOWN_TASK_MESSAGE = "Unknown task"
 def _now_iso() -> str:
     """Return the current UTC time as ISO-8601 with millisecond precision and a Z suffix."""
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+@dataclass(frozen=True, kw_only=True)
+class TaskConfig:
+    """Settings for the tasks extension.
+
+    Attributes:
+        store: Where task records live. Defaults to an in-process store, which
+            makes tasks per-process. Requires TASKS_EXTENSION in ``extensions``.
+        max_per_caller: Maximum non-terminal tasks one caller may hold
+            (default 100); None means unlimited. Anonymous callers share one
+            count. Over the limit ``ctx.start_task()`` raises MCPError -32000,
+            which fails the call. The cap is enforced by the task store, so it
+            is shared by every router that uses the same store.
+
+    Raises:
+        ValueError: If max_per_caller is not a positive int or None.
+    """
+
+    store: "TaskStore | None" = None
+    max_per_caller: int | None = _DEFAULT_MAX_TASKS_PER_CALLER
+
+    def __post_init__(self) -> None:
+        """Validate fields, raising ValueError on bad configuration."""
+        cap = self.max_per_caller
+        if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0):
+            raise ValueError("TaskConfig.max_per_caller must be a positive int or None.")
 
 
 @dataclass(frozen=True)

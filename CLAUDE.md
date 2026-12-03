@@ -53,11 +53,11 @@ Keep `fastapi_mcp_router/` flat: no sub-packages and no `utils`/`helpers` module
 
 **protocol.py** — Pure functions for formatting JSON-RPC 2.0 responses and errors.
 
-**types.py** — Pydantic models: `TextContent`, `ImageContent`, `AudioContent`, `ResourceLinkContent`, `EmbeddedResource`, `ToolResponse`, `ServerInfo`, `ServerIcon`, `McpSessionData`.
+**types.py** — Pydantic models: `TextContent`, `ImageContent`, `AudioContent`, `ResourceLinkContent`, `EmbeddedResource`, `ToolResponse`, `ServerInfo`, `ServerIcon`, `McpSessionData`, plus the frozen `StatelessConfig` and `TelemetryConfig` dataclasses.
 
 **exceptions.py** — `MCPError` (protocol-level, JSON-RPC error codes -32700 to -32603) vs `ToolError` (business logic, returns `isError: true` so LLM can recover). `TaskExistsError` (a `ValueError`) is raised by `TaskStore.create` for a duplicate task id.
 
-**tasks.py** — `TASKS_EXTENSION`, `TaskRecord`, `TaskStore` ABC (`create`, `get`, `update` with compare-and-set on `revision`), `InMemoryTaskStore`, the elicitation/sampling/roots answer validators, and `_TaskSupervisor`: applies `tasks/*` operations to the store and keeps process-local runner handles, pending input futures, and a per-task watcher that cancels on shutdown or expiry. Bound to the caller, capped by `max_tasks_per_caller` per store.
+**tasks.py** — `TASKS_EXTENSION`, `TaskConfig`, `TaskRecord`, `TaskStore` ABC (`create`, `get`, `update` with compare-and-set on `revision`), `InMemoryTaskStore`, the elicitation/sampling/roots answer validators, and `_TaskSupervisor`: applies `tasks/*` operations to the store and keeps process-local runner handles, pending input futures, and a per-task watcher that cancels on shutdown or expiry. Bound to the caller, capped by `TaskConfig.max_per_caller` per store.
 
 **session.py** — `SessionStore` ABC, `InMemorySessionStore`, `RedisSessionStore`, `SamplingManager`, `ToolContext` (injected per-request handle for progress, log, sample, elicit, elicit_url, list_roots, start_task).
 
@@ -75,6 +75,7 @@ Keep `fastapi_mcp_router/` flat: no sub-packages and no `utils`/`helpers` module
 - Sessions and tasks are bound to the creating caller; another caller gets 404, and legacy DELETE without auth gets 401.
 - A shared `TaskStore` shares task records only; the running handler, pending input, and cancellation stay in the worker that started it.
 - `outputSchema`/`structuredContent` are omitted below 2025-06-18; non-object ones only on 2026-07-28+.
+- A setting of a multi-setting feature goes in its config object; top-level kwargs appear in both create_mcp_router and MCPRouter, enforced by the parity test.
 - Prefer `object` over `Any` in new annotations (a few existing `Any` uses remain).
 
 ## Testing

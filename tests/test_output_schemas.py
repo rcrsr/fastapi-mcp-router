@@ -17,7 +17,7 @@ import pytest
 import pytest_asyncio
 from fastapi import BackgroundTasks, FastAPI, Request
 
-from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, ToolContext, create_mcp_router
+from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, StatelessConfig, ToolContext, create_mcp_router
 from fastapi_mcp_router.registry import ToolDefinition  # internal symbol — submodule import per §LIB.2.2
 from fastapi_mcp_router.router import handle_tools_call
 from tests.test_streamable_http import _call_body, _initialize, _start_call, _stream_app
@@ -299,7 +299,10 @@ def _build_value_app() -> FastAPI:
         return [1, 2]
 
     app = FastAPI()
-    app.include_router(create_mcp_router(registry, request_state_secret=_REQUEST_STATE_SECRET), prefix="/mcp")
+    app.include_router(
+        create_mcp_router(registry, stateless=StatelessConfig(request_state_secret=_REQUEST_STATE_SECRET)),
+        prefix="/mcp",
+    )
     return app
 
 
@@ -547,7 +550,9 @@ async def serialization_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
     """Client for a stateless-capable app with serialization-sensitive tools."""
     app = FastAPI()
     app.include_router(
-        create_mcp_router(_build_serialization_registry(), request_state_secret=_REQUEST_STATE_SECRET),
+        create_mcp_router(
+            _build_serialization_registry(), stateless=StatelessConfig(request_state_secret=_REQUEST_STATE_SECRET)
+        ),
         prefix="/mcp",
     )
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:

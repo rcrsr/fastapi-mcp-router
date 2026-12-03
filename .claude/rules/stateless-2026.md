@@ -25,7 +25,7 @@ paths:
 ## ToolContext and MRTR (SEP-2322)
 
 - `ToolContext` is bound per request: progress and log go on the POST's SSE stream; sample, elicit, and list_roots raise `-32021` for undeclared capabilities.
-- On `tools/call` and `prompts/get`, `sample/elicit/elicit_url/list_roots` return `input_required` with an HMAC-signed `requestState` (`request_state_secret`), and the handler re-runs from the start on retry.
+- On `tools/call` and `prompts/get`, `sample/elicit/elicit_url/list_roots` return `input_required` with an HMAC-signed `requestState` (`StatelessConfig.request_state_secret`), and the handler re-runs from the start on retry.
 - `elicit_url` exists on stateless requests only (`-32601` on legacy): no `content`, `accept` means consent only. It is checked against declared `elicitation` modes; `{}` is form only, a missing mode is `-32021` with `requiredCapabilities`.
 
 ## subscriptions/listen
@@ -33,21 +33,21 @@ paths:
 - Needs `session_store` and `Accept: text/event-stream`; served by `_serve_subscriptions_listen`.
 - Creates an owner-bound 2026-07-28 session in the store (visible in `list_sessions()`), deleted when the stream ends.
 - Acks honored filter keys: `toolsListChanged`, `promptsListChanged`, `resourcesListChanged`, `resourceSubscriptions`, and `taskIds` (owner-checked; a snapshot, then changes through an in-process feed).
-- Tags frames with `_meta` `subscriptionId`, polls the session queue, caps open streams per caller (`max_listen_streams_per_caller`, per process, 429), and ends with a JSON-RPC error frame on a store error. `notify_*` reach it through the store.
+- Tags frames with `_meta` `subscriptionId`, polls the session queue, caps open streams per caller (`StatelessConfig.max_listen_streams_per_caller`, per process, 429; non-default without session_store raises ValueError in create_mcp_router), and ends with a JSON-RPC error frame on a store error. `notify_*` reach it through the store.
 
 ## Tasks extension (`io.modelcontextprotocol/tasks`)
 
 - Enabled by `TASKS_EXTENSION` as a key in `extensions`. `MCPRouter.tool` raises `ValueError` for a non-`forbidden` `task_support` without it; `create_mcp_router` logs one warning per tool per router, at construction for tools already registered and on the first `tools/call` for tools registered later. `required` does not auto-escalate. A tool with `task_support` other than `forbidden` becomes a task when its handler calls `await ctx.start_task()`.
 - `tasks/get`, `tasks/update`, `tasks/cancel` are routable only when enabled; `tasks/result` and `tasks/list` return `-32601`.
 - `extensions` is advertised in `server/discover` and `initialize` (the tasks key is omitted from `initialize`); validated and deep-copied at construction (`ValueError` on bad input).
-- `task_store` requires the tasks key in `extensions` (`ValueError` otherwise). `max_tasks_per_caller` is counted per store.
+- `tasks=` (`TaskConfig`) requires the tasks key in `extensions` (`ValueError` otherwise). `TaskConfig.max_per_caller` is counted per store.
 - With a shared store, `tasks/update` and `tasks/cancel` must reach the worker running the handler; `notifications/tasks` also stay per process.
 - Store `get`/`update` treat `now >= expires_at` as absent; `update` is a compare-and-set on `TaskRecord.revision` and never changes a terminal record.
 
 ## Telemetry
 
-- `enable_telemetry=True` (default) emits spans when `opentelemetry-api` is installed (`fastapi-mcp-router[otel]`).
-- `tools/call` uses `traceparent`/`tracestate` from `params._meta` as the span parent (`extract_trace_context=False` disables). `baggage` needs `extract_baggage=True`, which also needs `extract_trace_context` and `enable_telemetry`.
+- `TelemetryConfig.enabled=True` (default) emits spans when `opentelemetry-api` is installed (`fastapi-mcp-router[otel]`).
+- `tools/call` uses `traceparent`/`tracestate` from `params._meta` as the span parent (`TelemetryConfig.extract_trace_context=False` disables). `baggage` needs `extract_baggage=True`, which also needs `extract_trace_context` and `enabled` (ValueError at TelemetryConfig construction otherwise).
 
 ## Output schema
 

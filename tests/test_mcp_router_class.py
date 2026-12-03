@@ -1,7 +1,12 @@
 """Tests for MCPRouter class — decorator API and FastAPI mounting.
 
-Covers AC-35, AC-36, AC-37, AC-38, AC-40, AC-75, AC-76, EC-13, EC-14.
+Covers the decorator API, FastAPI mounting, and the MCPRouter/create_mcp_router parameter surface.
 """
+
+import asyncio
+import inspect
+from collections.abc import Callable
+from unittest.mock import MagicMock, patch
 
 import httpx2
 import pydantic
@@ -9,9 +14,15 @@ import pytest
 from fastapi import APIRouter, FastAPI
 
 from fastapi_mcp_router import (
+    TASKS_EXTENSION,
     InMemorySessionStore,
     MCPRouter,
-    ServerInfo,
+    MCPToolRegistry,
+    StatelessConfig,
+    TaskConfig,
+    TelemetryConfig,
+    ToolContext,
+    create_mcp_router,
 )
 from fastapi_mcp_router.resources import Resource, ResourceContents, ResourceProvider
 
@@ -329,37 +340,186 @@ async def test_include_router_mounts_get_endpoint() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-40: All create_mcp_router() parameters accepted by MCPRouter constructor
+# MCPRouter and create_mcp_router share one parameter surface
+# ---------------------------------------------------------------------------
+
+_ROUTER_ONLY_PARAMS = {"registry", "resource_registry", "prompt_registry", "shutdown_event"}
+
+
+def _public_params(func: Callable[..., object]) -> dict[str, tuple[object, object]]:
+    """Map parameter name to (default, resolved annotation), skipping self and router-only parameters."""
+    signature = inspect.signature(func, eval_str=True)
+    return {
+        name: (param.default, param.annotation)
+        for name, param in signature.parameters.items()
+        if name != "self" and name not in _ROUTER_ONLY_PARAMS
+    }
+
+
+@pytest.mark.unit
+def test_mcp_router_and_create_mcp_router_have_matching_signatures() -> None:
+    """Both entry points accept the same parameter names with the same defaults and annotations."""
+    assert _public_params(MCPRouter.__init__) == _public_params(create_mcp_router)
+
+
+# ---------------------------------------------------------------------------
+# The removed flat kwargs are rejected on both entry points
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
-def test_mcp_router_accepts_all_create_mcp_router_params() -> None:
-    """AC-40: MCPRouter constructor accepts all create_mcp_router() parameters without TypeError."""
-    store = InMemorySessionStore()
+@pytest.mark.parametrize(
+    "name",
+    [
+        "enable_telemetry",
+        "extract_trace_context",
+        "extract_baggage",
+        "request_state_secret",
+        "request_state_ttl_seconds",
+        "max_listen_streams_per_caller",
+        "max_tasks_per_caller",
+        "task_store",
+    ],
+)
+@pytest.mark.parametrize("entry_point", ["router_class", "factory"])
+def test_removed_flat_kwarg_raises_type_error(name: str, entry_point: str) -> None:
+    """Each removed flat kwarg raises TypeError naming it, on MCPRouter and create_mcp_router."""
+    kwargs: dict[str, object] = {name: None}
+    with pytest.raises(TypeError, match=name):
+        if entry_point == "router_class":
+            MCPRouter(**kwargs)  # ty: ignore[invalid-argument-type]
+        else:
+            create_mcp_router(MCPToolRegistry(), **kwargs)  # ty: ignore[invalid-argument-type]
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
-        """Accept all requests."""
-        return True
 
-    def tool_filter(is_oauth: bool) -> list[str] | None:
-        """Pass all tools through (no exclusions)."""
-        return None
+# ---------------------------------------------------------------------------
+# Config objects reach the router
+# ---------------------------------------------------------------------------
 
-    server_info: ServerInfo = {"name": "test-server", "version": "1.0.0"}
 
-    # Should not raise TypeError
-    mcp = MCPRouter(
-        auth_validator=auth_validator,
-        session_store=store,
-        tool_filter=tool_filter,
-        server_info=server_info,
-        base_url="http://localhost:8000",
-        extract_trace_context=False,
-        extract_baggage=True,
-    )
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_mcp_router_telemetry_disabled_creates_no_spans() -> None:
+    """MCPRouter(telemetry=TelemetryConfig(enabled=False)) never asks for a tracer or starts a span."""
+    mock_trace_module = MagicMock()
+    mock_tracer = MagicMock()
+    mock_trace_module.get_tracer = MagicMock(return_value=mock_tracer)
 
-    assert isinstance(mcp, MCPRouter)
+    with patch("fastapi_mcp_router.telemetry._otel_trace", mock_trace_module):
+        mcp = MCPRouter(telemetry=TelemetryConfig(enabled=False))
+
+        @mcp.tool()
+        async def echo(message: str) -> str:
+            """Echo the message."""
+            return message
+
+        app = FastAPI()
+        app.include_router(mcp, prefix="/mcp")
+        async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(
+                "/mcp",
+                json=_rpc("tools/call", {"name": "echo", "arguments": {"message": "hi"}}),
+                headers=_MCP_HEADERS,
+            )
+
+    assert response.status_code == 200
+    mock_trace_module.get_tracer.assert_not_called()
+    mock_tracer.start_as_current_span.assert_not_called()
+
+
+@pytest.mark.unit
+def test_task_config_cap_without_the_tasks_extension_raises_value_error() -> None:
+    """A TaskConfig is rejected when the tasks extension is not enabled."""
+    with pytest.raises(ValueError, match="tasks requires"):
+        MCPRouter(tasks=TaskConfig(max_per_caller=1))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("cap", [1, None])
+@pytest.mark.parametrize("entry_point", ["router_class", "factory"])
+def test_listen_stream_cap_without_session_store_raises_value_error(cap: int | None, entry_point: str) -> None:
+    """A non-default listen-stream cap is rejected without a session store, on both entry points."""
+    stateless = StatelessConfig(max_listen_streams_per_caller=cap)
+    with pytest.raises(ValueError, match="max_listen_streams_per_caller requires session_store"):
+        if entry_point == "router_class":
+            MCPRouter(stateless=stateless)
+        else:
+            create_mcp_router(MCPToolRegistry(), stateless=stateless)
+
+
+@pytest.mark.unit
+def test_listen_stream_cap_with_session_getter_only_raises_value_error() -> None:
+    """A session_getter is not a session store, so a non-default cap still raises."""
+    with pytest.raises(ValueError, match="max_listen_streams_per_caller requires session_store"):
+        MCPRouter(
+            session_getter=lambda: None,  # ty: ignore[invalid-argument-type]
+            stateless=StatelessConfig(max_listen_streams_per_caller=1),
+        )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: MCPRouter(),
+        lambda: MCPRouter(stateless=StatelessConfig()),
+        lambda: MCPRouter(stateless=StatelessConfig(max_listen_streams_per_caller=10)),
+        lambda: MCPRouter(stateless=StatelessConfig(request_state_secret="x" * 32)),
+        lambda: MCPRouter(
+            session_store=InMemorySessionStore(), stateless=StatelessConfig(max_listen_streams_per_caller=None)
+        ),
+    ],
+    ids=["no_config", "default_config", "explicit_default_cap", "secret_only", "store_with_unlimited_cap"],
+)
+def test_stateless_config_without_cap_change_needs_no_session_store(build: Callable[[], MCPRouter]) -> None:
+    """Configs that leave the cap at its default, or pair a store with any cap, construct cleanly."""
+    assert build() is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_routers_built_from_one_task_config_do_not_share_the_cap() -> None:
+    """Each router gets its own default store, so one shared TaskConfig cap counts per router."""
+    config = TaskConfig(max_per_caller=1)
+    gate = asyncio.Event()
+    meta = {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {"extensions": {TASKS_EXTENSION: {}}},
+    }
+    body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "work", "arguments": {}, "_meta": meta},
+    }
+    headers = {
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": "work",
+        "X-API-Key": "same-caller",
+    }
+
+    def build_client() -> httpx2.AsyncClient:
+        mcp = MCPRouter(extensions={TASKS_EXTENSION: {}}, tasks=config)
+
+        @mcp.tool(task_support="optional")
+        async def work(ctx: ToolContext) -> str:
+            """Start a task and wait."""
+            await ctx.start_task()
+            await gate.wait()
+            return "done"
+
+        app = FastAPI()
+        app.include_router(mcp, prefix="/mcp")
+        return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test")
+
+    async with build_client() as first, build_client() as second:
+        first_response = await first.post("/mcp", json=body, headers=headers)
+        second_response = await second.post("/mcp", json=body, headers=headers)
+        gate.set()
+
+    assert first_response.json()["result"]["resultType"] == "task"
+    assert second_response.json()["result"]["resultType"] == "task"
 
 
 # ---------------------------------------------------------------------------

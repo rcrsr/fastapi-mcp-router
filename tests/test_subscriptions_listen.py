@@ -18,7 +18,16 @@ import httpx2
 import pytest
 from fastapi import FastAPI
 
-from fastapi_mcp_router import InMemorySessionStore, InMemoryTaskStore, MCPError, MCPRouter, TaskRecord, ToolContext
+from fastapi_mcp_router import (
+    InMemorySessionStore,
+    InMemoryTaskStore,
+    MCPError,
+    MCPRouter,
+    StatelessConfig,
+    TaskConfig,
+    TaskRecord,
+    ToolContext,
+)
 from fastapi_mcp_router import tasks as tasks_module
 from fastapi_mcp_router.session import Session
 from fastapi_mcp_router.tasks import _TASK_TTL_MS
@@ -160,9 +169,9 @@ def _build(
     mcp = MCPRouter(
         session_store=session_store,
         completion_handler=complete if completion else None,
-        max_listen_streams_per_caller=max_streams,
+        stateless=StatelessConfig(max_listen_streams_per_caller=max_streams),
         extensions={TASKS_KEY: {}} if tasks else None,
-        task_store=task_store,
+        tasks=TaskConfig(store=task_store) if task_store is not None else None,
     )
 
     @mcp.tool()
@@ -715,7 +724,7 @@ async def test_listen_slot_is_released_when_a_store_error_ends_the_stream() -> N
 @pytest.mark.unit
 def test_zero_listen_stream_limit_raises_value_error() -> None:
     with pytest.raises(ValueError, match="max_listen_streams_per_caller"):
-        MCPRouter(max_listen_streams_per_caller=0)
+        StatelessConfig(max_listen_streams_per_caller=0)
 
 
 @pytest.mark.integration
