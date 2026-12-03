@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Development status is Beta:** The PyPI classifier moves from Alpha to Beta. Breaking changes remain possible before 1.0 and are marked BREAKING in this changelog.
 - **BREAKING: unhandled tool exceptions return a generic message:** A tool handler that raises anything other than `ToolError` or `MCPError` now returns `-32603` with the fixed message `Tool execution failed`; 0.4.0 appended the exception text. The text is logged server-side instead. To show the client a message, raise `ToolError` or `MCPError`. ([#34](https://github.com/rcrsr/fastapi-mcp-router/pull/34))
 - **Docs reorganized:** `docs/guide.md` is split into topic pages behind an index at `docs/README.md`, and wire behavior moved from `docs/reference.md` to `docs/protocol.md`. `examples/` adds `stateless_input.py` and `tasks.py`. ([#61](https://github.com/rcrsr/fastapi-mcp-router/pull/61))
 - **Module split:** `router.py` and `session.py` are split into smaller modules. The public API and wire behavior are unchanged. BREAKING (submodule imports only): private helpers are no longer importable from `fastapi_mcp_router.router` or `fastapi_mcp_router.session`. The store classes and `Session` still import from `fastapi_mcp_router.session`. ([#60](https://github.com/rcrsr/fastapi-mcp-router/pull/60))

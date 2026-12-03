@@ -7,7 +7,7 @@ license = "MIT"
 readme = "README.md"
 keywords = ["fastapi", "mcp", "model-context-protocol", "ai", "llm"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Framework :: FastAPI",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
@@ -29,6 +29,8 @@ dependencies = [
 Homepage = "https://github.com/rcrsr/fastapi-mcp-router"
 Repository = "https://github.com/rcrsr/fastapi-mcp-router"
 Issues = "https://github.com/rcrsr/fastapi-mcp-router/issues"
+Documentation = "https://github.com/rcrsr/fastapi-mcp-router/blob/main/docs/README.md"
+Changelog = "https://github.com/rcrsr/fastapi-mcp-router/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 otel = ["opentelemetry-api>=1.16"]

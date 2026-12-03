@@ -56,11 +56,11 @@ That's it. Your FastAPI app now speaks MCP over Streamable HTTP.
 
 ## What You Get
 
-- **Protocol versions** `2026-07-28`, `2025-11-25`, `2025-06-18`, and `2025-03-26`. Legacy requests clamp down; see [Request modes](docs/router.md#request-modes).
-- **Stateless `2026-07-28` core** with no `initialize` or session, plus `server/discover`. See [Request modes](docs/router.md#request-modes).
-- **Multi round-trip input**: `ctx.elicit()`, `ctx.sample()`, and `ctx.list_roots()` work statelessly. See [Asking the client for input](docs/tool-context.md#asking-the-client-for-input-2026-07-28).
-- **`subscriptions/listen`** streams list-changed and resource-updated notifications. See [Listening](docs/sessions.md#listening-for-notifications-2026-07-28).
-- **Tasks extension** for long-running calls polled with `tasks/get`. See [Tasks](docs/tasks.md).
+- **Protocol versions** `2026-07-28`, `2025-11-25`, `2025-06-18`, and `2025-03-26`. Legacy requests clamp down; see [Request modes](https://github.com/rcrsr/fastapi-mcp-router/blob/main/docs/router.md#request-modes).
+- **Stateless `2026-07-28` core** with no `initialize` or session, plus `server/discover`. See [Request modes](https://github.com/rcrsr/fastapi-mcp-router/blob/main/docs/router.md#request-modes).
+- **Multi round-trip input**: `ctx.elicit()`, `ctx.sample()`, and `ctx.list_roots()` work statelessly. See [Asking the client for input](https://github.com/rcrsr/fastapi-mcp-router/blob/main/docs/tool-context.md#asking-the-client-for-input-2026-07-28).
+- **`subscriptions/listen`** streams list-changed and resource-updated notifications. See [Listening](https://github.com/rcrsr/fastapi-mcp-router/blob/main/docs/sessions.md#listening-for-notifications-2026-07-28).
+- **Tasks extension** for long-running calls polled with `tasks/get`. See [Tasks](https://github.com/rcrsr/fastapi-mcp-router/blob/main/docs/tasks.md).
 - **Pagination**: every `*/list` method, including `resources/templates/list`, takes a `cursor`.
 - **Notifications**: `notify_tools_list_changed()` and siblings push list changes to sessions and listen streams.
 - **Content blocks**: image, audio, resource link, and embedded resource results on `2025-11-25`+.
@@ -74,13 +74,13 @@ That's it. Your FastAPI app now speaks MCP over Streamable HTTP.
 
 ## Documentation
 
-- [Quick Start](docs/quickstart.md) — install, first tool, stateful mode, Lambda
-- [Documentation index](docs/README.md) — every page, grouped by task
-- [Router Setup and Request Modes](docs/router.md) — the three request modes
-- [API Reference](docs/reference.md) — all 36 exports
-- [Protocol Reference](docs/protocol.md) — methods, validation, status and error codes
-- [Examples](examples/README.md) — runnable servers for stateful, stateless input, and tasks
-- [Changelog](CHANGELOG.md) — release notes and breaking changes, including the 0.4.0 Roots removal
+- [Quick Start](https://github.com/rcrsr/fastapi-mcp-router/blob/main/docs/quickstart.md) — install, first tool, stateful mode, Lambda
+- [Documentation index](https://github.com/rcrsr/fastapi-mcp-router/blob/main/docs/README.md) — every page, grouped by task
+- [Router Setup and Request Modes](https://github.com/rcrsr/fastapi-mcp-router/blob/main/docs/router.md) — the three request modes
+- [API Reference](https://github.com/rcrsr/fastapi-mcp-router/blob/main/docs/reference.md) — all 36 exports
+- [Protocol Reference](https://github.com/rcrsr/fastapi-mcp-router/blob/main/docs/protocol.md) — methods, validation, status and error codes
+- [Examples](https://github.com/rcrsr/fastapi-mcp-router/blob/main/examples/README.md) — runnable servers for stateful, stateless input, and tasks
+- [Changelog](https://github.com/rcrsr/fastapi-mcp-router/blob/main/CHANGELOG.md) — release notes and breaking changes, including the 0.4.0 Roots removal
 
 ## License
 
