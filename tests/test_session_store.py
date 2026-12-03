@@ -1020,3 +1020,99 @@ async def test_failed_rollback_delete_does_not_mask_original_error() -> None:
     async with _client(_build_owner_app(BrokenStore())) as client:
         resp = await client.post("/mcp", json=_INIT_BODY, headers={"X-API-Key": "key-a"})
     assert resp.json()["error"]["code"] == -32603
+
+
+# ---------------------------------------------------------------------------
+# InMemorySessionStore sweeps expired sessions on create()
+# ---------------------------------------------------------------------------
+
+
+async def _create_backdated(store: InMemorySessionStore, age: timedelta) -> Session:
+    """Create a session, then age its last_activity by ``age``."""
+    session = await store.create("2025-06-18", {}, {})
+    session.last_activity -= age
+    return session
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_sweeps_expired_session_when_interval_elapsed() -> None:
+    """create() removes sessions past the TTL once the sweep interval has elapsed."""
+    store = InMemorySessionStore(ttl_seconds=60)
+    stale = await _create_backdated(store, timedelta(seconds=120))
+    store._last_sweep -= timedelta(seconds=120)
+
+    await store.create("2025-06-18", {}, {})
+
+    assert stale.session_id not in store._sessions
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_skips_sweep_within_interval() -> None:
+    """create() leaves an expired session alone when the last sweep was recent."""
+    store = InMemorySessionStore(ttl_seconds=60)
+    stale = await _create_backdated(store, timedelta(seconds=120))
+
+    await store.create("2025-06-18", {}, {})
+
+    assert stale.session_id in store._sessions
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_sweep_keeps_session_refreshed_by_get(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A session refreshed by get() survives a sweep that would expire it from creation time."""
+    clock = [datetime(2026, 1, 1, tzinfo=UTC)]
+
+    class _MovingDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):  # type: ignore[no-untyped-def]
+            return clock[0]
+
+    monkeypatch.setattr("fastapi_mcp_router.session_store.datetime", _MovingDatetime)
+    store = InMemorySessionStore(ttl_seconds=60)
+    live = await store.create("2025-06-18", {}, {})
+    stale = await store.create("2025-06-18", {}, {})
+    clock[0] += timedelta(seconds=50)
+    assert await store.get(live.session_id) is not None
+    clock[0] += timedelta(seconds=50)
+
+    await store.create("2025-06-18", {}, {})
+
+    assert stale.session_id not in store._sessions
+    assert live.session_id in store._sessions
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_sweep_keeps_session_at_exact_ttl(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A session idle for exactly ttl_seconds is not expired, matching get()."""
+    frozen = datetime(2026, 1, 1, tzinfo=UTC)
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):  # type: ignore[no-untyped-def]
+            return frozen
+
+    monkeypatch.setattr("fastapi_mcp_router.session_store.datetime", _FrozenDatetime)
+    store = InMemorySessionStore(ttl_seconds=60)
+    boundary = await store.create("2025-06-18", {}, {})
+    boundary.last_activity = frozen - timedelta(seconds=60)
+    store._last_sweep = frozen - timedelta(seconds=120)
+
+    await store.create("2025-06-18", {}, {})
+
+    assert boundary.session_id in store._sessions
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_returns_and_stores_new_session_after_sweep() -> None:
+    """The newly created session is returned and stored even when a sweep runs."""
+    store = InMemorySessionStore(ttl_seconds=60)
+    store._last_sweep -= timedelta(seconds=120)
+
+    session = await store.create("2025-06-18", {"name": "c"}, {})
+
+    assert store._sessions[session.session_id] is session

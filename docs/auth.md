@@ -47,11 +47,32 @@ async def my_tool(request: Request) -> str:
     return f"Hello {user_id}"
 ```
 
-When no `auth_validator` is configured, the router only checks that an `X-API-Key` or `Authorization: Bearer` header is present; a request with neither gets HTTP 401. `request.state.auth_context` is not set.
+When no `auth_validator` is configured, the router only checks that an `X-API-Key` or `Authorization: Bearer` header is present; a request with neither gets HTTP 401. `request.state.auth_context` is not set. The router logs a warning once per process when it is built without an `auth_validator`.
 
 Authentication applies to POST, GET, and DELETE on the MCP endpoint.
 
 When authentication fails, the endpoint returns HTTP 401 with a `WWW-Authenticate` header. If a PRM (Protected Resource Metadata) URL is configured, the header references that URL; otherwise the header is `WWW-Authenticate: Bearer realm="mcp"`.
+
+## Origin Validation
+
+The endpoint rejects browser requests from unexpected origins, as the MCP transport spec requires (guards against DNS rebinding). Pass `allowed_origins` to `create_mcp_router()` or `MCPRouter`:
+
+```python
+mcp = MCPRouter(allowed_origins=["https://app.example.com"])
+```
+
+Rules:
+
+- A request with no `Origin` header is allowed.
+- `localhost`, `127.0.0.1`, and `[::1]` are always allowed, on any scheme and port (exact hostname match).
+- Any other `Origin` must match an `allowed_origins` entry as a whole `scheme://host[:port]`. Scheme and host compare in lowercase, and a default port (80 for `http`, 443 for `https`) is dropped.
+- `Origin: null` and malformed values (a path, userinfo, or unparsable port) are rejected.
+- `"*"` (or `["*"]`) disables the check; use it only when another layer validates `Origin`.
+- `None` (the default) and `[]` allow loopback only.
+
+A rejected request gets HTTP 403 with a JSON-RPC error body, `id` null and code `-32000`, whose message names `allowed_origins`. The check runs first: before the 405 for unsupported methods and before authentication, including for `2026-07-28` stateless requests.
+
+Migration: pass `allowed_origins=[...]` for browser clients on other origins, or `"*"` when another layer validates `Origin`.
 
 ## Tool Filtering
 

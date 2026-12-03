@@ -45,6 +45,7 @@ MCPRouter(
     tasks: TaskConfig | None = None,
     telemetry: TelemetryConfig | None = None,
     extensions: dict[str, dict[str, object]] | None = None,
+    allowed_origins: Sequence[str] | None = None,
 )
 ```
 
@@ -69,8 +70,10 @@ All parameters are keyword-only.
 | `tasks` | `TaskConfig \| None` | `None` | Tasks extension settings; see [TaskConfig](#taskconfig). Requires the `TASKS_EXTENSION` key in `extensions` |
 | `telemetry` | `TelemetryConfig \| None` | `None` | OpenTelemetry settings; see [TelemetryConfig](#telemetryconfig). `None` uses the defaults |
 | `extensions` | `dict[str, dict[str, object]] \| None` | `None` | Extension settings keyed by extension identifier, advertised as `capabilities.extensions` in `server/discover` and in `initialize` (except the tasks key, which `initialize` omits). Deep-copied at construction. `None` or `{}` omits `capabilities.extensions` entirely |
+| `allowed_origins` | `Sequence[str] \| None` | `None` | Origins allowed besides loopback (`localhost`, `127.0.0.1`, `[::1]`), as exact `scheme://host[:port]` strings. A request whose `Origin` header is neither loopback nor listed gets 403 before authentication; requests without `Origin` pass. `None` or `[]` allows loopback only; `"*"` or `["*"]` disables the check. See [Origin Validation](auth.md#origin-validation) |
 
 **Raises:**
+- `ValueError` if `allowed_origins` is a bare string other than `"*"`, not a sequence, or holds an empty or non-string entry, `"null"`, an entry that is not exactly `scheme://host[:port]`, a `"*"` inside a host, or `"*"` combined with other entries
 - `ValueError` if both `session_store` and `session_getter` are provided
 - `ValueError` if `sampling_enabled=True` and `session_store` is `None`
 - `ValueError` if `oauth_resource_metadata` is missing `resource` or `authorization_servers`
@@ -259,6 +262,7 @@ create_mcp_router(
     tasks: TaskConfig | None = None,
     telemetry: TelemetryConfig | None = None,
     extensions: dict[str, dict[str, object]] | None = None,
+    allowed_origins: Sequence[str] | None = None,
 ) -> APIRouter
 ```
 
@@ -270,6 +274,7 @@ Parameters after `registry` are keyword-only.
 | `resource_registry` | `ResourceRegistry \| None` | `None` | Resource registry |
 | `prompt_registry` | `PromptRegistry \| None` | `None` | Prompt registry |
 | `shutdown_event` | `asyncio.Event \| None` | `None` | Signaled to gracefully close active SSE streams (set via `MCPRouter.shutdown()`). Setting it also cancels running task handlers, on any event loop, within the poll interval |
+| `allowed_origins` | `Sequence[str] \| None` | `None` | Origins allowed besides loopback (`localhost`, `127.0.0.1`, `[::1]`), as exact `scheme://host[:port]` strings. A request whose `Origin` header is neither loopback nor listed gets 403 before authentication; requests without `Origin` pass. `None` or `[]` allows loopback only; `"*"` or `["*"]` disables the check. See [Origin Validation](auth.md#origin-validation) |
 
 All other keyword arguments: see [MCPRouter](#mcprouter).
 
@@ -1077,7 +1082,7 @@ InMemorySessionStore(ttl_seconds: int = 3600)
 |-----------|---------|-------------|
 | `ttl_seconds` | `3600` | Seconds of inactivity before session expires |
 
-Uses `asyncio.Lock` for concurrent safety. All state is lost on process restart.
+Uses `asyncio.Lock` for concurrent safety. Single-process only: state is not shared between workers and is lost on restart; use `RedisSessionStore` for production. `get()` removes an expired session when it is read, and `create()` also sweeps every expired session, at most once per `ttl_seconds`, so sessions that are never read again do not accumulate.
 
 ### list_sessions() / find_subscribers()
 

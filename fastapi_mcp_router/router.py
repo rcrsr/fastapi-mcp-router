@@ -41,12 +41,13 @@ Key features:
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Literal
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 
+from fastapi_mcp_router.auth import _warn_if_no_auth_validator
 from fastapi_mcp_router.prompts import PromptRegistry
 from fastapi_mcp_router.registry import (
     MCPToolRegistry,
@@ -124,6 +125,7 @@ class _McpRuntime(_PostRuntime):
         stateless: StatelessConfig | None,
         tasks: TaskConfig | None,
         telemetry: TelemetryConfig | None,
+        allowed_origins: Sequence[str] | None,
     ) -> None:
         """Validate the options, build the per-router state, and register the routes.
 
@@ -149,6 +151,7 @@ class _McpRuntime(_PostRuntime):
             stateless: Stateless request settings; None uses the defaults.
             tasks: Tasks extension settings; None uses the defaults.
             telemetry: OpenTelemetry settings; None uses the defaults.
+            allowed_origins: Origins allowed besides loopback; see `create_mcp_router`.
 
         Raises:
             ValueError: As `create_mcp_router`.
@@ -171,6 +174,8 @@ class _McpRuntime(_PostRuntime):
         self.telemetry = telemetry if telemetry is not None else TelemetryConfig()
         self._check_session_options(sampling_enabled)
         self._check_metadata_options(extensions, tasks)
+        self._check_origin_options(allowed_origins)
+        _warn_if_no_auth_validator(auth_validator)
         self._init_request_state()
         self._init_tasks(tasks)
         self._init_telemetry()
@@ -271,6 +276,7 @@ def create_mcp_router(
     stateless: StatelessConfig | None = None,
     tasks: TaskConfig | None = None,
     telemetry: TelemetryConfig | None = None,
+    allowed_origins: Sequence[str] | None = None,
 ) -> APIRouter:
     """
     Create FastAPI router for MCP protocol.
@@ -364,6 +370,11 @@ def create_mcp_router(
             TaskConfig. Requires TASKS_EXTENSION in ``extensions``.
         telemetry: OpenTelemetry settings. None uses TelemetryConfig defaults;
             see TelemetryConfig.
+        allowed_origins: Origins allowed to call the endpoint, as exact
+            ``scheme://host[:port]`` strings. A request whose Origin header is
+            neither loopback (localhost, 127.0.0.1, [::1]) nor listed gets 403,
+            before authentication. Requests without an Origin header pass. None
+            or [] allows loopback only; "*" or ["*"] disables the check.
 
     Returns:
         Configured APIRouter with POST and DELETE endpoints at route "", plus
@@ -371,11 +382,18 @@ def create_mcp_router(
         prefix="/mcp", creates /mcp endpoint.
 
     Raises:
+        ValueError: If allowed_origins is a bare string other than "*", not a
+            sequence, or holds an empty or non-string entry, "null", an entry
+            that is not exactly scheme://host[:port], a "*" inside a host, or
+            "*" combined with other entries.
         ValueError: If both session_store and session_getter are provided.
         ValueError: If sampling_enabled=True and session_store is None.
         ValueError: If oauth_resource_metadata is missing "resource" or
             "authorization_servers" keys.
         ValueError: If tasks is given without the tasks extension.
+        ValueError: If extensions is not a dict or None, a key is not a
+            non-empty string, a value is not a dict, or the mapping is not
+            JSON-serializable.
         ValueError: If stateless.max_listen_streams_per_caller is explicitly set and session_store is None.
 
     Example:
@@ -435,6 +453,7 @@ def create_mcp_router(
         stateless=stateless,
         tasks=tasks,
         telemetry=telemetry,
+        allowed_origins=allowed_origins,
     ).router
 
 
@@ -489,6 +508,7 @@ class MCPRouter(APIRouter):
         stateless: StatelessConfig | None = None,
         tasks: TaskConfig | None = None,
         telemetry: TelemetryConfig | None = None,
+        allowed_origins: Sequence[str] | None = None,
     ) -> None:
         """Initialize MCPRouter with MCP configuration.
 
@@ -520,6 +540,8 @@ class MCPRouter(APIRouter):
                 TaskConfig.
             telemetry: OpenTelemetry settings. None uses TelemetryConfig defaults;
                 see TelemetryConfig.
+            allowed_origins: Origins allowed besides loopback; passed through to
+                create_mcp_router.
 
         Raises:
             ValueError: As create_mcp_router; see its Raises section.
@@ -556,6 +578,7 @@ class MCPRouter(APIRouter):
             stateless=stateless,
             tasks=tasks,
             telemetry=telemetry,
+            allowed_origins=allowed_origins,
         )
         # FastAPI blocks include_router when both prefix and route path are
         # empty strings. Since create_mcp_router() registers routes at ""

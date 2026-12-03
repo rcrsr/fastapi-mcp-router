@@ -26,7 +26,7 @@ The `Mcp-Session-Id` header tracks sessions across requests. Clients requesting 
 
 ## Session Stores
 
-**InMemorySessionStore** stores sessions in a dict with asyncio.Lock protection. Suitable for single-instance deployments. Sessions expire after `ttl_seconds` of inactivity. All state is lost on restart.
+**InMemorySessionStore** stores sessions in a dict with asyncio.Lock protection. Single-process only: state is not shared between workers and is lost on restart, so use `RedisSessionStore` for production. Sessions expire after `ttl_seconds` of inactivity; `create()` sweeps expired sessions at most once per `ttl_seconds`.
 
 **RedisSessionStore** uses Redis for multi-instance deployments:
 

@@ -668,6 +668,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
               JSON-mode call cancelled via notifications/cancelled
             - 400: Invalid request (missing session ID when required)
             - 401: Authentication required or identity not found
+            - 403: Origin header not allowed (see allowed_origins)
             - 404: Session terminated, expired, or unknown (stateful mode)
             - 500: Internal server error (session creation failures)
 
@@ -805,6 +806,11 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         """
         logger.info("Received MCP request")
         logger.debug("Request headers: %s", self._sanitize_headers(dict(request.headers)))
+
+        # 0. Origin comes before auth so a rebinding page learns nothing about credentials
+        forbidden = self._forbidden_origin_response(request)
+        if forbidden is not None:
+            return forbidden
 
         # 1. Auth
         api_key, bearer_token, is_valid = await _check_authentication(request, self.auth_validator)

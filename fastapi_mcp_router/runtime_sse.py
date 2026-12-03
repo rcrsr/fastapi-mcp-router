@@ -178,14 +178,18 @@ class _SseRuntime(_RuntimeBase):
             or session_store provided, otherwise JSONResponse with server info
 
         Raises:
+            403 Forbidden when the Origin header is not allowed (see allowed_origins)
             401 Unauthorized when authentication fails or identity not found
             404 Not Found when the session is terminated, expired, or unknown
             500 Internal Server Error when session creation fails
         """
         logger.info("Received GET request to MCP endpoint")
 
-        if _is_stateless_request(request.headers.get("MCP-Protocol-Version"), None):
-            return self._method_not_allowed()
+        rejection = self._forbidden_origin_response(request)
+        if rejection is None and _is_stateless_request(request.headers.get("MCP-Protocol-Version"), None):
+            rejection = self._method_not_allowed()
+        if rejection is not None:
+            return rejection
 
         # Check authentication using helper function
         api_key, bearer_token, is_valid = await _check_authentication(request, self.auth_validator)
@@ -596,10 +600,14 @@ class _SseRuntime(_RuntimeBase):
             204 No Content on successful deletion.
             404 Not Found when session_store absent or session not found.
             405 Method Not Allowed (Allow: POST) on a stateless protocol version.
+            403 Forbidden when the Origin header is not allowed (see allowed_origins).
             401 Unauthorized when authentication is missing or invalid.
         """
-        if _is_stateless_request(request.headers.get("MCP-Protocol-Version"), None):
-            return self._method_not_allowed()
+        rejection = self._forbidden_origin_response(request)
+        if rejection is None and _is_stateless_request(request.headers.get("MCP-Protocol-Version"), None):
+            rejection = self._method_not_allowed()
+        if rejection is not None:
+            return rejection
         _api_key, _bearer_token, is_valid = await _check_authentication(request, self.auth_validator)
         if not is_valid:
             logger.warning("Unauthenticated DELETE request to MCP endpoint")

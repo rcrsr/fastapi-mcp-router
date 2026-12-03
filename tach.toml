@@ -142,6 +142,7 @@ depends_on = [
 [[modules]]
 path = "fastapi_mcp_router.router"
 depends_on = [
+  "fastapi_mcp_router.auth",
   "fastapi_mcp_router.prompts",
   "fastapi_mcp_router.registry",
   "fastapi_mcp_router.resources",

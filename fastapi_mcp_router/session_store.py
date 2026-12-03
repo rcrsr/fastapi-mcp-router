@@ -200,8 +200,13 @@ class SessionStore(ABC):
 class InMemorySessionStore(SessionStore):
     """In-memory SessionStore with TTL-based expiration.
 
-    Stores sessions in a dict protected by an asyncio.Lock. Suitable for
-    single-instance deployments only; all state is lost on restart.
+    Stores sessions in a dict protected by an asyncio.Lock. Single-process
+    only: state is not shared between workers and is lost on restart. Use
+    RedisSessionStore for production.
+
+    Expired sessions are removed lazily by get(). create() also sweeps every
+    expired session, at most once per ttl_seconds, so sessions that are never
+    read again do not accumulate.
 
     Attributes:
         ttl_seconds: Seconds of inactivity before a session expires.
@@ -223,6 +228,7 @@ class InMemorySessionStore(SessionStore):
         self.ttl_seconds = ttl_seconds
         self._sessions: dict[str, Session] = {}
         self._lock = asyncio.Lock()
+        self._last_sweep = datetime.now(UTC)
 
     async def create(
         self,
@@ -230,7 +236,7 @@ class InMemorySessionStore(SessionStore):
         client_info: dict,
         capabilities: dict,
     ) -> Session:
-        """Create and persist a new session.
+        """Create and persist a new session, sweeping expired ones at most once per TTL.
 
         Args:
             protocol_version: Negotiated MCP protocol version string.
@@ -250,6 +256,13 @@ class InMemorySessionStore(SessionStore):
             capabilities=capabilities,
         )
         async with self._lock:
+            ttl = timedelta(seconds=self.ttl_seconds)
+            if now - self._last_sweep >= ttl:
+                expired = [sid for sid, s in self._sessions.items() if now - s.last_activity > ttl]
+                for sid in expired:
+                    del self._sessions[sid]
+                self._last_sweep = now
+                logger.debug("Session sweep removed %d expired sessions", len(expired))
             self._sessions[session.session_id] = session
         return session
 
