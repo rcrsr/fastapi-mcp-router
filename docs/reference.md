@@ -1055,7 +1055,7 @@ async SessionStore.find_subscribers(uri: str) -> list[str]
 
 | Method | Description |
 |--------|-------------|
-| `create` | Creates session with UUID4 id and UTC timestamps |
+| `create` | Creates session with UUID4 id and UTC timestamps. Raises `MCPError` when the session cannot be created: `-32000` from a full `InMemorySessionStore(max_sessions=...)`, `-32603` from a `RedisSessionStore` failure |
 | `get` | Returns session or `None` if expired/absent; updates `last_activity` |
 | `update` | Persists changes to an existing session |
 | `delete` | Removes a session |
@@ -1075,14 +1075,15 @@ TTL-based in-memory `SessionStore` implementation.
 ### Constructor
 
 ```python
-InMemorySessionStore(ttl_seconds: int = 3600)
+InMemorySessionStore(ttl_seconds: int = 3600, max_sessions: int | None = None)
 ```
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `ttl_seconds` | `3600` | Seconds of inactivity before session expires |
+| `max_sessions` | `None` | Maximum live sessions; `None` is unlimited. Raises `ValueError` unless a positive `int` or `None` (a `bool` is rejected) |
 
-Uses `asyncio.Lock` for concurrent safety. Single-process only: state is not shared between workers and is lost on restart; use `RedisSessionStore` for production. `get()` removes an expired session when it is read, and `create()` also sweeps every expired session, at most once per `ttl_seconds`, so sessions that are never read again do not accumulate.
+Uses `asyncio.Lock` for concurrent safety. Single-process only: state is not shared between workers and is lost on restart; use `RedisSessionStore` for production. `get()` removes an expired session when it is read, and `create()` also sweeps every expired session, at most once per `ttl_seconds`, so sessions that are never read again do not accumulate. With `max_sessions` set, a full store sweeps expired sessions immediately (ignoring the interval); if it is still full, `create()` raises `MCPError(-32000, "Too many active sessions")` and stores nothing. Every live entry counts, including `subscriptions/listen` sessions.
 
 ### list_sessions() / find_subscribers()
 
@@ -1091,7 +1092,7 @@ async InMemorySessionStore.list_sessions() -> list[str]
 async InMemorySessionStore.find_subscribers(uri: str) -> list[str]
 ```
 
-`list_sessions()` returns the ids of sessions currently present and unexpired, judged against the current time without mutating or removing expired entries (expired sessions are cleaned up on their next `get()` call). Sessions created by `subscriptions/listen` streams appear in this list too; distinguish them by `protocol_version` (`2026-07-28`). `find_subscribers(uri)` returns the same live-session filter intersected with `uri in session.subscriptions`.
+`list_sessions()` returns the ids of sessions currently present and unexpired, judged against the current time without mutating or removing expired entries (expired entries are removed by `get()` and by `create()`'s sweep). Sessions created by `subscriptions/listen` streams appear in this list too; distinguish them by `protocol_version` (`2026-07-28`). `find_subscribers(uri)` returns the same live-session filter intersected with `uri in session.subscriptions`.
 
 **Example:**
 

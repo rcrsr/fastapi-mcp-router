@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import time
 from collections.abc import AsyncGenerator
 
 from fastapi import BackgroundTasks, Request
@@ -17,7 +18,7 @@ from fastapi_mcp_router.auth import (
 )
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.runtime_base import _RuntimeBase
-from fastapi_mcp_router.session_store import SessionStore
+from fastapi_mcp_router.session_store import SessionStore, _session_refresh_seconds
 from fastapi_mcp_router.stateless import _SUPPORTED_PROTOCOL_VERSIONS, _is_stateless_request
 from fastapi_mcp_router.types import McpSessionData, SessionCreator, SessionGetter
 
@@ -136,6 +137,23 @@ async def _dequeue_or_retry(store: SessionStore, session_id: str) -> list[dict]:
     except MCPError as e:
         logger.warning("dequeue_messages failed for session %s, retrying next tick: %s", session_id, e)
         return []
+
+
+async def _refresh_session(store: SessionStore, session_id: str) -> bool:
+    """Refresh the session behind an open stream, treating a store error as a missed refresh.
+
+    Args:
+        store: The session store.
+        session_id: Session the stream belongs to.
+
+    Returns:
+        False when the session is gone, True otherwise (including a store MCPError, retried later).
+    """
+    try:
+        return await store.get(session_id) is not None
+    except MCPError as e:
+        logger.warning("Session refresh failed for session %s, retrying next interval: %s", session_id, e)
+        return True
 
 
 class _SseRuntime(_RuntimeBase):
@@ -320,8 +338,9 @@ class _SseRuntime(_RuntimeBase):
         Generate SSE events merging event_subscriber and dequeue_messages.
 
         Polls session_store.dequeue_messages() every tick (``_SSE_POLL_SECONDS``) and
-        delivers application events from event_subscriber. Sends a
-        keepalive comment every 30s when no events arrive.
+        delivers application events from event_subscriber. Refreshes the session at least every
+        min(30 s, ttl/2) and ends when it is gone. Sends a keepalive comment every 30s when
+        no events arrive.
 
         Args:
             store: The session store to dequeue from.
@@ -340,6 +359,8 @@ class _SseRuntime(_RuntimeBase):
         )
         event_counter = 0
         keepalive_ticks = 0  # 1 tick = _SSE_POLL_SECONDS; keepalive every _SSE_KEEPALIVE_TICKS
+        refresh_seconds = _session_refresh_seconds(store, _SSE_POLL_SECONDS * _SSE_KEEPALIVE_TICKS)
+        last_refresh = time.monotonic()
 
         try:
             while self.shutdown_event is None or not self.shutdown_event.is_set():
@@ -357,6 +378,13 @@ class _SseRuntime(_RuntimeBase):
                     yield f"id: {event_counter}\nevent: message\ndata: {json.dumps(msg)}\n\n"
                 if messages:
                     keepalive_ticks = 0
+
+                # Refresh the session so an idle-but-connected stream is not expired
+                if time.monotonic() - last_refresh >= refresh_seconds:
+                    last_refresh = time.monotonic()
+                    if not await _refresh_session(store, store_sid):
+                        logger.info("SSE stream ending, session %s is gone", store_sid)
+                        return
 
                 # Send keepalive every 30s
                 if keepalive_ticks >= _SSE_KEEPALIVE_TICKS:

@@ -709,3 +709,26 @@ def test_create_router_with_invalid_allowed_origins_does_not_consume_warning(
         create_mcp_router(registry)
 
     assert len(_no_auth_warnings(caplog)) == 1
+
+
+@pytest.mark.unit
+def test_create_router_failing_after_validation_does_not_consume_warning(
+    registry: MCPToolRegistry, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("fastapi_mcp_router.auth._no_auth_validator_warned", False)
+
+    def _fail(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("route registration failed")
+
+    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
+        with monkeypatch.context() as patch:
+            patch.setattr("fastapi_mcp_router.router._McpRuntime._register_routes", _fail)
+            with pytest.raises(RuntimeError, match="route registration failed"):
+                create_mcp_router(registry)
+
+            assert auth._no_auth_validator_warned is False
+            assert _no_auth_warnings(caplog) == []
+
+        create_mcp_router(registry)
+
+    assert len(_no_auth_warnings(caplog)) == 1

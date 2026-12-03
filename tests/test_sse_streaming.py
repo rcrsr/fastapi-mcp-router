@@ -21,7 +21,7 @@ import contextlib
 import json
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
@@ -32,6 +32,7 @@ from fastapi import FastAPI, Request
 
 from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, create_mcp_router
 from fastapi_mcp_router.exceptions import MCPError
+from fastapi_mcp_router.session_store import Session
 from fastapi_mcp_router.types import EventSubscriber, McpSessionData
 from tests.conftest import SseCapture
 
@@ -767,3 +768,110 @@ async def test_sse_stream_yields_error_event_on_fatal_failure() -> None:
             break
     else:
         pytest.fail("No JSON-RPC error data line found in SSE stream")
+
+
+# ---------------------------------------------------------------------------
+# An open legacy GET stream keeps its session alive
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_store_stream_open_get_keeps_idle_session_alive(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An idle-but-connected GET stream refreshes its session, so the create sweep spares it."""
+    app, store = _build_store_app()
+    store.ttl_seconds = 1
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_POLL_SECONDS", 0.01)
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        session_id = await _init_store_session(client)
+
+    await _run_sse_capture(
+        app,
+        headers={"Authorization": "Bearer test-token", "Mcp-Session-Id": session_id},
+        settle_seconds=1.5,
+    )
+    store._last_sweep = datetime.now(UTC) - timedelta(seconds=10)
+    await store.create("2025-06-18", {}, {})
+
+    assert session_id in store._sessions
+    assert await store.get(session_id) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_store_stream_ends_when_session_deleted(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The GET stream completes by itself once its session is gone, and logs the session id."""
+    app, store = _build_store_app()
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_POLL_SECONDS", 0.01)
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        session_id = await _init_store_session(client)
+        caplog.set_level("INFO", logger="fastapi_mcp_router.router")
+
+        async def delete_soon() -> None:
+            await asyncio.sleep(0.1)
+            await store.delete(session_id)
+
+        deleter = asyncio.create_task(delete_soon())
+        response = await asyncio.wait_for(
+            client.get("/mcp", headers={"Authorization": "Bearer test-token", "Mcp-Session-Id": session_id}),
+            timeout=5.0,
+        )
+        await deleter
+
+    assert response.status_code == 200
+    assert any(session_id in r.getMessage() and "gone" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_store_stream_survives_session_refresh_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A store MCPError during the session refresh is logged and retried, not sent to the client."""
+    app, store = _build_store_app()
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_POLL_SECONDS", 0.01)
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        session_id = await _init_store_session(client)
+        caplog.set_level("INFO", logger="fastapi_mcp_router.router")
+
+        original_get = store.get
+        armed = False
+        failed = asyncio.Event()
+        calls_after_failure = 0
+
+        async def flaky_get(sid: str) -> Session | None:
+            nonlocal calls_after_failure
+            if failed.is_set():
+                calls_after_failure += 1
+            elif armed:
+                failed.set()
+                raise MCPError(code=-32603, message="transient")
+            return await original_get(sid)
+
+        monkeypatch.setattr(store, "get", flaky_get)
+
+        async def fail_then_delete() -> None:
+            nonlocal armed
+            await asyncio.sleep(0.1)
+            armed = True
+            await asyncio.wait_for(failed.wait(), timeout=3.0)
+            await store.delete(session_id)
+
+        driver = asyncio.create_task(fail_then_delete())
+        response = await asyncio.wait_for(
+            client.get("/mcp", headers={"Authorization": "Bearer test-token", "Mcp-Session-Id": session_id}),
+            timeout=5.0,
+        )
+        await driver
+
+    assert response.status_code == 200
+    assert "event: error" not in response.text
+    assert "-32603" not in response.text
+    assert any(session_id in r.getMessage() and "Session refresh failed" in r.getMessage() for r in caplog.records)
+    assert calls_after_failure >= 1
+    assert any(session_id in r.getMessage() and "gone" in r.getMessage() for r in caplog.records)

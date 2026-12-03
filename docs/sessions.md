@@ -26,7 +26,7 @@ The `Mcp-Session-Id` header tracks sessions across requests. Clients requesting 
 
 ## Session Stores
 
-**InMemorySessionStore** stores sessions in a dict with asyncio.Lock protection. Single-process only: state is not shared between workers and is lost on restart, so use `RedisSessionStore` for production. Sessions expire after `ttl_seconds` of inactivity; `create()` sweeps expired sessions at most once per `ttl_seconds`.
+**InMemorySessionStore** stores sessions in a dict with asyncio.Lock protection. Single-process only: state is not shared between workers and is lost on restart, so use `RedisSessionStore` for production. Sessions expire after `ttl_seconds` of inactivity; `create()` sweeps expired sessions at most once per `ttl_seconds`. Pass `max_sessions` to cap live sessions: a full store sweeps expired sessions at once, then rejects `initialize`, and a `subscriptions/listen` request, with `-32000` ("Too many active sessions") at HTTP 200 if still full. This is not the listen-stream cap, which returns HTTP 429. Every live entry counts, including `subscriptions/listen` sessions. An open legacy GET or listen stream keeps its session alive.
 
 **RedisSessionStore** uses Redis for multi-instance deployments:
 

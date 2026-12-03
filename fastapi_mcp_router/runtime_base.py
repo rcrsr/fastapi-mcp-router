@@ -125,10 +125,11 @@ def _parse_origin(value: str) -> tuple[str, str] | None:
     Returns:
         ``(scheme://host[:port], hostname)`` with the scheme and host lowercased and a
         default port dropped, or None when ``value`` is not exactly scheme://host[:port]
-        (``null``, userinfo, path, query, fragment, or an unparsable port).
+        (``null``, userinfo, path, query, fragment, backslash, or an empty or unparsable
+        port).
     """
     _scheme, separator, rest = value.partition("://")
-    if not separator or any(char in "/?#@\\" or char.isspace() for char in rest):
+    if not separator or rest.endswith(":") or any(char in "/?#@\\" or char.isspace() for char in rest):
         return None
     try:
         parts = urlsplit(value)
@@ -394,7 +395,7 @@ class _RuntimeBase:
         origin = request.headers.get("Origin")
         if origin is None or self._allowed_origins is None or _origin_is_allowed(origin, self._allowed_origins):
             return None
-        logger.warning("Rejected request with Origin %r not in allowed_origins", origin)
+        logger.warning("Rejected request with Origin %.80r not in allowed_origins", origin)
         return json_rpc_error(
             None, -32000, "Origin not allowed; configure allowed_origins to permit it.", status_code=403
         )

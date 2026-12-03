@@ -1,5 +1,6 @@
 """Integration tests for the Origin header check (DNS rebinding protection)."""
 
+import logging
 from collections.abc import Sequence
 from typing import cast
 
@@ -192,6 +193,10 @@ async def test_foreign_origin_on_stateless_version_gets_403(origin_app: FastAPI,
         "null",
         "http://evil.com@localhost",
         "https://localhost/path",
+        "http://localhost.",
+        "http://localhost:",
+        "https://app.example.com?x",
+        "https://app.example.com\\@evil.com",
     ],
 )
 async def test_lookalike_or_malformed_origin_is_forbidden(origin_app: FastAPI, verb: str, origin: str) -> None:
@@ -216,6 +221,7 @@ async def test_lookalike_or_malformed_origin_is_forbidden(origin_app: FastAPI, v
         ["null"],
         ["https://*.example.com"],
         ["*", "https://app.example.com"],
+        ["https://app.example.com:"],
     ],
     ids=[
         "bare_string",
@@ -228,6 +234,7 @@ async def test_lookalike_or_malformed_origin_is_forbidden(origin_app: FastAPI, v
         "null",
         "wildcard_host",
         "star_mixed",
+        "empty_port",
     ],
 )
 def test_invalid_allowed_origins_raise_value_error(bad: object, use_class: bool) -> None:
@@ -236,3 +243,22 @@ def test_invalid_allowed_origins_raise_value_error(bad: object, use_class: bool)
         _build_app(bad, use_class=use_class)
 
     assert repr(bad) in str(exc_info.value)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_rejected_origin_log_truncates_long_value(origin_app: FastAPI, caplog: pytest.LogCaptureFixture) -> None:
+    """A rejected oversized Origin is logged as a bounded repr, not in full."""
+    origin = "https://" + "a" * 5000
+
+    with caplog.at_level(logging.WARNING):
+        resp = await _send(origin_app, "POST", _VALID_CREDENTIALS, origin)
+
+    records = [r for r in caplog.records if r.levelno == logging.WARNING and "Origin" in r.msg]
+    assert resp.status_code == 403
+    assert len(records) == 1
+    logged_repr = (
+        records[0].getMessage().removeprefix("Rejected request with Origin ").removesuffix(" not in allowed_origins")
+    )
+    assert len(logged_repr) <= 80
+    assert origin not in caplog.text

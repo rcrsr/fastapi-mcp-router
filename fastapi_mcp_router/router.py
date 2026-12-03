@@ -175,7 +175,6 @@ class _McpRuntime(_PostRuntime):
         self._check_session_options(sampling_enabled)
         self._check_metadata_options(extensions, tasks)
         self._check_origin_options(allowed_origins)
-        _warn_if_no_auth_validator(auth_validator)
         self._init_request_state()
         self._init_tasks(tasks)
         self._init_telemetry()
@@ -185,6 +184,7 @@ class _McpRuntime(_PostRuntime):
         self._register_routes(rate_limit_dependency, legacy_sse)
         if self._task_supervisor is not None:
             setattr(self.router, _CANCEL_TASKS_ATTR, self._task_supervisor.cancel_all)
+        _warn_if_no_auth_validator(auth_validator)
 
     def _init_telemetry(self) -> None:
         """Create the tracer and the request counter."""
