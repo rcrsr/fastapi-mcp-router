@@ -1403,3 +1403,20 @@ async def test_disconnected_stream_unsubscribes_without_disturbing_another(caplo
 
     assert _statuses(stream_b).count("completed") == 1
     assert warnings == []
+
+
+# --- shared session store across routers (multi-worker) ----------------------
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_notify_on_one_router_reaches_listen_stream_on_another_sharing_the_store() -> None:
+    shared = InMemorySessionStore()
+    listening_mcp, listening_app, _ = _build(custom_store=shared)
+    notifying_mcp, _, _ = _build(custom_store=shared)
+
+    async with _listening(listening_mcp, listening_app, {"toolsListChanged": True}) as stream:
+        await notifying_mcp.notify_tools_list_changed()
+        await stream.wait_frames(2)
+
+    assert stream.frames[1]["method"] == "notifications/tools/list_changed"
