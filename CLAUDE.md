@@ -38,39 +38,22 @@ uv run lefthook install
 
 No Makefile exists. The venv is managed by `uv` — use `uv run` to execute commands.
 
-Git hooks live in `lefthook.yml`: pre-commit runs ruff on staged files plus tach and the module length check when package modules change, commit-msg enforces a conventional prefix (`feat:`, `fix:`, `docs:`, `ci:`, ...), pre-push runs ty, pytest, and the conformance suite.
+Git hooks in `lefthook.yml` run the same checks as CI: lint and boundaries on commit, a conventional commit prefix, and ty, tests, and conformance on push.
 
 ## Architecture
 
-Dependency flow is downward from `router.py`; leaf modules (`protocol.py`, `types.py`, `exceptions.py`, `telemetry.py`) import no internal modules; never import upward at module top level. `tach.toml` lists each module's allowed internal imports, deferred ones included; `tach check --exact` enforces it.
+Imports flow downward from `router.py` to the leaf modules. `tach.toml` is the source of truth for allowed imports; change it in the same PR as the code. Keep `fastapi_mcp_router/` flat: no sub-packages, no `utils`/`helpers` modules; put code in the module that owns the concern. Complexity, module length, and `typing.Any` are capped by ruff and `scripts/check-module-length.sh`: split code instead of adding `# noqa` or raising a cap.
 
-Ruff caps complexity at 10 (C901, PLR0911/0912/0915); never silence it with `# noqa`; split the function instead. `scripts/check-module-length.sh` caps modules at 1500 lines; its baseline ceilings only go down.
+- **router.py**: `create_mcp_router()`, `MCPRouter`, and the private `_McpRuntime` that serves the endpoints and dispatches MCP methods.
+- **methods.py**: per-method handlers and result shaping.
+- **stateless.py**: protocol version negotiation and 2026-07-28 stateless request validation.
+- **registry.py**: tool registration, schema generation, argument validation, dependency injection.
+- **session.py**: session stores, `SamplingManager`, and `ToolContext`.
+- **tasks.py**: task stores and `_TaskSupervisor`, which runs tasks and syncs cancels and answers across workers through the store.
+- **resources.py**, **prompts.py**: resource and prompt registries.
+- **types.py**, **exceptions.py**, **protocol.py**, **telemetry.py**: leaf modules for models, errors, JSON-RPC formatting, and optional OTel.
 
-Keep `fastapi_mcp_router/` flat: no sub-packages and no `utils`/`helpers` modules; add code to the module that owns the concern.
-
-**router.py** — `create_mcp_router()` factory (builds the private `_McpRuntime`, which validates options and whose methods are the endpoints and helpers sharing per-router state; inbound methods go through a method-to-handler table) and `MCPRouter` class. Dispatches inbound MCP methods (plus outbound `sampling/createMessage` and `elicitation/create`). Streamable HTTP POST returns `JSONResponse` or `StreamingResponse` based on `Accept` header. `legacy_sse=True` registers GET endpoint for backward compatibility. OTel instrumentation via `telemetry.py`.
-
-**registry.py** — `MCPToolRegistry` stores tool definitions registered via `@registry.tool()` decorator. Auto-generates JSON schemas from function signatures using Pydantic `TypeAdapter`. Filters out FastAPI `Depends()`, `Request`, and `BackgroundTasks` parameters from schemas. Validates and coerces arguments for generated-schema tools (not `input_schema` tools).
-
-**telemetry.py** — Leaf module with zero internal imports. Wraps optional `opentelemetry-api` behind try/except ImportError. Exports `get_tracer()` and `get_meter()`.
-
-**protocol.py** — Pure functions for formatting JSON-RPC 2.0 responses and errors.
-
-**stateless.py** — Protocol version constants and negotiation, stateless 2026-07-28 request classification and validation (`_stateless_rejection`), and signed `requestState` helpers.
-
-**methods.py** — Pure method handlers (`handle_initialize`, `handle_server_discover`, `handle_tools_list`, `handle_tools_call`), content-block building, and resource/pagination shaping.
-
-**types.py** — Pydantic models: `TextContent`, `ImageContent`, `AudioContent`, `ResourceLinkContent`, `EmbeddedResource`, `ToolResponse`, `ServerInfo`, `ServerIcon`, `McpSessionData`, plus the frozen `StatelessConfig` and `TelemetryConfig` dataclasses.
-
-**exceptions.py** — `MCPError` (protocol-level, JSON-RPC error codes -32700 to -32603) vs `ToolError` (business logic, returns `isError: true` so LLM can recover). `TaskExistsError` (a `ValueError`) is raised by `TaskStore.create` for a duplicate task id.
-
-**tasks.py** — `TASKS_EXTENSION`, `TaskConfig`, `TaskRecord`, `TaskStore` ABC (`create`, `get`, `update` with compare-and-set on `revision`), `InMemoryTaskStore`, the elicitation/sampling/roots answer validators, and `_TaskSupervisor`: applies `tasks/*` operations to the store and keeps process-local runner handles, pending input futures, and a per-task watcher that polls the store about once per second: it cancels on shutdown or expiry, stops the runner when the record is gone or cancelled elsewhere, and wakes input waits answered by another worker, reporting those remote cancels and answers through `on_change` so streams on the handler's worker see them. Bound to the caller, capped by `TaskConfig.max_per_caller` per store.
-
-**session.py** — `SessionStore` ABC, `InMemorySessionStore`, `RedisSessionStore`, `SamplingManager`, `ToolContext` (injected per-request handle for progress, log, sample, elicit, elicit_url, list_roots, start_task).
-
-**resources.py** — `ResourceRegistry`, `ResourceProvider` ABC, `FileResourceProvider`.
-
-**prompts.py** — `PromptRegistry` with auto-generated argument metadata.
+`MCPError` is a protocol error (JSON-RPC error codes); `ToolError` is a business error returned as `isError: true` so the LLM can recover.
 
 ## Key Patterns
 
@@ -83,7 +66,6 @@ Keep `fastapi_mcp_router/` flat: no sub-packages and no `utils`/`helpers` module
 - A shared `TaskStore` shares task records; any worker serves `tasks/*`, and the handler's worker picks up cancels and answers by polling `get` (about 1 s). The handler and `notifications/tasks` stay in that worker.
 - `outputSchema`/`structuredContent` are omitted below 2025-06-18; non-object ones only on 2026-07-28+.
 - A setting of a multi-setting feature goes in its config object; top-level kwargs appear in both create_mcp_router and MCPRouter, enforced by the parity test.
-- No `typing.Any` in package code (ruff TID251): use `object`, a Protocol, or a TypeVar. Tests, conformance, and examples are exempt.
 
 ## Testing
 
