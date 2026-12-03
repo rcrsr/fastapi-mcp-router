@@ -32,9 +32,8 @@ htmlcov/
 .DS_Store
 Thumbs.db
 
-# Claude Code (path-scoped rules are shared; everything else stays local)
-.claude/*
-!.claude/rules/
+# Claude Code (local only)
+.claude/
 
 # Conduct workflow artifacts
 conduct/
