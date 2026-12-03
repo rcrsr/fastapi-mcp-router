@@ -139,7 +139,7 @@ class _McpRuntime(_PostRuntime):
             extensions: Optional extension settings keyed by identifier.
             event_subscriber: Optional legacy SSE event source.
             oauth_resource_metadata: Optional RFC 9728 metadata.
-            session_store: Optional session store selecting stateful mode.
+            session_store: Optional session store; selects stateful mode for legacy requests.
             resource_registry: Optional resource registry.
             prompt_registry: Optional prompt registry.
             sampling_enabled: Whether server-to-client sampling is enabled.
@@ -293,7 +293,7 @@ def create_mcp_router(
             POST) using Depends(). Should be an async callable that raises HTTPException
             when rate limit is exceeded. If None, no rate limiting is applied.
         auth_validator: Optional callback to validate authentication credentials.
-            Takes (api_key, bearer_token) and returns True if valid. If None,
+            Takes (api_key, bearer_token) and returns a truthy value if valid. If None,
             only checks credential presence without validation. Should use
             constant-time comparison for tokens to prevent timing attacks.
         base_url: Optional base URL for OAuth discovery metadata. If provided,
@@ -334,9 +334,10 @@ def create_mcp_router(
             dict. Must contain "resource" and "authorization_servers" keys. If
             None, no PRM endpoint is registered. Raises ValueError if provided
             without required keys.
-        session_store: Optional SessionStore. Passing one selects stateful mode and
-            provides session lifecycle (create/get/delete) and message queuing for
-            streaming tool results. Cannot be combined with session_getter.
+        session_store: Optional SessionStore. On legacy (2025-*) requests, passing one
+            selects stateful mode and provides session lifecycle (create/get/delete)
+            and message queuing for streaming tool results. On 2026-07-28 requests it
+            only enables subscriptions/listen. Cannot be combined with session_getter.
             Raises ValueError if both session_store and session_getter are
             provided.
         completion_handler: Optional async callable for completion/complete requests.
@@ -497,8 +498,8 @@ class MCPRouter(APIRouter):
 
         Args:
             auth_validator: Optional callback to validate authentication credentials.
-            session_store: Optional SessionStore. Passing one selects
-                stateful mode.
+            session_store: Optional SessionStore. Selects stateful mode for
+                legacy requests and enables subscriptions/listen on 2026-07-28.
             session_getter: Optional legacy callback to retrieve session data.
             session_creator: Optional legacy callback to create a new session.
             event_subscriber: Optional SSE event source callable.

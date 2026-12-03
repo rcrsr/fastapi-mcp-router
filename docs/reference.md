@@ -39,7 +39,7 @@ All parameters are keyword-only.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `auth_validator` | `AuthValidator \| None` | `None` | Callback `(api_key, bearer_token) -> Any`. Falsy return (e.g. `None`, `False`) → 401 with `WWW-Authenticate: Bearer` header. Truthy return → stored at `request.state.auth_context`. |
+| `auth_validator` | `AuthValidator \| None` | `None` | Callback `(api_key, bearer_token) -> Any`. Falsy return (e.g. `None`, `False`) → 401 with `WWW-Authenticate: Bearer` header. Truthy return → stored at `request.state.auth_context`. `None` accepts any request carrying `X-API-Key` or a Bearer token, and returns 401 otherwise. |
 | `session_store` | `SessionStore \| None` | `None` | Session persistence backend |
 | `session_getter` | `SessionGetter \| None` | `None` | Legacy session retrieval callback |
 | `session_creator` | `SessionCreator \| None` | `None` | Legacy session creation callback |

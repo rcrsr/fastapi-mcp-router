@@ -50,16 +50,19 @@ uvicorn server:app --reload
 npx @modelcontextprotocol/inspector
 ```
 
-Set transport to **Streamable HTTP** and URL to `http://localhost:8000/mcp`.
+Set transport to **Streamable HTTP** and URL to `http://localhost:8000/mcp`. Add a custom header `X-API-Key: dev` under the authentication settings.
+
+Without an `auth_validator`, the router accepts any request that carries an `X-API-Key` or `Authorization: Bearer` header and rejects others with HTTP 401. Add an `auth_validator` before you deploy; see [Authentication](guide.md#authentication).
 
 ## Test with curl
 
-List available tools:
+Initialize the connection:
 
 ```bash
 curl -X POST http://localhost:8000/mcp \
   -H "Content-Type: application/json" \
   -H "MCP-Protocol-Version: 2025-06-18" \
+  -H "X-API-Key: dev" \
   -d '{
     "jsonrpc": "2.0",
     "id": 1,
@@ -72,12 +75,13 @@ curl -X POST http://localhost:8000/mcp \
   }'
 ```
 
-Call the tool:
+Call the tool. Without a `session_store` the server is stateless, so no session header is needed:
 
 ```bash
 curl -X POST http://localhost:8000/mcp \
   -H "Content-Type: application/json" \
   -H "MCP-Protocol-Version: 2025-06-18" \
+  -H "X-API-Key: dev" \
   -d '{
     "jsonrpc": "2.0",
     "id": 2,
@@ -136,3 +140,4 @@ handler = Mangum(app, lifespan="off")
 
 - [Guide](guide.md) covers tools, resources, prompts, sessions, streaming, auth, and error handling in depth.
 - [Reference](reference.md) documents every public class, function, and type alias.
+- [Examples](../examples/README.md) has runnable servers for stateful sessions, stateless input, and tasks.

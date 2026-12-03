@@ -37,14 +37,50 @@ auth.py            --> types.py
 
 `exceptions.py`, `protocol.py`, `types.py`, `telemetry.py`, and `_version.py` are leaves with zero internal imports.
 
-All MCP communication flows through a single prefix (e.g., `/mcp`) using JSON-RPC 2.0 method routing over HTTP. The library supports two modes:
+All MCP communication flows through a single prefix (for example `/mcp`) using JSON-RPC 2.0 method routing over HTTP. With `legacy_sse=True`, a GET endpoint registers alongside POST for older MCP clients.
 
-| Mode | Transport | Sessions | SSE | Lambda |
-|------|-----------|----------|-----|--------|
-| Stateless | HTTP POST (JSON only) | No | No | Yes |
-| Stateful | Streamable HTTP POST (JSON or SSE via Accept header) | Yes | Yes | No |
+## Request Modes
 
-With `legacy_sse=True`, a GET endpoint registers alongside POST for backward compatibility with older MCP clients.
+Every request runs in one of three modes. The mode decides what sessions, streams, and `ToolContext` do. Feature sections below link here instead of repeating these rules.
+
+| Mode | Applies when | Sessions | Response | Lambda |
+|------|--------------|----------|----------|--------|
+| Legacy stateless | A `2025-*` request and no `session_store` | No | JSON | Yes |
+| Legacy stateful | A `2025-*` request and a `session_store` | `Mcp-Session-Id` | JSON or SSE by `Accept` | No |
+| Stateless `2026-07-28` | The request names `2026-07-28` or later | No | JSON, or SSE on the POST's own stream | Yes |
+
+A fourth state, **inside a task**, applies after a handler calls `ctx.start_task()`; see [Tasks](#tasks-2026-07-28).
+
+### Version negotiation
+
+- **Legacy versions** (`2025-11-25`, `2025-06-18`, `2025-03-26`) use `initialize`.
+- A legacy request clamps down to the highest legacy version that is `<=` the requested one.
+- **Stateless versions** never clamp. An unsupported stateless version returns `-32022`.
+- See the [reference](reference.md#protocol-version-negotiation) for the full rules.
+
+### ToolContext by mode
+
+| Mode | progress / log | sample / elicit | elicit_url / list_roots | start_task | Handler runs |
+|------|----------------|-----------------|-------------------------|------------|--------------|
+| Legacy stateful | Sent through the session or the POST stream | Sends a request to the client and waits. Needs the client capability, and `sampling_enabled` for `sample`, else `-32601`. Times out after 60 s (sample) or 30 s (elicit) | `-32601` | No-op | Once |
+| Legacy stateless | No-op | `-32601` | `-32601` | No-op | Once |
+| `2026-07-28` | Sent on the POST's SSE stream only with a `progressToken` / `logLevel` | `input_required` plus `requestState`; `-32021` when the capability is undeclared | Same as sample / elicit | Bound only when tasks are enabled, the tool is not `forbidden`, and the client declared the extension | k+1 runs for k sequential rounds; asks batched with `asyncio.gather` count as one round |
+| Inside a task | No-op | Parks the task in `input_required` until `tasks/update` | Same | No-op on a second call | Once from escalation on; code before the call re-runs each round |
+
+In legacy stateful mode, a POST with `Accept: text/event-stream` carries its own messages; see [Per-request streams](#per-request-streams-and-delivery-notes).
+
+### Rules on 2026-07-28 requests
+
+There is no session, so `ToolContext` is bound from the request itself. The class is the same.
+
+- **Progress:** `ctx.report_progress()` and an injected `ProgressCallback` need `Accept: text/event-stream` and a `progressToken` in `_meta`. Each call emits `notifications/progress` on the POST's SSE stream. Otherwise it is a no-op.
+- **Log:** `ctx.log()` needs `Accept: text/event-stream` and a valid level in `_meta["io.modelcontextprotocol/logLevel"]`. Messages at or above that level go on the same stream.
+- **SSE commit:** The first progress or log message commits the response to SSE (HTTP 200). A call that finishes before any message gets a plain JSON response.
+- **Client input:** `ctx.sample()`, `ctx.elicit()`, `ctx.elicit_url()`, and `ctx.list_roots()` never send a server-to-client request. See [Asking the client for input](#asking-the-client-for-input-2026-07-28).
+- **Undeclared capability:** Those calls raise `MCPError` `-32021` with `data.requiredCapabilities` (for example `{"sampling": {}}`). It is HTTP 400 when no SSE frame was sent yet.
+- **Cancellation:** After the first progress or log frame, a client disconnect cancels the tool and nothing is flushed. A disconnect before the first frame is not observed: the tool finishes and its result is discarded.
+- **Re-runs:** Code before an ask re-runs on every round, including `Depends()` resolution. The handler cannot tell which run it is on: there is no `ctx.is_retry` or `ctx.round`.
+- **Avoiding repeated side effects:** Put side effects after the last ask, or call `ctx.start_task()` before them. `start_task()` works only when tasks are enabled, the tool is not `task_support="forbidden"`, and the client declared the extension.
 
 ## Two Ways to Create a Router
 
@@ -172,7 +208,13 @@ async def analyze(text: str) -> dict:
     return {"score": 0.95}
 ```
 
-When `output_schema` is set, `tools/call` returns both `structuredContent` and backward-compatible `content` (text). On `2026-07-28` and later `structuredContent` may be any JSON value (object, array, or scalar). `outputSchema` and `structuredContent` are omitted entirely on `2025-03-26` (including requests with no session and no version header); the tool still returns its result as text content. Other earlier specs require an object: for those versions an `outputSchema` whose top-level `type` is not `object` is omitted from `tools/list` (a schema without `type`, such as `$ref` or `oneOf`, is kept) and a non-object result is returned as text content only. The schema is never generated from the return annotation; a supplied `output_schema` (including `$defs` and `$ref`) is emitted unchanged. Omitting `output_schema` preserves the default text content format. Any tool result that is not strict JSON (NaN included) becomes an `isError: true` result.
+When `output_schema` is set, `tools/call` returns both `structuredContent` and backward-compatible text `content`. Without it, results are text content only.
+
+- **`2026-07-28`:** `structuredContent` may be any JSON value (object, array, or scalar).
+- **`2025-11-25` and `2025-06-18`:** structured content must be an object. An `outputSchema` whose top-level `type` is not `object` is omitted from `tools/list`, and a non-object result is text only. A schema without `type` (`$ref`, `oneOf`) is kept.
+- **`2025-03-26`:** `outputSchema` and `structuredContent` are omitted, including on requests with no session and no version header.
+- **Generation:** The schema is never generated from the return annotation. A supplied `output_schema`, including `$defs` and `$ref`, is emitted unchanged.
+- **Strict JSON:** A result that is not strict JSON (NaN included) becomes an `isError: true` result.
 
 ### Dependency Injection
 
@@ -236,7 +278,7 @@ async def process_batch(items: list[str]) -> AsyncGenerator[dict, None]:
         yield {"item": item, "status": "done"}
 ```
 
-In both modes the router collects all yields into a single JSON-RPC response; yields are not streamed as individual SSE events. With `output_schema` set, `structuredContent` is the array of yielded items.
+In every mode the router collects all yields into a single JSON-RPC response; yields are not streamed as individual SSE events. With `output_schema` set, `structuredContent` is the array of yielded items.
 
 Non-dict yields and generator exceptions produce a `ToolError` with `isError: true`.
 
@@ -280,9 +322,14 @@ async def query(
     return {"region": region}
 ```
 
-Or set it in an explicit `input_schema`: `{"type": "object", "properties": {"region": {"type": "string", "x-mcp-header": "Region"}}, "required": ["region"]}`. The header name must be a valid HTTP token (letters, digits and ``!#$%&'*+-.^_`|~``), unique per tool ignoring case, and the property must be a `string`, `integer`, `number`, or `boolean`. An invalid annotation raises `ValueError` at registration.
+Or set it in an explicit `input_schema`: `{"type": "object", "properties": {"region": {"type": "string", "x-mcp-header": "Region"}}, "required": ["region"]}`.
 
-For a call like `{"region": "eu"}` the client sends `Mcp-Param-Region: eu`. Mirrored values are visible to proxies and intermediaries, so do not mirror secrets; the router redacts `Mcp-Param-*` from its own debug logs. The router returns HTTP 400 with `-32020` when the header differs from the body value, is missing while the body has a value, is present while the body has none, or carries a malformed `=?base64?...?=` value. Non-string values compare as JSON text. See the [reference](reference.md#x-mcp-header-rules) for the full rules.
+- **Registration:** The header name must be a valid HTTP token (letters, digits and ``!#$%&'*+-.^_`|~``), unique per tool ignoring case. The property must be a `string`, `integer`, `number`, or `boolean`. An invalid annotation raises `ValueError`.
+- **Wire format:** For `{"region": "eu"}` the client sends `Mcp-Param-Region: eu`. Non-string values compare as JSON text.
+- **Mismatch:** The router returns HTTP 400 with `-32020` when the header differs from the body, is missing or extra, or carries a malformed `=?base64?...?=` value.
+- **Secrets:** Proxies see mirrored values, so do not mirror secrets. The router redacts `Mcp-Param-*` from its own debug logs.
+
+See the [reference](reference.md#x-mcp-header-rules) for the full rules.
 
 ## Resources
 
@@ -444,7 +491,10 @@ The identity is the first available of:
 3. `sha256:` plus the SHA-256 digest of the Bearer token
 4. `sha256:` plus the SHA-256 digest of the `X-API-Key` value
 
-Raw credentials are never stored. The digest is unsalted SHA-256, so API keys must be high-entropy. `oauth_client_id` identifies the client application, not the end user: a multi-user client must set a per-user `connection_id` in `auth_validator`, or its users share one identity. Empty-string `oauth_client_id` and `connection_id` values count as unset, both here and when the router picks the identifier it passes to `session_creator`. A session is unbound (any caller may use it) when the validator authenticates the request without a Bearer token or `X-API-Key` and sets neither `oauth_client_id` nor `connection_id`. The router logs a warning when it creates such a session.
+- **No raw credentials:** The router stores only the digest. It is unsalted SHA-256, so API keys must be high-entropy.
+- **Per-user identity:** `oauth_client_id` identifies the client application, not the end user. A multi-user client must set a per-user `connection_id` in `auth_validator`, or its users share one identity.
+- **Empty values:** Empty-string `oauth_client_id` and `connection_id` count as unset, here and for the identifier passed to `session_creator`.
+- **Unbound sessions:** A session is unbound (any caller may use it) when the validator accepts a request with no Bearer token or `X-API-Key` and sets neither identifier. The router logs a warning when it creates one.
 
 Set `request.state.connection_id` in your `auth_validator` to a stable per-user value (for example the token's `sub` claim). Without it, a client that refreshes its Bearer token mid-session gets a new digest, receives 404, and must re-initialize.
 
@@ -480,31 +530,33 @@ async def train_model(dataset: str, progress: ProgressCallback) -> dict:
 | `total` | `int` | Total units |
 | `message` | `str \| None` | Optional status text |
 
-On `2026-07-28` requests, see [ToolContext](#toolcontext). In stateful mode on earlier versions, each call emits a `notifications/progress` SSE event only when the client supplied a `progressToken` in the request `_meta`; otherwise the call is a no-op. In stateless mode (no session store) on earlier versions, progress calls are silently dropped (a no-op callback is injected). Tools without `progress` in their signature are unaffected.
+Each call emits `notifications/progress` only when the client supplied a `progressToken` in the request `_meta`; otherwise it is a no-op. Legacy stateless mode always injects a no-op callback. See [ToolContext by mode](#toolcontext-by-mode).
 
 ## ToolContext
 
-What each `ToolContext` operation does depends on the request mode:
+Declare a `ToolContext` parameter to get one handle for everything a tool sends to the client. The parameter is hidden from the input schema.
 
-| Mode | progress / log | sample / elicit | elicit_url / list_roots | start_task | Handler runs |
-|------|----------------|-----------------|-------------------------|------------|--------------|
-| Legacy with `session_store` | Sent through the session or the POST stream | Sends a request to the client and waits. Needs the client capability, and `sampling_enabled` for `sample`, else `-32601`. Times out after 60 s (sample) or 30 s (elicit) | `-32601` | No-op | Once |
-| Legacy without a store | No-op | `-32601` | `-32601` | No-op | Once |
-| `2026-07-28` (MRTR) | Sent on the POST's SSE stream only with a `progressToken` / `logLevel` | `input_required` plus `requestState`; `-32021` when the capability is undeclared | Same as sample / elicit | Bound only when tasks are enabled, the tool is not `forbidden`, and the client declared the extension | k+1 runs for k sequential rounds; asks batched with `asyncio.gather` count as one round |
-| After `start_task()` | No-op | Parks the task in `input_required` until `tasks/update` | Same | No-op on a second call | Once from escalation on; code before the call re-runs each round |
+```python
+from fastapi_mcp_router import ToolContext
 
-### On 2026-07-28 requests
 
-On `2026-07-28` requests there is no session, so `ToolContext` is bound from the request itself (the class is the same):
+@mcp.tool()
+async def summarize(url: str, ctx: ToolContext) -> str:
+    await ctx.log("info", f"fetching {url}")
+    await ctx.report_progress(1, 2, "fetched")
+    return "summary"
+```
 
-- **Progress** (`ctx.report_progress()` and injected `ProgressCallback`) is bound only when the client accepts `text/event-stream` and `_meta` carries a `progressToken`. Each call emits `notifications/progress` on the POST's own SSE stream. Otherwise it is a no-op.
-- **Log** (`ctx.log()`) is bound only when the client accepts `text/event-stream` and `_meta["io.modelcontextprotocol/logLevel"]` is a valid level. Messages at or above that level are emitted on the same stream; without a `logLevel` it is a no-op.
-- **Sample, elicit, and list roots** (`ctx.sample()`, `ctx.elicit()`, `ctx.elicit_url()`, `ctx.list_roots()`) never send a server-to-client request. If the capability is not declared in `_meta` `clientCapabilities`, the call raises `MCPError` `-32021` with `data.requiredCapabilities` (for example `{"sampling": {}}`), returned as HTTP 400 when no SSE frame has been sent yet. If the capability is declared and no answer is available yet, the router returns an input-required result; see [Asking the client for input](#asking-the-client-for-input-2026-07-28).
-- **Cancellation:** once a progress or log frame has been sent, a client disconnect before the final response cancels the running tool and nothing is flushed. A disconnect before the first frame is not observed: the tool runs to completion and its result is discarded. JSON-only clients run the tool inline.
+| Method | Purpose | Section |
+|--------|---------|---------|
+| `report_progress()` | Progress notifications | [Progress](#progress-notifications) |
+| `log()` | Log messages | [Logging](#logging) |
+| `sample()` | Ask the client's LLM | [Sampling](#sampling) |
+| `elicit()`, `elicit_url()` | Ask the user | [Elicitation](#elicitation) |
+| `list_roots()` | Ask for the client's roots (`2026-07-28` only) | [Asking the client for input](#asking-the-client-for-input-2026-07-28) |
+| `start_task()` | Turn the call into a task | [Tasks](#tasks-2026-07-28) |
 
-The first progress or log message commits the response to SSE (HTTP 200); a call that finishes before any message gets a plain JSON response.
-
-- **Re-run detection:** `ToolContext` has no `ctx.is_retry` or `ctx.round`; the handler cannot tell which run it is on. Code before an ask re-runs on every round. To keep side effects from repeating, put them after the last ask. Calling `ctx.start_task()` before the side effects also works, but only when tasks are enabled, the tool is not `task_support="forbidden"`, and the client declared the extension; otherwise it does nothing. FastAPI `Depends()` dependencies also re-run on every round. `task_support="required"` does not escalate automatically.
+What each method does depends on the request mode; see [ToolContext by mode](#toolcontext-by-mode).
 
 ### Asking the client for input (2026-07-28)
 
@@ -525,15 +577,19 @@ async def greet(ctx: ToolContext) -> str:
 
 - **`key=`:** Each call takes an optional keyword-only `key` that names the request in `inputRequests` and `inputResponses`. Without it the key is `"<method>#<n>"`, counted from 1 per method on each run (for example `elicitation/create#1`). Use explicit keys when call order can change.
 - **Batching:** Calls made together with `asyncio.gather` are all recorded in one run, so they come back as one result with several `inputRequests`.
-- **Re-run semantics:** The handler re-runs from the start on every retry, including `Depends()` resolution and `BackgroundTasks` injection, so `k` sequential asks run it `k+1` times and repeat any work before each ask on every later round. Ask for input before any side effect or background task, and keep the questions deterministic for the given arguments and answers. Answers already given are returned immediately from the signed `requestState` or the current `inputResponses`; the current `inputResponses` wins on a key clash.
+- **Re-run semantics:** The handler re-runs from the start on every retry, including `Depends()` and `BackgroundTasks`. `k` sequential asks run it `k+1` times. See [Rules on 2026-07-28 requests](#rules-on-2026-07-28-requests).
+- **Deterministic asks:** Ask before any side effect or background task, and keep questions deterministic for the given arguments and answers.
+- **Answer lookup:** Earlier answers come back immediately from the signed `requestState` or the current `inputResponses`. The current `inputResponses` wins on a key clash.
 - **Answer binding:** Each answer applies only to the request (method and params) it was given for. If the handler asks a different question under the same key on a retry, the stale answer is ignored and the request is issued again. Asking one key twice with different params in one run raises `-32602`.
 - **Size limit:** A `requestState` longer than 64 KiB is rejected with `-32602`; a new one that would exceed it fails with `-32603`.
 - **Validation:** Every answer is validated each time it is consumed (elicitation answers against the requested schema). Invalid `inputResponses` or `requestState` return `-32602`; a `requestState` that fails its signature, was issued for a different method, tool, arguments, or caller, or is older than `StatelessConfig.request_state_ttl_seconds` (default 300) returns `-32602` "Invalid or expired requestState".
 - **Capabilities:** Requests are only emitted for capabilities declared in `_meta` `clientCapabilities`; otherwise the call raises `MCPError` `-32021`.
 - **URL elicitation:** `await ctx.elicit_url(message, url, *, key=None)` asks the client to send the user to a URL for an out-of-band interaction, and returns `{"action": "accept" | "decline" | "cancel"}` with no `content`. `accept` means the user consented to open the URL, not that the interaction completed. There is no `elicitationId` and no completion notification, so the handler cannot observe the outcome; check it by other means. The request params are `{"mode": "url", "url": ..., "message": ...}`.
-- **Elicitation modes:** `clientCapabilities.elicitation` selects the modes the client supports: `{}` means form only, `{"form": {}}` form only, `{"url": {}}` URL only, and `{"form": {}, "url": {}}` both. `ctx.elicit()` needs form support and `ctx.elicit_url()` needs `url`; otherwise the call raises `MCPError` `-32021`. `ctx.elicit()` reports `data.requiredCapabilities` of `{"elicitation": {}}` when the client declared no `elicitation` capability, and `{"elicitation": {"form": {}}}` when it declared only `url`. `ctx.elicit_url()` always reports `{"elicitation": {"url": {}}}`.
+- **Elicitation modes:** `clientCapabilities.elicitation` selects modes: `{}` or `{"form": {}}` is form only, `{"url": {}}` is URL only, and `{"form": {}, "url": {}}` is both. `ctx.elicit()` needs form and `ctx.elicit_url()` needs `url`, else `-32021`.
+- **Reported capability:** `ctx.elicit()` reports `{"elicitation": {}}` when no `elicitation` capability was declared, and `{"elicitation": {"form": {}}}` when only `url` was. `ctx.elicit_url()` always reports `{"elicitation": {"url": {}}}`.
 - **URL rules:** `url` must be an absolute `http` or `https` URL with a host, no userinfo, no whitespace, and no control characters; anything else raises `ValueError`. Use HTTPS in production. Do not put credentials or personal information in the URL, and do not send pre-authenticated URLs.
-- **Secret:** `requestState` is signed with HMAC-SHA256. Pass `StatelessConfig(request_state_secret=...)` (a `str` or `bytes` of at least 32 bytes) as `stateless=` to `create_mcp_router()` or `MCPRouter`. Without it each router instance generates a random secret and logs a warning on the first input-required result, so a retry fails if it lands on another worker, a new Lambda container, or after a restart. Set the same secret on every worker in multi-worker and Lambda deployments. There is no key rotation.
+- **Secret:** `requestState` is signed with HMAC-SHA256. Pass `stateless=StatelessConfig(request_state_secret=...)`, a `str` or `bytes` of at least 32 bytes. There is no key rotation.
+- **Multi-worker and Lambda:** Without a secret, each router generates a random one and logs a warning. A retry then fails on another worker, a new Lambda container, or after a restart. Set the same secret everywhere.
 - **Signed, not encrypted:** `requestState` carries the consumed answers in readable form, so elicited content is visible to anything that sees the token. Tokens are not single-use: a token can be replayed until it expires, so handlers must treat replayed answers as possibly stale. Set `StatelessConfig.request_state_ttl_seconds` to shorten or lengthen the lifetime.
 - **Legacy:** `ctx.list_roots()` and `ctx.elicit_url()` raise `-32601` outside a `2026-07-28` request. Sampling and elicitation on earlier versions behave as before.
 
@@ -605,20 +661,38 @@ A handler becomes a task only by calling `await ctx.start_task()`. A handler tha
 
 ### Limits
 
-- **Lifetime:** A finished task keeps its result or error for up to one hour unless evicted by the retention bound below. A task lives one hour (`ttlMs` is `3600000`; there is no setting). After that it is cancelled if still running and dropped, and the id becomes unknown. The store treats a task as absent once it expires, and a running task's watcher cancels its handler then; no `cancelled` notification is sent for an expired task.
-- **Per process by default:** The default `InMemoryTaskStore` keeps tasks in process memory, with no session store or Redis. With several workers or Lambda containers, route every `tasks/*` call to the process that created the task (sticky routing); otherwise it returns `-32602` "Unknown task". A restart loses all tasks. See [Task stores](#task-stores) for sharing state through a custom store.
-- **Task cap:** Each caller may hold `TaskConfig.max_per_caller` non-terminal tasks (default 100, counted per task store, so per process with the default; `None` is unlimited). Past the cap `ctx.start_task()` raises `MCPError` `-32000` "Too many active tasks", which fails that `tools/call`. Finished tasks do not count toward the cap, but they are retained until the lifetime ends: one caller keeps at most twice `TaskConfig.max_per_caller` records in the store, and a new task past that evicts the caller's oldest finished records first. A caller is rejected only when its active count reaches the cap. With `None` there is no bound.
-- **Caller binding:** A task is bound to the caller that created it (the same identity rules as [Session Ownership](#session-ownership)). An unknown, expired, or other caller's `taskId` returns `-32602` "Unknown task". Anonymous callers (no resolvable identity) share one namespace, so their tasks are isolated only by the unguessable task id, as with unbound sessions.
+- **Lifetime:** A task lives one hour (`ttlMs` is `3600000`; there is no setting). A finished task keeps its result for that hour unless the retention bound evicts it.
+- **Expiry:** An expired task is cancelled if still running and dropped; its id becomes unknown. No `cancelled` notification is sent.
+- **Deployment:** The default store is per process. Multi-worker and Lambda deployments need sticky routing or a shared store; see [Task stores](#task-stores).
+- **Task cap:** Each caller may hold `TaskConfig.max_per_caller` non-terminal tasks (default 100; `None` is unlimited). Past the cap `ctx.start_task()` raises `MCPError` `-32000` "Too many active tasks".
+- **Retention bound:** One caller keeps at most twice `max_per_caller` records. A new task past that evicts the caller's oldest finished records first.
+- **Caller binding:** An unknown, expired, or other caller's `taskId` returns `-32602` "Unknown task". See the ownership rules under [Task stores](#task-stores).
 - **Shutdown:** `MCPRouter.shutdown()` cancels running task handlers. Setting a `shutdown_event` you passed to the router does the same, on any event loop.
-- **Notifications:** `tasks/result` and `tasks/list` return `-32601`. Clients poll `tasks/get`, or pass `notifications.taskIds` to `subscriptions/listen` to receive `notifications/tasks` pushes. Pushes need a `session_store` and are best effort at shutdown. The worker running the handler pushes the changes it writes and the remote cancels and answers its watcher picks up (within about 1 s); a worker that serves `tasks/update` or `tasks/cancel` also pushes its own writes to its own streams. Frame order, not `lastUpdatedAt`, is authoritative.
+- **Unsupported methods:** `tasks/result` and `tasks/list` return `-32601`.
+- **Notifications:** Clients poll `tasks/get`, or pass `notifications.taskIds` to `subscriptions/listen` for `notifications/tasks` pushes. Pushes need a `session_store` and are best effort at shutdown. Frame order, not `lastUpdatedAt`, is authoritative. Multi-worker delivery is under [Task stores](#task-stores).
 
 ### Task stores
 
-Task records live in a `TaskStore`. By default each router creates an `InMemoryTaskStore`; pass `tasks=TaskConfig(store=...)` (which requires the tasks extension in `extensions`, otherwise `ValueError`) to keep records elsewhere. A store implements `create`, `get`, and `update` (compare-and-set on `TaskRecord.revision`); see the [reference](reference.md#taskstore). `create` raises `TaskExistsError` for a duplicate `task_id`; `TaskStatus` is exported for typing records.
+Task records live in a `TaskStore`. Each router creates an `InMemoryTaskStore` by default. Pass `tasks=TaskConfig(store=...)` to keep records elsewhere; it requires the tasks extension in `extensions`, otherwise `ValueError`.
 
-A task is bound to its owner, the caller identity described under session binding: `oauth:{oauth_client_id}`, then `conn:{connection_id}`, then an unsalted SHA-256 digest of the Bearer token or API key. The owner is persisted in custom stores, so treat that digest as sensitive. Set `request.state.connection_id` or `request.state.oauth_client_id` in `auth_validator` to isolate tasks per caller: anonymous callers share one owner and can read and cancel each other's tasks, and the router logs a warning once when a task is created for one.
+A store implements `create`, `get`, and `update` (compare-and-set on `TaskRecord.revision`); see the [reference](reference.md#taskstore). `create` raises `TaskExistsError` for a duplicate `task_id`. `TaskStatus` is exported for typing records.
 
-The store holds task state only. With a shared custom store, any worker can serve `tasks/get`, `tasks/update`, and `tasks/cancel`; the worker running the handler picks the change up within about 1 s by polling the store. The running handler and its pending input stay in that worker, and `notifications/tasks` frames reach only streams on the worker that wrote or observed the change. `TaskConfig.max_per_caller` is counted per store, so a shared store enforces it across workers. For session persistence, see [Session Stores](#session-stores).
+**Default in-memory store:**
+
+- Tasks live in process memory. A restart loses every task.
+- With several workers or Lambda containers, route every `tasks/*` call to the process that created the task (sticky routing). Otherwise it returns `-32602` "Unknown task".
+- `TaskConfig.max_per_caller` is counted per process.
+
+**Shared custom store:**
+
+- Any worker can serve `tasks/get`, `tasks/update`, and `tasks/cancel`.
+- The worker running the handler polls the store and picks up remote cancels and answers within about 1 s. The handler and its pending input stay on that worker.
+- `notifications/tasks` frames reach only streams on the worker that wrote or observed the change. The handler's worker also pushes the remote cancels and answers it picks up.
+- `TaskConfig.max_per_caller` is enforced across workers.
+
+**Ownership:** A task is bound to its caller, using the [Session Ownership](#session-ownership) identity rules. Custom stores persist the owner, which may be a token digest, so treat it as sensitive. Anonymous callers share one owner and can read and cancel each other's tasks; the router logs a warning once when it creates such a task. Set `connection_id` or `oauth_client_id` in `auth_validator` to isolate them.
+
+For session persistence, see [Session Stores](#session-stores).
 
 ## SSE Event Delivery
 
@@ -649,11 +723,11 @@ mcp = MCPRouter(
 
 ### Per-Request Streams and Delivery Notes
 
-When a `tools/call` POST sends `Accept: text/event-stream` and a session store is configured, progress, log, sampling, and elicitation messages for that request are delivered on the POST's own SSE stream, followed by the final response. A client disconnect does not cancel the tool; later messages go to the session queue and the dropped final response is logged.
+This section covers legacy stateful mode. When a `tools/call` POST sends `Accept: text/event-stream` and a session store is configured, progress, log, sampling, and elicitation messages for that request are delivered on the POST's own SSE stream, followed by the final response. A client disconnect does not cancel the tool; later messages go to the session queue and the dropped final response is logged.
 
 - JSON-mode POSTs (no `text/event-stream` in `Accept`) still use the session queue, so the client needs a GET stream to receive those messages.
 - Request correlation for sampling and elicitation replies is in-process only: the client's reply must reach the same worker that issued the request.
-- On `2026-07-28` requests, code before a `ctx.elicit()`, `ctx.elicit_url()`, `ctx.sample()`, or `ctx.list_roots()` call re-runs on every retry of the input-required loop; keep it idempotent. Earlier versions are unaffected.
+- `2026-07-28` requests follow different rules; see [Rules on 2026-07-28 requests](#rules-on-2026-07-28-requests).
 
 The SSE stream merges application events with protocol messages (progress, sampling, logs). The `Last-Event-ID` header enables stream resumption after disconnection.
 
@@ -704,7 +778,7 @@ async def my_tool(request: Request) -> str:
     return f"Hello {user_id}"
 ```
 
-When no `auth_validator` is configured, `request.state.auth_context` is not set.
+When no `auth_validator` is configured, the router only checks that an `X-API-Key` or `Authorization: Bearer` header is present; a request with neither gets HTTP 401. `request.state.auth_context` is not set.
 
 Authentication applies to POST, GET, and DELETE on the MCP endpoint.
 
@@ -816,7 +890,12 @@ Tool raises MCPError   -->  JSON-RPC error response  -->  Request terminates
 Tool raises Exception  -->  Wrapped as MCPError -32603  -->  Request terminates
 ```
 
-Invalid arguments are version-dependent. For tools with a generated schema, arguments are validated and coerced against the function signature in Pydantic lax mode (for example `True` is accepted for an `int` and `"yes"` for a `bool`), and the handler receives the validated types (`BaseModel` instances, `Enum` members, tuples). Error text lists at most 10 problems, each cut to 200 characters. On protocol versions 2025-11-25 and later, invalid arguments return an `isError: true` result so the LLM can correct them; on earlier versions they return a JSON-RPC `-32602` error. Tools with an explicit `input_schema` are not validated against the schema, but arguments that cannot bind to the handler signature (missing or unexpected) are still reported as invalid arguments.
+Invalid arguments:
+
+- **Validation:** Tools with a generated schema validate arguments in Pydantic lax mode (`True` passes for an `int`, `"yes"` for a `bool`). The handler receives validated types (`BaseModel` instances, `Enum` members, tuples).
+- **Explicit schemas:** Tools with `input_schema` skip schema validation. Missing or unexpected arguments still count as invalid.
+- **Result:** On `2025-11-25` and later, invalid arguments return an `isError: true` result. Earlier versions return JSON-RPC `-32602`.
+- **Error text:** At most 10 problems, each cut to 200 characters.
 
 ## Sampling
 
@@ -838,7 +917,7 @@ async def ask_llm(question: str, ctx: ToolContext) -> dict:
 
 `ctx.sample()` returns the raw `CreateMessageResult` dict. Optional parameters (`system_prompt`, `temperature`, `stop_sequences`, `model_preferences`) that are `None` are omitted from the request. A JSON-RPC error reply from the client is raised as `MCPError` in the tool.
 
-Sampling requires a `session_store` and `sampling_enabled=True`:
+On legacy versions, sampling requires a `session_store` and `sampling_enabled=True`. On `2026-07-28` it uses [multi round-trip input](#asking-the-client-for-input-2026-07-28) and needs neither. See [ToolContext by mode](#toolcontext-by-mode).
 
 ```python
 mcp = MCPRouter(
@@ -865,7 +944,7 @@ router = create_mcp_router(tools, completion_handler=complete)
 
 ## Elicitation
 
-Structured user input requests (stateful mode only). The server sends a schema to the client, the user fills it in, and the response comes back:
+Structured user input requests. The server sends a schema to the client, the user fills it in, and the response comes back. Legacy versions need a `session_store`; `2026-07-28` uses [multi round-trip input](#asking-the-client-for-input-2026-07-28). See [ToolContext by mode](#toolcontext-by-mode).
 
 ```python
 from fastapi_mcp_router import ToolContext
@@ -885,7 +964,7 @@ async def book_table(ctx: ToolContext) -> str:
 
 The client responds with `{"action": "accept", "content": {...}}`, `{"action": "decline"}`, or `{"action": "cancel"}`.
 
-Elicitation has a 30-second timeout. The response content is validated against the requested schema.
+The response content is validated against the requested schema. Legacy elicitation times out after 30 s.
 
 URL-mode elicitation (`ctx.elicit_url()`) exists only on `2026-07-28` requests; see [Asking the client for input](#asking-the-client-for-input-2026-07-28).
 
@@ -900,7 +979,7 @@ async def work(ctx: ToolContext) -> str:
     return "ok"
 ```
 
-In stateful mode, `MCPLoggingHandler` sends log messages to connected clients via `notifications/message` SSE events. Clients set the minimum log level via the `logging/setLevel` method.
+On legacy stateful sessions, `MCPLoggingHandler` sends `notifications/message` events, and clients set the minimum level with `logging/setLevel`. On `2026-07-28` the level comes from `_meta`. See [ToolContext by mode](#toolcontext-by-mode).
 
 Log levels follow the MCP specification (ascending priority): `debug`, `info`, `notice`, `warning`, `error`, `critical`, `alert`, `emergency`.
 
@@ -925,7 +1004,7 @@ mcp = MCPRouter(
 
 ## MCP Protocol Methods
 
-The router participates in 17 MCP methods: 15 are dispatched inbound over JSON-RPC, and two (`sampling/createMessage`, `elicitation/create`) are sent outbound by the server to the client.
+The router dispatches the inbound methods below. On legacy stateful sessions it also sends two outbound requests: `sampling/createMessage` and `elicitation/create`.
 
 | Method | Type | Description |
 |--------|------|-------------|
@@ -946,6 +1025,9 @@ The router participates in 17 MCP methods: 15 are dispatched inbound over JSON-R
 | `ping` | Request | Health check (returns `{}`) |
 | `notifications/initialized` | Notification | Post-init acknowledgment (returns 202) |
 | `notifications/cancelled` | Notification | Request cancellation |
+| `server/discover` | Request | Capabilities and versions (`2026-07-28` only) |
+| `subscriptions/listen` | Request | Notification stream (`2026-07-28`, needs `session_store`) |
+| `tasks/get`, `tasks/update`, `tasks/cancel` | Request | Task polling and control (`2026-07-28`, tasks enabled) |
 
 ## OpenTelemetry
 
@@ -981,7 +1063,7 @@ Without `opentelemetry-api` installed, all tracing is a silent no-op. The librar
 
 ## Protocol Details
 
-- **Protocol versions**: 2026-07-28 (stateless: per-request `_meta` and headers, `server/discover`, never clamped), 2025-11-25, 2025-06-18, and 2025-03-26 (legacy; requested versions clamp to the highest supported version <= the request)
+- **Protocol versions**: `2026-07-28`, `2025-11-25`, `2025-06-18`, and `2025-03-26`; see [Version negotiation](#version-negotiation)
 - **Transport**: Streamable HTTP (POST with JSON or SSE response). Legacy SSE GET via `legacy_sse=True`.
 - **Header**: `MCP-Protocol-Version` required on every POST request
 - **Responses**: Legacy versions answer all JSON-RPC responses with HTTP 200. On 2026-07-28, validation errors are HTTP 400, an unroutable method is 404, and other JSON-RPC errors stay 200 (see the reference)
