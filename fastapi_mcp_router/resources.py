@@ -796,7 +796,7 @@ class ResourceRegistry:
         raise MCPError(code=-32602, message=f"Unknown resource URI: {uri}", data={"uri": uri})
 
 
-async def _invoke_handler(  # noqa: C901, PLR0912
+async def _invoke_handler(
     defn: _ResourceDefinition,
     uri: str,
     kwargs: dict[str, str],
@@ -821,33 +821,8 @@ async def _invoke_handler(  # noqa: C901, PLR0912
         MCPError: -32603 if the handler returns an unsupported type
     """
     # Resolve Depends() OUTSIDE try — exceptions propagate
-    from fastapi import Request
-
     call_kwargs: dict[str, object] = dict(kwargs)
-    handler_sig = signature(defn.handler)
-
-    for param_name, param in handler_sig.parameters.items():
-        if not (hasattr(param.default, "__class__") and param.default.__class__.__name__ == "Depends"):
-            continue
-
-        dependency_fn = param.default.dependency
-        if dependency_fn is None:
-            continue
-
-        dep_sig = signature(dependency_fn)
-        dep_kwargs: dict[str, object] = {}
-
-        for dep_param_name, dep_param in dep_sig.parameters.items():
-            if _is_type_or_contains_type(dep_param.annotation, Request, "Request"):
-                if request is not None:
-                    dep_kwargs[dep_param_name] = request
-
-        if iscoroutinefunction(dependency_fn):
-            resolved = await dependency_fn(**dep_kwargs)
-        else:
-            resolved = dependency_fn(**dep_kwargs)
-
-        call_kwargs[param_name] = resolved
+    await _resolve_handler_dependencies(defn, request, call_kwargs)
 
     # Only handler invocation inside try
     try:
@@ -857,8 +832,69 @@ async def _invoke_handler(  # noqa: C901, PLR0912
     except Exception as e:
         raise MCPError(code=-32603, message=f"Resource handler failed: {e}") from e
 
-    mime_type = defn.mime_type
+    return _normalize_handler_result(result, uri, defn.mime_type)
 
+
+async def _resolve_handler_dependencies(
+    defn: _ResourceDefinition,
+    request: object,
+    call_kwargs: dict[str, object],
+) -> None:
+    """Resolve Depends() defaults of a resource handler into call_kwargs.
+
+    Args:
+        defn: Resource definition containing the handler.
+        request: Optional FastAPI Request, passed to dependencies that take one.
+        call_kwargs: Keyword arguments to extend in place with resolved values.
+    """
+    handler_sig = signature(defn.handler)
+    for param_name, param in handler_sig.parameters.items():
+        if not (hasattr(param.default, "__class__") and param.default.__class__.__name__ == "Depends"):
+            continue
+
+        dependency_fn = param.default.dependency
+        if dependency_fn is None:
+            continue
+
+        call_kwargs[param_name] = await _call_dependency(dependency_fn, request)
+
+
+async def _call_dependency(dependency_fn: Callable, request: object) -> object:
+    """Call a dependency function, passing the Request to parameters typed as one.
+
+    Args:
+        dependency_fn: Sync or async dependency callable.
+        request: Optional FastAPI Request.
+
+    Returns:
+        The dependency's result.
+    """
+    from fastapi import Request
+
+    dep_kwargs: dict[str, object] = {}
+    for dep_param_name, dep_param in signature(dependency_fn).parameters.items():
+        if request is not None and _is_type_or_contains_type(dep_param.annotation, Request, "Request"):
+            dep_kwargs[dep_param_name] = request
+
+    if iscoroutinefunction(dependency_fn):
+        return await dependency_fn(**dep_kwargs)
+    return dependency_fn(**dep_kwargs)
+
+
+def _normalize_handler_result(result: object, uri: str, mime_type: str | None) -> ResourceContents:
+    """Convert a resource handler's return value into ResourceContents.
+
+    Args:
+        result: Value returned by the handler (str, dict, or bytes).
+        uri: Original request URI.
+        mime_type: Declared MIME type, or None to use a per-type default.
+
+    Returns:
+        ResourceContents carrying text or a base64 blob.
+
+    Raises:
+        MCPError: -32603 if the result type is unsupported.
+    """
     if isinstance(result, str):
         return ResourceContents(
             uri=uri,

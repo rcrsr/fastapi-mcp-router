@@ -230,6 +230,173 @@ def _is_tool_context_annotation(annotation: object) -> bool:
     return _is_type_or_contains_type(annotation, ToolContext, "ToolContext")
 
 
+_UNMATCHED = object()
+_NOT_INJECTED = object()
+
+
+def _is_depends_default(default: object) -> bool:
+    """Return True when a parameter default is a FastAPI ``Depends`` marker.
+
+    Args:
+        default: Parameter default value.
+
+    Returns:
+        True if the default's class is named ``Depends``.
+    """
+    return hasattr(default, "__class__") and default.__class__.__name__ == "Depends"
+
+
+def _is_client_parameter(param_name: str, param: Parameter) -> bool:
+    """Return True when a handler parameter is supplied by the client.
+
+    Args:
+        param_name: Parameter name.
+        param: Inspected parameter.
+
+    Returns:
+        False for self/cls, *args/**kwargs, Depends defaults, and parameters
+        injected at call time (ProgressCallback, SamplingManager, ToolContext).
+    """
+    if param_name in ("self", "cls"):
+        return False
+    if param.kind in (Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD):
+        return False
+    if _is_depends_default(param.default):
+        return False
+    annotation = param.annotation
+    return not (
+        _is_progress_callback_annotation(annotation)
+        or _is_sampling_manager_annotation(annotation)
+        or _is_tool_context_annotation(annotation)
+    )
+
+
+async def _noop_progress(current: int, total: int, message: str | None) -> None:
+    """Accept progress reports and discard them."""
+
+
+def _request_value(name: str, param: Parameter, request: object | None) -> object:
+    """Return the value to inject for a Request-typed parameter.
+
+    Args:
+        name: Tool name, used in the error message.
+        param: Request-typed parameter.
+        request: Optional FastAPI Request.
+
+    Returns:
+        The request, or the not-injected marker when the parameter has a default.
+
+    Raises:
+        MCPError: If the parameter is required and request is None.
+    """
+    if request is not None:
+        return request
+    if param.default is Parameter.empty:
+        raise MCPError(
+            code=-32603,
+            message=f"Tool {name} requires Request but none provided",
+        )
+    return _NOT_INJECTED
+
+
+def _sampling_value(param: Parameter, sampling_manager: object | None) -> object:
+    """Return the value to inject for a SamplingManager-typed parameter.
+
+    Args:
+        param: SamplingManager-typed parameter.
+        sampling_manager: Optional SamplingManager.
+
+    Returns:
+        The manager, None for a required optional-typed parameter, or the
+        not-injected marker when the parameter has a default.
+
+    Raises:
+        MCPError: If the parameter is required, not None-allowing, and no manager exists.
+    """
+    if sampling_manager is not None:
+        return sampling_manager
+    if param.default is not Parameter.empty:
+        return _NOT_INJECTED
+    if not _annotation_allows_none(param.annotation):
+        raise MCPError(
+            code=-32601,
+            message="Sampling requires stateful mode with sampling_enabled=True",
+        )
+    return None
+
+
+def _framework_value(
+    name: str,
+    param: Parameter,
+    request: object | None,
+    background_tasks: object | None,
+    progress_callback: object | None,
+    sampling_manager: object | None,
+    tool_context: object | None,
+) -> object:
+    """Return the framework object to inject for a parameter, by annotation.
+
+    Args:
+        name: Tool name, used in error messages.
+        param: Inspected parameter.
+        request: Optional FastAPI Request.
+        background_tasks: Optional FastAPI BackgroundTasks.
+        progress_callback: Optional ProgressCallback; a no-op when None.
+        sampling_manager: Optional SamplingManager.
+        tool_context: Optional ToolContext; a detached one when None.
+
+    Returns:
+        The value to inject, ``_NOT_INJECTED`` when the annotation matched but
+        nothing is injected, or ``_UNMATCHED`` when the annotation is not a
+        framework type.
+    """
+    from fastapi import BackgroundTasks, Request
+
+    from fastapi_mcp_router.session import ToolContext
+
+    annotation = param.annotation
+    if _is_type_or_contains_type(annotation, Request, "Request"):
+        return _request_value(name, param, request)
+    if _is_type_or_contains_type(annotation, BackgroundTasks, "BackgroundTasks"):
+        return background_tasks if background_tasks is not None else _NOT_INJECTED
+    if _is_progress_callback_annotation(annotation):
+        return progress_callback if progress_callback is not None else _noop_progress
+    if _is_sampling_manager_annotation(annotation):
+        return _sampling_value(param, sampling_manager)
+    if _is_tool_context_annotation(annotation):
+        return tool_context if tool_context is not None else ToolContext()
+    return _UNMATCHED
+
+
+async def _resolve_depends_default(param: Parameter, request: object | None) -> object:
+    """Resolve a ``Depends()`` default by calling its dependency.
+
+    Args:
+        param: Parameter whose default may be a Depends marker.
+        request: Optional FastAPI Request, passed to dependencies that take one.
+
+    Returns:
+        The dependency's result, or the not-injected marker when the default is
+        not a Depends marker or has no dependency.
+    """
+    from fastapi import Request
+
+    if not _is_depends_default(param.default):
+        return _NOT_INJECTED
+    dependency_fn = param.default.dependency
+    if dependency_fn is None:
+        return _NOT_INJECTED
+
+    dep_kwargs: dict[str, object] = {}
+    for dep_param_name, dep_param in signature(dependency_fn).parameters.items():
+        if request is not None and _is_type_or_contains_type(dep_param.annotation, Request, "Request"):
+            dep_kwargs[dep_param_name] = request
+
+    if iscoroutinefunction(dependency_fn):
+        return await dependency_fn(**dep_kwargs)
+    return dependency_fn(**dep_kwargs)
+
+
 _MCP_HEADER_KEY = "x-mcp-header"
 _MCP_HEADER_TYPES = ("string", "integer", "number", "boolean")
 # RFC 9110 token: the characters a header field name may contain.
@@ -702,7 +869,7 @@ class MCPToolRegistry:
         """
         return self._schema_from_model(self._build_arguments_model(func))
 
-    def _build_arguments_model(self, func: types.FunctionType) -> type[BaseModel]:  # noqa: C901
+    def _build_arguments_model(self, func: types.FunctionType) -> type[BaseModel]:
         """Build the dynamic Pydantic model of a handler's client-supplied parameters.
 
         Injected parameters (Depends, ProgressCallback, SamplingManager,
@@ -722,26 +889,7 @@ class MCPToolRegistry:
         param_defaults: dict[str, object] = {}
 
         for param_name, param in sig.parameters.items():
-            # Skip special parameters (self, cls, *args, **kwargs)
-            if param_name in ("self", "cls"):
-                continue
-            if param.kind in (Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD):
-                continue
-
-            # Skip FastAPI dependencies
-            if hasattr(param.default, "__class__") and param.default.__class__.__name__ == "Depends":
-                continue
-
-            # Skip ProgressCallback parameters (injected at call time, not from client)
-            if _is_progress_callback_annotation(param.annotation):
-                continue
-
-            # Skip SamplingManager parameters (injected at call time, not from client)
-            if _is_sampling_manager_annotation(param.annotation):
-                continue
-
-            # Skip ToolContext parameters (injected at call time, not from client)
-            if _is_tool_context_annotation(param.annotation):
+            if not _is_client_parameter(param_name, param):
                 continue
 
             # Extract type annotation
@@ -1224,7 +1372,7 @@ class MCPToolRegistry:
             validated.update({key: arguments[key] for key in unknown})
         return validated
 
-    async def _inject_parameters(  # noqa: C901, PLR0912
+    async def _inject_parameters(
         self,
         name: str,
         sig: Signature,
@@ -1262,87 +1410,22 @@ class MCPToolRegistry:
             MCPError: If a required SamplingManager parameter is present but
                 sampling_manager is None.
         """
-        from fastapi import BackgroundTasks, Request
-
-        from fastapi_mcp_router.session import ToolContext
-
         call_kwargs = dict(arguments)
 
-        # Process parameters for injection
         for param_name, param in sig.parameters.items():
-            # Check if parameter is typed as Request (handles Union types)
-            if _is_type_or_contains_type(param.annotation, Request, "Request"):
-                if request is not None:
-                    call_kwargs[param_name] = request
-                elif param.default is Parameter.empty:
-                    # Required Request parameter but no request provided
-                    raise MCPError(
-                        code=-32603,
-                        message=f"Tool {name} requires Request but none provided",
-                    )
-
-            # Check if parameter is typed as BackgroundTasks (handles Union types)
-            elif _is_type_or_contains_type(param.annotation, BackgroundTasks, "BackgroundTasks"):
-                if background_tasks is not None:
-                    call_kwargs[param_name] = background_tasks
-                # BackgroundTasks is typically optional, so no error if None
-
-            # Check if parameter is typed as ProgressCallback
-            elif _is_progress_callback_annotation(param.annotation):
-                if progress_callback is not None:
-                    call_kwargs[param_name] = progress_callback
-                else:
-                    # Inject a no-op so the tool can call progress unconditionally
-                    async def _noop_progress(
-                        current: int,
-                        total: int,
-                        message: str | None,
-                    ) -> None:
-                        pass
-
-                    call_kwargs[param_name] = _noop_progress
-
-            # Check if parameter is typed as SamplingManager
-            elif _is_sampling_manager_annotation(param.annotation):
-                if sampling_manager is not None:
-                    call_kwargs[param_name] = sampling_manager
-                elif param.default is Parameter.empty:
-                    if not _annotation_allows_none(param.annotation):
-                        raise MCPError(
-                            code=-32601,
-                            message="Sampling requires stateful mode with sampling_enabled=True",
-                        )
-                    call_kwargs[param_name] = None
-                # else: param has a default, which applies
-
-            # Check if parameter is typed as ToolContext
-            elif _is_tool_context_annotation(param.annotation):
-                call_kwargs[param_name] = tool_context if tool_context is not None else ToolContext()
-
-            # Check if parameter has Depends() default - resolve at runtime
-            # Use class name check since Depends is a special marker
-            elif hasattr(param.default, "__class__") and param.default.__class__.__name__ == "Depends":
-                dependency_fn = param.default.dependency
-                if dependency_fn is None:
-                    continue
-
-                # Call dependency function (may need Request as argument)
-                dep_sig = signature(dependency_fn)
-                dep_kwargs: dict[str, object] = {}
-
-                # Check if dependency needs Request (handles Union types)
-                for dep_param_name, dep_param in dep_sig.parameters.items():
-                    if _is_type_or_contains_type(dep_param.annotation, Request, "Request"):
-                        if request is not None:
-                            dep_kwargs[dep_param_name] = request
-
-                # Resolve dependency (sync or async)
-                if iscoroutinefunction(dependency_fn):
-                    resolved = await dependency_fn(**dep_kwargs)
-                else:
-                    resolved = dependency_fn(**dep_kwargs)
-
-                call_kwargs[param_name] = resolved
+            value = _framework_value(
+                name,
+                param,
+                request,
+                background_tasks,
+                progress_callback,
+                sampling_manager,
+                tool_context,
+            )
+            if value is _UNMATCHED:
+                value = await _resolve_depends_default(param, request)
+            if value is not _NOT_INJECTED:
+                call_kwargs[param_name] = value
 
         return call_kwargs
 

@@ -328,7 +328,120 @@ def _validate_url_elicitation_response(answer: object) -> dict[str, object]:
     return {"action": action}
 
 
-def _validate_elicitation_content(content: object, schema: dict) -> None:  # noqa: C901, PLR0912
+def _is_allowed_value(value: object, allowed: list) -> bool:
+    """Return True if an allowed value equals ``value`` and both or neither are bool."""
+    return any(isinstance(a, bool) == isinstance(value, bool) and a == value for a in allowed)
+
+
+def _allowed_values(field_schema: dict) -> list | None:
+    """Return values allowed via ``enum`` or ``oneOf``/``anyOf`` ``const``, or None."""
+    enum = field_schema.get("enum")
+    if isinstance(enum, list):
+        return enum
+    for key in ("oneOf", "anyOf"):
+        entries = field_schema.get(key)
+        if isinstance(entries, list):
+            consts = [e["const"] for e in entries if isinstance(e, dict) and "const" in e]
+            if consts:
+                return consts
+    return None
+
+
+def _check_required_fields(content: dict, schema: dict) -> None:
+    """Raise if an object schema's required fields are missing from content.
+
+    Args:
+        content: Object content returned by the client.
+        schema: JSON Schema dict with optional ``required`` list.
+
+    Raises:
+        MCPError: -32602 naming the first missing required field.
+    """
+    required = schema.get("required", [])
+    if not isinstance(required, list):
+        return
+    for field_name in required:
+        if field_name not in content:
+            raise MCPError(
+                code=-32602,
+                message=f"Elicitation content missing required field: {field_name}",
+            )
+
+
+def _property_allowed_values(prop: dict) -> tuple[list | None, bool]:
+    """Return the allowed values of a string or string-array property.
+
+    Args:
+        prop: Property schema.
+
+    Returns:
+        Tuple of the allowed values (None when unconstrained or not a string or
+        string-array property) and whether the property is multi-valued.
+    """
+    if prop.get("type") == "array" and isinstance(prop.get("items"), dict):
+        return _allowed_values(prop["items"]), True
+    if prop.get("type") == "string":
+        return _allowed_values(prop), False
+    return None, False
+
+
+def _check_enum_properties(content: dict, properties: dict) -> None:
+    """Raise if a content field holds a value outside its enum/const values.
+
+    Args:
+        content: Object content returned by the client.
+        properties: Schema ``properties`` mapping.
+
+    Raises:
+        MCPError: -32602 naming the first offending field.
+    """
+    for field_name, value in content.items():
+        prop = properties.get(field_name)
+        if not isinstance(prop, dict):
+            continue
+        allowed, multi = _property_allowed_values(prop)
+        if allowed is None:
+            continue
+        values = value if multi and isinstance(value, list) else [value]
+        if (multi and not isinstance(value, list)) or any(not _is_allowed_value(v, allowed) for v in values):
+            raise MCPError(
+                code=-32602,
+                message=(f"Elicitation content field {field_name!r} has a value outside the allowed values"),
+            )
+
+
+def _validate_object_content(content: object, schema: dict) -> None:
+    """Validate object-typed elicitation content: shape, required and enum fields.
+
+    Args:
+        content: The content value returned by the client.
+        schema: JSON Schema dict of type ``object``.
+
+    Raises:
+        MCPError: -32602 if content is not an object, lacks a required field,
+            or has a value outside its allowed values.
+    """
+    if not isinstance(content, dict):
+        raise MCPError(
+            code=-32602,
+            message=f"Elicitation content must be an object, got {type(content).__name__}",
+        )
+    _check_required_fields(content, schema)
+    properties = schema.get("properties")
+    if isinstance(properties, dict):
+        _check_enum_properties(content, properties)
+
+
+# Scalar and array schema types: the accepted Python type(s) and the article-qualified name.
+_ELICITATION_SIMPLE_TYPES: dict[str, tuple[type | tuple[type, ...], str]] = {
+    "array": (list, "an array"),
+    "string": (str, "a string"),
+    "number": ((int, float), "a number"),
+    "boolean": (bool, "a boolean"),
+}
+
+
+def _validate_elicitation_content(content: object, schema: dict) -> None:
     """Validate elicitation content against a JSON Schema (limited checks).
 
     Checks the top-level ``type``; required field presence for object schemas;
@@ -345,85 +458,19 @@ def _validate_elicitation_content(content: object, schema: dict) -> None:  # noq
         MCPError: -32602 if content type or required properties do not match,
             or if a field value is outside its allowed values.
     """
-
-    def is_allowed(value: object, allowed: list) -> bool:
-        """Return True if an allowed value equals ``value`` and both or neither are bool."""
-        return any(isinstance(a, bool) == isinstance(value, bool) and a == value for a in allowed)
-
-    def allowed_values(field_schema: dict) -> list | None:
-        """Return values allowed via ``enum`` or ``oneOf``/``anyOf`` ``const``, or None."""
-        enum = field_schema.get("enum")
-        if isinstance(enum, list):
-            return enum
-        for key in ("oneOf", "anyOf"):
-            entries = field_schema.get(key)
-            if isinstance(entries, list):
-                consts = [e["const"] for e in entries if isinstance(e, dict) and "const" in e]
-                if consts:
-                    return consts
-        return None
-
     schema_type = schema.get("type")
     if schema_type == "object":
-        if not isinstance(content, dict):
-            raise MCPError(
-                code=-32602,
-                message=f"Elicitation content must be an object, got {type(content).__name__}",
-            )
-        required = schema.get("required", [])
-        if isinstance(required, list):
-            for field_name in required:
-                if field_name not in content:
-                    raise MCPError(
-                        code=-32602,
-                        message=f"Elicitation content missing required field: {field_name}",
-                    )
-        properties = schema.get("properties")
-        if isinstance(properties, dict):
-            for field_name, value in content.items():
-                prop = properties.get(field_name)
-                if not isinstance(prop, dict):
-                    continue
-                if prop.get("type") == "array" and isinstance(prop.get("items"), dict):
-                    allowed = allowed_values(prop["items"])
-                    multi = True
-                elif prop.get("type") == "string":
-                    allowed = allowed_values(prop)
-                    multi = False
-                else:
-                    continue
-                if allowed is None:
-                    continue
-                values = value if multi and isinstance(value, list) else [value]
-                if (multi and not isinstance(value, list)) or any(not is_allowed(v, allowed) for v in values):
-                    raise MCPError(
-                        code=-32602,
-                        message=(f"Elicitation content field {field_name!r} has a value outside the allowed values"),
-                    )
-    elif schema_type == "array":
-        if not isinstance(content, list):
-            raise MCPError(
-                code=-32602,
-                message=f"Elicitation content must be an array, got {type(content).__name__}",
-            )
-    elif schema_type == "string":
-        if not isinstance(content, str):
-            raise MCPError(
-                code=-32602,
-                message=f"Elicitation content must be a string, got {type(content).__name__}",
-            )
-    elif schema_type == "number":
-        if not isinstance(content, (int, float)):
-            raise MCPError(
-                code=-32602,
-                message=f"Elicitation content must be a number, got {type(content).__name__}",
-            )
-    elif schema_type == "boolean":
-        if not isinstance(content, bool):
-            raise MCPError(
-                code=-32602,
-                message=f"Elicitation content must be a boolean, got {type(content).__name__}",
-            )
+        _validate_object_content(content, schema)
+        return
+    simple = _ELICITATION_SIMPLE_TYPES.get(schema_type) if isinstance(schema_type, str) else None
+    if simple is None:
+        return
+    expected, description = simple
+    if not isinstance(content, expected):
+        raise MCPError(
+            code=-32602,
+            message=f"Elicitation content must be {description}, got {type(content).__name__}",
+        )
 
 
 def _validate_sampling_response(answer: object) -> dict[str, object]:
