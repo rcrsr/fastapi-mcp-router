@@ -1,0 +1,136 @@
+# Sessions, Streams, and Notifications
+
+This page covers legacy stateful sessions, SSE delivery, and `subscriptions/listen` streams on `2026-07-28`.
+
+## Enabling Stateful Mode
+
+Pass a `SessionStore`. A runnable server is in [`examples/server.py`](../examples/server.py).
+
+```python
+from fastapi_mcp_router import MCPRouter, InMemorySessionStore
+
+mcp = MCPRouter(
+    session_store=InMemorySessionStore(ttl_seconds=3600),
+)
+```
+
+Stateful mode adds HTTP endpoints at the mounted prefix:
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| POST | `/mcp` | Streamable HTTP: JSON or SSE response based on `Accept` header |
+| DELETE | `/mcp` | Session termination (204 on success; requires authentication) |
+| GET | `/mcp` | Legacy SSE stream (only when `legacy_sse=True`) |
+
+The `Mcp-Session-Id` header tracks sessions across requests. Clients requesting `Accept: text/event-stream` on POST receive a `StreamingResponse` with the JSON-RPC result as an SSE data event. Without that header (or with `Accept: application/json`), POST returns a standard `JSONResponse`.
+
+## Session Stores
+
+**InMemorySessionStore** stores sessions in a dict with asyncio.Lock protection. Suitable for single-instance deployments. Sessions expire after `ttl_seconds` of inactivity. All state is lost on restart.
+
+**RedisSessionStore** uses Redis for multi-instance deployments:
+
+```python
+from fastapi_mcp_router.session import RedisSessionStore
+import redis.asyncio as redis
+
+client = redis.Redis(host="localhost")
+store = RedisSessionStore(redis_client=client, ttl_seconds=7200)
+```
+
+Keys follow the pattern `mcp:session:{id}` (JSON) and `mcp:queue:{id}` (list). Requires the `redis` package.
+
+**Custom SessionStore** — implement the `SessionStore` ABC with its 8 abstract async methods: `create`, `get`, `update`, `delete`, `enqueue_message`, `dequeue_messages`, `list_sessions`, `find_subscribers`. `update()` must persist `Session.owner`; a store that drops it leaves sessions unbound and removes the ownership check.
+
+**Task records** are not session data. The tasks extension keeps them in a separate `TaskStore`; see [Task stores](tasks.md#task-stores).
+
+## Session Lifecycle
+
+1. Client sends `initialize` via POST (with or without `Accept: text/event-stream`)
+2. Server creates a session, returns `Mcp-Session-Id` header
+3. Client sends requests via POST with `Mcp-Session-Id`
+4. For SSE streaming: client POSTs with `Accept: text/event-stream` to receive SSE responses
+5. With `legacy_sse=True`: client may also open GET SSE stream for server-push events
+6. Client sends an authenticated DELETE to terminate, or session expires after TTL
+7. A request with a terminated, expired, or unknown session ID returns HTTP 404; the client re-initializes to get a new session
+
+## Session Ownership
+
+A session is bound at `initialize` to the identity of the caller that created it (`Session.owner`). POST, GET, and DELETE that carry the session ID must come from the same caller. A different caller receives HTTP 404, the same as an unknown session, so session IDs cannot be probed. DELETE without valid credentials returns 401 before any session lookup.
+
+The identity is the first available of:
+
+1. `oauth:{request.state.oauth_client_id}`
+2. `conn:{request.state.connection_id}`
+3. `sha256:` plus the SHA-256 digest of the Bearer token
+4. `sha256:` plus the SHA-256 digest of the `X-API-Key` value
+
+- **No raw credentials:** The router stores only the digest. It is unsalted SHA-256, so API keys must be high-entropy.
+- **Per-user identity:** `oauth_client_id` identifies the client application, not the end user. A multi-user client must set a per-user `connection_id` in `auth_validator`, or its users share one identity.
+- **Empty values:** Empty-string `oauth_client_id` and `connection_id` count as unset, here and for the identifier passed to `session_creator`.
+- **Unbound sessions:** A session is unbound (any caller may use it) when the validator accepts a request with no Bearer token or `X-API-Key` and sets neither identifier. The router logs a warning when it creates one.
+
+Set `request.state.connection_id` in your `auth_validator` to a stable per-user value (for example the token's `sub` claim). Without it, a client that refreshes its Bearer token mid-session gets a new digest, receives 404, and must re-initialize.
+
+A `session_store` must return `Session.owner` from `get()` after `update()`. If the owner does not round-trip, the router deletes the new session and `initialize` fails with `-32603`. JSON-RPC replies from a different caller than the session owner (`session_store` or callback sessions) are ignored (the response is still 202).
+
+With `session_getter`/`session_creator` callbacks, the router never builds `McpSessionData`; your `session_creator` does. Persist `McpSessionData.owner` and return it from `session_getter`, set to `oauth:{oauth_client_id}` when `oauth_client_id` is set, otherwise `conn:{connection_id}`. GET and POST with a session ID from a different caller then get 404. The router logs a warning when a new callback session comes back without the matching owner.
+
+## Message Queue
+
+Each session has a bounded message queue (1000 messages max). Enqueue silently drops messages when the queue is full. Dequeue returns all messages and clears the queue atomically.
+
+## Application Events over Legacy SSE
+
+Supply an `EventSubscriber` callback for application-driven server-to-client events (requires `legacy_sse=True`):
+
+```python
+from fastapi_mcp_router import EventSubscriber, MCPRouter, InMemorySessionStore
+
+
+async def my_events(session_id: str, last_event_id: int | None):
+    """Yield (event_id, json_rpc_notification) tuples."""
+    event_id = (last_event_id or 0) + 1
+    yield (
+        event_id,
+        {
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {"level": "info", "data": "heartbeat"},
+        },
+    )
+
+
+mcp = MCPRouter(
+    session_store=InMemorySessionStore(),
+    event_subscriber=my_events,
+)
+```
+
+## Per-Request Streams and Delivery Notes
+
+This section covers legacy stateful mode. When a `tools/call` POST sends `Accept: text/event-stream` and a session store is configured, progress, log, sampling, and elicitation messages for that request are delivered on the POST's own SSE stream, followed by the final response. A client disconnect does not cancel the tool; later messages go to the session queue and the dropped final response is logged.
+
+- JSON-mode POSTs (no `text/event-stream` in `Accept`) still use the session queue, so the client needs a GET stream to receive those messages.
+- Request correlation for sampling and elicitation replies is in-process only: the client's reply must reach the same worker that issued the request.
+- `2026-07-28` requests follow different rules; see [Rules on 2026-07-28 requests](tool-context.md#rules-on-2026-07-28-requests).
+
+The SSE stream merges application events with protocol messages (progress, sampling, logs). The `Last-Event-ID` header enables stream resumption after disconnection.
+
+## Listening for Notifications (2026-07-28)
+
+With a `session_store`, a `2026-07-28` client opens `subscriptions/listen` to receive notifications on a long-lived SSE stream (POST with `Accept: text/event-stream`). `params.notifications` selects what to receive:
+
+```json
+{"jsonrpc": "2.0", "id": 7, "method": "subscriptions/listen",
+ "params": {"notifications": {"toolsListChanged": true, "resourceSubscriptions": ["file:///data/report.txt"]}}}
+```
+
+- **Filter keys:** `toolsListChanged`, `promptsListChanged`, `resourcesListChanged` (booleans) and `resourceSubscriptions` (up to 100 URIs).
+- **Ack:** The first frame is `notifications/subscriptions/acknowledged`, listing what the server honors. A feature the server does not offer is dropped from the ack.
+- **Tagging:** Every frame carries `_meta["io.modelcontextprotocol/subscriptionId"]` equal to the request id.
+- **Triggering:** `notify_tools_list_changed()`, `notify_resources_list_changed()`, `notify_prompts_list_changed()`, and `notify_resource_updated(uri)` reach matching streams.
+- **Shutdown:** When the router's shutdown event is set the stream ends with a `complete` result. A disconnect or an expired session also ends it, and the internal session is deleted. Under uvicorn, lifespan shutdown runs after connections drain, so set `--timeout-graceful-shutdown` (or signal shutdown before the drain) for listen streams to close promptly.
+- **Stream cap:** Each caller may hold `StatelessConfig.max_listen_streams_per_caller` streams (default 10, per worker); beyond that the request returns HTTP 429. Requires `session_store`; an explicitly set value without one raises `ValueError`.
+- **Polling latency:** The stream polls its session queue once per second, so notifications can arrive about a second after the `notify_*` call.
+- **Sessions:** Each stream appears in `list_sessions()` with `protocol_version` `2026-07-28`.

@@ -50,16 +50,19 @@ uvicorn server:app --reload
 npx @modelcontextprotocol/inspector
 ```
 
-Set transport to **Streamable HTTP** and URL to `http://localhost:8000/mcp`.
+Set transport to **Streamable HTTP** and URL to `http://localhost:8000/mcp`. Add a custom header `X-API-Key: dev` under the authentication settings.
+
+Without an `auth_validator`, the router accepts any request that carries an `X-API-Key` or `Authorization: Bearer` header and rejects others with HTTP 401. Add an `auth_validator` before you deploy; see [Authentication](auth.md).
 
 ## Test with curl
 
-List available tools:
+Initialize the connection:
 
 ```bash
 curl -X POST http://localhost:8000/mcp \
   -H "Content-Type: application/json" \
   -H "MCP-Protocol-Version: 2025-06-18" \
+  -H "X-API-Key: dev" \
   -d '{
     "jsonrpc": "2.0",
     "id": 1,
@@ -72,12 +75,13 @@ curl -X POST http://localhost:8000/mcp \
   }'
 ```
 
-Call the tool:
+Call the tool. Without a `session_store` the server is stateless, so no session header is needed:
 
 ```bash
 curl -X POST http://localhost:8000/mcp \
   -H "Content-Type: application/json" \
   -H "MCP-Protocol-Version: 2025-06-18" \
+  -H "X-API-Key: dev" \
   -d '{
     "jsonrpc": "2.0",
     "id": 2,
@@ -120,11 +124,11 @@ mcp = MCPRouter(
 )
 ```
 
-POST requests with `Accept: text/event-stream` return SSE responses. Without that header, POST returns JSON (same as stateless mode). To also register a legacy GET SSE endpoint, set `legacy_sse=True`.
+POST requests with `Accept: text/event-stream` return SSE responses. Without that header, POST returns JSON. To also register a legacy GET SSE endpoint, set `legacy_sse=True`. See [Sessions, Streams, and Notifications](sessions.md).
 
 ## Deploy to AWS Lambda
 
-Wrap the app with Mangum for Lambda (stateless mode only):
+Wrap the app with Mangum for Lambda. Lambda needs a stateless mode, so do not pass a `session_store`:
 
 ```python
 from mangum import Mangum
@@ -132,7 +136,12 @@ from mangum import Mangum
 handler = Mangum(app, lifespan="off")
 ```
 
+See [Deployment and Operations](operations.md) before you run more than one container.
+
 ## Next Steps
 
-- [Guide](guide.md) covers tools, resources, prompts, sessions, streaming, auth, and error handling in depth.
-- [Reference](reference.md) documents every public class, function, and type alias.
+- [Router Setup and Request Modes](router.md) explains the three request modes every other page refers to.
+- [Tools](tools.md) covers schemas, injection, result types, and errors.
+- [Authentication](auth.md) replaces the header-presence check with real validation.
+- [Examples](../examples/README.md) has runnable servers for stateful sessions, stateless input, and tasks.
+- The [documentation index](README.md) lists every page.

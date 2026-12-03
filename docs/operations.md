@@ -1,0 +1,83 @@
+# Deployment and Operations
+
+This page covers AWS Lambda, multi-worker deployments, graceful shutdown, and OpenTelemetry.
+
+## AWS Lambda
+
+Wrap the app with Mangum:
+
+```python
+from mangum import Mangum
+
+handler = Mangum(app, lifespan="off")
+```
+
+Lambda serves the two stateless [request modes](router.md#request-modes): legacy stateless and `2026-07-28`. Legacy stateful sessions hold SSE streams and do not run on Lambda. Every container is a separate worker, so the checklist below applies.
+
+## Multiple Workers
+
+Each feature below keeps some state in one process by default. Configure it before you run more than one worker or Lambda container.
+
+| Feature | Default | What to do | Details |
+|---------|---------|------------|---------|
+| Multi round-trip input | Random signing secret per router | Set the same `StatelessConfig.request_state_secret` on every worker | [Asking the client for input](tool-context.md#asking-the-client-for-input-2026-07-28) |
+| Legacy sessions | `InMemorySessionStore` is per process | Use `RedisSessionStore` or a custom `SessionStore` | [Session Stores](sessions.md#session-stores) |
+| Legacy sampling and elicitation | The client's reply must reach the worker that asked | Use sticky routing per session | [Per-request streams](sessions.md#per-request-streams-and-delivery-notes) |
+| Tasks | `InMemoryTaskStore` is per process | Pass a shared `TaskConfig(store=...)`, or use sticky routing for `tasks/*` | [Task stores](tasks.md#task-stores) |
+| `subscriptions/listen` | The stream cap counts per worker | Use a shared `SessionStore` so `notify_*` on one worker reaches streams on another | [Listening for notifications](sessions.md#listening-for-notifications-2026-07-28) |
+
+## Graceful Shutdown
+
+Call `MCPRouter.shutdown()` from the FastAPI lifespan handler:
+
+```python
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    yield
+    await mcp.shutdown()
+
+
+app = FastAPI(lifespan=lifespan)
+```
+
+- **SSE streams:** Active streams exit; `subscriptions/listen` streams end with a `complete` result.
+- **Tasks:** Running task handlers are cancelled.
+- **uvicorn:** Lifespan shutdown runs after connections drain. Set `--timeout-graceful-shutdown` so long-lived streams close promptly.
+- **Factory:** With `create_mcp_router()`, pass your own `shutdown_event` and set it instead.
+
+## OpenTelemetry
+
+Install the optional dependency to enable tracing and metrics:
+
+```bash
+pip install fastapi-mcp-router[otel]
+```
+
+The library emits one span per `tools/call` invocation and increments a `mcp.server.request.count` counter per JSON-RPC request. Span attributes follow OTel RPC semantic conventions:
+
+| Attribute | Value |
+|-----------|-------|
+| `rpc.system.name` | `jsonrpc` |
+| `rpc.method` | `tools/call` |
+| `rpc.jsonrpc.version` | `2.0` |
+| `mcp.tool.name` | Tool name from request params |
+| `error.type` | Exception class name (on error only) |
+
+A `tools/call` request that carries `traceparent` or `tracestate` string values in `params._meta` has that trace context extracted and used as the parent of the tool span, so client traces continue through the server. Missing or non-string values are ignored. Extraction is a no-op when `TelemetryConfig(enabled=False)` or `opentelemetry-api` is not installed.
+
+These values come from the client and are trusted by default: a client can choose the trace id and sampling flag of your spans. Pass `telemetry=TelemetryConfig(extract_trace_context=False)` to ignore them for untrusted clients. `baggage` is not extracted unless you also set `extract_baggage=True` in `TelemetryConfig`, because it propagates to downstream services. `TelemetryConfig` raises `ValueError` if `extract_baggage=True` is combined with `extract_trace_context=False` or `enabled=False`.
+
+When `opentelemetry-instrumentation-fastapi` creates an HTTP span, MCP spans nest under it automatically via OTel context propagation.
+
+Disable telemetry explicitly:
+
+```python
+mcp = MCPRouter(telemetry=TelemetryConfig(enabled=False))
+```
+
+Without `opentelemetry-api` installed, all tracing is a silent no-op. The library imports and runs without error.

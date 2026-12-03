@@ -1,0 +1,260 @@
+# Tools
+
+This page covers tool registration, schemas, injection, result types, and error handling.
+
+## Registration
+
+Decorate any async function with `@mcp.tool()` or `@registry.tool()`. The decorator:
+
+1. Extracts the function name as the tool name (override with `name=`)
+2. Uses the docstring as the description (override with `description=`)
+3. Auto-generates a JSON Schema from the function signature using Pydantic `TypeAdapter`
+
+```python
+@mcp.tool()
+async def create_task(
+    title: str,
+    priority: int = 1,
+    tags: list[str] | None = None,
+) -> dict:
+    """Create a task with optional priority and tags."""
+    return {"title": title, "priority": priority, "tags": tags or []}
+```
+
+The generated input schema:
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "title": {"type": "string"},
+    "priority": {"type": "integer", "default": 1},
+    "tags": {
+      "anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}],
+      "default": null
+    }
+  },
+  "required": ["title"]
+}
+```
+
+## Supported Type Hints
+
+Schema generation supports all standard Python types:
+
+- `str`, `int`, `bool`, `float`
+- `list[T]`, `dict[K, V]`, `tuple[T, ...]`
+- `Optional[T]` / `T | None`
+- `Literal["a", "b"]` (produces `enum`)
+- `Union[str, int]`
+- Pydantic `BaseModel` subclasses (nested objects)
+
+## Tool Annotations
+
+Tool annotations give clients hints about a tool's behavior. Clients must not treat them as security guarantees. See [ToolAnnotations](reference.md#toolannotations) for the fields.
+
+```python
+@mcp.tool(annotations={"readOnlyHint": True})
+async def get_status() -> dict:
+    """Read-only status check."""
+    return {"healthy": True}
+```
+
+## Output Schemas
+
+Structured content enables typed tool results:
+
+```python
+@mcp.tool(
+    output_schema={
+        "type": "object",
+        "properties": {"score": {"type": "number"}},
+        "required": ["score"],
+    }
+)
+async def analyze(text: str) -> dict:
+    """Analyze text and return a score."""
+    return {"score": 0.95}
+```
+
+When `output_schema` is set, `tools/call` returns both `structuredContent` and backward-compatible text `content`. Without it, results are text content only.
+
+- **`2026-07-28`:** `structuredContent` may be any JSON value (object, array, or scalar).
+- **`2025-11-25` and `2025-06-18`:** structured content must be an object. An `outputSchema` whose top-level `type` is not `object` is omitted from `tools/list`, and a non-object result is text only. A schema without `type` (`$ref`, `oneOf`) is kept.
+- **`2025-03-26`:** `outputSchema` and `structuredContent` are omitted, including on requests with no session and no version header.
+- **Generation:** The schema is never generated from the return annotation. A supplied `output_schema`, including `$defs` and `$ref`, is emitted unchanged.
+- **Strict JSON:** A result that is not strict JSON (NaN included) becomes an `isError: true` result.
+
+## Dependency Injection
+
+The registry auto-injects several FastAPI and MCP types when they appear in a tool signature:
+
+| Type | Source | Behavior |
+|------|--------|----------|
+| `Request` | FastAPI | Injected from the HTTP request object |
+| `BackgroundTasks` | FastAPI | Injected for post-response task scheduling |
+| `ProgressCallback` | MCP types | Injected for progress reporting (no-op in stateless) |
+| `SamplingManager` | MCP session | Injected for server-to-client LLM sampling |
+| `ToolContext` | MCP request | Injected handle for progress, logging, sampling, and elicitation |
+| `Depends(fn)` | FastAPI | Resolved at call time, including nested `Request` deps |
+
+These parameters are excluded from the generated JSON Schema. The LLM client never sees them.
+
+```python
+from fastapi import Request, BackgroundTasks
+from fastapi_mcp_router import ProgressCallback
+
+
+@mcp.tool()
+async def process(
+    data: str,
+    request: Request,
+    tasks: BackgroundTasks,
+    progress: ProgressCallback,
+) -> dict:
+    """Process data with full injection."""
+    api_key = request.headers.get("x-api-key")
+    await progress(0, 1, "Processing")
+    tasks.add_task(log_usage, api_key)
+    return {"result": data.upper()}
+```
+
+## Content Blocks
+
+Tools may return `TextContent`, `ImageContent`, `AudioContent`, `ResourceLinkContent`, or `EmbeddedResource` (inline `text` or `blob` resource contents), or a list mixing them. A dict whose `type` is `text`, `image`, `audio`, `resource_link`, or `resource` (or a list of only such dicts and content models) is also treated as content blocks; any other dict or list is serialized as JSON text.
+
+```python
+from fastapi_mcp_router import EmbeddedResource
+
+
+@mcp.tool()
+async def read_note() -> EmbeddedResource:
+    return EmbeddedResource(resource={"uri": "note://1", "mimeType": "text/plain", "text": "hello"})
+```
+
+## Generator Tools
+
+Return `AsyncGenerator[dict, None]` for incremental results:
+
+```python
+from collections.abc import AsyncGenerator
+
+
+@mcp.tool()
+async def process_batch(items: list[str]) -> AsyncGenerator[dict, None]:
+    """Process items one at a time."""
+    for item in items:
+        yield {"item": item, "status": "done"}
+```
+
+In every mode the router collects all yields into a single JSON-RPC response; yields are not streamed as individual SSE events. With `output_schema` set, `structuredContent` is the array of yielded items.
+
+Non-dict yields and generator exceptions produce a `ToolError` with `isError: true`.
+
+## Explicit Schemas
+
+When a tool uses FastAPI `Depends()`, auto-generation cannot introspect the dependency. Provide `input_schema` explicitly:
+
+```python
+from fastapi import Depends
+
+
+@mcp.tool(
+    input_schema={
+        "type": "object",
+        "properties": {"message": {"type": "string"}},
+        "required": ["message"],
+    }
+)
+async def send(message: str, db=Depends(get_db)) -> dict:
+    """Send a message."""
+    await db.insert(message)
+    return {"sent": True}
+```
+
+## x-mcp-header Tools
+
+On `2026-07-28`, a client mirrors selected tool arguments into `Mcp-Param-<Name>` request headers so gateways can route on them without parsing the body. Mark a property with `x-mcp-header`:
+
+```python
+from typing import Annotated
+
+from pydantic import Field
+
+
+@mcp.tool()
+async def query(
+    sql: str,
+    region: Annotated[str, Field(json_schema_extra={"x-mcp-header": "Region"})],
+) -> dict:
+    """Run a query in a region."""
+    return {"region": region}
+```
+
+Or set it in an explicit `input_schema`: `{"type": "object", "properties": {"region": {"type": "string", "x-mcp-header": "Region"}}, "required": ["region"]}`.
+
+- **Registration:** The header name must be a valid HTTP token (letters, digits and ``!#$%&'*+-.^_`|~``), unique per tool ignoring case. The property must be a `string`, `integer`, `number`, or `boolean`. An invalid annotation raises `ValueError`.
+- **Wire format:** For `{"region": "eu"}` the client sends `Mcp-Param-Region: eu`. Non-string values compare as JSON text.
+- **Mismatch:** The router returns HTTP 400 with `-32020` when the header differs from the body, is missing or extra, or carries a malformed `=?base64?...?=` value.
+- **Secrets:** Proxies see mirrored values, so do not mirror secrets. The router redacts `Mcp-Param-*` from its own debug logs.
+
+See the [reference](protocol.md#x-mcp-header-rules) for the full rules.
+
+## Error Handling
+
+The library defines two exception types for different error scenarios.
+
+### MCPError — Protocol Errors
+
+`MCPError` represents unrecoverable JSON-RPC protocol failures. The error terminates request processing and returns a JSON-RPC error response.
+
+```python
+from fastapi_mcp_router import MCPError
+
+raise MCPError(code=-32602, message="Missing required parameter: name")
+```
+
+Standard JSON-RPC error codes:
+
+| Code | Meaning |
+|------|---------|
+| -32700 | Parse error (invalid JSON) |
+| -32600 | Invalid request (malformed JSON-RPC) |
+| -32601 | Method not found |
+| -32602 | Invalid params |
+| -32603 | Internal error |
+| -32000 to -32099 | Server-defined errors |
+
+The codes this library defines are listed under [Error Codes](protocol.md#error-codes).
+
+### ToolError — Business Logic Errors
+
+`ToolError` represents recoverable business logic failures. The tool returns a result with `isError: true`, letting the LLM see the error and potentially recover.
+
+```python
+from fastapi_mcp_router import ToolError
+
+raise ToolError(
+    message="File not found: /path/to/file.txt",
+    details={"path": "/path/to/file.txt"},
+)
+```
+
+Use `ToolError` for: resource not found, validation failures, external API errors, permission denied.
+
+### Error Flow
+
+```
+Tool raises ToolError  -->  isError: true response  -->  LLM sees error, can retry
+Tool raises MCPError   -->  JSON-RPC error response  -->  Request terminates
+Tool raises Exception  -->  Wrapped as MCPError -32603  -->  Request terminates
+```
+
+An unhandled exception reaches the client as `-32603` with the fixed message `Tool execution failed`. The exception text and traceback go to the server log only, so internal details do not leak to clients. To show the client a message, raise `ToolError` (recoverable) or `MCPError` (protocol error) with the text you want.
+
+Invalid arguments:
+
+- **Validation:** Tools with a generated schema validate arguments in Pydantic lax mode (`True` passes for an `int`, `"yes"` for a `bool`). The handler receives validated types (`BaseModel` instances, `Enum` members, tuples).
+- **Explicit schemas:** Tools with `input_schema` skip schema validation. Missing or unexpected arguments still count as invalid.
+- **Result:** On `2025-11-25` and later, invalid arguments return an `isError: true` result. Earlier versions return JSON-RPC `-32602`.
+- **Error text:** At most 10 problems, each cut to 200 characters.

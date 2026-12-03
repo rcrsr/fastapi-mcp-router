@@ -1,0 +1,82 @@
+# Tasks
+
+The tasks extension (`io.modelcontextprotocol/tasks`) lets a tool turn a long-running call into a task that the client polls or subscribes to instead of holding the POST open. Tasks exist only on `2026-07-28` requests. A runnable server is in [`examples/tasks.py`](../examples/tasks.py).
+
+## Enabling Tasks
+
+Add `TASKS_EXTENSION` to `extensions` and mark the tool with `task_support`:
+
+```python
+from fastapi_mcp_router import TASKS_EXTENSION, MCPRouter, ToolContext
+
+mcp = MCPRouter(
+    extensions={TASKS_EXTENSION: {}},
+)
+
+
+@mcp.tool(task_support="optional")
+async def build_report(ctx: ToolContext, topic: str) -> str:
+    await ctx.start_task()
+    ...  # long-running work now continues after the POST ends
+    return f"Report on {topic}"
+```
+
+- **`task_support`:** `"forbidden"` (default), `"optional"`, or `"required"`. Any other value, or a non-`"forbidden"` value on a tool without a `ToolContext` parameter, raises `ValueError` at registration. `tools/list` shows `execution: {"taskSupport": ...}` only on `2026-07-28` requests, with tasks enabled, for tools that are not `"forbidden"`.
+- **`"required"` is a client-declaration check only:** It does not force the handler to call `start_task()`. A `"required"` handler that never calls it returns a plain result, and on a legacy protocol version the tool runs synchronously.
+- **Misconfiguration fails early:** `MCPRouter.tool` raises `ValueError` when `task_support` is not `"forbidden"` and `TASKS_EXTENSION` is not in `extensions`.
+- **Factory warning:** `create_mcp_router` cannot reject a registry it did not build, so when the extension is not enabled it logs one warning per tool per router for every tool with a `task_support` other than `"forbidden"`. Tools already registered warn at construction (including tools `tool_filter` hides, since the filter depends on the connection); tools registered later warn on their first `tools/call`.
+- **`"required"` does not auto-escalate:** Code before `start_task()` can use multi round-trip retries (`sample()`, `elicit()`), so the router cannot know up front that a call should become a task; the handler decides by calling `start_task()`.
+- **Client declaration:** The client declares support with `_meta` `clientCapabilities.extensions` containing `TASKS_EXTENSION` (`io.modelcontextprotocol/tasks`). Calling a `"required"` tool without it returns `-32021` (HTTP 400) with `data.requiredCapabilities`; `tasks/*` calls without it do the same.
+- **Not advertised as `capabilities.tasks`:** The extension appears only under `capabilities.extensions`; the legacy `initialize` result omits it. `tasks/get`, `tasks/update`, and `tasks/cancel` exist only on stateless versions and only when the key is in `extensions`; otherwise they return `-32601` (HTTP 404).
+
+## start_task Semantics
+
+A handler becomes a task only by calling `await ctx.start_task()`. A handler that never calls it returns a normal result. The call does nothing when tasks are not enabled, the client did not declare the extension, the tool is `"forbidden"`, or it was already called.
+
+- **Before `start_task()`:** `ctx.elicit()`, `ctx.elicit_url()`, `ctx.sample()`, and `ctx.list_roots()` use the multi round-trip flow (`input_required` plus `requestState`).
+- **Re-run caveat:** Code before `start_task()` re-runs from the start on every multi round-trip retry, so call it early, ahead of side effects. Once it is called, the handler runs once and no `requestState` is issued.
+- **After `start_task()`:** The POST returns a `resultType: "task"` result with `taskId`, `status: "working"`, `createdAt`, `lastUpdatedAt`, and `ttlMs`. The handler keeps running in the background, detached from the POST; a client disconnect does not stop it. `ctx.report_progress()` and `ctx.log()` become no-ops, and `BackgroundTasks` are not guaranteed to run. `ctx.elicit()`, `ctx.elicit_url()`, `ctx.sample()`, and `ctx.list_roots()` park the task in `input_required` until `tasks/update` answers them.
+- **Before escalation:** A client disconnect cancels the handler as for any call.
+
+## Polling and Ending a Task
+
+- **`tasks/get`** returns `taskId`, `status` (`working`, `input_required`, `completed`, `failed`, `cancelled`), `createdAt`, `lastUpdatedAt`, `ttlMs`, plus `inputRequests` (`input_required`), `result` (`completed`, the normal `tools/call` result), or `error` (`failed`, with `code`, `message`, and optional `data`). It has no side effects.
+- **`tasks/update`** takes `inputResponses` keyed like `inputRequests`. Unknown or already-answered keys are ignored; a partial answer keeps the task in `input_required` until every key is answered. An answer that fails validation for its request (for example an elicitation action that is not `accept`, `decline`, or `cancel`) is rejected with `-32602`, and every request stays pending so the client can answer again.
+- **`tasks/cancel`** cancels the handler. On a finished task both calls succeed and change nothing. Both return `{"resultType": "complete"}`.
+- **Outcomes:** `MCPError` from the handler fails the task with that error. `ToolError`, invalid arguments, or a result that is not strict JSON complete the task with `result.isError` true. Any other exception is logged and fails the task with `-32603` "Internal error". The log line names the exception type and a short hash of the task id, and the exception is logged with its traceback. The first terminal write wins: whichever of completion, failure, or cancellation is recorded first is the final state.
+- **Headers:** `tasks/get`, `tasks/update`, and `tasks/cancel` need `Mcp-Name` equal to `taskId`, otherwise `-32020` (HTTP 400).
+
+## Limits
+
+- **Lifetime:** A task lives one hour (`ttlMs` is `3600000`; there is no setting). A finished task keeps its result for that hour unless the retention bound evicts it.
+- **Expiry:** An expired task is cancelled if still running and dropped; its id becomes unknown. No `cancelled` notification is sent.
+- **Deployment:** The default store is per process. Multi-worker and Lambda deployments need sticky routing or a shared store; see [Task stores](#task-stores).
+- **Task cap:** Each caller may hold `TaskConfig.max_per_caller` non-terminal tasks (default 100; `None` is unlimited). Past the cap `ctx.start_task()` raises `MCPError` `-32000` "Too many active tasks".
+- **Retention bound:** One caller keeps at most twice `max_per_caller` records. A new task past that evicts the caller's oldest finished records first.
+- **Caller binding:** An unknown, expired, or other caller's `taskId` returns `-32602` "Unknown task". See the ownership rules under [Task stores](#task-stores).
+- **Shutdown:** `MCPRouter.shutdown()` cancels running task handlers. Setting a `shutdown_event` you passed to the router does the same, on any event loop.
+- **Unsupported methods:** `tasks/result` and `tasks/list` return `-32601`.
+- **Notifications:** Clients poll `tasks/get`, or pass `notifications.taskIds` to `subscriptions/listen` for `notifications/tasks` pushes. Pushes need a `session_store` and are best effort at shutdown. Frame order, not `lastUpdatedAt`, is authoritative. Multi-worker delivery is under [Task stores](#task-stores).
+
+## Task Stores
+
+Task records live in a `TaskStore`. Each router creates an `InMemoryTaskStore` by default. Pass `tasks=TaskConfig(store=...)` to keep records elsewhere; it requires the tasks extension in `extensions`, otherwise `ValueError`.
+
+A store implements `create`, `get`, and `update` (compare-and-set on `TaskRecord.revision`); see the [reference](reference.md#taskstore). `create` raises `TaskExistsError` for a duplicate `task_id`. `TaskStatus` is exported for typing records.
+
+**Default in-memory store:**
+
+- Tasks live in process memory. A restart loses every task.
+- With several workers or Lambda containers, route every `tasks/*` call to the process that created the task (sticky routing). Otherwise it returns `-32602` "Unknown task".
+- `TaskConfig.max_per_caller` is counted per process.
+
+**Shared custom store:**
+
+- Any worker can serve `tasks/get`, `tasks/update`, and `tasks/cancel`.
+- The worker running the handler polls the store and picks up remote cancels and answers within about 1 s. The handler and its pending input stay on that worker.
+- `notifications/tasks` frames reach only streams on the worker that wrote or observed the change. The handler's worker also pushes the remote cancels and answers it picks up.
+- `TaskConfig.max_per_caller` is enforced across workers.
+
+**Ownership:** A task is bound to its caller, using the [Session Ownership](sessions.md#session-ownership) identity rules. Custom stores persist the owner, which may be a token digest, so treat it as sensitive. Anonymous callers share one owner and can read and cancel each other's tasks; the router logs a warning once when it creates such a task. Set `connection_id` or `oauth_client_id` in `auth_validator` to isolate them.
+
+For session persistence, see [Session Stores](sessions.md#session-stores).
