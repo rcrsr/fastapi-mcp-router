@@ -435,10 +435,10 @@ def test_task_config_cap_without_the_tasks_extension_raises_value_error() -> Non
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("cap", [1, None])
+@pytest.mark.parametrize("cap", [1, 10, None])
 @pytest.mark.parametrize("entry_point", ["router_class", "factory"])
 def test_listen_stream_cap_without_session_store_raises_value_error(cap: int | None, entry_point: str) -> None:
-    """A non-default listen-stream cap is rejected without a session store, on both entry points."""
+    """An explicitly set listen-stream cap, even 10 or None, is rejected without a session store."""
     stateless = StatelessConfig(max_listen_streams_per_caller=cap)
     with pytest.raises(ValueError, match="max_listen_streams_per_caller requires session_store"):
         if entry_point == "router_class":
@@ -449,7 +449,7 @@ def test_listen_stream_cap_without_session_store_raises_value_error(cap: int | N
 
 @pytest.mark.unit
 def test_listen_stream_cap_with_session_getter_only_raises_value_error() -> None:
-    """A session_getter is not a session store, so a non-default cap still raises."""
+    """A session_getter is not a session store, so an explicit cap still raises."""
     with pytest.raises(ValueError, match="max_listen_streams_per_caller requires session_store"):
         MCPRouter(
             session_getter=lambda: None,  # ty: ignore[invalid-argument-type]
@@ -463,13 +463,12 @@ def test_listen_stream_cap_with_session_getter_only_raises_value_error() -> None
     [
         lambda: MCPRouter(),
         lambda: MCPRouter(stateless=StatelessConfig()),
-        lambda: MCPRouter(stateless=StatelessConfig(max_listen_streams_per_caller=10)),
         lambda: MCPRouter(stateless=StatelessConfig(request_state_secret="x" * 32)),
         lambda: MCPRouter(
             session_store=InMemorySessionStore(), stateless=StatelessConfig(max_listen_streams_per_caller=None)
         ),
     ],
-    ids=["no_config", "default_config", "explicit_default_cap", "secret_only", "store_with_unlimited_cap"],
+    ids=["no_config", "default_config", "secret_only", "store_with_unlimited_cap"],
 )
 def test_stateless_config_without_cap_change_needs_no_session_store(build: Callable[[], MCPRouter]) -> None:
     """Configs that leave the cap at its default, or pair a store with any cap, construct cleanly."""

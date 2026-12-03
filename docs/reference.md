@@ -62,7 +62,7 @@ All parameters are keyword-only.
 - `ValueError` if `sampling_enabled=True` and `session_store` is `None`
 - `ValueError` if `oauth_resource_metadata` is missing `resource` or `authorization_servers`
 - `ValueError` if `tasks` is given without the `TASKS_EXTENSION` key in `extensions`
-- `ValueError` if `stateless.max_listen_streams_per_caller` is set to a non-default value and `session_store` is `None`
+- `ValueError` if `stateless.max_listen_streams_per_caller` is explicitly set (any value) and `session_store` is `None`
 - `ValueError` if `extensions` is not a dict or `None`, a key is not a non-empty string, a value is not a dict, or the mapping is not JSON-serializable
 
 ### Methods
@@ -226,13 +226,14 @@ Frozen keyword-only dataclass grouping settings for stateless (`2026-07-28`) req
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `request_state_secret` | `str \| bytes \| None` | `None` | HMAC key (at least 32 bytes; `str` is UTF-8 encoded) signing `requestState` for `2026-07-28` input-required results. `None` generates a random key per router and logs a warning on the first input-required result; set it for multi-worker and Lambda deployments |
+| `request_state_secret` | `str \| bytes \| None` | `None` | HMAC key (at least 32 bytes; `str` is UTF-8 encoded; reads back as immutable `bytes`) signing `requestState` for `2026-07-28` input-required results. `None` generates a random key per router and logs a warning on the first input-required result; set it for multi-worker and Lambda deployments |
 | `request_state_ttl_seconds` | `int` | `300` | Seconds a `requestState` stays valid. Tokens are signed, not encrypted (elicited content is readable by anyone who sees the token) and not single-use, so handlers must treat replayed answers as possibly stale |
 | `max_listen_streams_per_caller` | `int \| None` | `10` | Maximum open `subscriptions/listen` streams per caller (anonymous callers share one count); `None` is unlimited. Over the limit the request fails with `-32000` at HTTP 429. Counted per process (per worker), not across workers. Requires `session_store` |
 
 **Raises** at construction:
 - `ValueError` if `request_state_secret` is shorter than 32 bytes
-- `ValueError` if `request_state_ttl_seconds` is not greater than 0
+- `ValueError` if `request_state_secret` is not `str`, `bytes`, `bytearray`, or `None`
+- `ValueError` if `request_state_ttl_seconds` is not an `int` (a `bool` is rejected) greater than 0
 - `ValueError` if `max_listen_streams_per_caller` is not a positive int or `None`
 
 ## TaskConfig
@@ -266,6 +267,7 @@ Frozen keyword-only dataclass grouping OpenTelemetry settings. Pass it as `telem
 | `extract_baggage` | `bool` | `False` | Also extract `baggage` from `params._meta` (it propagates to downstream services, so it is opt-in); requires `extract_trace_context` and `enabled` |
 
 **Raises** at construction:
+- `ValueError` if `enabled`, `extract_trace_context`, or `extract_baggage` is not a `bool`
 - `ValueError` if `extract_baggage` is true while `extract_trace_context` or `enabled` is false
 
 ## create_mcp_router()

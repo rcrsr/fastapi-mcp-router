@@ -47,7 +47,7 @@ def _roots(name: str) -> dict[str, object]:
 
 
 def _new_supervisor(
-    *, max_tasks_per_caller: int | None = None, store: InMemoryTaskStore | None = None
+    *, max_per_caller: int | None = None, store: InMemoryTaskStore | None = None
 ) -> tuple[_TaskSupervisor, list[_Event]]:
     events: list[_Event] = []
 
@@ -56,7 +56,7 @@ def _new_supervisor(
 
     supervisor = _TaskSupervisor(
         store if store is not None else InMemoryTaskStore(),
-        max_tasks_per_caller=max_tasks_per_caller,
+        max_per_caller=max_per_caller,
         shutdown_event=None,
         on_change=record_event,
     )
@@ -381,7 +381,7 @@ async def test_expired_task_is_unknown_and_its_runner_is_cancelled_without_a_not
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_start_rejects_past_the_per_caller_cap_and_frees_slots_when_terminal():
-    supervisor, _ = _new_supervisor(max_tasks_per_caller=2)
+    supervisor, _ = _new_supervisor(max_per_caller=2)
     first, _ = await _start(supervisor)
     await _start(supervisor)
 
@@ -398,7 +398,7 @@ async def test_start_rejects_past_the_per_caller_cap_and_frees_slots_when_termin
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_start_rejects_when_active_tasks_hit_the_cap_even_with_finished_records():
-    supervisor, _ = _new_supervisor(max_tasks_per_caller=1)
+    supervisor, _ = _new_supervisor(max_per_caller=1)
     done, _ = await _start(supervisor)
     await supervisor.finish(done.task_id, "completed", result={})
     await _start(supervisor)
@@ -2082,7 +2082,7 @@ async def test_cancelled_create_that_never_stored_is_tolerated_silently(caplog: 
 @pytest.mark.asyncio
 async def test_cancelled_create_frees_the_owner_slot():
     store = _SuspendingCreateTaskStore(store_first=True)
-    supervisor = _supervisor_over(store, max_tasks_per_caller=1)
+    supervisor = _supervisor_over(store, max_per_caller=1)
     runner = _idle_runner()
     start = asyncio.ensure_future(supervisor.start("a", runner))
     await asyncio.wait_for(store.suspended.wait(), timeout=2)

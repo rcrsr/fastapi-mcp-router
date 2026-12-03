@@ -33,7 +33,7 @@ paths:
 - Needs `session_store` and `Accept: text/event-stream`; served by `_serve_subscriptions_listen`.
 - Creates an owner-bound 2026-07-28 session in the store (visible in `list_sessions()`), deleted when the stream ends.
 - Acks honored filter keys: `toolsListChanged`, `promptsListChanged`, `resourcesListChanged`, `resourceSubscriptions`, and `taskIds` (owner-checked; a snapshot, then changes through an in-process feed).
-- Tags frames with `_meta` `subscriptionId`, polls the session queue, caps open streams per caller (`StatelessConfig.max_listen_streams_per_caller`, per process, 429; non-default without session_store raises ValueError in create_mcp_router), and ends with a JSON-RPC error frame on a store error. `notify_*` reach it through the store.
+- Tags frames with `_meta` `subscriptionId`, polls the session queue, caps open streams per caller (`StatelessConfig.max_listen_streams_per_caller`, per process, 429; explicitly set without session_store raises ValueError in create_mcp_router), and ends with a JSON-RPC error frame on a store error. `notify_*` reach it through the store.
 
 ## Tasks extension (`io.modelcontextprotocol/tasks`)
 

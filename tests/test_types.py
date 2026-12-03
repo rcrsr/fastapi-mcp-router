@@ -7,6 +7,7 @@ Covers TextContent, ToolResponse, ServerIcon, ServerInfo, McpSessionData.
 import base64
 import dataclasses
 import json
+import pickle
 import re
 from datetime import datetime
 from typing import cast
@@ -673,6 +674,91 @@ def test_stateless_config_rejects_invalid_value(kwargs: dict[str, object], messa
     """Test StatelessConfig raises ValueError with the field-qualified message."""
     with pytest.raises(ValueError, match=re.escape(message)):
         StatelessConfig(**kwargs)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("field_name", ["enabled", "extract_trace_context", "extract_baggage"])
+@pytest.mark.parametrize("value", ["false", 0, None])
+def test_telemetry_config_rejects_non_bool_field(field_name: str, value: object) -> None:
+    """Test TelemetryConfig raises ValueError for a non-bool flag."""
+    with pytest.raises(ValueError, match=re.escape(f"TelemetryConfig.{field_name} must be a bool.")):
+        TelemetryConfig(**{field_name: value})  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ttl", [True, 1.5, "300"])
+def test_stateless_config_rejects_non_int_ttl(ttl: object) -> None:
+    """Test StatelessConfig raises ValueError for a bool or non-int TTL."""
+    with pytest.raises(ValueError, match="request_state_ttl_seconds must be an int"):
+        StatelessConfig(request_state_ttl_seconds=ttl)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("secret", [123, ["x" * 32]])
+def test_stateless_config_rejects_non_text_secret(secret: object) -> None:
+    """Test StatelessConfig raises ValueError, not TypeError, for a secret of the wrong type."""
+    with pytest.raises(ValueError, match="request_state_secret must be str, bytes, bytearray, or None"):
+        StatelessConfig(request_state_secret=secret)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+def test_stateless_config_equality_ignores_secret() -> None:
+    """Test two configs differing only in secret compare equal and hash alike."""
+    first = StatelessConfig(request_state_secret="a" * 32)
+    second = StatelessConfig(request_state_secret="b" * 32)
+
+    assert first == second
+    assert hash(first) == hash(second)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("secret", ["k" * 32, b"k" * 32, bytearray(b"k" * 32)])
+def test_stateless_config_normalizes_secret_to_bytes(secret: str | bytes | bytearray) -> None:
+    """Test the secret reads back as immutable bytes whatever the input type."""
+    config = StatelessConfig(request_state_secret=secret)
+
+    assert config.request_state_secret == b"k" * 32
+    assert type(config.request_state_secret) is bytes
+
+
+@pytest.mark.unit
+def test_stateless_config_replace_keeps_default_cap_non_explicit() -> None:
+    """Test dataclasses.replace on a default config leaves the cap non-explicit, so no session store is needed."""
+    copied = dataclasses.replace(StatelessConfig(), request_state_ttl_seconds=60)
+
+    assert copied.max_listen_streams_per_caller == 10
+    assert not copied._max_listen_streams_explicit
+    create_mcp_router(MCPToolRegistry(), stateless=copied)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("cap", [10, 5, None])
+def test_stateless_config_replace_keeps_explicit_cap_explicit(cap: int | None) -> None:
+    """Test dataclasses.replace on a config with an explicit cap keeps it explicit."""
+    copied = dataclasses.replace(StatelessConfig(max_listen_streams_per_caller=cap), request_state_ttl_seconds=60)
+
+    assert copied._max_listen_streams_explicit
+    with pytest.raises(ValueError, match="max_listen_streams_per_caller requires session_store"):
+        create_mcp_router(MCPToolRegistry(), stateless=copied)
+
+
+@pytest.mark.unit
+def test_stateless_config_default_cap_behaves_as_int() -> None:
+    """Test the default cap is an int equal to 10, reprs as 10, and survives pickling as non-explicit."""
+    config = StatelessConfig()
+    cap = config.max_listen_streams_per_caller
+
+    assert isinstance(cap, int)
+    assert repr(cap) == "10"
+    assert not pickle.loads(pickle.dumps(config))._max_listen_streams_explicit
+
+
+@pytest.mark.unit
+def test_stateless_config_cap_reads_as_plain_value() -> None:
+    """Test the cap reads as 10 by default, and as the given value, including None, when set."""
+    assert StatelessConfig().max_listen_streams_per_caller == 10
+    assert StatelessConfig(max_listen_streams_per_caller=None).max_listen_streams_per_caller is None
+    assert StatelessConfig(max_listen_streams_per_caller=10) == StatelessConfig()
 
 
 @pytest.mark.unit

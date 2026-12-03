@@ -169,7 +169,9 @@ def _build(
     mcp = MCPRouter(
         session_store=session_store,
         completion_handler=complete if completion else None,
-        stateless=StatelessConfig(max_listen_streams_per_caller=max_streams),
+        stateless=StatelessConfig(max_listen_streams_per_caller=max_streams)
+        if session_store is not None
+        else StatelessConfig(),
         extensions={TASKS_KEY: {}} if tasks else None,
         tasks=TaskConfig(store=task_store) if task_store is not None else None,
     )

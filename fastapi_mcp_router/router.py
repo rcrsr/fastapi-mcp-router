@@ -109,7 +109,6 @@ from fastapi_mcp_router.tasks import (
 )
 from fastapi_mcp_router.telemetry import get_meter, get_tracer, trace_context_from_meta
 from fastapi_mcp_router.types import (
-    _DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER,
     _MIN_REQUEST_STATE_SECRET_BYTES,
     AudioContent,
     EmbeddedResource,
@@ -1500,7 +1499,7 @@ def create_mcp_router(
         ValueError: If oauth_resource_metadata is missing "resource" or
             "authorization_servers" keys.
         ValueError: If tasks is given without the tasks extension.
-        ValueError: If stateless.max_listen_streams_per_caller is not the default and session_store is None.
+        ValueError: If stateless.max_listen_streams_per_caller is explicitly set and session_store is None.
 
     Example:
         >>> from fastapi import FastAPI, HTTPException
@@ -1545,7 +1544,7 @@ def create_mcp_router(
 
     stateless = stateless if stateless is not None else StatelessConfig()
     telemetry = telemetry if telemetry is not None else TelemetryConfig()
-    if session_store is None and stateless.max_listen_streams_per_caller != _DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER:
+    if session_store is None and stateless._max_listen_streams_explicit:
         raise ValueError(
             "StatelessConfig.max_listen_streams_per_caller requires session_store; "
             "subscriptions/listen is only served with a session store."
@@ -1553,10 +1552,8 @@ def create_mcp_router(
     configured_secret = stateless.request_state_secret
     if configured_secret is None:
         state_secret = secrets.token_bytes(_MIN_REQUEST_STATE_SECRET_BYTES)
-    elif isinstance(configured_secret, str):
-        state_secret = configured_secret.encode()
     else:
-        state_secret = configured_secret
+        state_secret = cast(bytes, configured_secret)
     _secret_warning_pending = configured_secret is None
     _task_support_warned: set[str] = set()
     # Open listen streams per caller key; in-process only, so the cap applies per worker.
@@ -1577,6 +1574,7 @@ def create_mcp_router(
     extensions_snapshot = _snapshot_extensions(extensions)
     if tasks is not None and TASKS_EXTENSION not in extensions_snapshot:
         raise ValueError(f"tasks requires the {TASKS_EXTENSION} extension.")
+    tasks_config = tasks if tasks is not None else TaskConfig()
     # Per-stream task notification feeds, keyed by task id. In-process only: each stream feeds on this
     # router's own writes.
     task_feeds: dict[str, list[list[dict]]] = {}
@@ -1625,8 +1623,8 @@ def create_mcp_router(
 
     _task_supervisor = (
         _TaskSupervisor(
-            tasks.store if tasks is not None and tasks.store is not None else InMemoryTaskStore(),
-            max_tasks_per_caller=(tasks if tasks is not None else TaskConfig()).max_per_caller,
+            tasks_config.store if tasks_config.store is not None else InMemoryTaskStore(),
+            max_per_caller=tasks_config.max_per_caller,
             shutdown_event=shutdown_event,
             on_change=_on_task_change,
         )

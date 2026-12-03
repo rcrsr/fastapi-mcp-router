@@ -663,7 +663,17 @@ class McpSessionData:
 
 _MIN_REQUEST_STATE_SECRET_BYTES = 32
 _DEFAULT_REQUEST_STATE_TTL_SECONDS = 300
-_DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER = 10
+
+
+class _DefaultListenCap(int):
+    """An int marking the listen-stream cap as left at its default.
+
+    It behaves as a plain int; only its type tells ``StatelessConfig`` the caller did not set the cap.
+    ``dataclasses.replace`` copies the same object, so a copied default config stays default.
+    """
+
+
+_DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER = _DefaultListenCap(10)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -672,12 +682,13 @@ class StatelessConfig:
 
     Attributes:
         request_state_secret: HMAC key signing the requestState returned with
-            stateless input_required results. A str is encoded as UTF-8 and the
-            key must be at least 32 bytes. If None, a random key is generated
+            stateless input_required results. A str is encoded as UTF-8 and a
+            bytearray copied; after construction the attribute always reads as
+            immutable bytes (or None). The key must be at least 32 bytes. It is
+            excluded from equality, hashing, and repr. If None, a random key is generated
             per router and a warning is logged on the first input_required
             result: set an explicit secret when running multiple workers or
             Lambda, where requests of one call may reach different processes.
-            Excluded from repr.
         request_state_ttl_seconds: Seconds a requestState token stays valid
             (default 300). Tokens are signed, not encrypted, and not single-use,
             so a token can be replayed until it expires.
@@ -686,28 +697,41 @@ class StatelessConfig:
             unlimited. Anonymous callers share one count. Over the limit the
             request fails with -32000 at HTTP 429. The count is per process
             (per worker), not shared across workers. Takes effect only with a
-            session_store; a non-default value without one makes
-            create_mcp_router raise ValueError.
+            session_store; setting it explicitly (any value, including
+            the default or None) without one makes create_mcp_router raise
+            ValueError.
 
     Raises:
-        ValueError: If the secret is shorter than 32 bytes, the TTL is not
-            greater than 0, or the stream cap is not a positive int or None.
+        ValueError: If the secret is not str, bytes, bytearray, or None, or is
+            shorter than 32 bytes; the TTL is not an int greater than 0; or the
+            stream cap is not a positive int or None.
     """
 
-    request_state_secret: str | bytes | None = field(default=None, repr=False)
+    request_state_secret: str | bytes | bytearray | None = field(default=None, repr=False, compare=False)
     request_state_ttl_seconds: int = _DEFAULT_REQUEST_STATE_TTL_SECONDS
     max_listen_streams_per_caller: int | None = _DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER
 
+    @property
+    def _max_listen_streams_explicit(self) -> bool:
+        """Whether the caller set the stream cap, as opposed to leaving the default (10)."""
+        return type(self.max_listen_streams_per_caller) is not _DefaultListenCap
+
     def __post_init__(self) -> None:
-        """Validate fields, raising ValueError on bad configuration."""
+        """Validate and normalize fields, raising ValueError on bad configuration."""
         secret = self.request_state_secret
         if secret is not None:
-            key = secret.encode() if isinstance(secret, str) else secret
+            if not isinstance(secret, str | bytes | bytearray):
+                raise ValueError("StatelessConfig.request_state_secret must be str, bytes, bytearray, or None.")
+            key = secret.encode() if isinstance(secret, str) else bytes(secret)
             if len(key) < _MIN_REQUEST_STATE_SECRET_BYTES:
                 raise ValueError(
                     f"StatelessConfig.request_state_secret must be at least {_MIN_REQUEST_STATE_SECRET_BYTES} bytes."
                 )
-        if self.request_state_ttl_seconds <= 0:
+            object.__setattr__(self, "request_state_secret", key)
+        ttl = self.request_state_ttl_seconds
+        if isinstance(ttl, bool) or not isinstance(ttl, int):
+            raise ValueError("StatelessConfig.request_state_ttl_seconds must be an int.")
+        if ttl <= 0:
             raise ValueError("StatelessConfig.request_state_ttl_seconds must be greater than 0.")
         cap = self.max_listen_streams_per_caller
         if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0):
@@ -729,7 +753,7 @@ class TelemetryConfig:
             Requires `extract_trace_context` and `enabled`.
 
     Raises:
-        ValueError: If `extract_baggage` is True while `extract_trace_context`
+        ValueError: If a field is not a bool, or `extract_baggage` is True while `extract_trace_context`
             or `enabled` is False.
     """
 
@@ -739,6 +763,9 @@ class TelemetryConfig:
 
     def __post_init__(self) -> None:
         """Validate fields, raising ValueError on bad configuration."""
+        for name in ("enabled", "extract_trace_context", "extract_baggage"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"TelemetryConfig.{name} must be a bool.")
         if self.extract_baggage and not (self.enabled and self.extract_trace_context):
             raise ValueError(
                 "TelemetryConfig.extract_baggage=True requires extract_trace_context=True and enabled=True."
