@@ -3,9 +3,11 @@
 A ``TaskStore`` holds every task record and is the single source of task state.
 ``_TaskSupervisor`` applies the tasks/* operations to a store with compare-and-set
 writes, and keeps only process-local handles: the runner of each escalated task,
-the futures its handler waits on for input, and a watcher that cancels the task on
-shutdown or expiry. The first terminal write wins; later writes find the record
-terminal and stop.
+the futures its handler waits on for input, and a watcher. About once per second the
+watcher cancels the task on shutdown or expiry, stops the runner when the stored record
+is gone or cancelled by another worker, and wakes input waits whose answers another
+worker stored. The first terminal write wins; later writes find the record terminal
+and stop.
 """
 
 import asyncio
@@ -33,8 +35,8 @@ TaskStatus = Literal["working", "input_required", "completed", "failed", "cancel
 
 _DEFAULT_MAX_TASKS_PER_CALLER = 100
 _TASK_TTL_MS = 3_600_000
-_TASK_SHUTDOWN_POLL_SECONDS = 1.0
-"""Seconds between shutdown and expiry checks per running task; module-level so tests can shorten it."""
+_TASK_WATCH_POLL_SECONDS = 1.0
+"""Seconds between watcher ticks per running task; module-level so tests can shorten it."""
 _TERMINAL_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled"})
 _UNKNOWN_TASK_MESSAGE = "Unknown task"
 
@@ -123,7 +125,10 @@ class TaskStore(ABC):
 
     @abstractmethod
     async def get(self, task_id: str) -> TaskRecord | None:
-        """Return a copy of the record, or None when absent or expired. No owner check."""
+        """Return a copy of the record, or None when absent or expired. No owner check.
+
+        The worker running a task calls this about once per second for that task.
+        """
 
     @abstractmethod
     async def update(self, record: TaskRecord) -> TaskRecord | None:
@@ -539,11 +544,16 @@ def _call_on_owner_loop(loop: asyncio.AbstractEventLoop, callback: Callable[[], 
 
 @dataclass
 class _Runtime:
-    """Process-local handles of one escalated task; every piece of task state lives in the store."""
+    """Process-local handles of one escalated task; every piece of task state lives in the store.
+
+    ``request_revisions`` holds, per pending key, the revision its request write returned;
+    a wait is woken only by answers stored at or after that revision.
+    """
 
     runner: asyncio.Task[dict[str, object]]
     expires_at: float
     pending: dict[str, asyncio.Future[None]] = field(default_factory=dict)
+    request_revisions: dict[str, int] = field(default_factory=dict)
     watcher: asyncio.Task[None] | None = None
 
 
@@ -683,9 +693,11 @@ class _TaskSupervisor:
 
         requested = False
         try:
-            if await self._write(task_id, add_request) is None:
+            written = await self._write(task_id, add_request)
+            if written is None:
                 raise asyncio.CancelledError
             requested = True
+            runtime.request_revisions[key] = written.revision
             await future
             record = await self._store.get(task_id)
             if record is None or key not in record.input_responses:
@@ -694,6 +706,7 @@ class _TaskSupervisor:
         finally:
             if runtime.pending.get(key) is future:
                 del runtime.pending[key]
+                runtime.request_revisions.pop(key, None)
             if requested:
                 try:
                     await self._drop_request(task_id, key)
@@ -705,7 +718,8 @@ class _TaskSupervisor:
 
         Terminal tasks, and answers for keys that are no longer pending, are ignored. Every
         answer is validated before anything is written, so one invalid answer rejects the call.
-        The task returns to working once no request remains pending.
+        The task returns to working once no request remains pending. Waits of this process are
+        woken right after the write; a wait in another worker is woken by that worker's watcher.
 
         Args:
             task_id: Task identifier.
@@ -737,9 +751,7 @@ class _TaskSupervisor:
         runtime = self._runtimes.get(task_id)
         if stored is None or runtime is None:
             return
-        for key, future in list(runtime.pending.items()):
-            if key in stored.input_responses and key not in stored.input_requests:
-                _call_on_owner_loop(future.get_loop(), partial(_resolve, future))
+        self._wake_answered(runtime, stored)
 
     async def cancel(self, task_id: str, owner: str | None) -> None:
         """Cancel a task (tasks/cancel); a no-op when it is already terminal.
@@ -755,7 +767,7 @@ class _TaskSupervisor:
         try:
             await self.finish(task_id, "cancelled")
         finally:
-            # A shared store may already hold another process's terminal write; the local runner still stops.
+            # The local runner stops even when the write failed or another worker's terminal write won.
             runtime = self._runtimes.get(task_id)
             if runtime is not None:
                 _call_on_owner_loop(runtime.runner.get_loop(), runtime.runner.cancel)
@@ -850,9 +862,13 @@ class _TaskSupervisor:
         await self._write(task_id, remove)
 
     async def _watch(self, task_id: str, runtime: _Runtime) -> None:
-        """Cancel the task once the shutdown event is set or the task expires.
+        """Supervise one running task, ticking every ``_TASK_WATCH_POLL_SECONDS``.
 
-        Polls instead of awaiting the event, so the event may belong to any event loop.
+        Each tick cancels the task on shutdown or expiry. Otherwise it reads the stored record:
+        a missing or cancelled record stops the local runner without any write, a completed or
+        failed one is left to the runner, and answers stored by another worker wake local waits.
+        Polls instead of awaiting the event, so the event may belong to any event loop. The
+        watcher never writes outside the shutdown and expiry branch.
         """
         while not runtime.runner.done():
             shutting_down = self._shutdown_event is not None and self._shutdown_event.is_set()
@@ -864,7 +880,31 @@ class _TaskSupervisor:
                 finally:
                     _call_on_owner_loop(runtime.runner.get_loop(), runtime.runner.cancel)
                 return
-            await asyncio.sleep(_TASK_SHUTDOWN_POLL_SECONDS)
+            try:
+                record = await self._store.get(task_id)
+            except Exception:
+                logger.exception("Failed to read task %s while watching it", task_log_tag(task_id))
+            else:
+                if record is None or record.status == "cancelled":
+                    _call_on_owner_loop(runtime.runner.get_loop(), runtime.runner.cancel)
+                    return
+                if not record.is_terminal:
+                    self._wake_answered(runtime, record)
+            await asyncio.sleep(_TASK_WATCH_POLL_SECONDS)
+
+    @staticmethod
+    def _wake_answered(runtime: _Runtime, record: TaskRecord) -> None:
+        """Wake each input wait whose answer is stored, on the loop that owns the wait.
+
+        A wait is woken only once its request write has landed, its key has a stored answer
+        and no open request, and the request was written at or before ``record.revision``.
+        """
+        for key, future in list(runtime.pending.items()):
+            request_revision = runtime.request_revisions.get(key)
+            if request_revision is None or request_revision > record.revision:
+                continue
+            if key in record.input_responses and key not in record.input_requests:
+                _call_on_owner_loop(future.get_loop(), partial(_resolve, future))
 
     def _release(self, task_id: str) -> None:
         """Drop the local handles of a finished runner; never touches the store."""

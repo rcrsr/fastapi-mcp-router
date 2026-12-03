@@ -1146,7 +1146,9 @@ class _SuspendingGetTaskStore(InMemoryTaskStore):
 
     async def get(self, task_id: str) -> TaskRecord | None:
         record = await super().get(task_id)
-        if self.armed:
+        current = asyncio.current_task()
+        from_watcher = current is not None and getattr(current.get_coro(), "__qualname__", "").endswith("_watch")
+        if self.armed and not from_watcher:
             self.armed = False
             self.suspended.set()
             await self.release.wait()
@@ -1242,7 +1244,7 @@ async def test_change_made_while_ownership_is_being_read_is_not_missed() -> None
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_expired_task_cancels_its_runner_without_a_notification(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(tasks_module, "_TASK_SHUTDOWN_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
     gate = asyncio.Event()
     handler_cancelled = asyncio.Event()
     mcp, app, _ = _build(tasks=True)

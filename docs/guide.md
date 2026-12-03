@@ -598,7 +598,7 @@ Task records live in a `TaskStore`. By default each router creates an `InMemoryT
 
 A task is bound to its owner, the caller identity described under session binding: `oauth:{oauth_client_id}`, then `conn:{connection_id}`, then an unsalted SHA-256 digest of the Bearer token or API key. The owner is persisted in custom stores, so treat that digest as sensitive. Set `request.state.connection_id` or `request.state.oauth_client_id` in `auth_validator` to isolate tasks per caller: anonymous callers share one owner and can read and cancel each other's tasks, and the router logs a warning once when a task is created for one.
 
-The store holds task state only. The running handler, pending input, cancellation delivery, and `notifications/tasks` stay in the process that runs the handler. With a shared custom store, any worker can answer `tasks/get`, but `tasks/update` and `tasks/cancel` must still reach the worker running the handler (until a later change). `TaskConfig.max_per_caller` is counted per store, so a shared store enforces it across workers. For session persistence, see [Session Stores](#session-stores).
+The store holds task state only. With a shared custom store, any worker can serve `tasks/get`, `tasks/update`, and `tasks/cancel`; the worker running the handler picks the change up within about 1 s by polling the store. The running handler and its pending input stay in that worker, and `notifications/tasks` stay per process. `TaskConfig.max_per_caller` is counted per store, so a shared store enforces it across workers. For session persistence, see [Session Stores](#session-stores).
 
 ## SSE Event Delivery
 

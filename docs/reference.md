@@ -493,7 +493,7 @@ Enabled only when `TASKS_EXTENSION` (`"io.modelcontextprotocol/tasks"`) is a key
 - **`tasks/get`:** result `{resultType: "complete", taskId, status, createdAt, lastUpdatedAt, ttlMs}` plus `inputRequests` (`input_required`), `result` (`completed`), or `error` (`failed`: `code`, `message`, optional `data`). Timestamps are UTC ISO-8601 with milliseconds and a `Z` suffix.
 - **`tasks/update`:** `params.inputResponses` (object). Result `{resultType: "complete"}`. Unknown or answered keys are ignored; no-op on a finished task. An answer that fails validation for its request is rejected with `-32602` and the task stays `input_required`.
 - **`tasks/cancel`:** Result `{resultType: "complete"}`; no-op on a finished task.
-- **Lifetime and scope:** `ttlMs` is `3600000` (not configurable). Task records live in a `TaskStore` (default `InMemoryTaskStore`, process memory, lost on restart) and are bound to the creating caller. A store treats a task as absent once `now >= expires_at`; an expired running task has its handler cancelled and no `cancelled` notification is sent. Each caller retains at most twice `TaskConfig.max_per_caller` records in total, evicting its oldest finished records first when a new task would exceed that. Only task state is in the store: the running handler, pending input, cancellation delivery, and `notifications/tasks` stay in the process that runs the handler, so `tasks/update` and `tasks/cancel` must reach that process (sticky routing), even with a shared custom store. A `subscriptions/listen` stream that agreed `taskIds` receives `notifications/tasks` frames whose `params` equal the `tasks/get` result without `resultType`, one per status change (including `input_required` and terminal states). Pushes need a `session_store`, are delivered only by the process that holds the task, and are best effort at shutdown. Frame order, not `lastUpdatedAt`, is authoritative.
+- **Lifetime and scope:** `ttlMs` is `3600000` (not configurable). Task records live in a `TaskStore` (default `InMemoryTaskStore`, process memory, lost on restart) and are bound to the creating caller. A store treats a task as absent once `now >= expires_at`; an expired running task has its handler cancelled and no `cancelled` notification is sent. Each caller retains at most twice `TaskConfig.max_per_caller` records in total, evicting its oldest finished records first when a new task would exceed that. Only task state is in the store, so with a shared custom store any worker can serve `tasks/get`, `tasks/update`, and `tasks/cancel`; the worker running the handler picks up a cancellation or stored answer within about 1 s. The running handler and pending input stay in that worker. A `subscriptions/listen` stream that agreed `taskIds` receives `notifications/tasks` frames whose `params` equal the `tasks/get` result without `resultType`, one per status change (including `input_required` and terminal states). Pushes need a `session_store`, are delivered only by the process that holds the task, and are best effort at shutdown. Frame order, not `lastUpdatedAt`, is authoritative.
 
 | Condition | HTTP | Code |
 |---|---|---|
@@ -1005,7 +1005,7 @@ async TaskStore.update(record: TaskRecord) -> TaskRecord | None
 | Method | Description |
 |--------|-------------|
 | `create` | Atomically drops expired records, then stores a new record at revision 0. When `max_active` is set and the record's owner already holds that many non-terminal records (anonymous callers share one count), nothing is stored and it returns `False`. Otherwise it returns `True` and enforces the retention bound: at most `2 * max_active` records per owner, evicting that owner's terminal records in finish order, never a non-terminal one. With `max_active=None` nothing bounds retention except the TTL. Raises `TaskExistsError` (a `ValueError` subclass) if the `task_id` already exists; the router re-raises it untouched, while any other exception is treated as a possibly partial write and the record is cancelled. If cancelled, the record must be either visible to a subsequent `get` or never stored |
-| `get` | Returns a copy of the record, or `None` when absent or expired (`now >= expires_at`). No owner check |
+| `get` | Returns a copy of the record, or `None` when absent or expired (`now >= expires_at`). No owner check. The worker running a task polls it about once per second for that task, so keep it cheap |
 | `update` | Compare-and-set on `record.revision`. Replaces only `status`, `last_updated_at`, `input_requests`, `input_responses`, `result`, and `error`. Returns the stored record at `revision + 1`, or `None` when the record is absent, expired, terminal, or the revision differs. A terminal record is never changed |
 
 There are no delete or list methods: records leave a store by expiry or retention eviction.
@@ -1025,7 +1025,7 @@ router = MCPRouter(
 )
 ```
 
-A shared store shares task state only. The running handler, pending input, cancellation delivery, and `notifications/tasks` stay in the process that runs the handler.
+A shared store shares task state, so any worker can serve `tasks/get`, `tasks/update`, and `tasks/cancel`. The worker running the handler picks up a change within about 1 s by polling `get`, and `notifications/tasks` stay per process.
 
 ---
 
