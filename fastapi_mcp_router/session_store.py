@@ -98,6 +98,10 @@ class SessionStore(ABC):
         class RedisSessionStore(SessionStore):
             async def create(self, protocol_version, client_info, capabilities):
                 ...
+
+            async def peek(self, session_id):
+                # read-only lookup: GET + deserialize, no write or TTL refresh
+                ...
     """
 
     @abstractmethod
@@ -116,6 +120,9 @@ class SessionStore(ABC):
 
         Returns:
             Newly created Session with generated session_id and UTC timestamps.
+
+        Raises:
+            MCPError: When a session cannot be created (for example a capacity limit).
         """
         ...
 
@@ -124,6 +131,21 @@ class SessionStore(ABC):
         """Retrieve a session by ID, returning None if expired or absent.
 
         Updates last_activity on the session when found and not expired.
+
+        Args:
+            session_id: UUID4 string identifying the session.
+
+        Returns:
+            Session if found and not expired, None otherwise.
+        """
+        ...
+
+    @abstractmethod
+    async def peek(self, session_id: str) -> Session | None:
+        """Return a session without refreshing its activity or TTL.
+
+        The router calls ``peek()`` before checking the session owner so a non-owner
+        cannot keep another caller's session alive.
 
         Args:
             session_id: UUID4 string identifying the session.
@@ -197,14 +219,45 @@ class SessionStore(ABC):
         ...
 
 
+def _session_refresh_seconds(store: SessionStore, ceiling: float) -> float:
+    """Return how often an open stream refreshes its session.
+
+    At least twice per store TTL, so a short TTL cannot expire a live stream.
+
+    Args:
+        store: The session store.
+        ceiling: Longest interval allowed when the TTL is long or unknown.
+
+    Returns:
+        Seconds between session refreshes.
+    """
+    store_ttl = getattr(store, "ttl_seconds", None)
+    if isinstance(store_ttl, int | float) and store_ttl > 0:
+        return min(ceiling, store_ttl / 2)
+    return ceiling
+
+
+# Shortest gap between sweeps of a full in-memory store, so a flood of creates cannot rescan it each time.
+_FULL_STORE_SWEEP_SECONDS = 1.0
+
+
 class InMemorySessionStore(SessionStore):
     """In-memory SessionStore with TTL-based expiration.
 
-    Stores sessions in a dict protected by an asyncio.Lock. Suitable for
-    single-instance deployments only; all state is lost on restart.
+    Stores sessions in a dict protected by an asyncio.Lock. Single-process
+    only: state is not shared between workers and is lost on restart. Use
+    RedisSessionStore for production.
+
+    Expired sessions are removed lazily by get(). create() also sweeps every
+    expired session, at most once per ttl_seconds, so sessions that are never
+    read again do not accumulate. When max_sessions is set and the store is
+    full, create() sweeps immediately regardless of the interval, then raises
+    MCPError (-32000) if it is still full. Every live entry counts, including
+    subscriptions/listen sessions.
 
     Attributes:
         ttl_seconds: Seconds of inactivity before a session expires.
+        max_sessions: Maximum number of live sessions, or None for unlimited.
 
     Example::
 
@@ -214,15 +267,25 @@ class InMemorySessionStore(SessionStore):
         assert found is not None
     """
 
-    def __init__(self, ttl_seconds: int = 3600) -> None:
-        """Initialize the store with a configurable TTL.
+    def __init__(self, ttl_seconds: int = 3600, max_sessions: int | None = None) -> None:
+        """Initialize the store with a configurable TTL and optional capacity.
 
         Args:
             ttl_seconds: Inactivity TTL in seconds (default 3600).
+            max_sessions: Maximum live sessions; None (default) is unlimited.
+
+        Raises:
+            ValueError: If max_sessions is not a positive int or None.
         """
+        if max_sessions is not None and (
+            isinstance(max_sessions, bool) or not isinstance(max_sessions, int) or max_sessions <= 0
+        ):
+            raise ValueError("InMemorySessionStore.max_sessions must be a positive int or None.")
         self.ttl_seconds = ttl_seconds
+        self.max_sessions = max_sessions
         self._sessions: dict[str, Session] = {}
         self._lock = asyncio.Lock()
+        self._last_sweep = datetime.now(UTC)
 
     async def create(
         self,
@@ -230,7 +293,9 @@ class InMemorySessionStore(SessionStore):
         client_info: dict,
         capabilities: dict,
     ) -> Session:
-        """Create and persist a new session.
+        """Create and persist a new session, sweeping expired ones at most once per TTL.
+
+        A full store (max_sessions) sweeps at most once per min(1 s, ttl_seconds).
 
         Args:
             protocol_version: Negotiated MCP protocol version string.
@@ -239,6 +304,9 @@ class InMemorySessionStore(SessionStore):
 
         Returns:
             Newly created Session stored in memory.
+
+        Raises:
+            MCPError: With code -32000 when the store is full after sweeping.
         """
         now = datetime.now(UTC)
         session = Session(
@@ -250,8 +318,29 @@ class InMemorySessionStore(SessionStore):
             capabilities=capabilities,
         )
         async with self._lock:
+            full = self.max_sessions is not None and len(self._sessions) >= self.max_sessions
+            interval = min(_FULL_STORE_SWEEP_SECONDS, self.ttl_seconds) if full else self.ttl_seconds
+            if now - self._last_sweep >= timedelta(seconds=interval):
+                self._sweep_expired(now)
+            if self.max_sessions is not None and len(self._sessions) >= self.max_sessions:
+                raise MCPError(code=-32000, message="Too many active sessions")
             self._sessions[session.session_id] = session
         return session
+
+    def _sweep_expired(self, now: datetime) -> None:
+        """Remove every expired session and restart the sweep interval.
+
+        Caller must hold the lock.
+
+        Args:
+            now: Current time used to judge expiry and stamp the sweep.
+        """
+        ttl = timedelta(seconds=self.ttl_seconds)
+        expired = [sid for sid, s in self._sessions.items() if now - s.last_activity > ttl]
+        for sid in expired:
+            del self._sessions[sid]
+        self._last_sweep = now
+        logger.debug("Session sweep removed %d expired sessions", len(expired))
 
     async def get(self, session_id: str) -> Session | None:
         """Retrieve a session, returning None if expired or absent.
@@ -274,6 +363,25 @@ class InMemorySessionStore(SessionStore):
                 logger.debug("Session expired and removed: %s", session_id)
                 return None
             session.last_activity = now
+            return session
+
+    async def peek(self, session_id: str) -> Session | None:
+        """Retrieve a session without updating last_activity, returning None if expired or absent.
+
+        Args:
+            session_id: UUID4 string identifying the session.
+
+        Returns:
+            Session if present and not expired, None otherwise.
+        """
+        async with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                return None
+            if datetime.now(UTC) - session.last_activity > timedelta(seconds=self.ttl_seconds):
+                del self._sessions[session_id]
+                logger.debug("Session expired and removed: %s", session_id)
+                return None
             return session
 
     async def update(self, session: Session) -> None:
@@ -333,8 +441,8 @@ class InMemorySessionStore(SessionStore):
         """Return the ids of all live (non-expired) sessions.
 
         Expiration is judged against the current time without mutating or
-        removing expired entries; expired sessions are naturally cleaned up
-        on their next get() call.
+        removing expired entries; expired sessions are removed by get() and by
+        create()'s sweep.
 
         Returns:
             List of session_id strings for sessions currently present and unexpired.
@@ -502,6 +610,26 @@ class RedisSessionStore(SessionStore):
         except Exception as e:
             raise MCPError(code=-32603, message=f"Redis error updating session activity: {e}") from e
         return session
+
+    async def peek(self, session_id: str) -> Session | None:
+        """Retrieve a session from Redis without refreshing last_activity or the TTL.
+
+        Args:
+            session_id: UUID4 string identifying the session.
+
+        Returns:
+            Session if present, None otherwise.
+
+        Raises:
+            MCPError: -32603 if the Redis operation fails.
+        """
+        try:
+            raw = await self._redis.get(self._session_key(session_id))
+        except Exception as e:
+            raise MCPError(code=-32603, message=f"Redis error fetching session: {e}") from e
+        if raw is None:
+            return None
+        return self._deserialize(raw if isinstance(raw, str) else raw.decode())
 
     async def update(self, session: Session) -> None:
         """Persist changes to an existing session in Redis.

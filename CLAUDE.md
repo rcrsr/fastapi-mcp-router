@@ -63,7 +63,9 @@ Imports flow downward from `router.py` to the leaf modules. `tach.toml` is the s
 
 - Tool handlers must be `async def`; sync handlers raise `TypeError` at registration.
 - New opt-in features take one argument, derive other settings, raise `ValueError` on bad config, export typed identifier strings as constants, and leave the quickstart unchanged.
-- JSON-RPC errors return HTTP 200; client responses and notifications return 202. Stateless 2026-07-28 requests use 400 for validation errors, 404 `-32601` for unroutable methods, and 405 for GET and DELETE instead.
+- Exception: spec-mandated security checks default on: Origin validation (MCP Streamable HTTP transport: servers MUST validate Origin, 403 if invalid; see docs/auth.md#origin-validation).
+- Origin check first in the handler: 403 before the handler's 405 and 401; route dependencies and Starlette's 405 for unregistered methods run earlier.
+- JSON-RPC errors return HTTP 200 (except the Origin 403 above); client responses and notifications return 202. Stateless 2026-07-28 requests use 400 for validation errors, 404 `-32601` for unroutable methods, and 405 for GET and DELETE instead.
 - Invalid tool arguments are `-32602`: an `isError` result on 2025-11-25+, a JSON-RPC error earlier. An unknown or `tool_filter`-excluded tool is a `-32602` protocol error. A non-strict-JSON tool result (NaN, non-serializable) becomes an `isError` result.
 - Versions: `2026-07-28` (stateless), `2025-11-25`, `2025-06-18`, `2025-03-26`. Legacy requests clamp down to the highest legacy version <= the request; stateless versions never clamp (unsupported is `-32022`).
 - Sessions and tasks are bound to the creating caller; another caller gets 404, and legacy DELETE without auth gets 401.

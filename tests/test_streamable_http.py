@@ -22,7 +22,7 @@ SSE response reading strategy:
 
 import asyncio
 import json
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx2
 import pytest
@@ -1539,3 +1539,33 @@ async def test_sse_success_frame_equals_json_path_response() -> None:
     json_response = await _post_json(app, sid, _call_body("echo"))
 
     assert call.frames == [json_response.json()]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_sse_tools_call_refreshes_session_while_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A long streamed tool call keeps its session fresh so a create sweep cannot expire it."""
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._session_refresh_seconds", lambda _store, _ceiling: 0.05)
+    registry = MCPToolRegistry()
+    store = InMemorySessionStore(ttl_seconds=100)
+    release = asyncio.Event()
+
+    @registry.tool()
+    async def slow(ctx: ToolContext) -> str:
+        """Wait until released."""
+        await ctx.report_progress(1, 2, "start")
+        await release.wait()
+        return "done"
+
+    app = _stream_app(registry, store)
+    sid = await _initialize(app)
+
+    call = _start_call(app, sid, _call_body("slow", meta={"progressToken": 1}))
+    await asyncio.sleep(0.1)
+    store._sessions[sid].last_activity -= timedelta(seconds=90)
+    await asyncio.sleep(0.3)
+    last_activity = store._sessions[sid].last_activity
+    release.set()
+    await call.wait_finished()
+
+    assert datetime.now(UTC) - last_activity < timedelta(seconds=30)

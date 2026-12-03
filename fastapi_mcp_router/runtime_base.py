@@ -5,9 +5,10 @@ import copy
 import json
 import logging
 import secrets
-from collections.abc import AsyncGenerator, Awaitable, Callable, Collection
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import cast
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, BackgroundTasks, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -19,6 +20,7 @@ from fastapi_mcp_router.methods import (
 )
 from fastapi_mcp_router.prompts import PromptRegistry
 from fastapi_mcp_router.protocol import (
+    json_rpc_error,
     json_rpc_response,
 )
 from fastapi_mcp_router.registry import (
@@ -110,6 +112,93 @@ def _snapshot_extensions(extensions: dict[str, dict[str, object]] | None) -> dic
         raise ValueError(f"extensions must be JSON-serializable: {e}") from e
 
 
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _parse_origin(value: str) -> tuple[str, str] | None:
+    """Parse an Origin value into its normalized form and lowercase hostname.
+
+    Args:
+        value: A raw Origin header value or a configured origin.
+
+    Returns:
+        ``(scheme://host[:port], hostname)`` with the scheme and host lowercased and a
+        default port dropped, or None when ``value`` is not exactly scheme://host[:port]
+        (``null``, userinfo, path, query, fragment, backslash, or an empty or unparsable
+        port).
+    """
+    _scheme, separator, rest = value.partition("://")
+    if not separator or rest.endswith(":") or any(char in "/?#@\\" or char.isspace() for char in rest):
+        return None
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError:
+        return None
+    host = parts.hostname
+    if not parts.scheme or not host:
+        return None
+    netloc_host = f"[{host}]" if ":" in host else host
+    if port is not None and port != _DEFAULT_PORTS.get(parts.scheme):
+        return f"{parts.scheme}://{netloc_host}:{port}", host
+    return f"{parts.scheme}://{netloc_host}", host
+
+
+def _origin_is_allowed(origin: str, allowed: frozenset[str]) -> bool:
+    """Return whether ``origin`` is a loopback origin or equals a configured origin.
+
+    Args:
+        origin: Raw Origin header value.
+        allowed: Normalized configured origins.
+
+    Returns:
+        True when the whole normalized origin matches; False for malformed values.
+    """
+    parsed = _parse_origin(origin)
+    if parsed is None:
+        return False
+    normalized, host = parsed
+    return host in _LOOPBACK_HOSTS or normalized in allowed
+
+
+def _snapshot_origins(allowed_origins: Sequence[str] | None) -> frozenset[str] | None:
+    """Validate ``allowed_origins`` and return the normalized policy.
+
+    Args:
+        allowed_origins: Origins as given to `create_mcp_router`.
+
+    Returns:
+        The normalized allowed origins, or None when the check is disabled by ``"*"``.
+
+    Raises:
+        ValueError: If the value is a bare string other than ``"*"``, not a Sequence,
+            or holds an entry that is not a non-empty ``scheme://host[:port]`` string,
+            is ``"null"``, has ``*`` in its host, or ``"*"`` is combined with others.
+    """
+    if allowed_origins is None:
+        return frozenset()
+    if allowed_origins == "*":
+        return None
+    if isinstance(allowed_origins, str) or not isinstance(allowed_origins, Sequence):
+        raise ValueError(f'allowed_origins must be "*" or a sequence of origins, got {allowed_origins!r}.')
+    if list(allowed_origins) == ["*"]:
+        return None
+    normalized: set[str] = set()
+    for entry in allowed_origins:
+        if not isinstance(entry, str) or not entry:
+            raise ValueError(f"allowed_origins entries must be non-empty strings, got {allowed_origins!r}.")
+        if entry == "*" or "*" in entry:
+            raise ValueError(
+                f'allowed_origins must not combine "*" with other entries or use it in a host, got {allowed_origins!r}.'
+            )
+        parsed = _parse_origin(entry)
+        if parsed is None:
+            raise ValueError(f"allowed_origins entries must be scheme://host[:port], got {allowed_origins!r}.")
+        normalized.add(parsed[0])
+    return frozenset(normalized)
+
+
 @dataclass
 class _MethodCall:
     """One inbound JSON-RPC call as routed to a method handler.
@@ -165,6 +254,7 @@ class _RuntimeBase:
     telemetry: TelemetryConfig
     router: APIRouter
     extensions_snapshot: dict[str, dict[str, object]]
+    _allowed_origins: frozenset[str] | None
     state_secret: bytes
     _secret_warning_pending: bool
     _task_support_warned: set[str]
@@ -227,6 +317,17 @@ class _RuntimeBase:
         if tasks is not None and TASKS_EXTENSION not in self.extensions_snapshot:
             raise ValueError(f"tasks requires the {TASKS_EXTENSION} extension.")
 
+    def _check_origin_options(self, allowed_origins: Sequence[str] | None) -> None:
+        """Validate ``allowed_origins`` and store the normalized origin policy.
+
+        Args:
+            allowed_origins: Origins as given to `create_mcp_router`.
+
+        Raises:
+            ValueError: On a misconfigured ``allowed_origins``.
+        """
+        self._allowed_origins = _snapshot_origins(allowed_origins)
+
     def _init_request_state(self) -> None:
         """Pick the requestState signing secret and create the per-router bookkeeping."""
         configured_secret = self.stateless.request_state_secret
@@ -280,6 +381,24 @@ class _RuntimeBase:
             headers["WWW-Authenticate"] = f'Bearer resource_metadata="{resource_metadata_url}"'
             content["resource_metadata"] = resource_metadata_url
         return JSONResponse(status_code=401, headers=headers, content=content)
+
+    def _forbidden_origin_response(self, request: Request) -> JSONResponse | None:
+        """Build the 403 response for a request whose Origin header is not allowed.
+
+        Args:
+            request: FastAPI Request object.
+
+        Returns:
+            A 403 JSON-RPC error response, or None when the request may proceed (no
+            Origin header, a loopback or listed origin, or the check is disabled).
+        """
+        origin = request.headers.get("Origin")
+        if origin is None or self._allowed_origins is None or _origin_is_allowed(origin, self._allowed_origins):
+            return None
+        logger.info("Rejected request with Origin %.80r not in allowed_origins", origin)
+        return json_rpc_error(
+            None, -32000, "Origin not allowed; configure allowed_origins to permit it.", status_code=403
+        )
 
     def _accepted_response(self) -> Response:
         """Build the 202 Accepted response with an empty body.

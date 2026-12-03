@@ -672,6 +672,26 @@ async def test_listen_stream_over_the_per_caller_limit_returns_429() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_listen_on_a_full_store_returns_32000_and_releases_the_slot() -> None:
+    store = InMemorySessionStore(max_sessions=1)
+    occupant = await store.create("2026-07-28", {}, {})
+    mcp, app, _ = _build(custom_store=store, max_streams=1)
+
+    response = await _post_listen(app, {"toolsListChanged": True})
+    assert response.status_code == 200
+    assert response.json()["error"]["code"] == -32000
+    await store.delete(occupant.session_id)
+
+    second = _start_stream(app, _listen_body({"toolsListChanged": True}))
+    await second.wait_frames(1)
+
+    assert second.status == 200
+    await mcp.shutdown()
+    await second.wait_done()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_listen_slot_is_freed_after_the_stream_ends() -> None:
     mcp, app, _ = _build(max_streams=1)
     first = _start_stream(app, _listen_body({"toolsListChanged": True}))

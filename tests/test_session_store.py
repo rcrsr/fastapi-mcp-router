@@ -11,7 +11,7 @@ import httpx2
 import pytest
 from fastapi import FastAPI, Request
 
-from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, SessionStore, create_mcp_router
+from fastapi_mcp_router import InMemorySessionStore, MCPError, MCPToolRegistry, SessionStore, create_mcp_router
 from fastapi_mcp_router.session_store import Session
 from fastapi_mcp_router.types import McpSessionData
 from tests.conftest import SseCapture
@@ -22,12 +22,12 @@ from tests.conftest import SseCapture
 
 
 @pytest.mark.unit
-def test_session_store_abc_has_eight_abstract_methods() -> None:
-    """SessionStore defines exactly 8 abstract methods."""
+def test_session_store_abc_has_nine_abstract_methods() -> None:
+    """SessionStore defines exactly 9 abstract methods."""
     abstract_methods = {
         name for name, method in inspect.getmembers(SessionStore) if getattr(method, "__isabstractmethod__", False)
     }
-    assert len(abstract_methods) == 8
+    assert len(abstract_methods) == 9
 
 
 # ---------------------------------------------------------------------------
@@ -1020,3 +1020,184 @@ async def test_failed_rollback_delete_does_not_mask_original_error() -> None:
     async with _client(_build_owner_app(BrokenStore())) as client:
         resp = await client.post("/mcp", json=_INIT_BODY, headers={"X-API-Key": "key-a"})
     assert resp.json()["error"]["code"] == -32603
+
+
+# ---------------------------------------------------------------------------
+# InMemorySessionStore sweeps expired sessions on create()
+# ---------------------------------------------------------------------------
+
+
+async def _create_backdated(store: InMemorySessionStore, age: timedelta) -> Session:
+    """Create a session, then age its last_activity by ``age``."""
+    session = await store.create("2025-06-18", {}, {})
+    session.last_activity -= age
+    return session
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_sweeps_expired_session_when_interval_elapsed() -> None:
+    """create() removes sessions past the TTL once the sweep interval has elapsed."""
+    store = InMemorySessionStore(ttl_seconds=60)
+    stale = await _create_backdated(store, timedelta(seconds=120))
+    store._last_sweep -= timedelta(seconds=120)
+
+    await store.create("2025-06-18", {}, {})
+
+    assert stale.session_id not in store._sessions
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_skips_sweep_within_interval() -> None:
+    """create() leaves an expired session alone when the last sweep was recent."""
+    store = InMemorySessionStore(ttl_seconds=60)
+    stale = await _create_backdated(store, timedelta(seconds=120))
+
+    await store.create("2025-06-18", {}, {})
+
+    assert stale.session_id in store._sessions
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_sweep_keeps_session_refreshed_by_get(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A session refreshed by get() survives a sweep that would expire it from creation time."""
+    clock = [datetime(2026, 1, 1, tzinfo=UTC)]
+
+    class _MovingDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):  # type: ignore[no-untyped-def]
+            return clock[0]
+
+    monkeypatch.setattr("fastapi_mcp_router.session_store.datetime", _MovingDatetime)
+    store = InMemorySessionStore(ttl_seconds=60)
+    live = await store.create("2025-06-18", {}, {})
+    stale = await store.create("2025-06-18", {}, {})
+    clock[0] += timedelta(seconds=50)
+    assert await store.get(live.session_id) is not None
+    clock[0] += timedelta(seconds=50)
+
+    await store.create("2025-06-18", {}, {})
+
+    assert stale.session_id not in store._sessions
+    assert live.session_id in store._sessions
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_sweep_keeps_session_at_exact_ttl(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A session idle for exactly ttl_seconds is not expired, matching get()."""
+    frozen = datetime(2026, 1, 1, tzinfo=UTC)
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):  # type: ignore[no-untyped-def]
+            return frozen
+
+    monkeypatch.setattr("fastapi_mcp_router.session_store.datetime", _FrozenDatetime)
+    store = InMemorySessionStore(ttl_seconds=60)
+    boundary = await store.create("2025-06-18", {}, {})
+    boundary.last_activity = frozen - timedelta(seconds=60)
+    store._last_sweep = frozen - timedelta(seconds=120)
+
+    await store.create("2025-06-18", {}, {})
+
+    assert boundary.session_id in store._sessions
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_returns_and_stores_new_session_after_sweep() -> None:
+    """The newly created session is returned and stored even when a sweep runs."""
+    store = InMemorySessionStore(ttl_seconds=60)
+    store._last_sweep -= timedelta(seconds=120)
+
+    session = await store.create("2025-06-18", {"name": "c"}, {})
+
+    assert store._sessions[session.session_id] is session
+
+
+# ---------------------------------------------------------------------------
+# InMemorySessionStore max_sessions cap
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bad", [0, -1, True, 1.5, "2"])
+def test_init_rejects_invalid_max_sessions(bad: object) -> None:
+    """A bool, non-int, or non-positive max_sessions fails loudly at construction."""
+    with pytest.raises(ValueError, match="max_sessions"):
+        InMemorySessionStore(max_sessions=bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_rejects_when_store_is_full() -> None:
+    """A create() past max_sessions raises -32000 and stores nothing."""
+    store = InMemorySessionStore(max_sessions=2)
+    await store.create("2025-06-18", {}, {})
+    await store.create("2025-06-18", {}, {})
+
+    with pytest.raises(MCPError) as excinfo:
+        await store.create("2025-06-18", {}, {})
+
+    assert excinfo.value.code == -32000
+    assert len(store._sessions) == 2
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_at_cap_forces_sweep_of_expired_sessions() -> None:
+    """A full store sweeps expired sessions once the short full-store interval has passed."""
+    store = InMemorySessionStore(ttl_seconds=60, max_sessions=1)
+    stale = await _create_backdated(store, timedelta(seconds=120))
+    store._last_sweep -= timedelta(seconds=2)
+
+    fresh = await store.create("2025-06-18", {}, {})
+
+    assert stale.session_id not in store._sessions
+    assert fresh.session_id in store._sessions
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_at_cap_does_not_rescan_within_short_interval() -> None:
+    """A full store skips the sweep when one ran moments ago and rejects immediately."""
+    store = InMemorySessionStore(ttl_seconds=60, max_sessions=1)
+    stale = await _create_backdated(store, timedelta(seconds=120))
+
+    with pytest.raises(MCPError) as excinfo:
+        await store.create("2025-06-18", {}, {})
+
+    assert excinfo.value.code == -32000
+    assert stale.session_id in store._sessions
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_sweep_resets_interval_so_next_create_skips_sweep() -> None:
+    """After a sweep the interval restarts, so a later expired session survives until it passes."""
+    store = InMemorySessionStore(ttl_seconds=60)
+    store._last_sweep -= timedelta(seconds=120)
+    await store.create("2025-06-18", {}, {})
+    stale = await _create_backdated(store, timedelta(seconds=120))
+
+    await store.create("2025-06-18", {}, {})
+
+    assert stale.session_id in store._sessions
+    assert datetime.now(UTC) - store._last_sweep < timedelta(seconds=60)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_initialize_returns_32000_at_http_200_when_store_is_full() -> None:
+    """A full store rejects initialize as a JSON-RPC error without a session header."""
+    async with _client(_build_owner_app(InMemorySessionStore(max_sessions=1))) as client:
+        first = await client.post("/mcp", json=_INIT_BODY, headers={"X-API-Key": "key-a"})
+        second = await client.post("/mcp", json=_INIT_BODY, headers={"X-API-Key": "key-a"})
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert second.json()["error"]["code"] == -32000
+    assert "Mcp-Session-Id" not in second.headers

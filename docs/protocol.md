@@ -67,9 +67,10 @@ There is no `initialize` handshake and no `Mcp-Session-Id`. The version, client 
 
 - **Session store:** Not touched, except by [`subscriptions/listen`](#subscriptionslisten). No session header is returned.
 - **Not routable:** `initialize`, `ping`, `logging/setLevel`, `resources/subscribe`, and `resources/unsubscribe`. `subscriptions/listen` replaces the subscribe methods.
+- **Origin check:** The [Origin check](auth.md#origin-validation) runs first inside the handler, before everything below, and returns 403 for a disallowed Origin. A `rate_limit_dependency` and Starlette's 405 for an unregistered method run earlier.
 - **GET and DELETE:** With a stateless `MCP-Protocol-Version` header they return HTTP 405 with `Allow: POST`, without authenticating.
 - **Legacy DELETE:** It does authenticate. Missing or invalid credentials return 401, and a session owned by a different caller returns 404.
-- **POST:** Authentication runs first, exactly as for legacy requests.
+- **POST:** Authentication runs after the Origin check, exactly as for legacy requests.
 
 ## Pagination
 
@@ -116,7 +117,7 @@ When this is the final page, `nextCursor` is omitted from the result. A malforme
 
 ## Stateless Request Validation and Errors
 
-Validation runs before dispatch, in this order; the first failure wins. Requests with no `id` (notifications) and client replies return 202 and skip validation.
+The [Origin check](auth.md#origin-validation) runs first inside the handler (a `rate_limit_dependency` runs before it) and returns HTTP 403 (`-32000`, `id` null) for a disallowed Origin. Validation then runs before dispatch, in this order; the first failure wins. Requests with no `id` (notifications) and client replies return 202 and skip validation.
 
 | # | Check | HTTP | Code |
 |---|---|---|---|
@@ -134,7 +135,7 @@ Validation runs before dispatch, in this order; the first failure wins. Requests
 | 12 | Tool needs a client capability that `clientCapabilities` did not declare (raised by `ctx.sample()` / `ctx.elicit()` / `ctx.elicit_url()`, or a `tasks/*` call or `required`-task tool call without the tasks extension declared) | 400 if no SSE frame has been sent yet, otherwise carried in the SSE stream | `-32021`, `data.requiredCapabilities` (`{"elicitation": {"form": {}}}` for `ctx.elicit()` when the client declared only `url`; `{"elicitation": {"url": {}}}` for `ctx.elicit_url()` without `url`) |
 | 13 | Any other JSON-RPC error (unknown tool name `-32602`, invalid params, `ToolError`, internal error) | 200 | as raised |
 
-Every error response is a JSON-RPC envelope echoing the request `id`.
+Every error response in this table is a JSON-RPC envelope echoing the request `id`.
 
 ## Stateless Results
 
@@ -181,6 +182,7 @@ Available on `2026-07-28` only when a `session_store` is configured (otherwise `
 | `taskIds` is not an array of strings, or has more than 100 ids | 200 | `-32602` |
 | Request `id` is neither a string nor an integer | 400 | `-32600` |
 | Caller is over `StatelessConfig.max_listen_streams_per_caller` open streams | 429 | `-32000` |
+| The session store cannot create the listen session (for example `InMemorySessionStore.max_sessions` reached; unlike the stream cap above, which returns 429) | 200 | `-32000` |
 
 Without the tasks extension, `taskIds` is ignored like any unknown key.
 
@@ -255,9 +257,9 @@ Standard JSON-RPC codes plus the codes this library defines:
 | `-32601` | Method not found | Unknown or unroutable method; a `ToolContext` operation that is unavailable in the request mode |
 | `-32602` | Invalid params | Unknown tool, invalid arguments on versions before `2025-11-25`, bad cursor, bad `requestState`, unknown task |
 | `-32603` | Internal error | Unexpected handler or store failure |
-| `-32000` | Limit reached | Too many active tasks (`ctx.start_task()`), or too many listen streams (HTTP 429) |
+| `-32000` | Limit reached, or Origin not allowed | Too many active tasks (`ctx.start_task()`), too many listen streams (HTTP 429), or too many sessions (`InMemorySessionStore.max_sessions`; HTTP 200, on `initialize` and on `subscriptions/listen`); a disallowed `Origin` header on any request, with `id` null (HTTP 403, see [Origin Validation](auth.md#origin-validation)) |
 | `-32020` | Header mismatch | A `2026-07-28` routing header is missing or disagrees with the body (HTTP 400) |
 | `-32021` | Missing client capability | The client did not declare a capability the call needs; see `data.requiredCapabilities` (HTTP 400 before any SSE frame) |
 | `-32022` | Unsupported protocol version | A stateless version the server does not speak; see `data.supported` and `data.requested` (HTTP 400) |
 
-Legacy versions answer every JSON-RPC error with HTTP 200. The order of `2026-07-28` checks is under [Stateless request validation and errors](#stateless-request-validation-and-errors).
+Legacy versions answer every JSON-RPC error with HTTP 200, except the Origin rejection, which is HTTP 403 on every version (see [Origin Validation](auth.md#origin-validation)). The order of `2026-07-28` checks is under [Stateless request validation and errors](#stateless-request-validation-and-errors).

@@ -4,11 +4,13 @@ Tests authentication validation, rate limiting, and host header injection
 prevention features added to the MCP router.
 """
 
+import logging
+
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-from fastapi_mcp_router import MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router import MCPRouter, MCPToolRegistry, auth, create_mcp_router
 
 # Helper functions
 
@@ -624,3 +626,109 @@ def test_sensitive_headers_redacted_in_logs(registry: MCPToolRegistry, caplog: p
 
     # Non-sensitive headers should not be redacted
     assert "TestClient" in header_log or "user-agent" in header_log.lower()
+
+
+# No-auth-validator startup warning
+
+
+async def _accept_any_credentials(api_key: str | None, bearer_token: str | None) -> bool:
+    """Validator that accepts every credential."""
+    return True
+
+
+def _no_auth_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and record.name == "fastapi_mcp_router.router"
+        and "auth_validator" in record.getMessage()
+    ]
+
+
+@pytest.mark.unit
+def test_create_router_without_validator_warns_once_at_construction(
+    registry: MCPToolRegistry, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("fastapi_mcp_router.auth._no_auth_validator_warned", False)
+
+    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
+        create_mcp_router(registry)
+
+    assert len(_no_auth_warnings(caplog)) == 1
+
+
+@pytest.mark.unit
+def test_create_router_twice_without_validator_warns_once(
+    registry: MCPToolRegistry, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("fastapi_mcp_router.auth._no_auth_validator_warned", False)
+
+    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
+        create_mcp_router(registry)
+        create_mcp_router(registry)
+
+    assert len(_no_auth_warnings(caplog)) == 1
+
+
+@pytest.mark.unit
+def test_create_router_with_validator_does_not_warn(
+    registry: MCPToolRegistry, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("fastapi_mcp_router.auth._no_auth_validator_warned", False)
+
+    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
+        create_mcp_router(registry, auth_validator=_accept_any_credentials)
+
+    assert _no_auth_warnings(caplog) == []
+
+
+@pytest.mark.unit
+def test_mcp_router_without_validator_warns(caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("fastapi_mcp_router.auth._no_auth_validator_warned", False)
+
+    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
+        MCPRouter()
+
+    assert len(_no_auth_warnings(caplog)) == 1
+
+
+@pytest.mark.unit
+def test_create_router_with_invalid_allowed_origins_does_not_consume_warning(
+    registry: MCPToolRegistry, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("fastapi_mcp_router.auth._no_auth_validator_warned", False)
+
+    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
+        with pytest.raises(ValueError, match="allowed_origins"):
+            create_mcp_router(registry, allowed_origins=["null"])
+
+        assert auth._no_auth_validator_warned is False
+        assert _no_auth_warnings(caplog) == []
+
+        create_mcp_router(registry)
+
+    assert len(_no_auth_warnings(caplog)) == 1
+
+
+@pytest.mark.unit
+def test_create_router_failing_after_validation_does_not_consume_warning(
+    registry: MCPToolRegistry, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("fastapi_mcp_router.auth._no_auth_validator_warned", False)
+
+    def _fail(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("route registration failed")
+
+    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
+        with monkeypatch.context() as patch:
+            patch.setattr("fastapi_mcp_router.router._McpRuntime._register_routes", _fail)
+            with pytest.raises(RuntimeError, match="route registration failed"):
+                create_mcp_router(registry)
+
+            assert auth._no_auth_validator_warned is False
+            assert _no_auth_warnings(caplog) == []
+
+        create_mcp_router(registry)
+
+    assert len(_no_auth_warnings(caplog)) == 1

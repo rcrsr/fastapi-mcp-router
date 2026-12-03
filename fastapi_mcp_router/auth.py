@@ -83,6 +83,24 @@ def _warn_if_tasks_anonymous(caller: str | None) -> None:
         )
 
 
+_no_auth_validator_warned = False
+
+
+def _warn_if_no_auth_validator(auth_validator: AuthValidator | None) -> None:
+    """Warn once per process when a router is built without an ``auth_validator``.
+
+    Args:
+        auth_validator: The validator passed to the router, or None.
+    """
+    global _no_auth_validator_warned
+    if auth_validator is None and not _no_auth_validator_warned:
+        _no_auth_validator_warned = True
+        logger.warning(
+            "No auth_validator configured: any non-empty X-API-Key or Authorization: Bearer "
+            "header is accepted without validation. Pass auth_validator to verify credentials"
+        )
+
+
 def _warn_if_owner_unset(session: McpSessionData, caller: str | None) -> None:
     """Warn when a freshly created callback session is not bound to the caller.
 

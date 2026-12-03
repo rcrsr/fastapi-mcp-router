@@ -24,7 +24,7 @@ from fastapi_mcp_router.protocol import (
 )
 from fastapi_mcp_router.runtime_methods import _MethodsRuntime
 from fastapi_mcp_router.runtime_tasks import _TASKS_NOTIFICATION_METHOD
-from fastapi_mcp_router.session_store import SessionStore
+from fastapi_mcp_router.session_store import SessionStore, _session_refresh_seconds
 from fastapi_mcp_router.stateless import (
     _META_CLIENT_CAPABILITIES,
     _META_PREFIX,
@@ -118,23 +118,6 @@ class _ListenState:
     def frames_for(self, messages: list[dict]) -> list[str]:
         """Return the SSE frames for the deliverable messages, tagged with the subscription ID."""
         return [self.frame(self.with_subscription_id(m)) for m in messages if self.deliverable(m)]
-
-
-def _listen_refresh_seconds(store: SessionStore) -> float:
-    """Return how often a listen stream refreshes its session.
-
-    At least twice per store TTL, so a short TTL cannot expire a live stream.
-
-    Args:
-        store: The session store.
-
-    Returns:
-        Seconds between keepalives and session checks.
-    """
-    store_ttl = getattr(store, "ttl_seconds", None)
-    if isinstance(store_ttl, int | float) and store_ttl > 0:
-        return min(_LISTEN_KEEPALIVE_SECONDS, store_ttl / 2)
-    return _LISTEN_KEEPALIVE_SECONDS
 
 
 def _listen_notifications_rejection(request_id: object, notifications: dict) -> Response | None:
@@ -601,7 +584,7 @@ class _StatelessRuntime(_MethodsRuntime):
             )
         )
         last_keepalive = time.monotonic()
-        refresh_seconds = _listen_refresh_seconds(state.store)
+        refresh_seconds = _session_refresh_seconds(state.store, _LISTEN_KEEPALIVE_SECONDS)
         try:
             while self.shutdown_event is None or not self.shutdown_event.is_set():
                 pending_tasks = state.task_feed[:]

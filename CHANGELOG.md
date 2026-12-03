@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Session cap:** `InMemorySessionStore(max_sessions=...)` limits live sessions. A full store sweeps expired sessions (at most once per `min(1 s, ttl_seconds)`), then rejects `create()` with `-32000` ("Too many active sessions"). Default `None` is unlimited. ([#66](https://github.com/rcrsr/fastapi-mcp-router/issues/66), [#68](https://github.com/rcrsr/fastapi-mcp-router/pull/68))
+- **No-validator warning:** The router logs a warning once per process when it is built without an `auth_validator`, because any non-empty `X-API-Key` or Bearer header is then accepted. ([#68](https://github.com/rcrsr/fastapi-mcp-router/pull/68))
+- **`SessionStore.peek()`:** An abstract method that returns a session without refreshing its activity or TTL; `InMemorySessionStore` and `RedisSessionStore` implement it. ([#68](https://github.com/rcrsr/fastapi-mcp-router/pull/68))
+
+### Changed
+
+- **BREAKING: Origin validation:** A request whose `Origin` header (rejections are logged at INFO) is neither loopback (`localhost`, `127.0.0.1`, `[::1]`) nor listed in the new `allowed_origins` option gets HTTP 403 (`-32000`, `id` null) before the handler's 405 and authentication checks (route dependencies and Starlette's 405 for unregistered methods run earlier). Requests without `Origin` pass. Migration: pass `allowed_origins=[...]` for browser clients on other origins, or `"*"` when another layer validates `Origin`. ([#68](https://github.com/rcrsr/fastapi-mcp-router/pull/68))
+- **BREAKING: custom `SessionStore` subclasses must implement `peek()`:** `SessionStore.peek(session_id)` is a new abstract method, so a subclass without it raises `TypeError` on instantiation. Migration: add `async def peek(self, session_id) -> Session | None` that does a read-only lookup (same expiry semantics as `get()`) without refreshing `last_activity` or the TTL. ([#68](https://github.com/rcrsr/fastapi-mcp-router/pull/68))
+
+### Fixed
+
+- **Non-owner requests no longer refresh another caller's session:** GET, POST, DELETE, and client replies now look the session up with `peek()` and refresh it only after the owner check passes, so a different caller can no longer keep a session alive while receiving 404. ([#68](https://github.com/rcrsr/fastapi-mcp-router/pull/68))
+- **Empty port in Origin:** An `Origin` or `allowed_origins` entry ending in `:` (for example `http://localhost:`) is now rejected as malformed instead of being treated as the default port, and the rejection log truncates the value. ([#68](https://github.com/rcrsr/fastapi-mcp-router/pull/68))
+- **Open legacy stream keeps its session alive:** An open legacy GET stream now refreshes its session at least every `min(30 s, ttl_seconds/2)`, for both stores, so the `create()` sweep or Redis key TTL no longer expires an idle-but-connected session. The stream ends when its session is gone. A streamed `tools/call` POST refreshes its session the same way while it runs. ([#68](https://github.com/rcrsr/fastapi-mcp-router/pull/68))
+- **Expired sessions in `InMemorySessionStore`:** The store no longer keeps expired sessions that are never read again; `create()` sweeps them at most once per `ttl_seconds`. ([#68](https://github.com/rcrsr/fastapi-mcp-router/pull/68))
+
 ## [0.5.0] - 2026-12-03
 
 ### Added

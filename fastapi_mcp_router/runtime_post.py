@@ -20,7 +20,7 @@ from fastapi_mcp_router.auth import (
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.protocol import json_rpc_error
 from fastapi_mcp_router.runtime_base import _MethodCall
-from fastapi_mcp_router.runtime_sse import _SseRuntime
+from fastapi_mcp_router.runtime_sse import _keep_session_alive, _SseRuntime
 from fastapi_mcp_router.runtime_stateless import _StatelessRuntime
 from fastapi_mcp_router.session_store import SessionStore
 from fastapi_mcp_router.stateless import (
@@ -220,13 +220,13 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                     "error_description": missing_description,
                 },
             )
-        logger.info("Validating session for %s: %s", context, sid)
+        logger.info("Validating session for %s: %.80r", context, sid)
         data = await lookup(sid)
         if data is not None and _session_owner_mismatch(data, caller):
-            logger.warning("Session owner mismatch for %s: %s", context, sid)
+            logger.warning("Session owner mismatch for %s: %.80r", context, sid)
             data = None
         if data is None:
-            logger.warning("Session not found or expired for %s: %s", context, sid)
+            logger.warning("Session not found or expired for %s: %.80r", context, sid)
             return JSONResponse(
                 status_code=404,
                 content={
@@ -235,7 +235,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                     "action": "reconnect",
                 },
             )
-        logger.info("Session validated for %s: %s", context, sid)
+        logger.info("Session validated for %s: %.80r", context, sid)
         return sid, getattr(data, "protocol_version", None)
 
     async def _resolve_session(
@@ -359,7 +359,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         result = await self._validate_session_header(
             request,
             method,
-            store.get,
+            store.peek,
             "session_store",
             "Mcp-Session-Id header required. Call initialize first.",
             caller,
@@ -367,6 +367,16 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         if isinstance(result, JSONResponse):
             return result
         active_session_id, session_protocol_version = result
+        if await store.get(active_session_id) is None:
+            logger.warning("Session expired before refresh: %.80r", active_session_id)
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "error": "session_expired",
+                    "error_description": f"Session {active_session_id} not found or expired",
+                    "action": "reconnect",
+                },
+            )
         return (active_session_id, None, session_protocol_version or protocol_version)
 
     async def _create_store_session(
@@ -520,7 +530,15 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             call: The tools/call routed call.
             stream: The request stream the final frame goes onto.
         """
-        final = await self._streamed_final_message(call, stream)
+        keepalive = None
+        if self.session_store is not None and call.active_session_id is not None:
+            keepalive = asyncio.ensure_future(_keep_session_alive(self.session_store, call.active_session_id))
+        try:
+            final = await self._streamed_final_message(call, stream)
+        finally:
+            if keepalive is not None:
+                keepalive.cancel()
+                await asyncio.gather(keepalive, return_exceptions=True)
         if final is not None and not await stream.send(final):
             logger.warning("Client disconnected; response for request %.80r dropped before delivery", call.request_id)
         await stream.send(None)
@@ -668,6 +686,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
               JSON-mode call cancelled via notifications/cancelled
             - 400: Invalid request (missing session ID when required)
             - 401: Authentication required or identity not found
+            - 403: Origin header not allowed (see allowed_origins)
             - 404: Session terminated, expired, or unknown (stateful mode)
             - 500: Internal server error (session creation failures)
 
@@ -806,6 +825,11 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         logger.info("Received MCP request")
         logger.debug("Request headers: %s", self._sanitize_headers(dict(request.headers)))
 
+        # 0. Origin comes before auth so a rebinding page learns nothing about credentials
+        forbidden = self._forbidden_origin_response(request)
+        if forbidden is not None:
+            return forbidden
+
         # 1. Auth
         api_key, bearer_token, is_valid = await _check_authentication(request, self.auth_validator)
         if not is_valid:
@@ -857,14 +881,16 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             The 202 accepted response.
         """
         reply_sid = request.headers.get("Mcp-Session-Id")
-        lookup = self.session_store.get if self.session_store is not None else self.session_getter
+        lookup = self.session_store.peek if self.session_store is not None else self.session_getter
         if lookup is not None and reply_sid:
             reply_session = await lookup(reply_sid)
             if reply_session is not None and _session_owner_mismatch(
                 reply_session, _caller_identity(request, api_key, bearer_token)
             ):
-                logger.warning("Ignoring client reply from non-owner for session: %s", reply_sid)
+                logger.warning("Ignoring client reply from non-owner for session: %.80r", reply_sid)
                 return self._accepted_response()
+            if reply_session is not None and self.session_store is not None:
+                await self.session_store.get(reply_sid)
         return self._correlate_client_reply(body, reply_sid)
 
     async def _handle_session_call(

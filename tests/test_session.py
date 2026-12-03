@@ -34,19 +34,20 @@ async def _create_session(store: InMemorySessionStore) -> Session:
 
 
 # ---------------------------------------------------------------------------
-# SessionStore ABC has exactly 6 abstract methods
+# SessionStore ABC has exactly 9 abstract methods
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
-def test_session_store_has_eight_abstract_methods():
-    """SessionStore ABC exposes exactly 8 abstract methods."""
+def test_session_store_has_nine_abstract_methods():
+    """SessionStore ABC exposes exactly 9 abstract methods."""
     abstract_methods = {
         name for name, member in inspect.getmembers(SessionStore) if getattr(member, "__isabstractmethod__", False)
     }
     assert abstract_methods == {
         "create",
         "get",
+        "peek",
         "update",
         "delete",
         "enqueue_message",

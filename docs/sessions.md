@@ -26,7 +26,7 @@ The `Mcp-Session-Id` header tracks sessions across requests. Clients requesting 
 
 ## Session Stores
 
-**InMemorySessionStore** stores sessions in a dict with asyncio.Lock protection. Suitable for single-instance deployments. Sessions expire after `ttl_seconds` of inactivity. All state is lost on restart.
+**InMemorySessionStore** stores sessions in a dict with asyncio.Lock protection. Single-process only: state is not shared between workers and is lost on restart, so use `RedisSessionStore` for production. Sessions expire after `ttl_seconds` of inactivity; `create()` sweeps expired sessions at most once per `ttl_seconds`. Pass `max_sessions` to cap live sessions: a full store sweeps expired sessions at most once per `min(1 s, ttl_seconds)`, then rejects `initialize`, and a `subscriptions/listen` request, with `-32000` ("Too many active sessions") at HTTP 200 if still full. This is not the listen-stream cap, which returns HTTP 429. Every live entry counts, including `subscriptions/listen` sessions. An open legacy GET or listen stream keeps its session alive.
 
 **RedisSessionStore** uses Redis for multi-instance deployments:
 
@@ -40,7 +40,7 @@ store = RedisSessionStore(redis_client=client, ttl_seconds=7200)
 
 Keys follow the pattern `mcp:session:{id}` (JSON) and `mcp:queue:{id}` (list). Requires the `redis` package.
 
-**Custom SessionStore** — implement the `SessionStore` ABC with its 8 abstract async methods: `create`, `get`, `update`, `delete`, `enqueue_message`, `dequeue_messages`, `list_sessions`, `find_subscribers`. `update()` must persist `Session.owner`; a store that drops it leaves sessions unbound and removes the ownership check.
+**Custom SessionStore** — implement the `SessionStore` ABC with its 9 abstract async methods: `create`, `get`, `peek`, `update`, `delete`, `enqueue_message`, `dequeue_messages`, `list_sessions`, `find_subscribers`. `peek()` must return the session like `get()` (`None` when absent or expired) without refreshing its activity or TTL; the router uses it before the owner check, so a non-owner cannot keep another caller's session alive. `update()` must persist `Session.owner`; a store that drops it leaves sessions unbound and removes the ownership check.
 
 **Task records** are not session data. The tasks extension keeps them in a separate `TaskStore`; see [Task stores](tasks.md#task-stores).
 

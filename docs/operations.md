@@ -26,6 +26,10 @@ Each feature below keeps some state in one process by default. Configure it befo
 | Tasks | `InMemoryTaskStore` is per process | Pass a shared `TaskConfig(store=...)`, or use sticky routing for `tasks/*` | [Task stores](tasks.md#task-stores) |
 | `subscriptions/listen` | The stream cap counts per worker | Use a shared `SessionStore` so `notify_*` on one worker reaches streams on another | [Listening for notifications](sessions.md#listening-for-notifications-2026-07-28) |
 
+## Browser Clients
+
+The router checks the `Origin` header and returns 403 for origins other than loopback and `allowed_origins` (see [Origin Validation](auth.md#origin-validation)). Set `allowed_origins` to the origins your browser clients use, or `"*"` when a proxy or gateway already validates `Origin`. The router does not validate the `Host` header; add Starlette's `TrustedHostMiddleware` to the app for that.
+
 ## Graceful Shutdown
 
 Call `MCPRouter.shutdown()` from the FastAPI lifespan handler:
