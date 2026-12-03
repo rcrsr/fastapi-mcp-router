@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import logging
 from collections.abc import AsyncGenerator, Callable
 
 from fastapi.responses import StreamingResponse
@@ -12,10 +11,6 @@ from fastapi_mcp_router.protocol import (
     json_rpc_error,
 )
 from fastapi_mcp_router.session_store import _QUEUE_MAX
-
-# Keep the router logger name: caplog tests and operators filter on it.
-logger = logging.getLogger("fastapi_mcp_router.router")
-
 
 _STREAM_SEND_TIMEOUT = 30.0
 """Seconds a producer waits on a full request stream before falling back to the session queue."""

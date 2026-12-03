@@ -11,7 +11,9 @@ Protocol behaviour lives in the runtime layers that `_McpRuntime` inherits:
 `_RuntimeBase` (runtime_base.py), `_TasksRuntime` (runtime_tasks.py),
 `_MethodsRuntime` (runtime_methods.py), and `_StatelessRuntime`
 (runtime_stateless.py), joined with `_SseRuntime` (runtime_sse.py) in
-`_PostRuntime` (runtime_post.py). The router negotiates the protocol version against a three-entry whitelist —
+`_PostRuntime` (runtime_post.py).
+
+The router negotiates the protocol version against a three-entry whitelist —
 `2025-11-25`, `2025-06-18`, `2025-03-26` — clamping any requested version
 down to the highest whitelisted version that is less than or equal to it
 (rejecting with a protocol error if none qualifies), rather than accepting
