@@ -702,7 +702,7 @@ class MCPToolRegistry:
         """
         return self._schema_from_model(self._build_arguments_model(func))
 
-    def _build_arguments_model(self, func: types.FunctionType) -> type[BaseModel]:
+    def _build_arguments_model(self, func: types.FunctionType) -> type[BaseModel]:  # noqa: C901
         """Build the dynamic Pydantic model of a handler's client-supplied parameters.
 
         Injected parameters (Depends, ProgressCallback, SamplingManager,
@@ -1224,7 +1224,7 @@ class MCPToolRegistry:
             validated.update({key: arguments[key] for key in unknown})
         return validated
 
-    async def _inject_parameters(
+    async def _inject_parameters(  # noqa: C901, PLR0912
         self,
         name: str,
         sig: Signature,

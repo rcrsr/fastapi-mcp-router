@@ -48,6 +48,7 @@ import sys
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
+from importlib import metadata
 from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
@@ -297,7 +298,7 @@ def _param_header_text(value: object) -> str:
     return value if isinstance(value, str) else json.dumps(value)
 
 
-def _stateless_rejection(
+def _stateless_rejection(  # noqa: C901, PLR0911, PLR0912
     headers: Mapping[str, str],
     method: str,
     params: object,
@@ -1368,13 +1369,11 @@ def _merged_server_info(server_info: ServerInfo | None) -> dict[str, object]:
         except ValidationError as e:
             raise MCPError(code=-32602, message=f"Invalid server_info icon: {e}") from e
 
-    from fastapi_mcp_router import __version__  # deferred to avoid circular import
-
-    default_info: dict[str, object] = {"name": "fastapi-mcp-router", "version": __version__}
+    default_info: dict[str, object] = {"name": "fastapi-mcp-router", "version": metadata.version("fastapi-mcp-router")}
     return {**default_info, **(server_info or {})}
 
 
-def create_mcp_router(
+def create_mcp_router(  # noqa: C901, PLR0912, PLR0915
     registry: MCPToolRegistry,
     *,
     rate_limit_dependency: Callable[..., Awaitable[None]] | None = None,
@@ -1747,7 +1746,7 @@ def create_mcp_router(
     if legacy_sse:
 
         @router.get("", dependencies=dependencies, response_model=None)
-        async def handle_mcp_sse(
+        async def handle_mcp_sse(  # noqa: C901, PLR0911, PLR0912, PLR0915
             request: Request,
             background_tasks: BackgroundTasks,
         ) -> JSONResponse | StreamingResponse:
@@ -1829,7 +1828,7 @@ def create_mcp_router(
 
                 store_sid = store_session.session_id
 
-                async def store_event_stream() -> AsyncGenerator[str]:
+                async def store_event_stream() -> AsyncGenerator[str]:  # noqa: C901, PLR0912, PLR0915
                     r"""
                     Generate SSE events merging event_subscriber and dequeue_messages.
 
@@ -2071,7 +2070,7 @@ def create_mcp_router(
             session_label = session_data.session_id if session_data else "new"
 
             # Create SSE event stream generator
-            async def event_stream() -> AsyncGenerator[str]:
+            async def event_stream() -> AsyncGenerator[str]:  # noqa: C901, PLR0912
                 r"""
                 Generate SSE events for the client.
 
@@ -2348,7 +2347,7 @@ def create_mcp_router(
         logger.info("Session validated for %s: %s", context, sid)
         return sid, getattr(data, "protocol_version", None)
 
-    async def _resolve_session(
+    async def _resolve_session(  # noqa: C901, PLR0911, PLR0912, PLR0915
         method: str | None,
         request: Request,
         is_oauth_connection: bool,
@@ -2620,7 +2619,7 @@ def create_mcp_router(
             elicit=_elicit,
         )
 
-    def _build_stateless_tool_context(
+    def _build_stateless_tool_context(  # noqa: C901, PLR0915
         params: dict,
         stream: _RequestStream | None,
         tool_name: str,
@@ -2877,7 +2876,7 @@ def create_mcp_router(
             stamped.setdefault("cacheScope", "private")
         return stamped
 
-    async def _run_task_handler(
+    async def _run_task_handler(  # noqa: C901
         task_run: _TaskRun, handler_call: Callable[[], Awaitable[dict[str, object]]]
     ) -> dict[str, object]:
         """Run the handler and, once it escalated into a task, write the task's terminal state.
@@ -2985,7 +2984,7 @@ def create_mcp_router(
         # The handler may already have parked on input; the pinned wire shape is "working".
         return {**_create_task_result(record), "status": "working"}
 
-    async def _run_with_input_requests(
+    async def _run_with_input_requests(  # noqa: C901
         method: str,
         params: dict,
         caller: str | None,
@@ -3135,7 +3134,7 @@ def create_mcp_router(
         await supervisor.answer(task_id, caller, input_responses)
         return {}
 
-    async def _dispatch_method(
+    async def _dispatch_method(  # noqa: C901, PLR0911, PLR0912, PLR0915
         method: str | None,
         params: dict,
         request_id: object,
@@ -3572,7 +3571,7 @@ def create_mcp_router(
         raw_body = response.body
         return bytes(raw_body).decode() if isinstance(raw_body, memoryview) else raw_body.decode()
 
-    def _stream_tools_call(
+    def _stream_tools_call(  # noqa: C901
         request: Request,
         background_tasks: BackgroundTasks,
         method_params: dict,
@@ -3889,7 +3888,7 @@ def create_mcp_router(
 
         return _CancellingStreamingResponse(stream.frames(), media_type="text/event-stream", headers=_sse_headers(None))
 
-    async def _serve_subscriptions_listen(
+    async def _serve_subscriptions_listen(  # noqa: C901, PLR0911, PLR0912, PLR0915
         request: Request,
         params: dict,
         request_id: object,
@@ -4150,7 +4149,7 @@ def create_mcp_router(
 
         return _ListenStreamingResponse(_frames(), media_type="text/event-stream", headers=_sse_headers(None))
 
-    async def _handle_stateless(
+    async def _handle_stateless(  # noqa: C901, PLR0911
         request: Request,
         background_tasks: BackgroundTasks,
         body: dict,
@@ -4267,7 +4266,7 @@ def create_mcp_router(
         return negotiated
 
     @router.post("", dependencies=dependencies, response_model=None)
-    async def handle_mcp_request(
+    async def handle_mcp_request(  # noqa: C901, PLR0911, PLR0912
         request: Request,
         background_tasks: BackgroundTasks,
     ) -> Response:
@@ -5356,7 +5355,7 @@ def _gate_structured_content(wire: dict[str, object], protocol_version: str) -> 
     return gated
 
 
-async def handle_tools_call(
+async def handle_tools_call(  # noqa: C901, PLR0911
     registry: MCPToolRegistry,
     params: dict[str, object],
     request: Request,

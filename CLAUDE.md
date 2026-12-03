@@ -25,8 +25,9 @@ uv run pytest --no-cov
 # Build package
 uv run python -m build
 
-# Lint, format, type check (same commands CI runs)
-uv run ruff check . && uv run ruff format --check . && uv run ty check .
+# Lint, format, type check, import boundaries, module length (same commands CI runs)
+uv run ruff check . && uv run ruff format --check . && uv run ty check . \
+  && uv run tach check --exact && bash scripts/check-module-length.sh
 
 # MCP conformance suite: spec 2025-11-25 and 2025-06-18, plus the 2026-07-28 requirements run (needs Node.js)
 bash conformance/run.sh
@@ -37,11 +38,13 @@ uv run lefthook install
 
 No Makefile exists. The venv is managed by `uv` — use `uv run` to execute commands.
 
-Git hooks live in `lefthook.yml`: pre-commit runs ruff on staged files, commit-msg enforces a conventional prefix (`feat:`, `fix:`, `docs:`, `ci:`, ...), pre-push runs ty, pytest, and the conformance suite.
+Git hooks live in `lefthook.yml`: pre-commit runs ruff on staged files plus tach and the module length check when package modules change, commit-msg enforces a conventional prefix (`feat:`, `fix:`, `docs:`, `ci:`, ...), pre-push runs ty, pytest, and the conformance suite.
 
 ## Architecture
 
-Dependency flow is downward from `router.py`; leaf modules (`protocol.py`, `types.py`, `exceptions.py`, `telemetry.py`) import no internal modules; never import upward at module top level.
+Dependency flow is downward from `router.py`; leaf modules (`protocol.py`, `types.py`, `exceptions.py`, `telemetry.py`) import no internal modules; never import upward at module top level. `tach.toml` lists each module's allowed internal imports, deferred ones included; `tach check --exact` enforces it.
+
+Ruff caps complexity at 10 (C901, PLR0911/0912/0915); the 19 existing `# noqa` markers are a baseline to remove, never to extend. `scripts/check-module-length.sh` caps modules at 1500 lines; its baseline ceilings only go down.
 
 Keep `fastapi_mcp_router/` flat: no sub-packages and no `utils`/`helpers` modules; add code to the module that owns the concern.
 

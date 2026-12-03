@@ -33,6 +33,12 @@ jobs:
       - name: Type check
         run: uv run ty check .
 
+      - name: Import boundaries
+        run: uv run tach check --exact
+
+      - name: Module length
+        run: bash scripts/check-module-length.sh
+
   test:
     runs-on: ubuntu-latest
     strategy:

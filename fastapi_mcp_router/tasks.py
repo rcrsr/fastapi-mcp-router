@@ -328,7 +328,7 @@ def _validate_url_elicitation_response(answer: object) -> dict[str, object]:
     return {"action": action}
 
 
-def _validate_elicitation_content(content: object, schema: dict) -> None:
+def _validate_elicitation_content(content: object, schema: dict) -> None:  # noqa: C901, PLR0912
     """Validate elicitation content against a JSON Schema (limited checks).
 
     Checks the top-level ``type``; required field presence for object schemas;

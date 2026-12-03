@@ -796,7 +796,7 @@ class ResourceRegistry:
         raise MCPError(code=-32602, message=f"Unknown resource URI: {uri}", data={"uri": uri})
 
 
-async def _invoke_handler(
+async def _invoke_handler(  # noqa: C901, PLR0912
     defn: _ResourceDefinition,
     uri: str,
     kwargs: dict[str, str],
