@@ -1,6 +1,9 @@
 ---
 paths:
   - "fastapi_mcp_router/router.py"
+  - "fastapi_mcp_router/runtime_*.py"
+  - "fastapi_mcp_router/streams.py"
+  - "fastapi_mcp_router/session_store.py"
   - "fastapi_mcp_router/stateless.py"
   - "fastapi_mcp_router/methods.py"
   - "fastapi_mcp_router/session.py"

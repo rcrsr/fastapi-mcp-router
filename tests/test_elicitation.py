@@ -19,7 +19,7 @@ import pytest
 from fastapi import FastAPI
 
 from fastapi_mcp_router import InMemorySessionStore, MCPError, MCPToolRegistry, ToolContext, create_mcp_router
-from fastapi_mcp_router.router import ElicitationManager
+from fastapi_mcp_router.session import ElicitationManager
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -560,7 +560,7 @@ async def test_elicitation_timeout_raises_mcp_error() -> None:
     )
     manager = ElicitationManager(session_store=store)
 
-    with patch("fastapi_mcp_router.router._ELICITATION_TIMEOUT", 0.001), pytest.raises(MCPError) as exc_info:
+    with patch("fastapi_mcp_router.session._ELICITATION_TIMEOUT", 0.001), pytest.raises(MCPError) as exc_info:
         await manager.create(
             session_id=session.session_id,
             message="Will you respond?",
@@ -582,7 +582,7 @@ async def test_elicitation_timeout_error_message_contains_timed_out() -> None:
     )
     manager = ElicitationManager(session_store=store)
 
-    with patch("fastapi_mcp_router.router._ELICITATION_TIMEOUT", 0.001), pytest.raises(MCPError) as exc_info:
+    with patch("fastapi_mcp_router.session._ELICITATION_TIMEOUT", 0.001), pytest.raises(MCPError) as exc_info:
         await manager.create(
             session_id=session.session_id,
             message="Timeout test",
@@ -604,7 +604,7 @@ async def test_elicitation_timeout_cleans_up_pending() -> None:
     )
     manager = ElicitationManager(session_store=store)
 
-    with patch("fastapi_mcp_router.router._ELICITATION_TIMEOUT", 0.001), pytest.raises(MCPError):
+    with patch("fastapi_mcp_router.session._ELICITATION_TIMEOUT", 0.001), pytest.raises(MCPError):
         await manager.create(
             session_id=session.session_id,
             message="Cleanup test",

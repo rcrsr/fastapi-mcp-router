@@ -1538,8 +1538,8 @@ async def test_call_tool_required_sampling_manager_without_manager_raises():
 @pytest.mark.asyncio
 async def test_progress_callback_and_sampling_manager_injection_still_work():
     """ProgressCallback and SamplingManager injection is unaffected by ToolContext support."""
-    from fastapi_mcp_router import ProgressCallback
-    from fastapi_mcp_router.session import InMemorySessionStore, SamplingManager
+    from fastapi_mcp_router import InMemorySessionStore, ProgressCallback
+    from fastapi_mcp_router.session import SamplingManager
 
     registry = MCPToolRegistry()
     received: dict[str, object] = {}

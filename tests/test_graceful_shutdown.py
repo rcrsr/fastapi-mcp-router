@@ -309,7 +309,7 @@ def test_keepalive_only_stream_honours_shutdown_event_across_event_loops(monkeyp
     that loop under waiting; loop 2 opens a stream, sets the event, and the
     stream must still close with a server-shutdown comment.
     """
-    monkeypatch.setattr("fastapi_mcp_router.router._SSE_POLL_SECONDS", 0.01)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_POLL_SECONDS", 0.01)
     shutdown_event = asyncio.Event()
     fastapi_app, _ = _build_app(shutdown_event, event_subscriber=None)
     headers_template = {"Authorization": "Bearer test-token"}

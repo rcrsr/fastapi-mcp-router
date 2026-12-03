@@ -1,4 +1,4 @@
-"""Contract tests for fastapi_mcp_router.session.RedisSessionStore.
+"""Contract tests for fastapi_mcp_router.session_store.RedisSessionStore.
 
 Tests cover:
 - AC-72: redis.asyncio is an optional dependency; missing redis raises on instantiation
@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from fastapi_mcp_router.exceptions import MCPError
-from fastapi_mcp_router.session import RedisSessionStore, Session
+from fastapi_mcp_router.session_store import RedisSessionStore, Session
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -49,7 +49,7 @@ def _make_redis_mock() -> MagicMock:
 def _make_store(ttl_seconds: int = 7200) -> tuple[RedisSessionStore, MagicMock]:
     """Return a (store, redis_mock) pair with redis availability patched in."""
     redis_mock = _make_redis_mock()
-    with patch("fastapi_mcp_router.session._aioredis_runtime", new=object()):
+    with patch("fastapi_mcp_router.session_store._aioredis_runtime", new=object()):
         store = RedisSessionStore(redis_client=redis_mock, ttl_seconds=ttl_seconds)
     return store, redis_mock
 
@@ -94,7 +94,7 @@ def test_instantiating_redis_store_without_redis_raises_runtime_error():
     """
     redis_mock = _make_redis_mock()
     with (
-        patch("fastapi_mcp_router.session._aioredis_runtime", new=None),
+        patch("fastapi_mcp_router.session_store._aioredis_runtime", new=None),
         pytest.raises(RuntimeError, match="redis-py is required"),
     ):
         RedisSessionStore(redis_client=redis_mock)
@@ -456,7 +456,7 @@ async def test_dequeue_messages_retries_on_transient_failure():
         ]
     )
 
-    with patch("fastapi_mcp_router.session.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+    with patch("fastapi_mcp_router.session_store.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
         result = await store.dequeue_messages("sess-1")
 
     assert result == [{"method": "ping"}]
@@ -486,7 +486,7 @@ async def test_dequeue_messages_redis_failure_raises_mcp_error():
     pipe.execute = AsyncMock(side_effect=ConnectionError("Redis unavailable"))
 
     with (
-        patch("fastapi_mcp_router.session.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+        patch("fastapi_mcp_router.session_store.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
         pytest.raises(MCPError) as exc_info,
     ):
         await store.dequeue_messages("sess-1")
@@ -633,7 +633,7 @@ async def test_find_subscribers_batches_mget_when_key_count_exceeds_chunk_size()
     """find_subscribers(uri) issues one MGET per chunk instead of a single
     MGET spanning the entire keyspace, bounding peak memory during a scan
     over more sessions than fit in one chunk."""
-    from fastapi_mcp_router.session import _SCAN_MGET_CHUNK_SIZE
+    from fastapi_mcp_router.session_store import _SCAN_MGET_CHUNK_SIZE
 
     store, redis_mock = _make_store()
     subscribed = _make_session("sess-sub")

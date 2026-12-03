@@ -381,7 +381,7 @@ async def test_sse_idle_subscriber_still_delivers_later_event(monkeypatch: pytes
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _create_session(client)
 
-    monkeypatch.setattr("fastapi_mcp_router.router._SSE_POLL_SECONDS", 0.01)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_POLL_SECONDS", 0.01)
     capture = await _run_sse_capture(
         fastapi_app,
         headers={
@@ -424,8 +424,8 @@ async def test_sse_keepalive_at_30s_interval(monkeypatch: pytest.MonkeyPatch) ->
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _create_session(client)
 
-    monkeypatch.setattr("fastapi_mcp_router.router._SSE_POLL_SECONDS", 0.001)
-    monkeypatch.setattr("fastapi_mcp_router.router._SSE_KEEPALIVE_TICKS", 3)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_POLL_SECONDS", 0.001)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_KEEPALIVE_TICKS", 3)
     capture = await _run_sse_capture(
         fastapi_app,
         headers={
@@ -500,7 +500,7 @@ async def test_sse_keepalive_only_when_no_subscriber() -> None:
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _create_session(client)
 
-    with patch("fastapi_mcp_router.router._SSE_POLL_SECONDS", 0.001):
+    with patch("fastapi_mcp_router.runtime_sse._SSE_POLL_SECONDS", 0.001):
         capture = await _run_sse_capture(
             fastapi_app,
             headers={

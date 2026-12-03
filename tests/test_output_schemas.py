@@ -18,8 +18,8 @@ import pytest_asyncio
 from fastapi import BackgroundTasks, FastAPI, Request
 
 from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, StatelessConfig, ToolContext, create_mcp_router
+from fastapi_mcp_router.methods import handle_tools_call
 from fastapi_mcp_router.registry import ToolDefinition  # internal symbol — submodule import per §LIB.2.2
-from fastapi_mcp_router.router import handle_tools_call
 from tests.test_streamable_http import _call_body, _initialize, _start_call, _stream_app
 
 _HEADERS = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}

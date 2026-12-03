@@ -12,7 +12,7 @@ import pytest
 from fastapi import FastAPI, Request
 
 from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, SessionStore, create_mcp_router
-from fastapi_mcp_router.session import Session
+from fastapi_mcp_router.session_store import Session
 from fastapi_mcp_router.types import McpSessionData
 from tests.conftest import SseCapture
 
@@ -823,7 +823,7 @@ def _identity_request(**state: object) -> Request:
 @pytest.mark.unit
 def test_caller_identity_namespaces_state_ids_and_digests() -> None:
     """Identity strings carry oauth:, conn:, and sha256: prefixes."""
-    from fastapi_mcp_router.router import _caller_identity
+    from fastapi_mcp_router.auth import _caller_identity
 
     assert _caller_identity(_identity_request(oauth_client_id="abc"), None, None) == "oauth:abc"
     assert _caller_identity(_identity_request(connection_id="abc"), None, None) == "conn:abc"

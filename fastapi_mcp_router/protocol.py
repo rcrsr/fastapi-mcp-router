@@ -11,6 +11,11 @@ Key protocol rules:
 - Error responses include "error" object with "code" and "message"
 - Both success and error responses use HTTP 200 status code
   (errors are at JSON-RPC protocol level, not HTTP transport level)
+
+Also holds the wire-id predicate (`_is_wire_id`, a JSON-RPC id or progress
+token), the pagination cursor helpers (`encode_cursor`, `decode_cursor`,
+`paginate`), and the signed requestState helpers (`encode_request_state`,
+`decode_request_state`).
 """
 
 import base64
@@ -325,3 +330,8 @@ def decode_request_state(token: str, secret: bytes) -> dict[str, object]:
     if not isinstance(payload, dict):
         raise ValueError("requestState payload must be an object")
     return payload
+
+
+def _is_wire_id(value: object) -> bool:
+    """Return True for a JSON-RPC id or progress token: a str or a non-bool int."""
+    return isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool))

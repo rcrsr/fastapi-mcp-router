@@ -1,0 +1,948 @@
+"""POST layer of the runtime: request parsing, session resolution, and the JSON-RPC POST endpoint."""
+
+import asyncio
+import contextlib
+import json
+import logging
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+
+from fastapi import BackgroundTasks, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.requests import ClientDisconnect
+from starlette.responses import Response
+
+from fastapi_mcp_router.auth import (
+    _caller_identity,
+    _check_authentication,
+    _session_owner_mismatch,
+)
+from fastapi_mcp_router.exceptions import MCPError
+from fastapi_mcp_router.protocol import json_rpc_error
+from fastapi_mcp_router.runtime_base import _MethodCall
+from fastapi_mcp_router.runtime_sse import _SseRuntime
+from fastapi_mcp_router.runtime_stateless import _StatelessRuntime
+from fastapi_mcp_router.session_store import SessionStore
+from fastapi_mcp_router.stateless import (
+    _is_stateless_request,
+    _negotiate_protocol_version,
+)
+from fastapi_mcp_router.streams import _CleanupStreamingResponse, _error_frame, _RequestStream
+from fastapi_mcp_router.types import SessionCreator, SessionGetter
+
+# Keep the router logger name: caplog tests and operators filter on it.
+logger = logging.getLogger("fastapi_mcp_router.router")
+
+
+# Notifications dispatched to a handler; every other notification is ignored.
+_HANDLED_NOTIFICATIONS = frozenset({"notifications/initialized", "notifications/cancelled"})
+
+
+async def _delete_session_quietly(store: SessionStore, session_id: str) -> None:
+    """Delete a half-created session without masking the error being handled.
+
+    Args:
+        store: Session store holding the session.
+        session_id: ID of the session to roll back.
+    """
+    try:
+        await store.delete(session_id)
+    except Exception:
+        logger.exception("Failed to roll back session: %s", session_id)
+
+
+@dataclass
+class _PostState:
+    """What an error response needs to know about the POST being handled.
+
+    Attributes:
+        body: The parsed JSON-RPC body, or None until the body has been parsed.
+    """
+
+    body: dict | None = None
+
+    @property
+    def request_id(self) -> object:
+        """The JSON-RPC id of the body, or None when there is no parsed body."""
+        return self.body.get("id") if self.body and isinstance(self.body, dict) else None
+
+
+class _PostRuntime(_StatelessRuntime, _SseRuntime):
+    """POST endpoint and session handling, inherited by the router runtime."""
+
+    def _sanitize_headers(self, headers: dict[str, str]) -> dict[str, str]:
+        """
+        Redact sensitive headers for safe logging.
+
+        Args:
+            headers: Request headers dictionary
+
+        Returns:
+            Dictionary with sensitive values redacted
+        """
+        sensitive = {"authorization", "x-api-key", "cookie", "x-csrf-token"}
+        return {
+            k: "[REDACTED]" if k.lower() in sensitive or k.lower().startswith("mcp-param-") else v
+            for k, v in headers.items()
+        }
+
+    def _parse_and_validate(
+        self,
+        raw_body: bytes,
+    ) -> tuple[dict, str | None, object, dict] | Response:
+        """Parse raw bytes into JSON-RPC body and extract fields.
+
+        Returns (body, method, request_id, params) on success.
+        Returns a Response directly on validation failure, or the 202 accepted
+        response for a client JSON-RPC response (after correlation).
+        Caller: if isinstance(result, Response): return result
+
+        Args:
+            raw_body: Raw request body bytes to parse.
+
+        Returns:
+            Tuple (body, method, request_id, params) on success, or
+            Response on parse/validation failure or for a client response.
+        """
+        if not raw_body or raw_body.strip() == b"":
+            logger.info("Empty body received - returning server info")
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "jsonrpc": "2.0",
+                    "error": {
+                        "code": -32700,
+                        "message": "Parse error: Empty request body. Send JSON-RPC 2.0 formatted requests.",
+                    },
+                    "id": None,
+                },
+            )
+
+        try:
+            body = json.loads(raw_body)
+        except ValueError as e:
+            logger.error("JSON parse error: %s", e, exc_info=True)
+            return json_rpc_error(
+                request_id=None,
+                code=-32700,
+                message=f"Parse error: {e}",
+            )
+
+        logger.debug("Request body: %s", body)
+        method = body.get("method")
+
+        # A client reply (result or error) has "id" but no "method"; the caller
+        # correlates it once the session is known.
+        if method is None and "id" in body and ("result" in body or "error" in body):
+            return (body, None, body["id"], {})
+
+        if body.get("jsonrpc") != "2.0":
+            logger.warning("Invalid JSON-RPC version: %s", body.get("jsonrpc"))
+            return json_rpc_error(
+                request_id=body.get("id"),
+                code=-32600,
+                message="Invalid JSON-RPC version",
+            )
+
+        if not isinstance(method, str):
+            logger.warning("Invalid JSON-RPC request: method must be a string")
+            return json_rpc_error(
+                request_id=body.get("id"),
+                code=-32600,
+                message="Invalid Request: method must be a string",
+            )
+
+        request_id = body.get("id")
+        params = body.get("params") or {}
+        return (body, method, request_id, params)
+
+    def _correlate_client_reply(self, body: dict, reply_session_id: str | None) -> Response:
+        """Correlate a client JSON-RPC reply to the waiting server-initiated request.
+
+        The reply only resolves a pending request issued to the same session.
+
+        Args:
+            body: Parsed JSON-RPC reply carrying "id" and "result" or "error".
+            reply_session_id: Mcp-Session-Id the reply arrived on, or None.
+
+        Returns:
+            The 202 accepted response.
+        """
+        response_id = str(body["id"])
+        if "result" in body:
+            response_result: dict = body["result"] if isinstance(body["result"], dict) else {}
+            if self._sampling_manager is not None:
+                self._sampling_manager.handle_response(response_id, response_result, session_id=reply_session_id or "")
+            if self._elicitation_manager is not None:
+                self._elicitation_manager.handle_response(
+                    response_id, body["result"], session_id=reply_session_id or ""
+                )
+        else:
+            client_error: dict = body["error"] if isinstance(body["error"], dict) else {}
+            if self._sampling_manager is not None:
+                self._sampling_manager.handle_error(response_id, client_error, session_id=reply_session_id or "")
+            if self._elicitation_manager is not None:
+                self._elicitation_manager.handle_error(response_id, client_error, session_id=reply_session_id or "")
+        return self._accepted_response()
+
+    async def _validate_session_header(
+        self,
+        request: Request,
+        method: str | None,
+        lookup: Callable[[str], Awaitable[object | None]],
+        context: str,
+        missing_description: str,
+        caller: str | None = None,
+    ) -> tuple[str, str | None] | JSONResponse:
+        """Validate Mcp-Session-Id header and resolve session.
+
+        Args:
+            request: FastAPI Request object.
+            method: JSON-RPC method name, or None.
+            lookup: Async callable to look up session data by session ID.
+            context: Context label for log messages (e.g. "session_store").
+            missing_description: Human-readable description when header is missing.
+            caller: Caller identity; a session bound to a different owner is
+                treated as not found.
+
+        Returns:
+            Tuple of (validated session ID, session's stored protocol_version
+            or None if the looked-up session data has no such attribute) on
+            success, or JSONResponse on failure.
+        """
+        sid = request.headers.get("Mcp-Session-Id")
+        if not sid:
+            logger.warning("Missing Mcp-Session-Id header for %s (method: %s)", context, method)
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "missing_session_id",
+                    "error_description": missing_description,
+                },
+            )
+        logger.info("Validating session for %s: %s", context, sid)
+        data = await lookup(sid)
+        if data is not None and _session_owner_mismatch(data, caller):
+            logger.warning("Session owner mismatch for %s: %s", context, sid)
+            data = None
+        if data is None:
+            logger.warning("Session not found or expired for %s: %s", context, sid)
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "error": "session_expired",
+                    "error_description": f"Session {sid} not found or expired",
+                    "action": "reconnect",
+                },
+            )
+        logger.info("Session validated for %s: %s", context, sid)
+        return sid, getattr(data, "protocol_version", None)
+
+    async def _resolve_session(
+        self,
+        method: str | None,
+        request: Request,
+        is_oauth_connection: bool,
+        body: dict,
+        protocol_version: str,
+        caller: str | None = None,
+    ) -> tuple[str | None, str | None, str] | JSONResponse:
+        """Resolve session state across 3 mutually exclusive paths.
+
+        Returns (active_session_id, session_id_to_return, effective_protocol_version)
+        on success. Returns JSONResponse on auth/session failure.
+
+        For Path 1 (`session_store`) on any method after `initialize`, the
+        effective protocol version is read from the session's stored
+        `protocol_version` (set once at `initialize` time via
+        `SessionStore.create()`) rather than re-derived from the per-request
+        `MCP-Protocol-Version` header. This prevents a session that
+        negotiated a newer version at `initialize` from silently downgrading
+        on a later request where the header is absent or older.
+
+        Path 2 (callback-based `session_getter`/`session_creator`) does NOT
+        get this protection today: `McpSessionData` (the type returned by
+        `session_getter`) has no `protocol_version` field, and `SessionCreator`
+        has no way to receive the negotiated version to store it, so Path 2
+        always falls back to the header-derived `protocol_version` on every
+        request, identical to pre-fix behavior. Closing this gap would
+        require either a breaking `SessionCreator` signature change (passing
+        the negotiated version to consumer code) or router-owned session
+        state with its own lifecycle/eviction concerns that the router does
+        not otherwise manage for Path 2; both are out of scope here. The
+        header-derived `protocol_version` is also used as-is for
+        `initialize` (nothing is stored yet) and for stateless connections
+        (Path 3), where there is no session to consult.
+
+        Args:
+            method: JSON-RPC method name, or None.
+            request: FastAPI Request object.
+            is_oauth_connection: True when the connection uses Bearer token auth.
+            body: Parsed JSON-RPC request body.
+            protocol_version: Negotiated (already clamped) MCP protocol
+                version string, derived from the request header. Used when
+                creating a new session so the stored value matches what was
+                actually negotiated, and as the fallback effective version
+                when no session (or no stored version) is available.
+            caller: Caller identity from ``_caller_identity``. Recorded as the
+                session owner on initialize (session_store path) and checked
+                on later requests. On the callback-based path the owner lives
+                in ``McpSessionData.owner``, which the callbacks must persist.
+
+        Returns:
+            Tuple (active_session_id, session_id_to_return,
+            effective_protocol_version) on success, or JSONResponse on
+            auth/session failure.
+        """
+        if method == "initialize":
+            self._log_new_connection(is_oauth_connection)
+
+        # Path 1: session_store path — create session on initialize, validate on other methods
+        if self.session_store is not None:
+            return await self._resolve_store_session(
+                self.session_store, method, request, body, protocol_version, caller
+            )
+
+        # Path 2: callback-based OAuth path
+        if self.session_getter is not None and self.session_creator is not None and is_oauth_connection:
+            return await self._resolve_callback_session(
+                self.session_getter, self.session_creator, method, request, protocol_version, caller
+            )
+
+        # Path 3: stateless — no session to consult, use the header-derived version
+        return (None, None, protocol_version)
+
+    def _log_new_connection(self, is_oauth_connection: bool) -> None:
+        """Log the authentication and session mode of a connection that sent initialize.
+
+        Args:
+            is_oauth_connection: True when the connection uses Bearer token auth.
+        """
+        sessions_enabled = self.session_getter is not None and self.session_creator is not None
+        auth_method = "oauth" if is_oauth_connection else "api_key"
+        if is_oauth_connection and sessions_enabled:
+            connection_mode = "stateful"
+        else:
+            connection_mode = "stateless" if self.session_store is None else "stateful-store"
+        logger.info(
+            "New MCP connection: auth=%s mode=%s sessions_enabled=%s",
+            auth_method,
+            connection_mode,
+            sessions_enabled,
+        )
+
+    async def _resolve_store_session(
+        self,
+        store: SessionStore,
+        method: str | None,
+        request: Request,
+        body: dict,
+        protocol_version: str,
+        caller: str | None,
+    ) -> tuple[str | None, str | None, str] | JSONResponse:
+        """Create a session on initialize, otherwise validate the Mcp-Session-Id header.
+
+        Args:
+            store: The session store.
+            method: JSON-RPC method name, or None.
+            request: FastAPI Request object.
+            body: Parsed JSON-RPC request body.
+            protocol_version: Negotiated protocol version derived from the request header.
+            caller: Caller identity recorded as, or checked against, the session owner.
+
+        Returns:
+            Tuple (active_session_id, session_id_to_return, effective_protocol_version), or a JSONResponse on failure.
+        """
+        if method == "initialize":
+            new_session_id = await self._create_store_session(store, body, protocol_version, caller)
+            return (new_session_id, new_session_id, protocol_version)
+        result = await self._validate_session_header(
+            request,
+            method,
+            store.get,
+            "session_store",
+            "Mcp-Session-Id header required. Call initialize first.",
+            caller,
+        )
+        if isinstance(result, JSONResponse):
+            return result
+        active_session_id, session_protocol_version = result
+        return (active_session_id, None, session_protocol_version or protocol_version)
+
+    async def _create_store_session(
+        self, store: SessionStore, body: dict, protocol_version: str, caller: str | None
+    ) -> str:
+        """Create a session for an initialize request and bind it to the caller.
+
+        Args:
+            store: The session store.
+            body: Parsed initialize request body.
+            protocol_version: Negotiated protocol version to store.
+            caller: Caller identity to record as the owner, or None for an unbound session.
+
+        Returns:
+            The new session id.
+
+        Raises:
+            MCPError: When the store did not persist the owner.
+        """
+        init_params = body.get("params", {})
+        store_new = await store.create(
+            protocol_version=protocol_version,
+            client_info=init_params.get("clientInfo", {}),
+            capabilities=init_params.get("capabilities", {}),
+        )
+        if caller is None:
+            logger.warning(
+                "session_store: initialize without a caller identity; session %s is unbound",
+                store_new.session_id,
+            )
+        else:
+            store_new.owner = caller
+            try:
+                await store.update(store_new)
+                persisted = await store.get(store_new.session_id)
+            except Exception:
+                await _delete_session_quietly(store, store_new.session_id)
+                raise
+            if persisted is None or persisted.owner != caller:
+                await _delete_session_quietly(store, store_new.session_id)
+                raise MCPError(
+                    code=-32603,
+                    message="Session store did not persist the session owner",
+                )
+        logger.info("session_store: new session created via initialize: %s", store_new.session_id)
+        return store_new.session_id
+
+    async def _resolve_callback_session(
+        self,
+        session_getter: SessionGetter,
+        session_creator: SessionCreator,
+        method: str | None,
+        request: Request,
+        protocol_version: str,
+        caller: str | None,
+    ) -> tuple[str | None, str | None, str] | JSONResponse:
+        """Create a callback-managed session on initialize, otherwise validate the Mcp-Session-Id header.
+
+        McpSessionData has no protocol_version field (unlike SessionStore's
+        Session), so callback-based sessions cannot persist the negotiated
+        version; the header-derived value is always used. The active session id
+        is intentionally not tracked here.
+
+        Args:
+            session_getter: Callback returning session data by id.
+            session_creator: Callback creating a session for an identity.
+            method: JSON-RPC method name, or None.
+            request: FastAPI Request object.
+            protocol_version: Negotiated protocol version derived from the request header.
+            caller: Caller identity checked against the session owner.
+
+        Returns:
+            Tuple (None, session_id_to_return, protocol_version), or a JSONResponse on failure.
+        """
+        if method == "initialize":
+            created = await self._create_callback_session(
+                session_getter, session_creator, request, caller, via_initialize=True
+            )
+            if isinstance(created, JSONResponse):
+                return created
+            return (None, created[0], protocol_version)
+        result = await self._validate_session_header(
+            request,
+            method,
+            session_getter,
+            "OAuth connection",
+            "Mcp-Session-Id header required for OAuth connections. Call initialize first.",
+            caller,
+        )
+        if isinstance(result, JSONResponse):
+            return result
+        return (None, None, protocol_version)
+
+    def _stream_tools_call(
+        self,
+        request: Request,
+        background_tasks: BackgroundTasks,
+        method_params: dict,
+        request_id: object,
+        is_oauth_connection: bool,
+        active_session_id: str | None,
+        session_id_to_return: str | None,
+        protocol_version: str,
+    ) -> StreamingResponse:
+        """Run tools/call as a task and stream its messages and final response.
+
+        Messages the tool emits arrive as SSE frames on this POST's own stream,
+        followed by exactly one response frame (none when the call is
+        cancelled), after which the stream closes. If the client disconnects
+        the tool keeps running: later messages go to the session queue and a
+        final response that cannot be delivered is logged.
+
+        Args:
+            request: FastAPI Request object.
+            background_tasks: FastAPI BackgroundTasks, run after the stream ends.
+            method_params: Parsed params of the tools/call request.
+            request_id: JSON-RPC request ID.
+            is_oauth_connection: True when connection uses Bearer token auth.
+            active_session_id: Current session ID.
+            session_id_to_return: Session ID for the response header, or None.
+            protocol_version: Negotiated MCP protocol version string.
+
+        Returns:
+            StreamingResponse with text/event-stream media type.
+        """
+        stream = _RequestStream()
+        call = _MethodCall(
+            "tools/call",
+            method_params,
+            request_id,
+            request,
+            background_tasks,
+            is_oauth_connection,
+            active_session_id,
+            protocol_version,
+            stream,
+        )
+        self._hold_task(asyncio.ensure_future(self._run_streamed_tools_call(call, stream)))
+
+        def _close() -> None:
+            stream.close()
+            flush = stream.flush = asyncio.ensure_future(self._flush_leftovers(stream, active_session_id, request_id))
+            self._hold_task(flush)
+
+        return _CleanupStreamingResponse(stream.frames(), _close, self._sse_headers(session_id_to_return))
+
+    async def _run_streamed_tools_call(self, call: _MethodCall, stream: _RequestStream) -> None:
+        """Run the call, put its final response on the stream, and close the stream.
+
+        Args:
+            call: The tools/call routed call.
+            stream: The request stream the final frame goes onto.
+        """
+        final = await self._streamed_final_message(call, stream)
+        if final is not None and not await stream.send(final):
+            logger.warning("Client disconnected; response for request %.80r dropped before delivery", call.request_id)
+        await stream.send(None)
+
+    async def _streamed_final_message(self, call: _MethodCall, stream: _RequestStream) -> dict | None:
+        """Dispatch the call and build the final JSON-RPC message.
+
+        Args:
+            call: The tools/call routed call.
+            stream: The request stream; closed here when a server-side cancellation propagates.
+
+        Returns:
+            The result or error message, or None when the call was cancelled by the client.
+        """
+        request_id = call.request_id
+        try:
+            dispatched = await self._dispatch_method(
+                "tools/call",
+                call.params,
+                request_id,
+                call.request,
+                call.background_tasks,
+                call.is_oauth_connection,
+                call.active_session_id,
+                call.protocol_version,
+                stream,
+            )
+            if isinstance(dispatched, Response):
+                return json.loads(self._response_text(dispatched))
+            return {"jsonrpc": "2.0", "id": request_id, "result": dispatched}
+        except MCPError as e:
+            logger.warning("MCP protocol error: %s (code: %s)", e.message, e.code)
+            return _error_frame(request_id, e.code, e.message, e.data)
+        except asyncio.CancelledError:
+            logger.info("tools/call %.80r cancelled; closing stream without a response", request_id)
+            current = asyncio.current_task()
+            if current is not None and current.cancelling() > 0:
+                await stream.send(None)
+                raise
+            return None
+        except Exception as e:
+            logger.error("Internal error: %s", e, exc_info=True)
+            return _error_frame(request_id, -32603, "Internal error")
+
+    async def _flush_leftovers(self, stream: _RequestStream, active_session_id: str | None, request_id: object) -> None:
+        """Move messages left on a closed request stream to the session queue.
+
+        Messages with a "method" only exist when a session sender is set,
+        so a session id and store are present whenever one is queued.
+
+        Args:
+            stream: The closed request stream.
+            active_session_id: Current session ID, or None.
+            request_id: JSON-RPC request ID, for log messages.
+        """
+        for leftover in stream.drain():
+            if "method" not in leftover:
+                logger.warning("Client disconnected; response for request %.80r dropped before delivery", request_id)
+                continue
+            try:
+                if active_session_id is None or self.session_store is None:
+                    raise RuntimeError("no session to receive undelivered message")
+                await self.session_store.enqueue_message(active_session_id, leftover)
+            except Exception:
+                logger.error(
+                    "Failed to move undelivered message to the session queue for request %s",
+                    request_id,
+                    exc_info=True,
+                )
+
+    def _validate_protocol_version(
+        self,
+        protocol_version: str | None,
+    ) -> str:
+        """Normalise and negotiate the MCP-Protocol-Version header value.
+
+        Defaults a missing header to "2025-03-26" for backward compatibility,
+        then clamps the requested version to the highest supported version at
+        or below it via `_negotiate_protocol_version`.
+
+        Args:
+            protocol_version: Raw header value, or None when header is absent.
+
+        Returns:
+            The negotiated (possibly clamped) protocol version string.
+
+        Raises:
+            MCPError: If the requested version is below all supported versions.
+        """
+        logger.debug("MCP-Protocol-Version header: %s", protocol_version)
+        if not protocol_version:
+            logger.info("Missing MCP-Protocol-Version header, assuming 2025-03-26 for backwards compatibility")
+            protocol_version = "2025-03-26"
+        negotiated = _negotiate_protocol_version(protocol_version)
+        if negotiated != protocol_version:
+            logger.info(
+                "Negotiated protocol version %s clamped from requested %s",
+                negotiated,
+                protocol_version,
+            )
+        return negotiated
+
+    async def handle_mcp_request(
+        self,
+        request: Request,
+        background_tasks: BackgroundTasks,
+    ) -> Response:
+        """
+        Handle MCP JSON-RPC request.
+
+        Processes MCP JSON-RPC requests with protocol version validation,
+        method routing, and comprehensive error handling. Supports the
+        following MCP methods:
+
+        - initialize: Return server capabilities and protocol version
+        - notifications/initialized: Post-initialization notification
+        - tools/list: Return available tools from registry
+        - tools/call: Execute tool with arguments
+        - ping: Health check
+
+        Requests naming protocol version 2026-07-28 or later are served
+        statelessly (see Stateless Requests below) and support server/discover,
+        tools/list, tools/call, and the resources, prompts, and completion
+        methods the server has configured.
+
+        Args:
+            request: FastAPI Request object containing headers and body
+            background_tasks: FastAPI BackgroundTasks injected into tool handlers
+                that declare a BackgroundTasks parameter.
+
+        Returns:
+            A Response: a JSONResponse with the JSON-RPC result or error, a
+            StreamingResponse (text/event-stream) when the client sends
+            ``Accept: text/event-stream``, or an empty 202 Response for a
+            client reply, a notification, or a cancelled call. Success
+            responses return HTTP 200 with result field. Protocol errors,
+            including an unclampable protocol version, return HTTP 200 with
+            error field (JSON-RPC convention).
+
+        Status Codes:
+            - 200: Successful JSON-RPC response or JSON-RPC error (including
+              unsupported protocol version, -32602), as JSON or an SSE stream
+            - 202: Accepted, empty body: a client JSON-RPC response or a
+              notification (a message with a method and no id), or a
+              JSON-mode call cancelled via notifications/cancelled
+            - 400: Invalid request (missing session ID when required)
+            - 401: Authentication required or identity not found
+            - 404: Session terminated, expired, or unknown (stateful mode)
+            - 500: Internal server error (session creation failures)
+
+        Stateless Requests (2026-07-28 and later):
+            - Classified after the body is parsed: a date-shaped version at or
+              above 2026-07-28 in MCP-Protocol-Version (else
+              params._meta["io.modelcontextprotocol/protocolVersion"]), or a
+              non-date version when that _meta key is present
+            - No session is read or created and Mcp-Session-Id is ignored and
+              never returned
+            - Every failure below is HTTP 400 and echoes the request id, in
+              this order: missing MCP-Protocol-Version (-32020); missing or
+              malformed params._meta, protocolVersion, or clientCapabilities
+              (-32602); header differs from _meta version (-32020);
+              unsupported version (-32022, data supported/requested);
+              missing or different Mcp-Method (-32020); missing or different
+              Mcp-Name for tools/call, prompts/get, resources/read, and (with
+              the tasks extension enabled) tasks/get, tasks/update,
+              tasks/cancel (-32020);
+              Mcp-Param-* disagreeing with x-mcp-header arguments (-32020);
+              invalid _meta logLevel (-32602)
+            - A method outside the routable set (initialize, ping,
+              logging/setLevel, subscriptions, unconfigured features) is
+              HTTP 404 with -32601; notifications are 202
+            - Results carry resultType, and cacheable ones ttlMs and cacheScope
+            - GET and DELETE with such a version header are HTTP 405 with
+              ``Allow: POST``
+
+        Authentication:
+            - Requires X-API-Key or Authorization: Bearer token
+            - Unauthenticated requests return 401 with WWW-Authenticate header
+            - Missing identity (oauth_client_id/connection_id) returns 401
+            - This enables OAuth flow discovery per MCP spec
+
+        Session Validation (when session callbacks provided):
+            - OAuth connections require session management
+            - "initialize" method creates new session and returns Mcp-Session-Id header
+            - Other methods require Mcp-Session-Id header with valid session
+            - Returns 404 Not Found when the session is terminated, expired, or unknown
+            - API key connections remain stateless (no session requirement)
+
+        Protocol Version Validation:
+            - MCP-Protocol-Version header is negotiated on every request
+            - Missing header defaults to "2025-03-26" for backward compatibility
+            - The requested version is clamped to the highest version in the
+              supported whitelist ("2025-11-25", "2025-06-18", "2025-03-26")
+              that is less than or equal to the requested version
+            - A requested version below all supported versions cannot be
+              clamped and returns JSON-RPC error -32602 naming the version
+            - For `session_store`-backed stateful sessions, methods after
+              "initialize" use the protocol version stored on the session at
+              initialize time rather than re-negotiating from the header on
+              every request, preventing a session from silently downgrading
+              if a later request omits or lowers the header. Stateless
+              connections, and callback-based (`session_getter`/
+              `session_creator`) sessions, always use the header-derived
+              version (see `_resolve_session` docstring for why the latter
+              is not yet covered).
+
+        Error Handling:
+            - MCPError: Returns JSON-RPC error response with error code
+            - ToolError: Returns tool result with isError: true
+            - Exception: Returns JSON-RPC error -32603 (Internal error)
+            - Invalid JSON-RPC: Returns error -32600 (Invalid Request)
+            - Method not found: Returns error -32601
+
+        Example Requests:
+            >>> # Initialize request
+            >>> POST /mcp
+            >>> Headers: {"MCP-Protocol-Version": "2025-06-18"}
+            >>> Body: {
+            ...     "jsonrpc": "2.0",
+            ...     "id": 1,
+            ...     "method": "initialize",
+            ...     "params": {"protocolVersion": "2025-06-18"}
+            ... }
+            >>>
+            >>> # Tools list request
+            >>> POST /mcp
+            >>> Headers: {"MCP-Protocol-Version": "2025-06-18"}
+            >>> Body: {
+            ...     "jsonrpc": "2.0",
+            ...     "id": 2,
+            ...     "method": "tools/list"
+            ... }
+            >>>
+            >>> # Tool call request
+            >>> POST /mcp
+            >>> Headers: {"MCP-Protocol-Version": "2025-06-18"}
+            >>> Body: {
+            ...     "jsonrpc": "2.0",
+            ...     "id": 3,
+            ...     "method": "tools/call",
+            ...     "params": {"name": "hello", "arguments": {"name": "World"}}
+            ... }
+        """
+        state = _PostState()
+        try:
+            return await self._process_post(request, background_tasks, state)
+        except ValueError as e:
+            # ValueError should not occur here since we already parsed the body
+            # This catch is for any other unexpected ValueError
+            logger.error("Unexpected ValueError: %s", e, exc_info=True)
+            return json_rpc_error(request_id=state.request_id, code=-32603, message="Internal error")
+        except asyncio.CancelledError:
+            # A cancelled call gets no JSON-RPC reply; a real server-task cancellation propagates.
+            current = asyncio.current_task()
+            if current is not None and current.cancelling() > 0:
+                raise
+            logger.info("Request cancelled; returning no response")
+            return self._accepted_response()
+        except ClientDisconnect:
+            # Client disconnected before request completed - normal behavior
+            logger.info("Client disconnected during request processing")
+            return JSONResponse(status_code=499, content={})
+        except MCPError as e:
+            # Protocol-level errors return JSON-RPC error response
+            logger.warning("MCP protocol error: %s (code: %s)", e.message, e.code)
+            return json_rpc_error(request_id=state.request_id, code=e.code, message=e.message, data=e.data)
+        except Exception as e:
+            # Unexpected errors return Internal error
+            logger.error("Internal error: %s", e, exc_info=True)
+            return json_rpc_error(request_id=state.request_id, code=-32603, message="Internal error")
+
+    async def _process_post(self, request: Request, background_tasks: BackgroundTasks, state: "_PostState") -> Response:
+        """Authenticate and parse a POST, then route it to the stateless or the session-based flow.
+
+        Args:
+            request: FastAPI Request object.
+            background_tasks: FastAPI BackgroundTasks injected into tool handlers.
+            state: Receives the parsed body for the caller's error responses.
+
+        Returns:
+            The response for the request.
+        """
+        logger.info("Received MCP request")
+        logger.debug("Request headers: %s", self._sanitize_headers(dict(request.headers)))
+
+        # 1. Auth
+        api_key, bearer_token, is_valid = await _check_authentication(request, self.auth_validator)
+        if not is_valid:
+            logger.warning("Unauthenticated POST request to MCP endpoint")
+            return self._unauthenticated_response(request)
+
+        # 2. Parse
+        raw_body = await request.body()
+        parsed = self._parse_and_validate(raw_body)
+        if isinstance(parsed, Response):
+            return parsed
+        body, method, request_id, params = parsed
+        state.body = body
+
+        # 3. Stateless protocol versions are served without a session
+        if _is_stateless_request(request.headers.get("MCP-Protocol-Version"), params):
+            return await self._handle_stateless(
+                request,
+                background_tasks,
+                body,
+                method,
+                request_id,
+                params,
+                bearer_token is not None,
+                _caller_identity(request, api_key, bearer_token),
+            )
+
+        # 3b. Protocol version
+        protocol_version = self._validate_protocol_version(request.headers.get("MCP-Protocol-Version"))
+
+        if method is None:
+            return await self._handle_client_reply(request, body, api_key, bearer_token)
+        return await self._handle_session_call(
+            request, background_tasks, body, method, request_id, params, protocol_version, api_key, bearer_token
+        )
+
+    async def _handle_client_reply(
+        self, request: Request, body: dict, api_key: str | None, bearer_token: str | None
+    ) -> Response:
+        """Match a client reply against the session that issued the request.
+
+        Args:
+            request: FastAPI Request object.
+            body: Parsed JSON-RPC reply.
+            api_key: Value from the X-API-Key header, or None.
+            bearer_token: Bearer token from the Authorization header, or None.
+
+        Returns:
+            The 202 accepted response.
+        """
+        reply_sid = request.headers.get("Mcp-Session-Id")
+        lookup = self.session_store.get if self.session_store is not None else self.session_getter
+        if lookup is not None and reply_sid:
+            reply_session = await lookup(reply_sid)
+            if reply_session is not None and _session_owner_mismatch(
+                reply_session, _caller_identity(request, api_key, bearer_token)
+            ):
+                logger.warning("Ignoring client reply from non-owner for session: %s", reply_sid)
+                return self._accepted_response()
+        return self._correlate_client_reply(body, reply_sid)
+
+    async def _handle_session_call(
+        self,
+        request: Request,
+        background_tasks: BackgroundTasks,
+        body: dict,
+        method: str,
+        request_id: object,
+        params: dict,
+        protocol_version: str,
+        api_key: str | None,
+        bearer_token: str | None,
+    ) -> Response:
+        """Serve a request or notification on a legacy protocol version: resolve the session, dispatch, format.
+
+        Args:
+            request: FastAPI Request object.
+            background_tasks: FastAPI BackgroundTasks injected into tool handlers.
+            body: Parsed JSON-RPC body.
+            method: JSON-RPC method.
+            request_id: JSON-RPC request ID.
+            params: Parsed params from the body.
+            protocol_version: Negotiated protocol version derived from the header.
+            api_key: Value from the X-API-Key header, or None.
+            bearer_token: Bearer token from the Authorization header, or None.
+
+        Returns:
+            The JSON-RPC response in the negotiated transport, or the 202 accepted response.
+        """
+        # Notifications (method, no id) never get a JSON-RPC reply. Known ones
+        # are handled by dispatch once the session resolves; any other is
+        # accepted and ignored without touching session state.
+        if "id" not in body and method not in _HANDLED_NOTIFICATIONS:
+            logger.debug("Ignoring unhandled notification: %s", method)
+            return self._accepted_response()
+
+        # 4. OTel counter
+        logger.info("Processing method: %s (id: %.80r)", method, request_id)
+        if self._request_counter is not None:
+            with contextlib.suppress(Exception):  # Meter failure must not break request handling
+                self._request_counter.add(1, {"rpc.method": method})
+
+        # 5. Session
+        is_oauth_connection = bearer_token is not None
+        caller = _caller_identity(request, api_key, bearer_token)
+        session_result = await self._resolve_session(
+            method, request, is_oauth_connection, body, protocol_version, caller
+        )
+        if isinstance(session_result, Response):
+            return session_result
+        active_session_id, session_id_to_return, effective_protocol_version = session_result
+
+        # 6. Dispatch
+        if method == "tools/call" and self._wants_sse(request):
+            return self._stream_tools_call(
+                request,
+                background_tasks,
+                params,
+                request_id,
+                is_oauth_connection,
+                active_session_id,
+                session_id_to_return,
+                effective_protocol_version,
+            )
+        dispatch_result = await self._dispatch_method(
+            method,
+            params,
+            request_id,
+            request,
+            background_tasks,
+            is_oauth_connection,
+            active_session_id,
+            effective_protocol_version,
+        )
+        if isinstance(dispatch_result, Response):
+            return dispatch_result
+
+        # 7. Format
+        logger.info("Returning successful response for method: %s", method)
+        return self._format_response(dispatch_result, request_id, request, session_id_to_return)

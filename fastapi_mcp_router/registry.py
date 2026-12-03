@@ -159,10 +159,9 @@ def _is_progress_callback_annotation(annotation: object) -> bool:
     """Check if an annotation is the ProgressCallback type alias.
 
     Performs identity comparison against the ProgressCallback type alias
-    from fastapi_mcp_router.types. Import is deferred inside the function
-    body to respect the registry → exceptions-only import constraint at
-    module level (§LIB.3.1); types.py is a leaf module with no internal
-    imports so the deferred import introduces no circular risk.
+    from fastapi_mcp_router.types. The import is function-local but not
+    needed to break a cycle: types.py is a leaf module with no internal
+    imports, and tach.toml allows the registry -> types edge.
 
     Args:
         annotation: Type annotation to check
@@ -171,7 +170,7 @@ def _is_progress_callback_annotation(annotation: object) -> bool:
         True if annotation is exactly ProgressCallback
     """
     # Deferred import: types.py is a leaf module (no internal imports).
-    # Module-level import of types.py is forbidden by §LIB.3.1.
+    # Function-local import; tach.toml allows registry -> types.
     from fastapi_mcp_router.types import ProgressCallback
 
     return annotation is ProgressCallback
@@ -193,9 +192,9 @@ def _is_sampling_manager_annotation(annotation: object) -> bool:
     """Check if an annotation is SamplingManager or a union containing it.
 
     Matches ``SamplingManager`` and ``SamplingManager | None``. Import is
-    deferred inside the function body to avoid a circular import at module
-    level (§LIB.3.1); session.py imports exceptions.py (a leaf module) only,
-    so the deferred import introduces no circular risk.
+    function-local but not needed to break a cycle: session.py imports
+    exceptions, session_store and tasks, none of which import registry, and
+    tach.toml allows the registry -> session edge.
 
     Args:
         annotation: Type annotation to check
@@ -203,8 +202,7 @@ def _is_sampling_manager_annotation(annotation: object) -> bool:
     Returns:
         True if annotation is or contains SamplingManager
     """
-    # Deferred import: session.py imports only exceptions (leaf module).
-    # Module-level import of session.py is forbidden by §LIB.3.1.
+    # Function-local import; no cycle (see docstring), tach.toml allows registry -> session.
     from fastapi_mcp_router.session import SamplingManager
 
     return _is_type_or_contains_type(annotation, SamplingManager, "SamplingManager")
@@ -216,8 +214,9 @@ _TASK_SUPPORT_VALUES = ("forbidden", "optional", "required")
 def _is_tool_context_annotation(annotation: object) -> bool:
     """Check if an annotation is ToolContext or a union containing it.
 
-    Matches ``ToolContext`` and ``ToolContext | None``. The import is deferred
-    to avoid a circular dependency at module load time.
+    Matches ``ToolContext`` and ``ToolContext | None``. The import is
+    function-local but not needed to break a cycle: nothing session.py imports
+    reaches registry, and tach.toml allows the registry -> session edge.
 
     Args:
         annotation: The parameter annotation to check.
@@ -762,7 +761,7 @@ class MCPToolRegistry:
 
             if icons is not None:
                 # Deferred import: types.py is a leaf module (no internal imports).
-                # Module-level import of types.py is forbidden by §LIB.3.1.
+                # Function-local import; tach.toml allows registry -> types.
                 from fastapi_mcp_router.types import Icon
 
                 for icon in icons:
@@ -770,7 +769,7 @@ class MCPToolRegistry:
 
             if annotations is not None:
                 # Deferred import: types.py is a leaf module (no internal imports).
-                # Module-level import of types.py is forbidden by §LIB.3.1.
+                # Function-local import; tach.toml allows registry -> types.
                 from fastapi_mcp_router.types import ToolAnnotations
 
                 # extra="allow" on ToolAnnotations preserves vendor/unknown keys
@@ -1020,7 +1019,7 @@ class MCPToolRegistry:
         """Format a single tool definition for the MCP wire protocol.
 
         Extracted from list_tools so callers that paginate (e.g.
-        handle_tools_list in router.py) can shape only the page of tools
+        handle_tools_list in methods.py) can shape only the page of tools
         being returned instead of the entire registry.
 
         Args:
@@ -1046,7 +1045,7 @@ class MCPToolRegistry:
             'greet'
         """
         # Deferred import: types.py is a leaf module (no internal imports).
-        # Module-level import of types.py is forbidden by §LIB.3.1.
+        # Function-local import; tach.toml allows registry -> types.
         from fastapi_mcp_router.types import (
             any_json_output_supported,
             icons_supported,

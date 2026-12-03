@@ -658,7 +658,7 @@ Returns tool definitions in MCP format. Each dict contains:
 MCPToolRegistry.shape_tool(tool: ToolDefinition, protocol_version: str | None = None) -> dict
 ```
 
-Formats a single raw tool definition for the MCP wire protocol. Extracted from `list_tools()` so callers that paginate (e.g. `tools/list` in `router.py`) can shape only the page of tools being returned instead of the entire registry.
+Formats a single raw tool definition for the MCP wire protocol. Extracted from `list_tools()` so callers that paginate (e.g. `tools/list` in `methods.py`) can shape only the page of tools being returned instead of the entire registry.
 
 #### get_raw_tools()
 
@@ -846,7 +846,7 @@ Returns prompt definitions with name, description, arguments, and icons (when pr
 PromptRegistry.shape_prompt(defn: PromptDefinition, protocol_version: str | None = None) -> dict
 ```
 
-Formats a single raw prompt definition for the MCP wire protocol. Extracted from `list_prompts()` so callers that paginate (e.g. `prompts/list` in `router.py`) can shape only the page of prompts being returned instead of the entire registry.
+Formats a single raw prompt definition for the MCP wire protocol. Extracted from `list_prompts()` so callers that paginate (e.g. `prompts/list` in `runtime_methods.py`) can shape only the page of prompts being returned instead of the entire registry.
 
 #### get_raw_prompts()
 

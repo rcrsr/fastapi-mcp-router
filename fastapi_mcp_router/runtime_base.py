@@ -1,0 +1,446 @@
+"""Base runtime layer: declared state and the helpers shared by every layer."""
+
+import asyncio
+import copy
+import json
+import logging
+import secrets
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection
+from dataclasses import dataclass
+from typing import cast
+
+from fastapi import APIRouter, BackgroundTasks, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import ValidationError
+from starlette.responses import Response
+
+from fastapi_mcp_router.methods import (
+    _validate_icons,
+)
+from fastapi_mcp_router.prompts import PromptRegistry
+from fastapi_mcp_router.protocol import (
+    json_rpc_response,
+)
+from fastapi_mcp_router.registry import (
+    MCPToolRegistry,
+)
+from fastapi_mcp_router.resources import ResourceRegistry
+from fastapi_mcp_router.session import (
+    ElicitationManager,
+    MCPLoggingHandler,
+    ProgressTracker,
+    SamplingManager,
+)
+from fastapi_mcp_router.session_store import SessionStore
+from fastapi_mcp_router.stateless import (
+    _TASK_METHODS,
+)
+from fastapi_mcp_router.streams import _RequestStream
+from fastapi_mcp_router.tasks import (
+    TASKS_EXTENSION,
+    TaskConfig,
+    _TaskSupervisor,
+)
+from fastapi_mcp_router.telemetry import CounterLike, TracerLike
+from fastapi_mcp_router.types import (
+    _MIN_REQUEST_STATE_SECRET_BYTES,
+    AuthValidator,
+    EventSubscriber,
+    ServerInfo,
+    SessionCreator,
+    SessionGetter,
+    StatelessConfig,
+    TelemetryConfig,
+    ToolFilter,
+)
+
+# Keep the router logger name: caplog tests and operators filter on it.
+logger = logging.getLogger("fastapi_mcp_router.router")
+
+
+# Capability name -> stateless methods it makes routable. The single source for
+# both the routable method set and the server/discover capabilities.
+_STATELESS_FEATURE_METHODS: dict[str, tuple[str, ...]] = {
+    "tools": ("tools/list", "tools/call"),
+    "resources": ("resources/list", "resources/templates/list", "resources/read"),
+    "prompts": ("prompts/list", "prompts/get"),
+    "completions": ("completion/complete",),
+    "logging": (),
+}
+
+
+# Stateless methods whose results are cacheable (get ttlMs / cacheScope).
+_STATELESS_CACHEABLE_METHODS = frozenset(
+    {
+        "server/discover",
+        "tools/list",
+        "prompts/list",
+        "resources/list",
+        "resources/templates/list",
+        "resources/read",
+    }
+)
+
+
+def _snapshot_extensions(extensions: dict[str, dict[str, object]] | None) -> dict[str, dict[str, object]]:
+    """Validate extensions and return a deep snapshot detached from the caller's dict.
+
+    Args:
+        extensions: Optional mapping of extension identifier to its settings object.
+
+    Returns:
+        A deep copy of ``extensions``, or an empty dict when ``extensions`` is None.
+
+    Raises:
+        ValueError: If ``extensions`` is not a dict, a key is not a non-empty str,
+            a value is not a dict, or the mapping is not JSON-serializable.
+    """
+    if extensions is None:
+        return {}
+    if not isinstance(extensions, dict):
+        raise ValueError("extensions must be a dict or None.")
+    for key, value in extensions.items():
+        if not isinstance(key, str) or not key:
+            raise ValueError(f"extensions keys must be non-empty strings, got {key!r}.")
+        if not isinstance(value, dict):
+            raise ValueError(f"extensions[{key!r}] must be a dict.")
+    try:
+        return json.loads(json.dumps(extensions, allow_nan=False))
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"extensions must be JSON-serializable: {e}") from e
+
+
+@dataclass
+class _MethodCall:
+    """One inbound JSON-RPC call as routed to a method handler.
+
+    Attributes:
+        method: JSON-RPC method name, or None.
+        params: Parsed params dict from the JSON-RPC body.
+        request_id: JSON-RPC request ID.
+        request: FastAPI Request object.
+        background_tasks: FastAPI BackgroundTasks for async operations.
+        is_oauth_connection: True when the connection uses Bearer token auth.
+        active_session_id: Current session ID, or None in stateless mode.
+        protocol_version: Negotiated MCP protocol version string.
+        stream: Per-request SSE stream for tools/call, or None.
+        excluded_tools: Tool names already resolved from ``tool_filter`` for this request, or None.
+        caller: Identity from ``_caller_identity``; binds stateless requestState.
+    """
+
+    method: str | None
+    params: dict
+    request_id: object
+    request: Request
+    background_tasks: BackgroundTasks
+    is_oauth_connection: bool
+    active_session_id: str | None
+    protocol_version: str
+    stream: "_RequestStream | None" = None
+    excluded_tools: Collection[str] | None = None
+    caller: str | None = None
+
+
+_MethodHandler = Callable[[_MethodCall], Awaitable["dict | Response"]]
+
+
+class _RuntimeBase:
+    """Instance attributes and the shared helpers every runtime layer builds on."""
+
+    registry: MCPToolRegistry
+    auth_validator: AuthValidator | None
+    base_url: str | None
+    session_getter: SessionGetter | None
+    session_creator: SessionCreator | None
+    tool_filter: ToolFilter | None
+    server_info: ServerInfo | None
+    event_subscriber: EventSubscriber | None
+    oauth_resource_metadata: dict[str, object] | None
+    session_store: SessionStore | None
+    resource_registry: ResourceRegistry | None
+    prompt_registry: PromptRegistry | None
+    completion_handler: Callable[..., Awaitable[object]] | None
+    shutdown_event: asyncio.Event | None
+    stateless: StatelessConfig
+    telemetry: TelemetryConfig
+    router: APIRouter
+    extensions_snapshot: dict[str, dict[str, object]]
+    state_secret: bytes
+    _secret_warning_pending: bool
+    _task_support_warned: set[str]
+    open_listen_streams: dict[str | None, int]
+    _running_calls: set[asyncio.Task[object]]
+    task_feeds: dict[str, list[list[dict]]]
+    _task_supervisor: _TaskSupervisor | None
+    _tracer: TracerLike | None
+    _request_counter: CounterLike | None
+    _progress_tracker: ProgressTracker | None
+    _sampling_manager: SamplingManager | None
+    _logging_handler: MCPLoggingHandler | None
+    _elicitation_manager: ElicitationManager | None
+    _method_handlers: dict[str, _MethodHandler]
+
+    def _check_session_options(self, sampling_enabled: bool) -> None:
+        """Reject session and sampling options that cannot work together.
+
+        Args:
+            sampling_enabled: Whether server-to-client sampling is enabled.
+
+        Raises:
+            ValueError: On a conflicting or unsupported combination.
+        """
+        if self.session_store is not None and self.session_getter is not None:
+            raise ValueError(
+                "session_store and session_getter are mutually exclusive. Provide one or the other, not both."
+            )
+        if sampling_enabled and self.session_store is None:
+            raise ValueError("sampling_enabled=True requires session_store to be provided.")
+        if self.session_store is None and self.stateless._max_listen_streams_explicit:
+            raise ValueError(
+                "StatelessConfig.max_listen_streams_per_caller requires session_store; "
+                "subscriptions/listen is only served with a session store."
+            )
+
+    def _check_metadata_options(
+        self, extensions: dict[str, dict[str, object]] | None, tasks: TaskConfig | None
+    ) -> None:
+        """Validate the metadata, icons, and extensions, and snapshot the extensions.
+
+        Args:
+            extensions: Extension settings as given to `create_mcp_router`.
+            tasks: Tasks settings as given to `create_mcp_router`.
+
+        Raises:
+            ValueError: On missing metadata keys, an invalid icon, bad extensions, or tasks without its extension.
+        """
+        if self.oauth_resource_metadata is not None:
+            missing = [key for key in ("resource", "authorization_servers") if key not in self.oauth_resource_metadata]
+            if missing:
+                raise ValueError(f"oauth_resource_metadata is missing required keys: {missing}")
+        server_info_icons = (self.server_info or {}).get("icons")
+        if server_info_icons:
+            try:
+                _validate_icons(server_info_icons)
+            except ValidationError as e:
+                raise ValueError(f"Invalid server_info icon: {e}") from e
+        self.extensions_snapshot = _snapshot_extensions(extensions)
+        if tasks is not None and TASKS_EXTENSION not in self.extensions_snapshot:
+            raise ValueError(f"tasks requires the {TASKS_EXTENSION} extension.")
+
+    def _init_request_state(self) -> None:
+        """Pick the requestState signing secret and create the per-router bookkeeping."""
+        configured_secret = self.stateless.request_state_secret
+        if configured_secret is None:
+            self.state_secret = secrets.token_bytes(_MIN_REQUEST_STATE_SECRET_BYTES)
+        else:
+            self.state_secret = cast(bytes, configured_secret)
+        self._secret_warning_pending = configured_secret is None
+        self._task_support_warned = set()
+        # Open listen streams per caller key; in-process only, so the cap applies per worker.
+        self.open_listen_streams = {}
+        # Strong references keep streaming tools/call tasks alive until they finish.
+        self._running_calls = set()
+
+    def _get_base_url(self, request: Request) -> str:
+        """
+        Get base URL for OAuth discovery metadata.
+
+        Uses configured base_url if provided, otherwise falls back to
+        request.base_url for local development. This prevents host header
+        injection attacks in production.
+
+        Args:
+            request: FastAPI Request object
+
+        Returns:
+            Base URL without trailing slash (e.g., "https://api.example.com")
+        """
+        if self.base_url:
+            return self.base_url.rstrip("/")
+        # Use Starlette's built-in base_url property as fallback
+        return str(request.base_url).rstrip("/")
+
+    def _unauthenticated_response(self, request: Request) -> JSONResponse:
+        """Build the 401 response for missing or invalid credentials.
+
+        Args:
+            request: FastAPI Request object (used to derive the base URL).
+
+        Returns:
+            401 JSONResponse with a WWW-Authenticate challenge, pointing at the
+            protected resource metadata when oauth_resource_metadata is configured.
+        """
+        headers: dict[str, str] = {"WWW-Authenticate": 'Bearer realm="mcp"'}
+        content: dict[str, object] = {
+            "error": "Authentication required",
+            "error_description": "Bearer token missing or invalid. Re-authenticate.",
+        }
+        if self.oauth_resource_metadata is not None:
+            resource_metadata_url = f"{self._get_base_url(request)}/.well-known/oauth-protected-resource"
+            headers["WWW-Authenticate"] = f'Bearer resource_metadata="{resource_metadata_url}"'
+            content["resource_metadata"] = resource_metadata_url
+        return JSONResponse(status_code=401, headers=headers, content=content)
+
+    def _accepted_response(self) -> Response:
+        """Build the 202 Accepted response with an empty body.
+
+        MCP Streamable HTTP requires this for POSTed JSON-RPC responses and
+        notifications. No body means no JSON content type is set.
+
+        Returns:
+            Response with status 202 and no body.
+        """
+        return Response(status_code=202)
+
+    def _stateless_features(self) -> dict[str, tuple[str, ...]]:
+        """Return the features this server offers statelessly, with their methods.
+
+        The single source for both the routable method set and the
+        server/discover capabilities, so the two cannot drift.
+
+        Returns:
+            Mapping of capability name to the methods it makes routable.
+        """
+        offered = {
+            "tools": True,
+            "logging": True,
+            "resources": self.resource_registry is not None and self.resource_registry.has_resources(),
+            "prompts": self.prompt_registry is not None and self.prompt_registry.has_prompts(),
+            "completions": self.completion_handler is not None,
+        }
+        return {cap: methods for cap, methods in _STATELESS_FEATURE_METHODS.items() if offered[cap]}
+
+    def _offered_capabilities(self) -> dict[str, object]:
+        """Return the capability objects for every offered feature.
+
+        The single source for the initialize and server/discover capabilities.
+        With a session store, tools, prompts, and resources advertise the
+        list-changed notifications (and resource subscriptions) that
+        subscriptions/listen and the stateful streams deliver.
+
+        Returns:
+            Mapping of capability name to its capability object.
+        """
+        with_store: dict[str, dict[str, object]] = {
+            "tools": {"listChanged": True},
+            "prompts": {"listChanged": True},
+            "resources": {"subscribe": True, "listChanged": True},
+        }
+        offered: dict[str, object] = {
+            cap: dict(with_store.get(cap, {})) if self.session_store is not None else {}
+            for cap in self._stateless_features()
+        }
+        if self.extensions_snapshot:
+            offered["extensions"] = copy.deepcopy(self.extensions_snapshot)
+        return offered
+
+    def _stateless_routable_methods(self) -> frozenset[str]:
+        """Return every method a stateless request may be routed to."""
+        methods = {"server/discover"} | {
+            method for methods in self._stateless_features().values() for method in methods
+        }
+        if self.session_store is not None:
+            methods.add("subscriptions/listen")
+        if self._task_supervisor is not None:
+            methods.update(_TASK_METHODS)
+        return frozenset(methods)
+
+    def _stamp_stateless_result(self, method: str, result: dict) -> dict:
+        """Add resultType, and ttlMs/cacheScope for cacheable methods, to a stateless result.
+
+        Every stateless result is built through here. Values the handler
+        already set are kept.
+
+        Args:
+            method: JSON-RPC method the result answers.
+            result: Result dict returned by the handler.
+
+        Returns:
+            A copy of the result with the stateless fields filled in.
+        """
+        stamped = dict(result)
+        stamped.setdefault("resultType", "complete")
+        if method in _STATELESS_CACHEABLE_METHODS:
+            stamped.setdefault("ttlMs", 0)
+            stamped.setdefault("cacheScope", "private")
+        return stamped
+
+    def _wants_sse(self, request: Request) -> bool:
+        """Return True when the response should be SSE-framed.
+
+        True when Accept includes text/event-stream AND a session_store is configured.
+        """
+        return "text/event-stream" in request.headers.get("Accept", "") and self.session_store is not None
+
+    def _sse_headers(self, session_id_to_return: str | None) -> dict[str, str]:
+        """Build SSE response headers, including Mcp-Session-Id when present."""
+        headers: dict[str, str] = {"Cache-Control": "no-cache"}
+        if session_id_to_return:
+            headers["Mcp-Session-Id"] = session_id_to_return
+            logger.info(
+                "Including Mcp-Session-Id header in SSE response: %s",
+                session_id_to_return,
+            )
+        return headers
+
+    def _response_text(self, response: Response) -> str:
+        """Decode a Response body to text for use in an SSE data frame."""
+        raw_body = response.body
+        return bytes(raw_body).decode() if isinstance(raw_body, memoryview) else raw_body.decode()
+
+    def _hold_task(self, task: asyncio.Task[object]) -> None:
+        """Keep a strong reference to a task until it finishes.
+
+        Args:
+            task: The asyncio task to hold.
+        """
+        self._running_calls.add(task)
+        task.add_done_callback(self._running_calls.discard)
+
+    def _format_response(
+        self,
+        result: dict,
+        request_id: object,
+        request: Request,
+        session_id_to_return: str | None,
+    ) -> JSONResponse | StreamingResponse:
+        """Wrap result dict in JSON-RPC envelope, select transport format.
+
+        SSE when Accept contains text/event-stream AND session_store is not None.
+        Adds Mcp-Session-Id header when session_id_to_return is not None.
+        Paginated list methods stream the same single authoritative frame as
+        every other method: the already-paginated page plus nextCursor (when
+        present), never one frame per item.
+
+        Args:
+            result: Result dict to wrap in JSON-RPC response envelope.
+            request_id: JSON-RPC request ID for the response envelope.
+            request: FastAPI Request object for reading Accept header.
+            session_id_to_return: Session ID to include in response header, or None.
+
+        Returns:
+            StreamingResponse for SSE clients, JSONResponse otherwise.
+        """
+        response = json_rpc_response(request_id, result)
+
+        if self._wants_sse(request):
+            sse_headers = self._sse_headers(session_id_to_return)
+            result_body = self._response_text(response)
+
+            async def _single_event() -> AsyncGenerator[str]:
+                yield f"data: {result_body}\n\n"
+
+            return StreamingResponse(
+                _single_event(),
+                media_type="text/event-stream",
+                headers=sse_headers,
+            )
+
+        if session_id_to_return:
+            response.headers["Mcp-Session-Id"] = session_id_to_return
+            logger.info(
+                "Including Mcp-Session-Id header in response: %s",
+                session_id_to_return,
+            )
+
+        return response

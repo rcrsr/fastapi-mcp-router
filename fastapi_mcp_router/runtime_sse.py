@@ -1,0 +1,620 @@
+"""SSE layer of the runtime: the legacy GET stream, its event feed, and session DELETE."""
+
+import asyncio
+import json
+import logging
+from collections.abc import AsyncGenerator
+
+from fastapi import BackgroundTasks, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.responses import Response
+
+from fastapi_mcp_router.auth import (
+    _caller_identity,
+    _check_authentication,
+    _session_owner_mismatch,
+    _warn_if_owner_unset,
+)
+from fastapi_mcp_router.exceptions import MCPError
+from fastapi_mcp_router.runtime_base import _RuntimeBase
+from fastapi_mcp_router.session_store import SessionStore
+from fastapi_mcp_router.stateless import _SUPPORTED_PROTOCOL_VERSIONS, _is_stateless_request
+from fastapi_mcp_router.types import McpSessionData, SessionCreator, SessionGetter
+
+# Keep the router logger name: caplog tests and operators filter on it.
+logger = logging.getLogger("fastapi_mcp_router.router")
+
+
+_SSE_POLL_SECONDS = 1.0
+"""Seconds per legacy SSE stream tick; shutdown is noticed within one tick. Module-level so tests can shorten it."""
+_SSE_KEEPALIVE_TICKS = 30
+"""Ticks of ``_SSE_POLL_SECONDS`` between legacy SSE keepalive comments."""
+
+
+async def _cancel_pending_next(pending: asyncio.Future[tuple[int, dict]] | None) -> None:
+    """Cancel an outstanding subscriber ``__anext__`` and wait for it, so the generator can be closed.
+
+    Args:
+        pending: The in-flight ``__anext__`` future, or None.
+    """
+    if pending is not None:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+class _EventFeed:
+    """Wraps an `EventSubscriber` generator so one ``__anext__`` survives idle ticks.
+
+    Cancelling an in-flight ``__anext__`` would close the generator, so a pending
+    one is kept across ticks in which no event arrives. Without a subscriber, or
+    after it is exhausted, `next_event` just sleeps one tick.
+    """
+
+    def __init__(self, gen: AsyncGenerator[tuple[int, dict]] | None) -> None:
+        """Wrap a subscriber generator.
+
+        Args:
+            gen: The generator returned by the event subscriber, or None.
+        """
+        self.gen = gen
+        self.pending: asyncio.Future[tuple[int, dict]] | None = None
+        self.exhausted = False
+
+    async def next_event(self, timeout: float) -> tuple[int, dict] | None:
+        """Wait up to ``timeout`` seconds for the next event.
+
+        Args:
+            timeout: Seconds to wait; also the sleep length when there is no generator.
+
+        Returns:
+            The (event id, payload) pair, or None when the tick passed without one
+            (or the generator is exhausted; see ``exhausted``).
+        """
+        if self.gen is None or self.exhausted:
+            await asyncio.sleep(timeout)
+            return None
+        if self.pending is None:
+            self.pending = asyncio.ensure_future(self.gen.__anext__())
+        await asyncio.wait({self.pending}, timeout=timeout)
+        if not self.pending.done():
+            return None
+        finished, self.pending = self.pending, None
+        try:
+            return finished.result()
+        except StopAsyncIteration:
+            self.exhausted = True
+            return None
+
+    async def cancel_pending(self) -> None:
+        """Cancel the in-flight ``__anext__`` and wait for it."""
+        pending, self.pending = self.pending, None
+        await _cancel_pending_next(pending)
+
+    async def close(self) -> None:
+        """Cancel the in-flight ``__anext__`` and close the generator; safe to call again."""
+        await self.cancel_pending()
+        gen, self.gen = self.gen, None
+        if gen is not None:
+            await gen.aclose()
+
+
+def _parse_last_event_id(header: str | None, *, log: bool = False) -> int | None:
+    """Parse a Last-Event-ID header ("0" is 0, not None).
+
+    Args:
+        header: Raw header value, or None when absent.
+        log: Whether to log the resumption or an invalid value.
+
+    Returns:
+        The integer id, or None when the header is absent or not an integer.
+    """
+    if header is None:
+        return None
+    try:
+        value = int(header)
+    except ValueError:
+        if log:
+            logger.warning("Invalid Last-Event-ID header: %s", header)
+        return None
+    if log:
+        logger.info("Resuming from Last-Event-ID: %d", value)
+    return value
+
+
+async def _dequeue_or_retry(store: SessionStore, session_id: str) -> list[dict]:
+    """Dequeue queued messages, treating a store error as an empty tick.
+
+    Args:
+        store: The session store.
+        session_id: Session to dequeue from.
+
+    Returns:
+        The queued messages, or an empty list when the store raised MCPError.
+    """
+    try:
+        return await store.dequeue_messages(session_id)
+    except MCPError as e:
+        logger.warning("dequeue_messages failed for session %s, retrying next tick: %s", session_id, e)
+        return []
+
+
+class _SseRuntime(_RuntimeBase):
+    """Legacy SSE GET endpoint and session DELETE, inherited by the router runtime."""
+
+    def _method_not_allowed(self) -> JSONResponse:
+        """Build the 405 answer to GET/DELETE on a stateless protocol version.
+
+        Returns:
+            JSONResponse with status 405 and ``Allow: POST``.
+        """
+        return JSONResponse(
+            status_code=405,
+            headers={"Allow": "POST"},
+            content={"error": "method_not_allowed"},
+        )
+
+    async def handle_mcp_sse(
+        self,
+        request: Request,
+        background_tasks: BackgroundTasks,
+    ) -> JSONResponse | StreamingResponse:
+        """
+        Handle GET requests to MCP endpoint for SSE streaming.
+
+        Per MCP spec: "The client MAY issue an HTTP GET to the MCP endpoint.
+        This can be used to open an SSE stream, allowing the server to
+        communicate to the client."
+
+        When session_getter/session_creator callbacks or session_store are
+        provided, this endpoint returns an SSE stream for Streamable HTTP
+        transport. Otherwise, returns server information for stateless mode.
+
+        Args:
+            request: FastAPI Request object
+            background_tasks: FastAPI BackgroundTasks for async operations
+
+        Returns:
+            StreamingResponse with text/event-stream when session callbacks
+            or session_store provided, otherwise JSONResponse with server info
+
+        Raises:
+            401 Unauthorized when authentication fails or identity not found
+            404 Not Found when the session is terminated, expired, or unknown
+            500 Internal Server Error when session creation fails
+        """
+        logger.info("Received GET request to MCP endpoint")
+
+        if _is_stateless_request(request.headers.get("MCP-Protocol-Version"), None):
+            return self._method_not_allowed()
+
+        # Check authentication using helper function
+        api_key, bearer_token, is_valid = await _check_authentication(request, self.auth_validator)
+
+        # Require authentication: either X-API-Key or Authorization Bearer token
+        if not is_valid:
+            logger.warning("Unauthenticated GET request to MCP endpoint")
+            return self._unauthenticated_response(request)
+
+        # session_store path: require Mcp-Session-Id header, resume existing session
+        if self.session_store is not None:
+            return await self._open_store_stream(self.session_store, request, api_key, bearer_token)
+
+        # Check if callback-based session mode is active
+        if self.session_getter is None or self.session_creator is None:
+            return self._stateless_info_response()
+
+        # API key connections are stateless - SSE only available for OAuth
+        # Per MCP spec: GET must return 405 Method Not Allowed when SSE not supported
+        if bearer_token is None:
+            logger.info("API key connection - SSE not available, returning 405")
+            return JSONResponse(
+                status_code=405,
+                content={
+                    "error": "method_not_allowed",
+                    "error_description": "SSE streaming not available for API key connections. Use POST for requests.",
+                },
+            )
+
+        return await self._open_callback_stream(
+            self.session_getter, self.session_creator, request, api_key, bearer_token
+        )
+
+    def _stateless_info_response(self) -> JSONResponse:
+        """Build the GET answer of a server without session support.
+
+        Returns:
+            200 JSONResponse describing the stateless endpoint.
+        """
+        logger.info("Session callbacks not provided - returning stateless mode info")
+        return JSONResponse(
+            status_code=200,
+            content={
+                "service": "MCP Server",
+                "transport": "HTTP (stateless)",
+                "supportedVersions": list(_SUPPORTED_PROTOCOL_VERSIONS),
+                "info": (
+                    "This is an MCP (Model Context Protocol) server endpoint. "
+                    "Send POST requests with JSON-RPC 2.0 payloads."
+                ),
+                "sse": "Not supported (stateless server)",
+                "headers": {
+                    "MCP-Protocol-Version": (
+                        "Optional. Defaults to 2025-03-26 if not provided. Use '2025-06-18' for latest version."
+                    )
+                },
+                "methods": [
+                    "initialize",
+                    "tools/list",
+                    "tools/call",
+                    "ping",
+                    "notifications/initialized",
+                ],
+            },
+        )
+
+    async def _open_store_stream(
+        self,
+        store: SessionStore,
+        request: Request,
+        api_key: str | None,
+        bearer_token: str | None,
+    ) -> JSONResponse | StreamingResponse:
+        """Resume a session_store session and stream its events.
+
+        Args:
+            store: The session store.
+            request: FastAPI Request object.
+            api_key: Value from the X-API-Key header, or None.
+            bearer_token: Bearer token from the Authorization header, or None.
+
+        Returns:
+            The SSE StreamingResponse, or a 400/404 JSONResponse.
+        """
+        logger.info("session_store mode - establishing SSE stream")
+        session_id_hdr = request.headers.get("Mcp-Session-Id")
+        if not session_id_hdr:
+            logger.warning("Missing Mcp-Session-Id header for session_store GET")
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "missing_session_id",
+                    "error_description": "Mcp-Session-Id header required. Call POST initialize first.",
+                },
+            )
+        store_session = await store.get(session_id_hdr)
+        if store_session is not None and _session_owner_mismatch(
+            store_session, _caller_identity(request, api_key, bearer_token)
+        ):
+            logger.warning("Session owner mismatch on GET: %s", session_id_hdr)
+            store_session = None
+        if store_session is None:
+            logger.warning("Session not found in store: %s", session_id_hdr)
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "error": "session_not_found",
+                    "error_description": f"Session {session_id_hdr} not found or expired",
+                    "action": "reconnect",
+                },
+            )
+        store_sid = store_session.session_id
+        last_event_id = _parse_last_event_id(request.headers.get("Last-Event-ID"))
+        return StreamingResponse(
+            self._store_event_stream(store, store_sid, last_event_id),
+            media_type="text/event-stream",
+            headers={
+                "Mcp-Session-Id": store_sid,
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+            },
+        )
+
+    async def _store_event_stream(
+        self, store: SessionStore, store_sid: str, last_event_id: int | None
+    ) -> AsyncGenerator[str]:
+        r"""
+        Generate SSE events merging event_subscriber and dequeue_messages.
+
+        Polls session_store.dequeue_messages() every tick (``_SSE_POLL_SECONDS``) and
+        delivers application events from event_subscriber. Sends a
+        keepalive comment every 30s when no events arrive.
+
+        Args:
+            store: The session store to dequeue from.
+            store_sid: Session id the stream belongs to.
+            last_event_id: Last-Event-ID the client resumes from, or None.
+
+        Yields:
+            SSE-formatted strings: events as ``id: N\nevent: message\n
+            data: ...\n\n``, keepalives as ``: keepalive\n\n``.
+        """
+        logger.info("SSE stream established for session_store session: %s", store_sid)
+        yield ": SSE stream established\n\n"
+
+        feed = _EventFeed(
+            self.event_subscriber(store_sid, last_event_id) if self.event_subscriber is not None else None
+        )
+        event_counter = 0
+        keepalive_ticks = 0  # 1 tick = _SSE_POLL_SECONDS; keepalive every _SSE_KEEPALIVE_TICKS
+
+        try:
+            while self.shutdown_event is None or not self.shutdown_event.is_set():
+                event = await feed.next_event(_SSE_POLL_SECONDS)
+                if event is None:
+                    keepalive_ticks += 1
+                else:
+                    yield f"id: {event[0]}\nevent: message\ndata: {json.dumps(event[1])}\n\n"
+                    keepalive_ticks = 0
+
+                # poll dequeue_messages every 1s
+                messages = await _dequeue_or_retry(store, store_sid)
+                for msg in messages:
+                    event_counter += 1
+                    yield f"id: {event_counter}\nevent: message\ndata: {json.dumps(msg)}\n\n"
+                if messages:
+                    keepalive_ticks = 0
+
+                # Send keepalive every 30s
+                if keepalive_ticks >= _SSE_KEEPALIVE_TICKS:
+                    yield ": keepalive\n\n"
+                    keepalive_ticks = 0
+
+            # Shutdown requested — notify client and close stream.
+            await feed.cancel_pending()
+            yield ": server-shutdown\n\n"
+
+        except asyncio.CancelledError:
+            logger.info("SSE stream cancelled for session_store session: %s", store_sid)
+            raise
+        except Exception:
+            logger.exception("SSE stream fatal error for session %s", store_sid)
+            await feed.close()
+            error_payload = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32603, "message": "Internal stream error"},
+                }
+            )
+            yield f"event: error\ndata: {error_payload}\n\n"
+        finally:
+            # Also runs on GeneratorExit when the stream is closed at a yield.
+            await feed.close()
+
+    async def _open_callback_stream(
+        self,
+        session_getter: SessionGetter,
+        session_creator: SessionCreator,
+        request: Request,
+        api_key: str | None,
+        bearer_token: str,
+    ) -> JSONResponse | StreamingResponse:
+        """Resume or create a callback-managed session for an OAuth caller and stream its events.
+
+        Args:
+            session_getter: Callback returning session data by id.
+            session_creator: Callback creating a session for an identity.
+            request: FastAPI Request object.
+            api_key: Value from the X-API-Key header, or None.
+            bearer_token: Bearer token from the Authorization header.
+
+        Returns:
+            The SSE StreamingResponse, or an error JSONResponse.
+        """
+        logger.info("OAuth connection - establishing SSE stream")
+        caller = _caller_identity(request, api_key, bearer_token)
+        session_id_header = request.headers.get("Mcp-Session-Id")
+        if session_id_header:
+            outcome = await self._resume_callback_session(session_getter, session_id_header, caller)
+        else:
+            created = await self._create_callback_session(
+                session_getter, session_creator, request, caller, via_initialize=False
+            )
+            outcome = created if isinstance(created, JSONResponse) else created[1]
+        if isinstance(outcome, JSONResponse):
+            return outcome
+        last_event_id = _parse_last_event_id(request.headers.get("Last-Event-ID"), log=True)
+        return StreamingResponse(
+            self._callback_event_stream(outcome.session_id, last_event_id),
+            media_type="text/event-stream",
+            headers={
+                "Mcp-Session-Id": outcome.session_id,
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+            },
+        )
+
+    async def _resume_callback_session(
+        self,
+        session_getter: SessionGetter,
+        session_id_header: str,
+        caller: str | None,
+    ) -> McpSessionData | JSONResponse:
+        """Look up the session a GET resumes.
+
+        Args:
+            session_getter: Callback returning session data by id.
+            session_id_header: Mcp-Session-Id header value.
+            caller: Caller identity checked against the session owner.
+
+        Returns:
+            The session data, or a 404 JSONResponse when it is unknown, expired, or owned by another caller.
+        """
+        logger.info("Attempting to resume session: %s", session_id_header)
+        session_data = await session_getter(session_id_header)
+        if session_data is not None and _session_owner_mismatch(session_data, caller):
+            logger.warning("Session owner mismatch on GET: %s", session_id_header)
+            session_data = None
+        if session_data is None:
+            logger.warning("Session not found or expired: %s", session_id_header)
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "error": "session_expired",
+                    "error_description": f"Session {session_id_header} expired or not found",
+                    "action": "reconnect",
+                },
+            )
+        logger.info("Session resumed: %s", session_id_header)
+        return session_data
+
+    def _no_identity_response(self, request: Request) -> JSONResponse:
+        """Build the 401 answer for a session request whose auth validator set no identity.
+
+        Args:
+            request: FastAPI Request object (used to derive the base URL).
+
+        Returns:
+            401 JSONResponse, with a resource_metadata challenge when oauth_resource_metadata is configured.
+        """
+        logger.warning("Cannot create session: neither oauth_client_id nor connection_id found in request.state")
+        logger.warning(
+            "Auth validator must set request.state.oauth_client_id (OAuth) or request.state.connection_id (API key)"
+        )
+        headers: dict[str, str] = {}
+        if self.oauth_resource_metadata is not None:
+            resource_metadata_url = f"{self._get_base_url(request)}/.well-known/oauth-protected-resource"
+            headers["WWW-Authenticate"] = f'Bearer resource_metadata="{resource_metadata_url}"'
+        return JSONResponse(
+            status_code=401,
+            headers=headers,
+            content={
+                "error": "unauthorized",
+                "error_description": "Authentication succeeded but no associated identity found",
+            },
+        )
+
+    async def _create_callback_session(
+        self,
+        session_getter: SessionGetter,
+        session_creator: SessionCreator,
+        request: Request,
+        caller: str | None,
+        *,
+        via_initialize: bool,
+    ) -> tuple[str, McpSessionData] | JSONResponse:
+        """Create a session for the identity the auth validator set on request.state.
+
+        Args:
+            session_getter: Callback returning session data by id.
+            session_creator: Callback creating a session for an identity.
+            request: FastAPI Request object.
+            caller: Caller identity recorded as the owner check.
+            via_initialize: Whether an initialize request (not a GET) triggers the creation; only changes log text.
+
+        Returns:
+            The id the creator returned with the new session data, or a 401 JSONResponse when no identity was set,
+            or 500 when it cannot be read back.
+        """
+        suffix = " via initialize" if via_initialize else ""
+        # Auth validator sets either oauth_client_id (OAuth) or connection_id (API key)
+        oauth_client_id = getattr(request.state, "oauth_client_id", None)
+        connection_id = getattr(request.state, "connection_id", None)
+        identifier = oauth_client_id or connection_id
+        if identifier is None:
+            return self._no_identity_response(request)
+
+        auth_type = "oauth_client" if oauth_client_id else "connection"
+        logger.info("Creating new session for %s: %s%s", auth_type, identifier, suffix)
+        session_id = await session_creator(oauth_client_id, connection_id)
+
+        # Fetch newly created session data
+        session_data = await session_getter(session_id)
+        if session_data is None:
+            logger.error("Failed to retrieve newly created session: %s", session_id)
+            return JSONResponse(
+                status_code=500,
+                content={
+                    "error": "internal_error",
+                    "error_description": "Failed to create session",
+                },
+            )
+        _warn_if_owner_unset(session_data, caller)
+        logger.info("New session created%s: %s", suffix, session_id)
+        return session_id, session_data
+
+    async def _callback_event_stream(self, session_id: str, last_event_id: int | None) -> AsyncGenerator[str]:
+        r"""
+        Generate SSE events for the client.
+
+        Delivers application events from event_subscriber alongside
+        30-second keepalive comments. The keepalive timer resets each
+        time an application event is delivered.
+
+        Args:
+            session_id: Id of the session the stream belongs to.
+            last_event_id: Last-Event-ID the client resumes from, or None.
+
+        Yields:
+            SSE-formatted strings: application events as
+            ``id: N\nevent: message\ndata: ...\n\n``, or keepalive
+            comments as ``: keepalive\n\n``.
+        """
+        logger.info("SSE stream established for session: %s", session_id)
+        yield ": SSE stream established\n\n"
+
+        feed = _EventFeed(
+            self.event_subscriber(session_id, last_event_id) if self.event_subscriber is not None else None
+        )
+        try:
+            keepalive_ticks = 0
+            while self.shutdown_event is None or not self.shutdown_event.is_set():
+                event = await feed.next_event(_SSE_POLL_SECONDS)
+                if event is not None:
+                    yield f"id: {event[0]}\nevent: message\ndata: {json.dumps(event[1])}\n\n"
+                    keepalive_ticks = 0
+                    continue
+                if feed.exhausted:
+                    # empty or exhausted generator — close stream cleanly.
+                    break
+                keepalive_ticks += 1
+                # 30s elapsed without an event — send keepalive.
+                if keepalive_ticks >= _SSE_KEEPALIVE_TICKS:
+                    yield ": keepalive\n\n"
+                    keepalive_ticks = 0
+
+            # Shutdown requested — notify client and close stream.
+            if self.shutdown_event is not None and self.shutdown_event.is_set():
+                await feed.cancel_pending()
+                yield ": server-shutdown\n\n"
+        except asyncio.CancelledError:
+            # client disconnected — log session ID, do not crash.
+            logger.info("SSE stream cancelled for session: %s", session_id)
+            raise
+        finally:
+            # Also runs on GeneratorExit when the stream is closed at a yield.
+            await feed.close()
+
+    async def delete_mcp_session(self, request: Request) -> Response:
+        """
+        Delete an MCP session by session ID.
+
+        Args:
+            request: FastAPI Request object containing Mcp-Session-Id header
+
+        Returns:
+            204 No Content on successful deletion.
+            404 Not Found when session_store absent or session not found.
+            405 Method Not Allowed (Allow: POST) on a stateless protocol version.
+            401 Unauthorized when authentication is missing or invalid.
+        """
+        if _is_stateless_request(request.headers.get("MCP-Protocol-Version"), None):
+            return self._method_not_allowed()
+        _api_key, _bearer_token, is_valid = await _check_authentication(request, self.auth_validator)
+        if not is_valid:
+            logger.warning("Unauthenticated DELETE request to MCP endpoint")
+            return self._unauthenticated_response(request)
+        if self.session_store is None:
+            return JSONResponse(status_code=404, content={"error": "session_not_found"})
+        session_id_hdr = request.headers.get("Mcp-Session-Id")
+        if not session_id_hdr:
+            return JSONResponse(status_code=404, content={"error": "session_not_found"})
+        found = await self.session_store.get(session_id_hdr)
+        if found is not None and _session_owner_mismatch(found, _caller_identity(request, _api_key, _bearer_token)):
+            logger.warning("Session owner mismatch on DELETE: %s", session_id_hdr)
+            found = None
+        if found is None:
+            return JSONResponse(status_code=404, content={"error": "session_not_found"})
+        await self.session_store.delete(session_id_hdr)
+        logger.info("Session deleted: %s", session_id_hdr)
+        return Response(status_code=204)

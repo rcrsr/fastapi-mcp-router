@@ -5,13 +5,10 @@
 set -euo pipefail
 
 DEFAULT_CAP=1500
-declare -A BASELINE=(
-  [fastapi_mcp_router/router.py]=5554
-  [fastapi_mcp_router/session.py]=1538
-)
+declare -A BASELINE=()
 
 status=0
-for file in "${!BASELINE[@]}"; do
+for file in ${BASELINE[@]+"${!BASELINE[@]}"}; do
   if [[ ! -f "$file" ]]; then
     echo "$file: listed in BASELINE but missing. Remove its entry."
     status=1

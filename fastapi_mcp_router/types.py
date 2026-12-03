@@ -770,3 +770,13 @@ class TelemetryConfig:
             raise ValueError(
                 "TelemetryConfig.extract_baggage=True requires extract_trace_context=True and enabled=True."
             )
+
+
+# Type alias for authentication validator callback
+AuthValidator = Callable[[str | None, str | None], Awaitable[object]]
+# Type aliases for session management callbacks
+SessionGetter = Callable[[str], Awaitable[McpSessionData | None]]
+SessionCreator = Callable[[UUID | None, UUID | None], Awaitable[str]]
+# Type alias for tool filtering callback
+# (is_oauth) -> excluded_tool_names or None
+ToolFilter = Callable[[bool], list[str] | None]

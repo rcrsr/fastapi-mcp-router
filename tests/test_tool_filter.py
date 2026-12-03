@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from pydantic import Field
 
 from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, create_mcp_router
-from fastapi_mcp_router.router import handle_tools_call
+from fastapi_mcp_router.methods import handle_tools_call
 
 BEARER = {"Authorization": "Bearer tok"}
 API_KEY = {"X-API-Key": "key"}
