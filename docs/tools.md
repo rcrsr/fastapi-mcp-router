@@ -250,6 +250,8 @@ Tool raises MCPError   -->  JSON-RPC error response  -->  Request terminates
 Tool raises Exception  -->  Wrapped as MCPError -32603  -->  Request terminates
 ```
 
+An unhandled exception reaches the client as `-32603` with the fixed message `Tool execution failed`. The exception text and traceback go to the server log only, so internal details do not leak to clients. To show the client a message, raise `ToolError` (recoverable) or `MCPError` (protocol error) with the text you want.
+
 Invalid arguments:
 
 - **Validation:** Tools with a generated schema validate arguments in Pydantic lax mode (`True` passes for an `int`, `"yes"` for a `bool`). The handler receives validated types (`BaseModel` instances, `Enum` members, tuples).
