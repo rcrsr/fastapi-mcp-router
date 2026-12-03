@@ -1,6 +1,8 @@
 ---
 paths:
   - "fastapi_mcp_router/router.py"
+  - "fastapi_mcp_router/stateless.py"
+  - "fastapi_mcp_router/methods.py"
   - "fastapi_mcp_router/session.py"
   - "fastapi_mcp_router/tasks.py"
   - "fastapi_mcp_router/telemetry.py"
@@ -19,7 +21,7 @@ paths:
 
 - No `initialize` or session. Requests are classified per request in `_is_stateless_request` (>= 2026-07-28, or a non-date version with `_meta` protocolVersion).
 - `_stateless_rejection` validates: 400 for validation errors, 404 `-32601` for unroutable methods, `-32021` is 400 before any SSE frame, other errors 200. GET and DELETE return 405.
-- `server/discover` is a branch in `_dispatch_method`. Results carry `resultType`, plus `ttlMs`/`cacheScope` on cacheable methods.
+- `server/discover` is an entry in the method-to-handler table that `_dispatch_method` routes through. Results carry `resultType`, plus `ttlMs`/`cacheScope` on cacheable methods.
 - `x-mcp-header` is validated at registration and checked against `Mcp-Param-*` headers.
 
 ## ToolContext and MRTR (SEP-2322)

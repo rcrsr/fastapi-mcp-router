@@ -1,5 +1,5 @@
 """
-Unit and integration tests for the content-block builder in fastapi_mcp_router.router.
+Unit and integration tests for the content-block builder in fastapi_mcp_router.methods.
 
 Unit tests cover build_content_block: wire shapes for text/image/audio/resource_link
 (emitted regardless of negotiated protocol version, since none of these types
@@ -22,8 +22,8 @@ from pydantic import ValidationError
 
 from fastapi_mcp_router import create_mcp_router
 from fastapi_mcp_router.exceptions import MCPError
+from fastapi_mcp_router.methods import build_content_block, handle_tools_call
 from fastapi_mcp_router.registry import MCPToolRegistry
-from fastapi_mcp_router.router import build_content_block, handle_tools_call
 from fastapi_mcp_router.types import (
     AudioContent,
     EmbeddedResource,

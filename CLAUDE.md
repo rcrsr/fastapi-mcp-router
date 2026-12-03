@@ -25,8 +25,9 @@ uv run pytest --no-cov
 # Build package
 uv run python -m build
 
-# Lint, format, type check (same commands CI runs)
-uv run ruff check . && uv run ruff format --check . && uv run ty check .
+# Lint, format, type check, import boundaries, module length (same commands CI runs)
+uv run ruff check . && uv run ruff format --check . && uv run ty check . \
+  && uv run tach check --exact && bash scripts/check-module-length.sh
 
 # MCP conformance suite: spec 2025-11-25 and 2025-06-18, plus the 2026-07-28 requirements run (needs Node.js)
 bash conformance/run.sh
@@ -37,33 +38,22 @@ uv run lefthook install
 
 No Makefile exists. The venv is managed by `uv` — use `uv run` to execute commands.
 
-Git hooks live in `lefthook.yml`: pre-commit runs ruff on staged files, commit-msg enforces a conventional prefix (`feat:`, `fix:`, `docs:`, `ci:`, ...), pre-push runs ty, pytest, and the conformance suite.
+Git hooks in `lefthook.yml` run the same checks as CI: lint and boundaries on commit, a conventional commit prefix, and ty, tests, and conformance on push.
 
 ## Architecture
 
-Dependency flow is downward from `router.py`; leaf modules (`protocol.py`, `types.py`, `exceptions.py`, `telemetry.py`) import no internal modules; never import upward at module top level.
+Imports flow downward from `router.py` to the leaf modules. `tach.toml` is the source of truth for allowed imports; change it in the same PR as the code. Keep `fastapi_mcp_router/` flat: no sub-packages, no `utils`/`helpers` modules; put code in the module that owns the concern. Complexity, module length, and `typing.Any` are capped by ruff and `scripts/check-module-length.sh`: split code instead of adding `# noqa` or raising a cap.
 
-Keep `fastapi_mcp_router/` flat: no sub-packages and no `utils`/`helpers` modules; add code to the module that owns the concern.
+- **router.py**: `create_mcp_router()`, `MCPRouter`, and the private `_McpRuntime` that serves the endpoints and dispatches MCP methods.
+- **methods.py**: per-method handlers and result shaping.
+- **stateless.py**: protocol version negotiation and 2026-07-28 stateless request validation.
+- **registry.py**: tool registration, schema generation, argument validation, dependency injection.
+- **session.py**: session stores, `SamplingManager`, and `ToolContext`.
+- **tasks.py**: task stores and `_TaskSupervisor`, which runs tasks and syncs cancels and answers across workers through the store.
+- **resources.py**, **prompts.py**: resource and prompt registries.
+- **types.py**, **exceptions.py**, **protocol.py**, **telemetry.py**, **_version.py**: leaf modules for models, errors, JSON-RPC formatting, optional OTel, and the package version.
 
-**router.py** — `create_mcp_router()` factory and `MCPRouter` class. Dispatches inbound MCP methods (plus outbound `sampling/createMessage` and `elicitation/create`). Streamable HTTP POST returns `JSONResponse` or `StreamingResponse` based on `Accept` header. `legacy_sse=True` registers GET endpoint for backward compatibility. OTel instrumentation via `telemetry.py`.
-
-**registry.py** — `MCPToolRegistry` stores tool definitions registered via `@registry.tool()` decorator. Auto-generates JSON schemas from function signatures using Pydantic `TypeAdapter`. Filters out FastAPI `Depends()`, `Request`, and `BackgroundTasks` parameters from schemas. Validates and coerces arguments for generated-schema tools (not `input_schema` tools).
-
-**telemetry.py** — Leaf module with zero internal imports. Wraps optional `opentelemetry-api` behind try/except ImportError. Exports `get_tracer()` and `get_meter()`.
-
-**protocol.py** — Pure functions for formatting JSON-RPC 2.0 responses and errors.
-
-**types.py** — Pydantic models: `TextContent`, `ImageContent`, `AudioContent`, `ResourceLinkContent`, `EmbeddedResource`, `ToolResponse`, `ServerInfo`, `ServerIcon`, `McpSessionData`, plus the frozen `StatelessConfig` and `TelemetryConfig` dataclasses.
-
-**exceptions.py** — `MCPError` (protocol-level, JSON-RPC error codes -32700 to -32603) vs `ToolError` (business logic, returns `isError: true` so LLM can recover). `TaskExistsError` (a `ValueError`) is raised by `TaskStore.create` for a duplicate task id.
-
-**tasks.py** — `TASKS_EXTENSION`, `TaskConfig`, `TaskRecord`, `TaskStore` ABC (`create`, `get`, `update` with compare-and-set on `revision`), `InMemoryTaskStore`, the elicitation/sampling/roots answer validators, and `_TaskSupervisor`: applies `tasks/*` operations to the store and keeps process-local runner handles, pending input futures, and a per-task watcher that polls the store about once per second: it cancels on shutdown or expiry, stops the runner when the record is gone or cancelled elsewhere, and wakes input waits answered by another worker, reporting those remote cancels and answers through `on_change` so streams on the handler's worker see them. Bound to the caller, capped by `TaskConfig.max_per_caller` per store.
-
-**session.py** — `SessionStore` ABC, `InMemorySessionStore`, `RedisSessionStore`, `SamplingManager`, `ToolContext` (injected per-request handle for progress, log, sample, elicit, elicit_url, list_roots, start_task).
-
-**resources.py** — `ResourceRegistry`, `ResourceProvider` ABC, `FileResourceProvider`.
-
-**prompts.py** — `PromptRegistry` with auto-generated argument metadata.
+`MCPError` is a protocol error (JSON-RPC error codes); `ToolError` is a business error returned as `isError: true` so the LLM can recover.
 
 ## Key Patterns
 
@@ -76,7 +66,6 @@ Keep `fastapi_mcp_router/` flat: no sub-packages and no `utils`/`helpers` module
 - A shared `TaskStore` shares task records; any worker serves `tasks/*`, and the handler's worker picks up cancels and answers by polling `get` (about 1 s). The handler and `notifications/tasks` stay in that worker.
 - `outputSchema`/`structuredContent` are omitted below 2025-06-18; non-object ones only on 2026-07-28+.
 - A setting of a multi-setting feature goes in its config object; top-level kwargs appear in both create_mcp_router and MCPRouter, enforced by the parity test.
-- Prefer `object` over `Any` in new annotations (a few existing `Any` uses remain).
 
 ## Testing
 

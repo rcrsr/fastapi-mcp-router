@@ -11,6 +11,12 @@ pre-commit:
     - name: ruff format
       glob: "**/*.py"
       run: uv run ruff format --check {staged_files}
+    - name: import boundaries
+      glob: "{fastapi_mcp_router/*.py,tach.toml}"
+      run: uv run tach check --exact
+    - name: module length
+      glob: "{fastapi_mcp_router/*.py,scripts/check-module-length.sh}"
+      run: bash scripts/check-module-length.sh
 
 commit-msg:
   jobs:
