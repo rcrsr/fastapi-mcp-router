@@ -21,6 +21,7 @@ from fastapi_mcp_router import (
     MCPError,
     MCPRouter,
     MCPToolRegistry,
+    TaskConfig,
     TaskExistsError,
     TaskRecord,
     ToolContext,
@@ -46,7 +47,7 @@ def _roots(name: str) -> dict[str, object]:
 
 
 def _new_supervisor(
-    *, max_tasks_per_caller: int | None = None, store: InMemoryTaskStore | None = None
+    *, max_per_caller: int | None = None, store: InMemoryTaskStore | None = None
 ) -> tuple[_TaskSupervisor, list[_Event]]:
     events: list[_Event] = []
 
@@ -55,7 +56,7 @@ def _new_supervisor(
 
     supervisor = _TaskSupervisor(
         store if store is not None else InMemoryTaskStore(),
-        max_tasks_per_caller=max_tasks_per_caller,
+        max_per_caller=max_per_caller,
         shutdown_event=None,
         on_change=record_event,
     )
@@ -380,7 +381,7 @@ async def test_expired_task_is_unknown_and_its_runner_is_cancelled_without_a_not
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_start_rejects_past_the_per_caller_cap_and_frees_slots_when_terminal():
-    supervisor, _ = _new_supervisor(max_tasks_per_caller=2)
+    supervisor, _ = _new_supervisor(max_per_caller=2)
     first, _ = await _start(supervisor)
     await _start(supervisor)
 
@@ -397,7 +398,7 @@ async def test_start_rejects_past_the_per_caller_cap_and_frees_slots_when_termin
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_start_rejects_when_active_tasks_hit_the_cap_even_with_finished_records():
-    supervisor, _ = _new_supervisor(max_tasks_per_caller=1)
+    supervisor, _ = _new_supervisor(max_per_caller=1)
     done, _ = await _start(supervisor)
     await supervisor.finish(done.task_id, "completed", result={})
     await _start(supervisor)
@@ -1523,7 +1524,7 @@ async def test_caller_cancelled_in_the_escalation_turn_leaves_the_task_running_t
             raise
         return "done"
 
-    async with _tool_client(registry, {_TASKS_KEY: {}}, task_store=store) as client:
+    async with _tool_client(registry, {_TASKS_KEY: {}}, tasks=TaskConfig(store=store)) as client:
         post = asyncio.ensure_future(_call(client, "work"))
         holder["post"] = post
         with pytest.raises(asyncio.CancelledError):
@@ -1558,10 +1559,10 @@ async def test_handler_that_swallows_the_input_signal_before_start_task_still_re
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("value", [0, -1, True, "5"])
-def test_invalid_max_tasks_per_caller_is_rejected(value):
-    with pytest.raises(ValueError, match="max_tasks_per_caller"):
-        create_mcp_router(MCPToolRegistry(), max_tasks_per_caller=value)
+@pytest.mark.parametrize("value", [0, -1, True, "5", 1.5])
+def test_invalid_max_per_caller_is_rejected_at_config_construction(value: object) -> None:
+    with pytest.raises(ValueError, match=r"TaskConfig\.max_per_caller"):
+        TaskConfig(max_per_caller=value)  # ty: ignore[invalid-argument-type]
 
 
 @pytest.mark.integration
@@ -1570,7 +1571,7 @@ async def test_failure_recording_the_result_fails_the_task_with_internal_error()
     gate = asyncio.Event()
     gate.set()
     async with _tool_client(
-        _escalating_registry(gate), {_TASKS_KEY: {}}, task_store=_CompletedWriteFailsTaskStore()
+        _escalating_registry(gate), {_TASKS_KEY: {}}, tasks=TaskConfig(store=_CompletedWriteFailsTaskStore())
     ) as client:
         task_id = (await _call(client, "work")).json()["result"]["taskId"]
         failed = await _wait_for_status(client, task_id, "failed")
@@ -1602,7 +1603,9 @@ async def test_store_errors_on_terminal_writes_leave_no_unretrieved_runner_excep
             raise outcome
         return "done"
 
-    async with _tool_client(registry, {_TASKS_KEY: {}}, task_store=_TerminalWritesFailTaskStore()) as client:
+    async with _tool_client(
+        registry, {_TASKS_KEY: {}}, tasks=TaskConfig(store=_TerminalWritesFailTaskStore())
+    ) as client:
         response = await _call(client, "work")
         for _ in range(20):
             await asyncio.sleep(0)
@@ -1617,7 +1620,9 @@ async def test_store_errors_on_terminal_writes_leave_no_unretrieved_runner_excep
 @pytest.mark.asyncio
 async def test_start_task_over_the_cap_fails_the_call_with_the_cap_error():
     gate = asyncio.Event()
-    router = create_mcp_router(_escalating_registry(gate), extensions={_TASKS_KEY: {}}, max_tasks_per_caller=1)
+    router = create_mcp_router(
+        _escalating_registry(gate), extensions={_TASKS_KEY: {}}, tasks=TaskConfig(max_per_caller=1)
+    )
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
@@ -1740,7 +1745,7 @@ def _ask_one_registry() -> MCPToolRegistry:
 @pytest.mark.asyncio
 async def test_store_sees_working_input_required_working_completed_over_http():
     store = _RecordingTaskStore()
-    async with _tool_client(_ask_one_registry(), {_TASKS_KEY: {}}, task_store=store) as client:
+    async with _tool_client(_ask_one_registry(), {_TASKS_KEY: {}}, tasks=TaskConfig(store=store)) as client:
         task_id = (await _call(client, "ask_one", caps=_FULL_CAPS)).json()["result"]["taskId"]
         await _wait_for_status(client, task_id, "input_required", caps=_FULL_CAPS)
         await _rpc(
@@ -1755,7 +1760,9 @@ async def test_store_sees_working_input_required_working_completed_over_http():
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_rewritten_store_values_reach_tasks_get_and_the_handler():
-    async with _tool_client(_ask_one_registry(), {_TASKS_KEY: {}}, task_store=_RewritingTaskStore()) as client:
+    async with _tool_client(
+        _ask_one_registry(), {_TASKS_KEY: {}}, tasks=TaskConfig(store=_RewritingTaskStore())
+    ) as client:
         task_id = (await _call(client, "ask_one", caps=_FULL_CAPS)).json()["result"]["taskId"]
         await _wait_for_status(client, task_id, "input_required", caps=_FULL_CAPS)
         await _rpc(
@@ -1772,14 +1779,18 @@ async def test_active_task_cap_is_counted_by_the_shared_store_not_by_the_router(
     gate = asyncio.Event()
     shared = InMemoryTaskStore()
     async with (
-        _tool_client(_escalating_registry(gate), {_TASKS_KEY: {}}, task_store=shared, max_tasks_per_caller=1) as first,
-        _tool_client(_escalating_registry(gate), {_TASKS_KEY: {}}, task_store=shared, max_tasks_per_caller=1) as second,
+        _tool_client(
+            _escalating_registry(gate), {_TASKS_KEY: {}}, tasks=TaskConfig(store=shared, max_per_caller=1)
+        ) as first,
+        _tool_client(
+            _escalating_registry(gate), {_TASKS_KEY: {}}, tasks=TaskConfig(store=shared, max_per_caller=1)
+        ) as second,
     ):
         started = await _call(first, "work")
         refused = await _call(second, "work")
         gate.set()
     async with _tool_client(
-        _escalating_registry(gate), {_TASKS_KEY: {}}, task_store=_FullTaskStore(), max_tasks_per_caller=None
+        _escalating_registry(gate), {_TASKS_KEY: {}}, tasks=TaskConfig(store=_FullTaskStore(), max_per_caller=None)
     ) as client:
         store_refused = await _call(client, "work")
 
@@ -1813,7 +1824,7 @@ async def test_terminal_write_happens_on_the_handler_task(outcome, status):
             raise outcome
         return "done"
 
-    async with _tool_client(registry, {_TASKS_KEY: {}}, task_store=store) as client:
+    async with _tool_client(registry, {_TASKS_KEY: {}}, tasks=TaskConfig(store=store)) as client:
         task_id = (await _call(client, "work")).json()["result"]["taskId"]
         await _wait_for_status(client, task_id, status)
 
@@ -1823,13 +1834,14 @@ async def test_terminal_write_happens_on_the_handler_task(outcome, status):
 
 
 @pytest.mark.unit
-def test_task_store_without_the_tasks_extension_is_rejected_by_both_factories():
-    with pytest.raises(ValueError, match="task_store"):
-        create_mcp_router(MCPToolRegistry(), task_store=InMemoryTaskStore())
-    with pytest.raises(ValueError, match="task_store"):
-        MCPRouter(task_store=InMemoryTaskStore())
-    with pytest.raises(ValueError, match="task_store"):
-        MCPRouter(extensions={"example.com/other": {}}, task_store=InMemoryTaskStore())
+def test_tasks_config_without_the_tasks_extension_is_rejected_by_both_factories():
+    config = TaskConfig(store=InMemoryTaskStore())
+    with pytest.raises(ValueError, match="tasks requires"):
+        create_mcp_router(MCPToolRegistry(), tasks=config)
+    with pytest.raises(ValueError, match="tasks requires"):
+        MCPRouter(tasks=config)
+    with pytest.raises(ValueError, match="tasks requires"):
+        MCPRouter(extensions={"example.com/other": {}}, tasks=config)
 
 
 @pytest.mark.unit
@@ -2070,7 +2082,7 @@ async def test_cancelled_create_that_never_stored_is_tolerated_silently(caplog: 
 @pytest.mark.asyncio
 async def test_cancelled_create_frees_the_owner_slot():
     store = _SuspendingCreateTaskStore(store_first=True)
-    supervisor = _supervisor_over(store, max_tasks_per_caller=1)
+    supervisor = _supervisor_over(store, max_per_caller=1)
     runner = _idle_runner()
     start = asyncio.ensure_future(supervisor.start("a", runner))
     await asyncio.wait_for(store.suspended.wait(), timeout=2)
@@ -2194,7 +2206,7 @@ async def test_caller_cancellation_during_router_task_create_cancels_the_record(
         await ctx.start_task()
         return "done"
 
-    async with _tool_client(registry, {_TASKS_KEY: {}}, task_store=store) as client:
+    async with _tool_client(registry, {_TASKS_KEY: {}}, tasks=TaskConfig(store=store)) as client:
         post = asyncio.ensure_future(_call(client, "work"))
         await asyncio.wait_for(store.suspended.wait(), timeout=2)
         post.cancel()

@@ -1,6 +1,6 @@
 # API Reference
 
-Complete reference for all 30 public exports from `fastapi_mcp_router`.
+Complete reference for all 36 public exports from `fastapi_mcp_router`.
 
 ## MCPRouter
 
@@ -28,12 +28,9 @@ MCPRouter(
     sampling_enabled: bool = False,
     completion_handler: Callable[..., Awaitable[object]] | None = None,
     legacy_sse: bool = False,
-    enable_telemetry: bool = True,
-    request_state_secret: str | bytes | None = None,
-    request_state_ttl_seconds: int = 300,
-    max_listen_streams_per_caller: int | None = 10,
-    max_tasks_per_caller: int | None = 100,
-    task_store: TaskStore | None = None,
+    stateless: StatelessConfig | None = None,
+    tasks: TaskConfig | None = None,
+    telemetry: TelemetryConfig | None = None,
     extensions: dict[str, dict[str, object]] | None = None,
 )
 ```
@@ -55,23 +52,17 @@ All parameters are keyword-only.
 | `sampling_enabled` | `bool` | `False` | Enable server-to-client sampling |
 | `completion_handler` | `Callable[..., Awaitable[object]] \| None` | `None` | Async `(ref, argument)` callback serving `completion/complete`; its presence advertises the `completions` capability on `server/discover` |
 | `legacy_sse` | `bool` | `False` | Register GET endpoint for legacy SSE transport |
-| `enable_telemetry` | `bool` | `True` | Emit OTel spans and counters when `opentelemetry-api` is installed |
-| `extract_trace_context` | `bool` | `True` | Use `traceparent` and `tracestate` from `tools/call` `params._meta` as the parent of the tool span. These values are client-controlled; set `False` for untrusted clients |
-| `extract_baggage` | `bool` | `False` | Also extract `baggage` from `params._meta` (it propagates to downstream services, so it is opt-in); only applies when `extract_trace_context` and `enable_telemetry` are true |
-| `request_state_secret` | `str \| bytes \| None` | `None` | HMAC key (at least 32 bytes; `str` is UTF-8 encoded) signing `requestState` for `2026-07-28` input-required results. `None` generates a random key per router and logs a warning on the first input-required result; set it for multi-worker and Lambda deployments |
-| `request_state_ttl_seconds` | `int` | `300` | Seconds a `requestState` stays valid. Tokens are signed, not encrypted (elicited content is readable by anyone who sees the token) and not single-use, so handlers must treat replayed answers as possibly stale |
-| `max_listen_streams_per_caller` | `int \| None` | `10` | Maximum open `subscriptions/listen` streams per caller (anonymous callers share one count); `None` is unlimited. Over the limit the request fails with `-32000` at HTTP 429. Counted per process (per worker), not across workers |
-| `max_tasks_per_caller` | `int \| None` | `100` | Maximum non-terminal tasks one caller may hold when the tasks extension is enabled (anonymous callers share one count); `None` is unlimited. Over the limit `ctx.start_task()` raises `MCPError` `-32000`. Each caller also retains at most twice this many records (finished ones are evicted oldest first, and only active tasks cause rejection). Counted per task store (per process with the default) |
-| `task_store` | `TaskStore \| None` | `None` | Where task records live when the tasks extension is enabled. `None` uses a new `InMemoryTaskStore`, so tasks are per process. Requires the `TASKS_EXTENSION` key in `extensions`. Only task state is shared through a custom store; see [Tasks extension](#tasks-extension-iomodelcontextprotocoltasks) |
+| `stateless` | `StatelessConfig \| None` | `None` | Stateless request handling settings; see [StatelessConfig](#statelessconfig). `None` uses the defaults |
+| `tasks` | `TaskConfig \| None` | `None` | Tasks extension settings; see [TaskConfig](#taskconfig). Requires the `TASKS_EXTENSION` key in `extensions` |
+| `telemetry` | `TelemetryConfig \| None` | `None` | OpenTelemetry settings; see [TelemetryConfig](#telemetryconfig). `None` uses the defaults |
 | `extensions` | `dict[str, dict[str, object]] \| None` | `None` | Extension settings keyed by extension identifier, advertised as `capabilities.extensions` in `server/discover` and in `initialize` (except the tasks key, which `initialize` omits). Deep-copied at construction. `None` or `{}` omits `capabilities.extensions` entirely |
 
 **Raises:**
+- `ValueError` if both `session_store` and `session_getter` are provided
 - `ValueError` if `sampling_enabled=True` and `session_store` is `None`
-- `ValueError` if `request_state_secret` is shorter than 32 bytes
-- `ValueError` if `request_state_ttl_seconds` is not greater than 0
-- `ValueError` if `max_listen_streams_per_caller` is not a positive int or `None`
-- `ValueError` if `max_tasks_per_caller` is not a positive int or `None`
-- `ValueError` if `task_store` is given without the `TASKS_EXTENSION` key in `extensions`
+- `ValueError` if `oauth_resource_metadata` is missing `resource` or `authorization_servers`
+- `ValueError` if `tasks` is given without the `TASKS_EXTENSION` key in `extensions`
+- `ValueError` if `stateless.max_listen_streams_per_caller` is explicitly set (any value) and `session_store` is `None`
 - `ValueError` if `extensions` is not a dict or `None`, a key is not a non-empty string, a value is not a dict, or the mapping is not JSON-serializable
 
 ### Methods
@@ -225,6 +216,60 @@ async def on_report_change() -> None:
 
 ---
 
+## StatelessConfig
+
+```python
+from fastapi_mcp_router import StatelessConfig
+```
+
+Frozen keyword-only dataclass grouping settings for stateless (`2026-07-28`) request handling. Pass it as `stateless=` to `MCPRouter` or `create_mcp_router()`.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `request_state_secret` | `str \| bytes \| None` | `None` | HMAC key (at least 32 bytes; `str` is UTF-8 encoded; reads back as immutable `bytes`) signing `requestState` for `2026-07-28` input-required results. `None` generates a random key per router and logs a warning on the first input-required result; set it for multi-worker and Lambda deployments |
+| `request_state_ttl_seconds` | `int` | `300` | Seconds a `requestState` stays valid. Tokens are signed, not encrypted (elicited content is readable by anyone who sees the token) and not single-use, so handlers must treat replayed answers as possibly stale |
+| `max_listen_streams_per_caller` | `int \| None` | `10` | Maximum open `subscriptions/listen` streams per caller (anonymous callers share one count); `None` is unlimited. Over the limit the request fails with `-32000` at HTTP 429. Counted per process (per worker), not across workers. Requires `session_store` |
+
+**Raises** at construction:
+- `ValueError` if `request_state_secret` is shorter than 32 bytes
+- `ValueError` if `request_state_secret` is not `str`, `bytes`, `bytearray`, or `None`
+- `ValueError` if `request_state_ttl_seconds` is not an `int` (a `bool` is rejected) greater than 0
+- `ValueError` if `max_listen_streams_per_caller` is not a positive int or `None`
+
+## TaskConfig
+
+```python
+from fastapi_mcp_router import TaskConfig
+```
+
+Frozen keyword-only dataclass grouping settings for the tasks extension. Pass it as `tasks=` to `MCPRouter` or `create_mcp_router()`, together with the `TASKS_EXTENSION` key in `extensions`.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `store` | `TaskStore \| None` | `None` | Where task records live when the tasks extension is enabled. `None` uses a new `InMemoryTaskStore`, so tasks are per process. Requires the `TASKS_EXTENSION` key in `extensions`. Only task state is shared through a custom store; see [Tasks extension](#tasks-extension-iomodelcontextprotocoltasks) |
+| `max_per_caller` | `int \| None` | `100` | Maximum non-terminal tasks one caller may hold when the tasks extension is enabled (anonymous callers share one count); `None` is unlimited. Over the limit `ctx.start_task()` raises `MCPError` `-32000`. Each caller also retains at most twice this many records (finished ones are evicted oldest first, and only active tasks cause rejection). Counted per task store (per process with the default) |
+
+**Raises** at construction:
+- `ValueError` if `max_per_caller` is not a positive int or `None`
+
+## TelemetryConfig
+
+```python
+from fastapi_mcp_router import TelemetryConfig
+```
+
+Frozen keyword-only dataclass grouping OpenTelemetry settings. Pass it as `telemetry=` to `MCPRouter` or `create_mcp_router()`.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `enabled` | `bool` | `True` | Emit OTel spans and counters when `opentelemetry-api` is installed |
+| `extract_trace_context` | `bool` | `True` | Use `traceparent` and `tracestate` from `tools/call` `params._meta` as the parent of the tool span. These values are client-controlled; set `False` for untrusted clients |
+| `extract_baggage` | `bool` | `False` | Also extract `baggage` from `params._meta` (it propagates to downstream services, so it is opt-in); requires `extract_trace_context` and `enabled` |
+
+**Raises** at construction:
+- `ValueError` if `enabled`, `extract_trace_context`, or `extract_baggage` is not a `bool`
+- `ValueError` if `extract_baggage` is true while `extract_trace_context` or `enabled` is false
+
 ## create_mcp_router()
 
 ```python
@@ -252,13 +297,10 @@ create_mcp_router(
     sampling_enabled: bool = False,
     completion_handler: Callable | None = None,
     legacy_sse: bool = False,
-    enable_telemetry: bool = True,
     shutdown_event: asyncio.Event | None = None,
-    request_state_secret: str | bytes | None = None,
-    request_state_ttl_seconds: int = 300,
-    max_listen_streams_per_caller: int | None = 10,
-    max_tasks_per_caller: int | None = 100,
-    task_store: TaskStore | None = None,
+    stateless: StatelessConfig | None = None,
+    tasks: TaskConfig | None = None,
+    telemetry: TelemetryConfig | None = None,
     extensions: dict[str, dict[str, object]] | None = None,
 ) -> APIRouter
 ```
@@ -268,39 +310,15 @@ Parameters after `registry` are keyword-only.
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `registry` | `MCPToolRegistry` | (required) | Tool registry |
-| `rate_limit_dependency` | `Callable \| None` | `None` | FastAPI rate limit dependency |
-| `auth_validator` | `AuthValidator \| None` | `None` | Callback `(api_key, bearer_token) -> Any`. Falsy return (e.g. `None`, `False`) → 401 with `WWW-Authenticate: Bearer` header. Truthy return → stored at `request.state.auth_context`. |
-| `base_url` | `str \| None` | `None` | Base URL for PRM headers |
-| `session_getter` | `SessionGetter \| None` | `None` | Legacy session retrieval |
-| `session_creator` | `SessionCreator \| None` | `None` | Legacy session creation |
-| `tool_filter` | `ToolFilter \| None` | `None` | `(is_oauth) -> list[str] \| None` |
-| `server_info` | `ServerInfo \| None` | `None` | Server metadata |
-| `event_subscriber` | `EventSubscriber \| None` | `None` | SSE event source |
-| `oauth_resource_metadata` | `dict \| None` | `None` | RFC 9728 PRM fields |
-| `session_store` | `SessionStore \| None` | `None` | Session persistence |
 | `resource_registry` | `ResourceRegistry \| None` | `None` | Resource registry |
 | `prompt_registry` | `PromptRegistry \| None` | `None` | Prompt registry |
-| `sampling_enabled` | `bool` | `False` | Enable sampling |
-| `completion_handler` | `Callable \| None` | `None` | `(ref, argument) -> dict` |
-| `legacy_sse` | `bool` | `False` | Register GET endpoint for legacy SSE transport |
-| `enable_telemetry` | `bool` | `True` | Emit OTel spans and counters when `opentelemetry-api` is installed |
-| `extract_trace_context` | `bool` | `True` | Use `traceparent` and `tracestate` from `tools/call` `params._meta` as the parent of the tool span. These values are client-controlled; set `False` for untrusted clients |
-| `extract_baggage` | `bool` | `False` | Also extract `baggage` from `params._meta` (it propagates to downstream services, so it is opt-in); only applies when `extract_trace_context` and `enable_telemetry` are true |
 | `shutdown_event` | `asyncio.Event \| None` | `None` | Signaled to gracefully close active SSE streams (set via `MCPRouter.shutdown()`). Setting it also cancels running task handlers, on any event loop, within the poll interval |
-| `request_state_secret` | `str \| bytes \| None` | `None` | HMAC key (at least 32 bytes) signing `requestState`; see `MCPRouter` |
-| `request_state_ttl_seconds` | `int` | `300` | Seconds a `requestState` stays valid; see `MCPRouter` |
-| `max_listen_streams_per_caller` | `int \| None` | `10` | Open `subscriptions/listen` streams allowed per caller, per process; see `MCPRouter` |
-| `max_tasks_per_caller` | `int \| None` | `100` | Non-terminal tasks allowed per caller, per task store (per process with the default); see `MCPRouter` |
-| `task_store` | `TaskStore \| None` | `None` | Where task records live; see `MCPRouter`. Requires the tasks extension in `extensions` |
-| `extensions` | `dict[str, dict[str, object]] \| None` | `None` | Extension capabilities; see `MCPRouter`. Raises `ValueError` for the same invalid inputs |
+
+All other keyword arguments: see [MCPRouter](#mcprouter).
 
 **Returns:** `APIRouter` — mount with `app.include_router(router, prefix="/mcp")`.
 
-**Raises:**
-- `ValueError` if both `session_store` and `session_getter` are provided
-- `ValueError` if `sampling_enabled=True` and `session_store` is `None`
-- `ValueError` if `oauth_resource_metadata` is missing `resource` or `authorization_servers`
-- `ValueError` if `task_store` is given without the `TASKS_EXTENSION` key in `extensions`
+**Raises:** the `ValueError`s listed under [MCPRouter](#mcprouter).
 
 ### Pagination
 
@@ -393,7 +411,7 @@ Available on `2026-07-28` only when a `session_store` is configured (otherwise `
 | `resourceSubscriptions` | `list[str]` | Deliver `notifications/resources/updated` for these URIs (at most 100; honored only when resources are offered) |
 | `taskIds` | `list[str]` | Tasks extension only: deliver `notifications/tasks` for these task ids (at most 100). Only the caller's unexpired tasks in the task store are agreed; unknown, foreign, and expired ids are silently omitted |
 
-Invalid `notifications` params or more than 100 URIs return `-32602` at HTTP 200 (unlike other stateless validation errors, which return 400). With the tasks extension enabled, a `taskIds` key (even `[]`) from a client that did not declare the extension returns `-32021` at HTTP 400; a value that is not an array of strings, or more than 100 ids, returns `-32602` at HTTP 200. Without the tasks extension, `taskIds` is ignored like any unknown key. After the acknowledgement, the stream sends one `notifications/tasks` snapshot per agreed task, then one per later status change. The acknowledgement echoes `taskIds` only when at least one id was agreed. A non-string, non-integer request `id` returns `-32600` at HTTP 400. A caller over `max_listen_streams_per_caller` open streams gets `-32000` at HTTP 429. The first frame is `notifications/subscriptions/acknowledged` whose `params.notifications` lists exactly what the server honors. Every frame carries `_meta["io.modelcontextprotocol/subscriptionId"]` equal to the request id. The stream sends `: keepalive` comments every 30 seconds (or every half store TTL when that is shorter), which also refresh the session TTL. A store error mid-stream ends it with a JSON-RPC error frame. It ends with a `complete` result when the router's shutdown event is set or the session expires. When the client disconnects, the stream just ends (no frame is sent) and the session is deleted.
+Invalid `notifications` params or more than 100 URIs return `-32602` at HTTP 200 (unlike other stateless validation errors, which return 400). With the tasks extension enabled, a `taskIds` key (even `[]`) from a client that did not declare the extension returns `-32021` at HTTP 400; a value that is not an array of strings, or more than 100 ids, returns `-32602` at HTTP 200. Without the tasks extension, `taskIds` is ignored like any unknown key. After the acknowledgement, the stream sends one `notifications/tasks` snapshot per agreed task, then one per later status change. The acknowledgement echoes `taskIds` only when at least one id was agreed. A non-string, non-integer request `id` returns `-32600` at HTTP 400. A caller over `StatelessConfig.max_listen_streams_per_caller` open streams gets `-32000` at HTTP 429. The first frame is `notifications/subscriptions/acknowledged` whose `params.notifications` lists exactly what the server honors. Every frame carries `_meta["io.modelcontextprotocol/subscriptionId"]` equal to the request id. The stream sends `: keepalive` comments every 30 seconds (or every half store TTL when that is shorter), which also refresh the session TTL. A store error mid-stream ends it with a JSON-RPC error frame. It ends with a `complete` result when the router's shutdown event is set or the session expires. When the client disconnects, the stream just ends (no frame is sent) and the session is deleted.
 
 Each stream creates a `2026-07-28` session in the store, owned by the caller, and deletes it when the stream ends. It appears in `SessionStore.list_sessions()` and is told apart from stateful sessions by `protocol_version`. The router polls the session queue once per second, so delivery can lag a `notify_*` call by about one second.
 
@@ -475,7 +493,7 @@ Enabled only when `TASKS_EXTENSION` (`"io.modelcontextprotocol/tasks"`) is a key
 - **`tasks/get`:** result `{resultType: "complete", taskId, status, createdAt, lastUpdatedAt, ttlMs}` plus `inputRequests` (`input_required`), `result` (`completed`), or `error` (`failed`: `code`, `message`, optional `data`). Timestamps are UTC ISO-8601 with milliseconds and a `Z` suffix.
 - **`tasks/update`:** `params.inputResponses` (object). Result `{resultType: "complete"}`. Unknown or answered keys are ignored; no-op on a finished task. An answer that fails validation for its request is rejected with `-32602` and the task stays `input_required`.
 - **`tasks/cancel`:** Result `{resultType: "complete"}`; no-op on a finished task.
-- **Lifetime and scope:** `ttlMs` is `3600000` (not configurable). Task records live in a `TaskStore` (default `InMemoryTaskStore`, process memory, lost on restart) and are bound to the creating caller. A store treats a task as absent once `now >= expires_at`; an expired running task has its handler cancelled and no `cancelled` notification is sent. Each caller retains at most twice `max_tasks_per_caller` records in total, evicting its oldest finished records first when a new task would exceed that. Only task state is in the store: the running handler, pending input, cancellation delivery, and `notifications/tasks` stay in the process that runs the handler, so `tasks/update` and `tasks/cancel` must reach that process (sticky routing), even with a shared custom store. A `subscriptions/listen` stream that agreed `taskIds` receives `notifications/tasks` frames whose `params` equal the `tasks/get` result without `resultType`, one per status change (including `input_required` and terminal states). Pushes need a `session_store`, are delivered only by the process that holds the task, and are best effort at shutdown. Frame order, not `lastUpdatedAt`, is authoritative.
+- **Lifetime and scope:** `ttlMs` is `3600000` (not configurable). Task records live in a `TaskStore` (default `InMemoryTaskStore`, process memory, lost on restart) and are bound to the creating caller. A store treats a task as absent once `now >= expires_at`; an expired running task has its handler cancelled and no `cancelled` notification is sent. Each caller retains at most twice `TaskConfig.max_per_caller` records in total, evicting its oldest finished records first when a new task would exceed that. Only task state is in the store: the running handler, pending input, cancellation delivery, and `notifications/tasks` stay in the process that runs the handler, so `tasks/update` and `tasks/cancel` must reach that process (sticky routing), even with a shared custom store. A `subscriptions/listen` stream that agreed `taskIds` receives `notifications/tasks` frames whose `params` equal the `tasks/get` result without `resultType`, one per status change (including `input_required` and terminal states). Pushes need a `session_store`, are delivered only by the process that holds the task, and are best effort at shutdown. Frame order, not `lastUpdatedAt`, is authoritative.
 
 | Condition | HTTP | Code |
 |---|---|---|
@@ -1003,7 +1021,7 @@ class RedisTaskStore(TaskStore):
 
 router = MCPRouter(
     extensions={TASKS_EXTENSION: {}},
-    task_store=RedisTaskStore(),
+    tasks=TaskConfig(store=RedisTaskStore()),
 )
 ```
 
@@ -1017,9 +1035,9 @@ A shared store shares task state only. The running handler, pending input, cance
 from fastapi_mcp_router import InMemoryTaskStore
 ```
 
-In-process `TaskStore`, used when `task_store` is not given. Takes no constructor arguments.
+In-process `TaskStore`, used when `TaskConfig.store` is not given. Takes no constructor arguments.
 
-It holds no asyncio primitives and its methods never suspend, so each call is atomic within one event loop. It stores and returns copies of records, judges expiry with `time.time()`, and keeps all state in process memory, so everything is lost on restart. The retention bound is enforced in `create`, which tracks each owner's finish order privately. Without `max_tasks_per_caller` nothing bounds retention except the TTL.
+It holds no asyncio primitives and its methods never suspend, so each call is atomic within one event loop. It stores and returns copies of records, judges expiry with `time.time()`, and keeps all state in process memory, so everything is lost on restart. The retention bound is enforced in `create`, which tracks each owner's finish order privately. Without `TaskConfig.max_per_caller` nothing bounds retention except the TTL.
 
 ---
 

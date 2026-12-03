@@ -28,6 +28,7 @@ from fastapi_mcp_router import (
     MCPRouter,
     ProgressCallback,
     ServerInfo,
+    StatelessConfig,
     TextContent,
     ToolContext,
     ToolError,
@@ -102,7 +103,7 @@ mcp = MCPRouter(
     session_store=InMemorySessionStore(),
     sampling_enabled=True,
     completion_handler=_complete,
-    request_state_secret=_REQUEST_STATE_SECRET,
+    stateless=StatelessConfig(request_state_secret=_REQUEST_STATE_SECRET),
     extensions={TASKS_EXTENSION: {}},
 )
 

@@ -22,6 +22,7 @@ from fastapi_mcp_router import (
     MCPRouter,
     MCPToolRegistry,
     ProgressCallback,
+    TelemetryConfig,
     ToolContext,
     create_mcp_router,
 )
@@ -940,7 +941,7 @@ async def test_unroutable_method_is_counted_under_a_fixed_label(tool_registry: M
         patch("fastapi_mcp_router.router.get_meter", return_value=meter),
     ):
         app = FastAPI()
-        app.include_router(create_mcp_router(tool_registry, enable_telemetry=True), prefix="/mcp")
+        app.include_router(create_mcp_router(tool_registry, telemetry=TelemetryConfig(enabled=True)), prefix="/mcp")
         async with _client(app) as client:
             unroutable = await _post(client, "attacker/chosen-1")
             routable = await _post(client, "tools/list")

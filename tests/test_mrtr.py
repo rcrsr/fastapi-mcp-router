@@ -25,6 +25,7 @@ from fastapi_mcp_router import (
     MCPError,
     MCPRouter,
     MCPToolRegistry,
+    StatelessConfig,
     ToolContext,
     create_mcp_router,
 )
@@ -159,7 +160,11 @@ def _build_app(secret: str | bytes | None = SECRET, registry: MCPToolRegistry | 
     tools = registry if registry is not None else MCPToolRegistry()
     if registry is None:
         _register_tools(tools)
-    router = create_mcp_router(tools, prompt_registry=_build_prompts(), request_state_secret=secret)
+    router = create_mcp_router(
+        tools,
+        prompt_registry=_build_prompts(),
+        stateless=StatelessConfig(request_state_secret=secret),
+    )
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
     return app
@@ -715,16 +720,15 @@ async def test_unbound_list_roots_is_method_not_found() -> None:
 @pytest.mark.parametrize("secret", [b"x" * 31, "x" * 31, b""])
 def test_short_secret_is_rejected_at_construction(secret: str | bytes) -> None:
     with pytest.raises(ValueError, match="request_state_secret"):
-        create_mcp_router(MCPToolRegistry(), request_state_secret=secret)
-    with pytest.raises(ValueError, match="request_state_secret"):
-        MCPRouter(request_state_secret=secret)
+        StatelessConfig(request_state_secret=secret)
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("secret", [b"x" * 32, "x" * 32])
 def test_secret_of_exactly_32_bytes_is_accepted(secret: str | bytes) -> None:
-    create_mcp_router(MCPToolRegistry(), request_state_secret=secret)
-    MCPRouter(request_state_secret=secret)
+    config = StatelessConfig(request_state_secret=secret)
+    create_mcp_router(MCPToolRegistry(), stateless=config)
+    MCPRouter(stateless=config)
 
 
 # --- boundaries -------------------------------------------------------------
@@ -875,7 +879,8 @@ async def test_configured_ttl_expires_request_state(monkeypatch: pytest.MonkeyPa
     _register_tools(tools)
     app = FastAPI()
     app.include_router(
-        create_mcp_router(tools, request_state_secret=SECRET, request_state_ttl_seconds=10), prefix="/mcp"
+        create_mcp_router(tools, stateless=StatelessConfig(request_state_secret=SECRET, request_state_ttl_seconds=10)),
+        prefix="/mcp",
     )
     async with _client(app) as client:
         first = _result(await _call(client, "ask"))
@@ -891,9 +896,7 @@ async def test_configured_ttl_expires_request_state(monkeypatch: pytest.MonkeyPa
 @pytest.mark.parametrize("ttl", [0, -1])
 def test_non_positive_ttl_is_rejected_at_construction(ttl: int) -> None:
     with pytest.raises(ValueError, match="request_state_ttl_seconds"):
-        create_mcp_router(MCPToolRegistry(), request_state_ttl_seconds=ttl)
-    with pytest.raises(ValueError, match="request_state_ttl_seconds"):
-        MCPRouter(request_state_ttl_seconds=ttl)
+        StatelessConfig(request_state_ttl_seconds=ttl)
 
 
 @pytest.mark.integration

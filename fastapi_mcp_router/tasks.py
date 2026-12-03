@@ -31,6 +31,7 @@ TASKS_EXTENSION: Final = "io.modelcontextprotocol/tasks"
 
 TaskStatus = Literal["working", "input_required", "completed", "failed", "cancelled"]
 
+_DEFAULT_MAX_TASKS_PER_CALLER = 100
 _TASK_TTL_MS = 3_600_000
 _TASK_SHUTDOWN_POLL_SECONDS = 1.0
 """Seconds between shutdown and expiry checks per running task; module-level so tests can shorten it."""
@@ -138,6 +139,33 @@ class TaskStore(ABC):
             The stored record at revision + 1, or None when the record is absent, expired,
             terminal, or its revision differs.
         """
+
+
+@dataclass(frozen=True, kw_only=True)
+class TaskConfig:
+    """Settings for the tasks extension.
+
+    Attributes:
+        store: Where task records live. Defaults to an in-process store, which
+            makes tasks per-process. Requires TASKS_EXTENSION in ``extensions``.
+        max_per_caller: Maximum non-terminal tasks one caller may hold
+            (default 100); None means unlimited. Anonymous callers share one
+            count. Over the limit ``ctx.start_task()`` raises MCPError -32000,
+            which fails the call. The cap is enforced by the task store, so it
+            is shared by every router that uses the same store.
+
+    Raises:
+        ValueError: If max_per_caller is not a positive int or None.
+    """
+
+    store: TaskStore | None = None
+    max_per_caller: int | None = _DEFAULT_MAX_TASKS_PER_CALLER
+
+    def __post_init__(self) -> None:
+        """Validate fields, raising ValueError on bad configuration."""
+        cap = self.max_per_caller
+        if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0):
+            raise ValueError("TaskConfig.max_per_caller must be a positive int or None.")
 
 
 class InMemoryTaskStore(TaskStore):
@@ -530,7 +558,7 @@ class _TaskSupervisor:
         self,
         store: TaskStore,
         *,
-        max_tasks_per_caller: int | None,
+        max_per_caller: int | None,
         shutdown_event: asyncio.Event | None,
         on_change: Callable[[TaskRecord], None],
     ) -> None:
@@ -538,14 +566,14 @@ class _TaskSupervisor:
 
         Args:
             store: Where every task record lives.
-            max_tasks_per_caller: Most non-terminal tasks one owner may hold; None is unlimited.
+            max_per_caller: Most non-terminal tasks one owner may hold; None is unlimited.
             shutdown_event: When set, running tasks are cancelled. Only ``is_set()`` is called,
                 so the event may belong to any event loop.
             on_change: Called synchronously with the stored record after each successful write,
                 never on create or for a no-op. It must not raise.
         """
         self._store = store
-        self._max_tasks_per_caller = max_tasks_per_caller
+        self._max_per_caller = max_per_caller
         self._shutdown_event = shutdown_event
         self._on_change = on_change
         self._runtimes: dict[str, _Runtime] = {}
@@ -576,7 +604,7 @@ class _TaskSupervisor:
             expires_at=time.time() + _TASK_TTL_MS / 1000,
         )
         try:
-            created = await self._store.create(record, self._max_tasks_per_caller)
+            created = await self._store.create(record, self._max_per_caller)
         except TaskExistsError:
             raise
         except (asyncio.CancelledError, Exception):

@@ -372,3 +372,11 @@ async def test_session_client_fixture_pattern_tool_call_succeeds(
     assert len(content) == 1
     assert content[0]["type"] == "text"
     assert content[0]["text"] == "pong"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", ["StatelessConfig", "TelemetryConfig", "TaskConfig"])
+def test_config_export_present_and_importable(name: str) -> None:
+    """Test each config class is in __all__ and importable from the top-level package."""
+    assert name in fastapi_mcp_router.__all__
+    assert hasattr(fastapi_mcp_router, name), f"{name!r} in __all__ but not importable"

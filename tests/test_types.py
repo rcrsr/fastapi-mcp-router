@@ -5,7 +5,10 @@ Covers TextContent, ToolResponse, ServerIcon, ServerInfo, McpSessionData.
 """
 
 import base64
+import dataclasses
 import json
+import pickle
+import re
 from datetime import datetime
 from typing import cast
 from uuid import UUID
@@ -14,7 +17,16 @@ import pytest
 from pydantic import ValidationError
 
 import fastapi_mcp_router
-from fastapi_mcp_router import MCPToolRegistry, ServerIcon, ServerInfo, TextContent, ToolResponse, create_mcp_router
+from fastapi_mcp_router import (
+    MCPToolRegistry,
+    ServerIcon,
+    ServerInfo,
+    StatelessConfig,
+    TelemetryConfig,
+    TextContent,
+    ToolResponse,
+    create_mcp_router,
+)
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.router import handle_initialize, handle_server_discover
 from fastapi_mcp_router.types import (
@@ -619,3 +631,185 @@ def test_handle_initialize_output_shape_unchanged() -> None:
         f'"serverInfo": {{"name": "my", "version": "{fastapi_mcp_router.__version__}", "title": "T"}}}}'
     )
     assert json.dumps(result) == expected
+
+
+@pytest.mark.unit
+def test_config_defaults_match_documented_values() -> None:
+    """Test the config classes default to the documented values."""
+    stateless = StatelessConfig()
+    telemetry = TelemetryConfig()
+
+    assert (stateless.request_state_secret, stateless.request_state_ttl_seconds) == (None, 300)
+    assert stateless.max_listen_streams_per_caller == 10
+    assert (telemetry.enabled, telemetry.extract_trace_context, telemetry.extract_baggage) == (True, True, False)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"request_state_secret": "short"}, "StatelessConfig.request_state_secret must be at least 32 bytes."),
+        ({"request_state_secret": b"short"}, "StatelessConfig.request_state_secret must be at least 32 bytes."),
+        ({"request_state_ttl_seconds": 0}, "StatelessConfig.request_state_ttl_seconds must be greater than 0."),
+        ({"request_state_ttl_seconds": -1}, "StatelessConfig.request_state_ttl_seconds must be greater than 0."),
+        (
+            {"max_listen_streams_per_caller": 0},
+            "StatelessConfig.max_listen_streams_per_caller must be a positive int or None.",
+        ),
+        (
+            {"max_listen_streams_per_caller": -1},
+            "StatelessConfig.max_listen_streams_per_caller must be a positive int or None.",
+        ),
+        (
+            {"max_listen_streams_per_caller": True},
+            "StatelessConfig.max_listen_streams_per_caller must be a positive int or None.",
+        ),
+        (
+            {"max_listen_streams_per_caller": 1.5},
+            "StatelessConfig.max_listen_streams_per_caller must be a positive int or None.",
+        ),
+    ],
+)
+def test_stateless_config_rejects_invalid_value(kwargs: dict[str, object], message: str) -> None:
+    """Test StatelessConfig raises ValueError with the field-qualified message."""
+    with pytest.raises(ValueError, match=re.escape(message)):
+        StatelessConfig(**kwargs)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("field_name", ["enabled", "extract_trace_context", "extract_baggage"])
+@pytest.mark.parametrize("value", ["false", 0, None])
+def test_telemetry_config_rejects_non_bool_field(field_name: str, value: object) -> None:
+    """Test TelemetryConfig raises ValueError for a non-bool flag."""
+    with pytest.raises(ValueError, match=re.escape(f"TelemetryConfig.{field_name} must be a bool.")):
+        TelemetryConfig(**{field_name: value})  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ttl", [True, 1.5, "300"])
+def test_stateless_config_rejects_non_int_ttl(ttl: object) -> None:
+    """Test StatelessConfig raises ValueError for a bool or non-int TTL."""
+    with pytest.raises(ValueError, match="request_state_ttl_seconds must be an int"):
+        StatelessConfig(request_state_ttl_seconds=ttl)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("secret", [123, ["x" * 32]])
+def test_stateless_config_rejects_non_text_secret(secret: object) -> None:
+    """Test StatelessConfig raises ValueError, not TypeError, for a secret of the wrong type."""
+    with pytest.raises(ValueError, match="request_state_secret must be str, bytes, bytearray, or None"):
+        StatelessConfig(request_state_secret=secret)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+def test_stateless_config_equality_ignores_secret() -> None:
+    """Test two configs differing only in secret compare equal and hash alike."""
+    first = StatelessConfig(request_state_secret="a" * 32)
+    second = StatelessConfig(request_state_secret="b" * 32)
+
+    assert first == second
+    assert hash(first) == hash(second)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("secret", ["k" * 32, b"k" * 32, bytearray(b"k" * 32)])
+def test_stateless_config_normalizes_secret_to_bytes(secret: str | bytes | bytearray) -> None:
+    """Test the secret reads back as immutable bytes whatever the input type."""
+    config = StatelessConfig(request_state_secret=secret)
+
+    assert config.request_state_secret == b"k" * 32
+    assert type(config.request_state_secret) is bytes
+
+
+@pytest.mark.unit
+def test_stateless_config_replace_keeps_default_cap_non_explicit() -> None:
+    """Test dataclasses.replace on a default config leaves the cap non-explicit, so no session store is needed."""
+    copied = dataclasses.replace(StatelessConfig(), request_state_ttl_seconds=60)
+
+    assert copied.max_listen_streams_per_caller == 10
+    assert not copied._max_listen_streams_explicit
+    create_mcp_router(MCPToolRegistry(), stateless=copied)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("cap", [10, 5, None])
+def test_stateless_config_replace_keeps_explicit_cap_explicit(cap: int | None) -> None:
+    """Test dataclasses.replace on a config with an explicit cap keeps it explicit."""
+    copied = dataclasses.replace(StatelessConfig(max_listen_streams_per_caller=cap), request_state_ttl_seconds=60)
+
+    assert copied._max_listen_streams_explicit
+    with pytest.raises(ValueError, match="max_listen_streams_per_caller requires session_store"):
+        create_mcp_router(MCPToolRegistry(), stateless=copied)
+
+
+@pytest.mark.unit
+def test_stateless_config_default_cap_behaves_as_int() -> None:
+    """Test the default cap is an int equal to 10, reprs as 10, and survives pickling as non-explicit."""
+    config = StatelessConfig()
+    cap = config.max_listen_streams_per_caller
+
+    assert isinstance(cap, int)
+    assert repr(cap) == "10"
+    assert not pickle.loads(pickle.dumps(config))._max_listen_streams_explicit
+
+
+@pytest.mark.unit
+def test_stateless_config_cap_reads_as_plain_value() -> None:
+    """Test the cap reads as 10 by default, and as the given value, including None, when set."""
+    assert StatelessConfig().max_listen_streams_per_caller == 10
+    assert StatelessConfig(max_listen_streams_per_caller=None).max_listen_streams_per_caller is None
+    assert StatelessConfig(max_listen_streams_per_caller=10) == StatelessConfig()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("enabled", "extract_trace_context"),
+    [(False, True), (True, False), (False, False)],
+)
+def test_telemetry_config_rejects_baggage_without_prerequisites(enabled: bool, extract_trace_context: bool) -> None:
+    """Test TelemetryConfig raises ValueError when baggage extraction lacks its prerequisites."""
+    message = "TelemetryConfig.extract_baggage=True requires extract_trace_context=True and enabled=True."
+    with pytest.raises(ValueError, match=re.escape(message)):
+        TelemetryConfig(enabled=enabled, extract_trace_context=extract_trace_context, extract_baggage=True)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"enabled": False},
+        {"extract_trace_context": False},
+        {"enabled": False, "extract_trace_context": False},
+        {"extract_baggage": True},
+    ],
+)
+def test_telemetry_config_accepts_consistent_settings(kwargs: dict[str, bool]) -> None:
+    """Test TelemetryConfig constructs and keeps its field values for consistent settings."""
+    config = TelemetryConfig(**kwargs)
+
+    assert config.enabled is kwargs.get("enabled", True)
+    assert config.extract_trace_context is kwargs.get("extract_trace_context", True)
+    assert config.extract_baggage is kwargs.get("extract_baggage", False)
+
+
+@pytest.mark.unit
+def test_stateless_config_repr_hides_secret() -> None:
+    """Test the request state secret does not appear in repr."""
+    assert "secret" not in repr(StatelessConfig(request_state_secret="x" * 32))
+
+
+@pytest.mark.unit
+def test_config_field_assignment_raises_frozen_error() -> None:
+    """Test config instances are immutable."""
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        TelemetryConfig().enabled = False  # ty: ignore[invalid-assignment]
+
+
+@pytest.mark.unit
+def test_config_positional_construction_raises_type_error() -> None:
+    """Test config classes are keyword-only."""
+    with pytest.raises(TypeError):
+        StatelessConfig("x" * 32)  # ty: ignore[too-many-positional-arguments]
+    with pytest.raises(TypeError):
+        TelemetryConfig(True)  # ty: ignore[too-many-positional-arguments]
