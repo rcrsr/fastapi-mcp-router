@@ -1,0 +1,40 @@
+# Documentation
+
+fastapi-mcp-router adds the Model Context Protocol (MCP) to a FastAPI app. Start with the Quick Start, then open the page for the feature you need.
+
+## Start here
+
+| Page | Read it when you want to |
+|------|--------------------------|
+| [Quick Start](quickstart.md) | Install the package and serve your first tool in 5 minutes |
+| [Router Setup and Request Modes](router.md) | Create a router and understand legacy stateless, legacy stateful, and `2026-07-28` requests |
+
+## Build features
+
+| Page | Read it when you want to |
+|------|--------------------------|
+| [Tools](tools.md) | Register tools, shape schemas and results, and raise errors |
+| [Resources, Prompts, and Completions](resources-prompts.md) | Expose data, prompt templates, and argument completion |
+| [ToolContext](tool-context.md) | Report progress, log, sample, or ask the user for input from a tool |
+| [Tasks](tasks.md) | Run a long tool call in the background and let the client poll it |
+| [Sessions, Streams, and Notifications](sessions.md) | Keep stateful sessions, stream over SSE, or push list-changed notifications |
+
+## Run in production
+
+| Page | Read it when you want to |
+|------|--------------------------|
+| [Authentication and Access Control](auth.md) | Validate credentials, hide tools per connection, and rate limit |
+| [Deployment and Operations](operations.md) | Deploy to Lambda or several workers, shut down cleanly, and trace with OpenTelemetry |
+
+## Look things up
+
+| Page | Contents |
+|------|----------|
+| [API Reference](reference.md) | Every public class, function, and type alias |
+| [Protocol Reference](protocol.md) | Methods, version negotiation, request validation, HTTP status codes, and error codes |
+| [Examples](../examples/README.md) | Runnable servers with curl requests |
+| [Changelog](../CHANGELOG.md) | Release notes and breaking changes |
+
+## Contributing
+
+The module layout and development commands are in [CLAUDE.md](../CLAUDE.md). Allowed imports between modules are defined in [tach.toml](../tach.toml).

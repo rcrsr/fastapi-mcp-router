@@ -1,0 +1,112 @@
+# Authentication and Access Control
+
+This page covers credential validation, per-connection tool filtering, OAuth discovery metadata, and rate limiting.
+
+## Auth Validator
+
+Pass an `auth_validator` callback to validate credentials on every request:
+
+```python
+import secrets
+from typing import Any
+
+VALID_KEY = "sk-production-key"
+
+
+async def auth_validator(api_key: str | None, bearer_token: str | None) -> Any:
+    if api_key:
+        if not secrets.compare_digest(api_key, VALID_KEY):
+            return False
+        return True
+    if bearer_token:
+        claims = await validate_oauth_token(bearer_token)  # returns dict or None
+        return claims  # dict stored at request.state.auth_context
+    return False
+
+
+mcp = MCPRouter(auth_validator=auth_validator)
+```
+
+The callback receives:
+
+- `api_key`: value from the `X-API-Key` header, or `None`
+- `bearer_token`: token from the `Authorization: Bearer <token>` header, or `None`
+
+**Return value semantics:**
+
+- Return a falsy value (`None`, `False`, `0`, `""`, `[]`) — the request is rejected with HTTP 401.
+- Return any truthy value — the request proceeds and the value is stored at `request.state.auth_context`.
+- Return `True` — backward-compatible path; `request.state.auth_context` is `True`.
+- Return a dict (e.g. decoded JWT claims) — `request.state.auth_context` holds the dict, accessible in tool handlers:
+
+```python
+@mcp.tool()
+async def my_tool(request: Request) -> str:
+    ctx = request.state.auth_context  # dict with claims, or True
+    user_id = ctx.get("sub") if isinstance(ctx, dict) else None
+    return f"Hello {user_id}"
+```
+
+When no `auth_validator` is configured, the router only checks that an `X-API-Key` or `Authorization: Bearer` header is present; a request with neither gets HTTP 401. `request.state.auth_context` is not set.
+
+Authentication applies to POST, GET, and DELETE on the MCP endpoint.
+
+When authentication fails, the endpoint returns HTTP 401 with a `WWW-Authenticate` header. If a PRM (Protected Resource Metadata) URL is configured, the header references that URL; otherwise the header is `WWW-Authenticate: Bearer realm="mcp"`.
+
+## Tool Filtering
+
+Use `ToolFilter` to hide tools based on connection type:
+
+```python
+from fastapi_mcp_router import ToolFilter
+
+
+def my_filter(is_oauth: bool) -> list[str] | None:
+    if is_oauth:
+        return ["admin_tool", "debug_tool"]  # Exclude from OAuth
+    return None  # Include all for API key
+
+
+mcp = MCPRouter(tool_filter=my_filter)
+```
+
+The callback receives `is_oauth` (True when the client authenticated with a Bearer token) and returns a list of tool names to exclude, or `None` to include all.
+
+The filter is enforced on `tools/call` as well as `tools/list`. Calling an excluded tool is rejected exactly like an unknown tool (HTTP 200, JSON-RPC `-32602`) in every mode, and on 2026-07-28 it skips `Mcp-Param-*` header validation. The callback runs once per `tools/call` request on 2026-07-28 and again on `tools/list`; keep it cheap and pure, with no side effects.
+
+## OAuth Protected Resource Metadata
+
+Expose an RFC 9728 PRM endpoint for OAuth 2.1 discovery:
+
+```python
+from fastapi_mcp_router import create_prm_router
+
+prm = create_prm_router(
+    {
+        "resource": "https://api.example.com/mcp",
+        "authorization_servers": ["https://auth.example.com"],
+        "scopes_supported": ["mcp:read", "mcp:evaluate"],
+    }
+)
+app.include_router(prm)  # Mounts at /.well-known/oauth-protected-resource
+```
+
+The `base_url` parameter on `MCPRouter` controls the PRM URL in `WWW-Authenticate` headers. Set it explicitly in production to prevent host header injection.
+
+## Rate Limiting
+
+Pass a FastAPI dependency for rate limiting:
+
+```python
+from fastapi import HTTPException
+
+
+async def rate_limit():
+    if over_limit():
+        raise HTTPException(status_code=429, detail="Rate limit exceeded")
+
+
+mcp = MCPRouter(rate_limit_dependency=rate_limit)
+```
+
+The dependency runs before every GET and POST request.

@@ -113,7 +113,7 @@ curl -s -X POST http://localhost:8000/mcp \
 
 ## stateless_input.py
 
-The `greet` tool asks for a name with `ctx.elicit()`. On `2026-07-28` there is no session, so the first call returns `input_required` and the client retries with the answer. See [Asking the client for input](../docs/guide.md#asking-the-client-for-input-2026-07-28).
+The `greet` tool asks for a name with `ctx.elicit()`. On `2026-07-28` there is no session, so the first call returns `input_required` and the client retries with the answer. See [Asking the client for input](../docs/tool-context.md#asking-the-client-for-input-2026-07-28).
 
 ```bash
 uvicorn examples.stateless_input:app --reload
@@ -155,7 +155,7 @@ curl -s -X POST http://localhost:8000/mcp \
 
 ## tasks.py
 
-`build_report` calls `ctx.start_task()`, so `tools/call` returns a `taskId` at once and the work continues in the background. See [Tasks](../docs/guide.md#tasks-2026-07-28).
+`build_report` calls `ctx.start_task()`, so `tools/call` returns a `taskId` at once and the work continues in the background. See [Tasks](../docs/tasks.md).
 
 ```bash
 uvicorn examples.tasks:app --reload
