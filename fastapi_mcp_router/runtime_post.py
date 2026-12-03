@@ -20,7 +20,7 @@ from fastapi_mcp_router.auth import (
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.protocol import json_rpc_error
 from fastapi_mcp_router.runtime_base import _MethodCall
-from fastapi_mcp_router.runtime_sse import _SseRuntime
+from fastapi_mcp_router.runtime_sse import _keep_session_alive, _SseRuntime
 from fastapi_mcp_router.runtime_stateless import _StatelessRuntime
 from fastapi_mcp_router.session_store import SessionStore
 from fastapi_mcp_router.stateless import (
@@ -220,13 +220,13 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                     "error_description": missing_description,
                 },
             )
-        logger.info("Validating session for %s: %s", context, sid)
+        logger.info("Validating session for %s: %.80r", context, sid)
         data = await lookup(sid)
         if data is not None and _session_owner_mismatch(data, caller):
-            logger.warning("Session owner mismatch for %s: %s", context, sid)
+            logger.warning("Session owner mismatch for %s: %.80r", context, sid)
             data = None
         if data is None:
-            logger.warning("Session not found or expired for %s: %s", context, sid)
+            logger.warning("Session not found or expired for %s: %.80r", context, sid)
             return JSONResponse(
                 status_code=404,
                 content={
@@ -235,7 +235,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                     "action": "reconnect",
                 },
             )
-        logger.info("Session validated for %s: %s", context, sid)
+        logger.info("Session validated for %s: %.80r", context, sid)
         return sid, getattr(data, "protocol_version", None)
 
     async def _resolve_session(
@@ -520,7 +520,15 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             call: The tools/call routed call.
             stream: The request stream the final frame goes onto.
         """
-        final = await self._streamed_final_message(call, stream)
+        keepalive = None
+        if self.session_store is not None and call.active_session_id is not None:
+            keepalive = asyncio.ensure_future(_keep_session_alive(self.session_store, call.active_session_id))
+        try:
+            final = await self._streamed_final_message(call, stream)
+        finally:
+            if keepalive is not None:
+                keepalive.cancel()
+                await asyncio.gather(keepalive, return_exceptions=True)
         if final is not None and not await stream.send(final):
             logger.warning("Client disconnected; response for request %.80r dropped before delivery", call.request_id)
         await stream.send(None)
@@ -869,7 +877,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             if reply_session is not None and _session_owner_mismatch(
                 reply_session, _caller_identity(request, api_key, bearer_token)
             ):
-                logger.warning("Ignoring client reply from non-owner for session: %s", reply_sid)
+                logger.warning("Ignoring client reply from non-owner for session: %.80r", reply_sid)
                 return self._accepted_response()
         return self._correlate_client_reply(body, reply_sid)
 

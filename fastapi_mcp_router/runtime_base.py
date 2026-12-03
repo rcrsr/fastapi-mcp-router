@@ -395,7 +395,7 @@ class _RuntimeBase:
         origin = request.headers.get("Origin")
         if origin is None or self._allowed_origins is None or _origin_is_allowed(origin, self._allowed_origins):
             return None
-        logger.warning("Rejected request with Origin %.80r not in allowed_origins", origin)
+        logger.info("Rejected request with Origin %.80r not in allowed_origins", origin)
         return json_rpc_error(
             None, -32000, "Origin not allowed; configure allowed_origins to permit it.", status_code=403
         )

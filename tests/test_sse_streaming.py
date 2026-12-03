@@ -780,22 +780,29 @@ async def test_sse_stream_yields_error_event_on_fatal_failure() -> None:
 async def test_store_stream_open_get_keeps_idle_session_alive(monkeypatch: pytest.MonkeyPatch) -> None:
     """An idle-but-connected GET stream refreshes its session, so the create sweep spares it."""
     app, store = _build_store_app()
-    store.ttl_seconds = 1
+    store.ttl_seconds = 100
     monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_POLL_SECONDS", 0.01)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._session_refresh_seconds", lambda _store, _ceiling: 0.05)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _init_store_session(client)
 
+    async def age_session_mid_stream() -> None:
+        await asyncio.sleep(0.1)
+        store._sessions[session_id].last_activity -= timedelta(seconds=90)
+
+    ager = asyncio.create_task(age_session_mid_stream())
     await _run_sse_capture(
         app,
         headers={"Authorization": "Bearer test-token", "Mcp-Session-Id": session_id},
-        settle_seconds=1.5,
+        settle_seconds=0.5,
     )
-    store._last_sweep = datetime.now(UTC) - timedelta(seconds=10)
+    await ager
+    store._last_sweep = datetime.now(UTC) - timedelta(seconds=1000)
     await store.create("2025-06-18", {}, {})
 
     assert session_id in store._sessions
-    assert await store.get(session_id) is not None
+    assert datetime.now(UTC) - store._sessions[session_id].last_activity < timedelta(seconds=30)
 
 
 @pytest.mark.asyncio

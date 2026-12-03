@@ -1149,14 +1149,29 @@ async def test_create_rejects_when_store_is_full() -> None:
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_create_at_cap_forces_sweep_of_expired_sessions() -> None:
-    """A full store sweeps expired sessions even when the sweep interval has not passed."""
+    """A full store sweeps expired sessions once the short full-store interval has passed."""
     store = InMemorySessionStore(ttl_seconds=60, max_sessions=1)
     stale = await _create_backdated(store, timedelta(seconds=120))
+    store._last_sweep -= timedelta(seconds=2)
 
     fresh = await store.create("2025-06-18", {}, {})
 
     assert stale.session_id not in store._sessions
     assert fresh.session_id in store._sessions
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_at_cap_does_not_rescan_within_short_interval() -> None:
+    """A full store skips the sweep when one ran moments ago and rejects immediately."""
+    store = InMemorySessionStore(ttl_seconds=60, max_sessions=1)
+    stale = await _create_backdated(store, timedelta(seconds=120))
+
+    with pytest.raises(MCPError) as excinfo:
+        await store.create("2025-06-18", {}, {})
+
+    assert excinfo.value.code == -32000
+    assert stale.session_id in store._sessions
 
 
 @pytest.mark.unit

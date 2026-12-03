@@ -156,6 +156,23 @@ async def _refresh_session(store: SessionStore, session_id: str) -> bool:
         return True
 
 
+async def _keep_session_alive(store: SessionStore, session_id: str) -> None:
+    """Refresh a session at the stream interval until it is gone or the task is cancelled.
+
+    Run beside a long tool call so the in-memory sweep or Redis key TTL does not expire the
+    session while the call streams.
+
+    Args:
+        store: The session store.
+        session_id: Session the streaming call belongs to.
+    """
+    refresh_seconds = _session_refresh_seconds(store, _SSE_POLL_SECONDS * _SSE_KEEPALIVE_TICKS)
+    while True:
+        await asyncio.sleep(refresh_seconds)
+        if not await _refresh_session(store, session_id):
+            return
+
+
 class _SseRuntime(_RuntimeBase):
     """Legacy SSE GET endpoint and session DELETE, inherited by the router runtime."""
 
@@ -307,10 +324,10 @@ class _SseRuntime(_RuntimeBase):
         if store_session is not None and _session_owner_mismatch(
             store_session, _caller_identity(request, api_key, bearer_token)
         ):
-            logger.warning("Session owner mismatch on GET: %s", session_id_hdr)
+            logger.warning("Session owner mismatch on GET: %.80r", session_id_hdr)
             store_session = None
         if store_session is None:
-            logger.warning("Session not found in store: %s", session_id_hdr)
+            logger.warning("Session not found in store: %.80r", session_id_hdr)
             return JSONResponse(
                 status_code=404,
                 content={
@@ -472,13 +489,13 @@ class _SseRuntime(_RuntimeBase):
         Returns:
             The session data, or a 404 JSONResponse when it is unknown, expired, or owned by another caller.
         """
-        logger.info("Attempting to resume session: %s", session_id_header)
+        logger.info("Attempting to resume session: %.80r", session_id_header)
         session_data = await session_getter(session_id_header)
         if session_data is not None and _session_owner_mismatch(session_data, caller):
-            logger.warning("Session owner mismatch on GET: %s", session_id_header)
+            logger.warning("Session owner mismatch on GET: %.80r", session_id_header)
             session_data = None
         if session_data is None:
-            logger.warning("Session not found or expired: %s", session_id_header)
+            logger.warning("Session not found or expired: %.80r", session_id_header)
             return JSONResponse(
                 status_code=404,
                 content={
@@ -487,7 +504,7 @@ class _SseRuntime(_RuntimeBase):
                     "action": "reconnect",
                 },
             )
-        logger.info("Session resumed: %s", session_id_header)
+        logger.info("Session resumed: %.80r", session_id_header)
         return session_data
 
     def _no_identity_response(self, request: Request) -> JSONResponse:
@@ -647,10 +664,10 @@ class _SseRuntime(_RuntimeBase):
             return JSONResponse(status_code=404, content={"error": "session_not_found"})
         found = await self.session_store.get(session_id_hdr)
         if found is not None and _session_owner_mismatch(found, _caller_identity(request, _api_key, _bearer_token)):
-            logger.warning("Session owner mismatch on DELETE: %s", session_id_hdr)
+            logger.warning("Session owner mismatch on DELETE: %.80r", session_id_hdr)
             found = None
         if found is None:
             return JSONResponse(status_code=404, content={"error": "session_not_found"})
         await self.session_store.delete(session_id_hdr)
-        logger.info("Session deleted: %s", session_id_hdr)
+        logger.info("Session deleted: %.80r", session_id_hdr)
         return Response(status_code=204)

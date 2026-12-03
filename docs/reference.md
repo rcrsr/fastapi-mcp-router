@@ -1083,7 +1083,7 @@ InMemorySessionStore(ttl_seconds: int = 3600, max_sessions: int | None = None)
 | `ttl_seconds` | `3600` | Seconds of inactivity before session expires |
 | `max_sessions` | `None` | Maximum live sessions; `None` is unlimited. Raises `ValueError` unless a positive `int` or `None` (a `bool` is rejected) |
 
-Uses `asyncio.Lock` for concurrent safety. Single-process only: state is not shared between workers and is lost on restart; use `RedisSessionStore` for production. `get()` removes an expired session when it is read, and `create()` also sweeps every expired session, at most once per `ttl_seconds`, so sessions that are never read again do not accumulate. With `max_sessions` set, a full store sweeps expired sessions immediately (ignoring the interval); if it is still full, `create()` raises `MCPError(-32000, "Too many active sessions")` and stores nothing. Every live entry counts, including `subscriptions/listen` sessions.
+Uses `asyncio.Lock` for concurrent safety. Single-process only: state is not shared between workers and is lost on restart; use `RedisSessionStore` for production. `get()` removes an expired session when it is read, and `create()` also sweeps every expired session, at most once per `ttl_seconds`, so sessions that are never read again do not accumulate. With `max_sessions` set, a full store sweeps expired sessions at most once per `min(1 s, ttl_seconds)`; if it is still full, `create()` raises `MCPError(-32000, "Too many active sessions")` and stores nothing. Every live entry counts, including `subscriptions/listen` sessions.
 
 ### list_sessions() / find_subscribers()
 

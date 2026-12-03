@@ -251,10 +251,10 @@ async def test_rejected_origin_log_truncates_long_value(origin_app: FastAPI, cap
     """A rejected oversized Origin is logged as a bounded repr, not in full."""
     origin = "https://" + "a" * 5000
 
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.INFO):
         resp = await _send(origin_app, "POST", _VALID_CREDENTIALS, origin)
 
-    records = [r for r in caplog.records if r.levelno == logging.WARNING and "Origin" in r.msg]
+    records = [r for r in caplog.records if r.levelno == logging.INFO and "Origin" in r.msg]
     assert resp.status_code == 403
     assert len(records) == 1
     logged_repr = (

@@ -218,6 +218,10 @@ def _session_refresh_seconds(store: SessionStore, ceiling: float) -> float:
     return ceiling
 
 
+# Shortest gap between sweeps of a full in-memory store, so a flood of creates cannot rescan it each time.
+_FULL_STORE_SWEEP_SECONDS = 1.0
+
+
 class InMemorySessionStore(SessionStore):
     """In-memory SessionStore with TTL-based expiration.
 
@@ -272,7 +276,7 @@ class InMemorySessionStore(SessionStore):
     ) -> Session:
         """Create and persist a new session, sweeping expired ones at most once per TTL.
 
-        A full store (max_sessions) sweeps immediately, ignoring the interval.
+        A full store (max_sessions) sweeps at most once per min(1 s, ttl_seconds).
 
         Args:
             protocol_version: Negotiated MCP protocol version string.
@@ -296,7 +300,8 @@ class InMemorySessionStore(SessionStore):
         )
         async with self._lock:
             full = self.max_sessions is not None and len(self._sessions) >= self.max_sessions
-            if full or now - self._last_sweep >= timedelta(seconds=self.ttl_seconds):
+            interval = min(_FULL_STORE_SWEEP_SECONDS, self.ttl_seconds) if full else self.ttl_seconds
+            if now - self._last_sweep >= timedelta(seconds=interval):
                 self._sweep_expired(now)
             if self.max_sessions is not None and len(self._sessions) >= self.max_sessions:
                 raise MCPError(code=-32000, message="Too many active sessions")
