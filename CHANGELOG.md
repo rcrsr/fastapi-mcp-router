@@ -72,6 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **BREAKING: `TaskConfig.max_per_caller` is counted per task store:** The cap is enforced by the `TaskStore`, so it is per process with the default in-process store and shared by every router using the same custom store. Retention is unchanged: at most twice the cap per caller, finished records evicted oldest first. ([#45](https://github.com/rcrsr/fastapi-mcp-router/pull/45))
 - **BREAKING: expired tasks no longer send `cancelled`:** A task that reaches the end of its lifetime while running is dropped from the store and its handler cancelled, but no `notifications/tasks` `cancelled` update is sent for it. ([#45](https://github.com/rcrsr/fastapi-mcp-router/pull/45))
 - **Docstring and print() lint:** Ruff now enforces Google-style docstrings and bans `print()` calls in the package. ([#53](https://github.com/rcrsr/fastapi-mcp-router/pull/53))
+- **Conformance tripwire:** The conformance run fails when `tasks-status-notifications` stops being skipped. ([#58](https://github.com/rcrsr/fastapi-mcp-router/pull/58))
 
 ### Fixed
 

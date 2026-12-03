@@ -41,4 +41,6 @@ entry from the matching baseline in the same PR.
 
 The tasks extension (`io.modelcontextprotocol/tasks`) is a separate hard gate in `run.sh`: after the 2026-07-28 requirements run it exits 1 if any `server-tasks-*/checks.json` holds a `"status": "FAILURE"` check, or if no `server-tasks-*` directory exists. The gate applies even to scenarios listed in the baseline, and `baseline.2026-07-28.yml` carries no tasks entries. It is skipped when `--scenario` or `--filter` narrows the run, since the tasks results may then be absent.
 
+A second check in the same run is a tripwire for #44: `tasks-status-notifications` must still report `SKIPPED`. The runner skips it until its harness moves to `subscriptions/listen`. When a runner bump makes it run checks, or the scenario disappears, `run.sh` exits 1. Review the new results, baseline any gaps, then delete `check_status_notifications_skipped`.
+
 CI runs this in the `conformance` job, one matrix entry per spec revision plus one for the 2026-07-28 requirements run. The `pre-push` lefthook gate runs it too.
