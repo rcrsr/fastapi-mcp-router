@@ -3247,7 +3247,7 @@ class _McpRuntime:
             span.set_attribute("rpc.system.name", "jsonrpc")
             span.set_attribute("rpc.method", "tools/call")
             span.set_attribute("rpc.jsonrpc.version", "2.0")
-            span.set_attribute("mcp.tool.name", tool_name or "")
+            span.set_attribute("mcp.tool.name", (tool_name or "") if isinstance(tool_name, str | int | float) else "")
         except Exception as span_exc:
             logger.warning("OTel span creation failed for tools/call: %s", span_exc)
             return None, None
