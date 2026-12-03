@@ -6,7 +6,7 @@ set -euo pipefail
 
 DEFAULT_CAP=1500
 declare -A BASELINE=(
-  [fastapi_mcp_router/router.py]=5621
+  [fastapi_mcp_router/router.py]=5558
   [fastapi_mcp_router/session.py]=1538
 )
 

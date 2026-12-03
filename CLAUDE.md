@@ -48,13 +48,17 @@ Ruff caps complexity at 10 (C901, PLR0911/0912/0915); the 19 existing `# noqa` m
 
 Keep `fastapi_mcp_router/` flat: no sub-packages and no `utils`/`helpers` modules; add code to the module that owns the concern.
 
-**router.py** — `create_mcp_router()` factory and `MCPRouter` class. Dispatches inbound MCP methods (plus outbound `sampling/createMessage` and `elicitation/create`). Streamable HTTP POST returns `JSONResponse` or `StreamingResponse` based on `Accept` header. `legacy_sse=True` registers GET endpoint for backward compatibility. OTel instrumentation via `telemetry.py`.
+**router.py** — `create_mcp_router()` factory (validates options, then builds the private `_McpRuntime`, whose methods are the endpoints and helpers sharing per-router state; inbound methods go through a method-to-handler table) and `MCPRouter` class. Dispatches inbound MCP methods (plus outbound `sampling/createMessage` and `elicitation/create`). Streamable HTTP POST returns `JSONResponse` or `StreamingResponse` based on `Accept` header. `legacy_sse=True` registers GET endpoint for backward compatibility. OTel instrumentation via `telemetry.py`.
 
 **registry.py** — `MCPToolRegistry` stores tool definitions registered via `@registry.tool()` decorator. Auto-generates JSON schemas from function signatures using Pydantic `TypeAdapter`. Filters out FastAPI `Depends()`, `Request`, and `BackgroundTasks` parameters from schemas. Validates and coerces arguments for generated-schema tools (not `input_schema` tools).
 
 **telemetry.py** — Leaf module with zero internal imports. Wraps optional `opentelemetry-api` behind try/except ImportError. Exports `get_tracer()` and `get_meter()`.
 
 **protocol.py** — Pure functions for formatting JSON-RPC 2.0 responses and errors.
+
+**stateless.py** — Protocol version constants and negotiation, stateless 2026-07-28 request classification and validation (`_stateless_rejection`), and signed `requestState` helpers.
+
+**methods.py** — Pure method handlers (`handle_initialize`, `handle_server_discover`, `handle_tools_list`, `handle_tools_call`), content-block building, and resource/pagination shaping.
 
 **types.py** — Pydantic models: `TextContent`, `ImageContent`, `AudioContent`, `ResourceLinkContent`, `EmbeddedResource`, `ToolResponse`, `ServerInfo`, `ServerIcon`, `McpSessionData`, plus the frozen `StatelessConfig` and `TelemetryConfig` dataclasses.
 

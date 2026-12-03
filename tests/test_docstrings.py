@@ -15,7 +15,7 @@ import pytest
         pytest.param("fastapi_mcp_router.protocol:encode_cursor", id="encode_cursor"),
         pytest.param("fastapi_mcp_router.protocol:decode_cursor", id="decode_cursor"),
         pytest.param("fastapi_mcp_router.protocol:paginate", id="paginate"),
-        pytest.param("fastapi_mcp_router.router:build_content_block", id="build_content_block"),
+        pytest.param("fastapi_mcp_router.methods:build_content_block", id="build_content_block"),
         pytest.param(
             "fastapi_mcp_router.router:MCPRouter.notify_tools_list_changed",
             id="notify_tools_list_changed",
