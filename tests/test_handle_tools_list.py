@@ -10,7 +10,7 @@ Tests the tool filtering logic in handle_tools_list to verify:
 import pytest
 
 from fastapi_mcp_router import MCPToolRegistry
-from fastapi_mcp_router.router import handle_tools_list
+from fastapi_mcp_router.methods import handle_tools_list
 
 
 @pytest.fixture(name="registry")

@@ -30,7 +30,7 @@ from fastapi_mcp_router import (
     create_mcp_router,
 )
 from fastapi_mcp_router.exceptions import MCPError
-from fastapi_mcp_router.router import handle_initialize, handle_server_discover
+from fastapi_mcp_router.methods import handle_initialize, handle_server_discover
 from fastapi_mcp_router.types import (
     AudioContent,
     Icon,

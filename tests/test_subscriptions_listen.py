@@ -29,7 +29,7 @@ from fastapi_mcp_router import (
     ToolContext,
 )
 from fastapi_mcp_router import tasks as tasks_module
-from fastapi_mcp_router.session import Session
+from fastapi_mcp_router.session_store import Session
 from fastapi_mcp_router.tasks import _TASK_TTL_MS
 
 AUTH = {"X-API-Key": "test-key"}
@@ -50,7 +50,7 @@ WAIT_SECONDS = 5.0
 
 @pytest.fixture(name="fast_poll", autouse=True)
 def fast_poll_fixture(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("fastapi_mcp_router.router._LISTEN_POLL_SECONDS", 0.01)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_stateless._LISTEN_POLL_SECONDS", 0.01)
 
 
 class _Stream:
@@ -759,7 +759,7 @@ async def test_non_finite_request_id_is_rejected_with_400_before_a_session_is_cr
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_keepalive_comment_is_emitted_and_refreshes_last_activity(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("fastapi_mcp_router.router._LISTEN_KEEPALIVE_SECONDS", 0.05)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_stateless._LISTEN_KEEPALIVE_SECONDS", 0.05)
     mcp, app, store = _build()
     assert store is not None
     async with _listening(mcp, app, {"toolsListChanged": True}) as stream:
@@ -778,7 +778,7 @@ async def test_keepalive_comment_is_emitted_and_refreshes_last_activity(monkeypa
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_deleting_the_session_ends_the_stream_with_a_complete_result(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("fastapi_mcp_router.router._LISTEN_KEEPALIVE_SECONDS", 0.05)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_stateless._LISTEN_KEEPALIVE_SECONDS", 0.05)
     _, app, store = _build()
     assert store is not None
     stream = _start_stream(app, _listen_body({"toolsListChanged": True}, "x"))
@@ -1283,8 +1283,8 @@ async def test_expired_task_cancels_its_runner_without_a_notification(monkeypatc
 async def test_full_task_feed_drops_old_non_terminal_updates_so_the_terminal_one_survives(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("fastapi_mcp_router.router._QUEUE_MAX", 1)
-    monkeypatch.setattr("fastapi_mcp_router.router._LISTEN_POLL_SECONDS", 0.3)
+    monkeypatch.setattr("fastapi_mcp_router.streams._QUEUE_MAX", 1)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_stateless._LISTEN_POLL_SECONDS", 0.3)
     mcp, app, _ = _build(tasks=True)
 
     async with _client(app) as client:

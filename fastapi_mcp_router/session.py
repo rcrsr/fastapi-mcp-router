@@ -1,707 +1,34 @@
-"""Session storage abstractions for stateful MCP connections.
+"""Session-bound helpers for stateful MCP connections.
 
-This module defines the SessionStore ABC and InMemorySessionStore implementation
-for managing MCP session lifecycle in stateful (SSE streaming) mode.
+This module defines ProgressTracker (progress and cancellation for in-flight
+requests), SamplingManager (server-to-client LLM sampling requests),
+ElicitationManager (server-to-client elicitation requests), MCPLoggingHandler
+(log messages to connected clients), and ToolContext (the per-request context
+handed to tool handlers).
 
-Sessions track protocol negotiation state and a bounded message queue for
-server-to-client notifications. The InMemorySessionStore suits single-instance
-deployments; multi-instance deployments must provide a custom SessionStore.
-
-Also provides SamplingManager for server-to-client LLM sampling requests,
-and MCPLoggingHandler for sending log messages to connected clients.
-
-Example::
-
-    store = InMemorySessionStore(ttl_seconds=3600)
-    session = await store.create(
-        protocol_version="2025-06-18",
-        client_info={"name": "claude"},
-        capabilities={},
-    )
-    await store.enqueue_message(session.session_id, {"method": "ping"})
-    messages = await store.dequeue_messages(session.session_id)
+The session stores (Session, SessionStore, InMemorySessionStore,
+RedisSessionStore) are defined in session_store.py and re-exported here; see
+that module for their API and usage.
 """
 
 import asyncio
-import json
 import logging
 import uuid
-from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
-from typing import Protocol, runtime_checkable
+from collections.abc import Awaitable, Callable
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from fastapi_mcp_router.exceptions import MCPError
-
-try:
-    import redis.asyncio as _aioredis_runtime  # type: ignore[import-untyped]
-except ImportError:
-    _aioredis_runtime = None
-
-
-class _AsyncRedisPipeline(Protocol):
-    """Structural protocol for the redis.asyncio pipeline object used by RedisSessionStore."""
-
-    def lrange(self, name: str, start: int, end: int) -> object: ...
-    def delete(self, *names: str) -> object: ...
-    async def execute(self) -> list[object]: ...
-
-
-@runtime_checkable
-class _AsyncRedisClient(Protocol):
-    """Structural protocol for the redis.asyncio.Redis interface used by RedisSessionStore."""
-
-    def set(self, name: str, value: str) -> Awaitable[object]: ...
-    def get(self, name: str) -> Awaitable[str | bytes | None]: ...
-    def expire(self, name: str, time: int) -> Awaitable[object]: ...
-    def delete(self, *names: str) -> Awaitable[object]: ...
-    def llen(self, name: str) -> Awaitable[int]: ...
-    def lpush(self, name: str, *values: str) -> Awaitable[object]: ...
-    def lrange(self, name: str, start: int, end: int) -> Awaitable[list[str | bytes]]: ...
-    def pipeline(self) -> _AsyncRedisPipeline: ...
-    def scan_iter(self, match: str | None = None) -> AsyncIterator[str | bytes]: ...
-    def mget(self, keys: list[str]) -> Awaitable[list[str | bytes | None]]: ...
-
+from fastapi_mcp_router.session_store import InMemorySessionStore as InMemorySessionStore
+from fastapi_mcp_router.session_store import RedisSessionStore as RedisSessionStore
+from fastapi_mcp_router.session_store import Session as Session
+from fastapi_mcp_router.session_store import SessionStore as SessionStore
+from fastapi_mcp_router.tasks import _validate_elicitation_response
 
 logger = logging.getLogger(__name__)
 
 # Delivers one JSON-RPC message to the client, replacing the session queue.
 MessageSender = Callable[[dict], Awaitable[None]]
-
-_QUEUE_MAX = 1000
-_SUBSCRIPTIONS_MAX = 100
-_SCAN_MGET_CHUNK_SIZE = 500
-
-
-@dataclass
-class Session:
-    """MCP session state for a single connected client.
-
-    Tracks protocol negotiation, client capabilities, and queued
-    server-to-client messages for a single stateful connection.
-
-    Attributes:
-        session_id: UUID4 string, immutable after creation.
-        created_at: UTC datetime when the session was created, immutable.
-        last_activity: UTC datetime of the last access; updated on each get().
-        protocol_version: Negotiated MCP protocol version string.
-        client_info: Client implementation info (clientInfo) from the initialize request.
-        capabilities: Client capabilities from the initialize request.
-        message_queue: Queued server-to-client messages, max 1000.
-        subscriptions: Resource URIs with active subscriptions, max 100.
-        owner: Opaque caller identity recorded at initialize. None means the
-            session is not bound: an older session or an anonymous caller.
-    """
-
-    session_id: str
-    created_at: datetime
-    last_activity: datetime
-    protocol_version: str
-    client_info: dict
-    capabilities: dict
-    message_queue: list[dict] = field(default_factory=list)
-    subscriptions: set[str] = field(default_factory=set)
-    owner: str | None = None
-
-
-class SessionStore(ABC):
-    """Abstract base class for MCP session persistence.
-
-    Implementations must be safe for concurrent async access. All methods
-    are async to allow I/O-bound backends (Redis, database) without interface
-    changes.
-
-    Example::
-
-        class RedisSessionStore(SessionStore):
-            async def create(self, protocol_version, client_info, capabilities):
-                ...
-    """
-
-    @abstractmethod
-    async def create(
-        self,
-        protocol_version: str,
-        client_info: dict,
-        capabilities: dict,
-    ) -> Session:
-        """Create a new session with a generated UUID4 session_id.
-
-        Args:
-            protocol_version: Negotiated MCP protocol version string.
-            client_info: Client implementation info (clientInfo) from the initialize request.
-            capabilities: Client capabilities from the initialize request.
-
-        Returns:
-            Newly created Session with generated session_id and UTC timestamps.
-        """
-        ...
-
-    @abstractmethod
-    async def get(self, session_id: str) -> Session | None:
-        """Retrieve a session by ID, returning None if expired or absent.
-
-        Updates last_activity on the session when found and not expired.
-
-        Args:
-            session_id: UUID4 string identifying the session.
-
-        Returns:
-            Session if found and not expired, None otherwise.
-        """
-        ...
-
-    @abstractmethod
-    async def update(self, session: Session) -> None:
-        """Persist changes to an existing session.
-
-        Args:
-            session: Session object with updated fields to persist.
-        """
-        ...
-
-    @abstractmethod
-    async def delete(self, session_id: str) -> None:
-        """Remove a session from the store.
-
-        Args:
-            session_id: UUID4 string identifying the session to delete.
-        """
-        ...
-
-    @abstractmethod
-    async def enqueue_message(self, session_id: str, message: dict) -> None:
-        """Append a message to the session's queue.
-
-        Silently drops the message if the queue already holds 1000 messages.
-
-        Args:
-            session_id: UUID4 string identifying the target session.
-            message: JSON-RPC notification dict to enqueue.
-        """
-        ...
-
-    @abstractmethod
-    async def dequeue_messages(self, session_id: str) -> list[dict]:
-        """Return all queued messages and clear the queue atomically.
-
-        Args:
-            session_id: UUID4 string identifying the target session.
-
-        Returns:
-            List of queued message dicts; empty list if none queued or session absent.
-        """
-        ...
-
-    @abstractmethod
-    async def list_sessions(self) -> list[str]:
-        """Return the ids of all live (non-expired) sessions.
-
-        Returns:
-            List of session_id strings for sessions currently present and unexpired.
-        """
-        ...
-
-    @abstractmethod
-    async def find_subscribers(self, uri: str) -> list[str]:
-        """Return the ids of sessions subscribed to the given resource URI.
-
-        Args:
-            uri: Resource URI to search subscriptions for.
-
-        Returns:
-            List of session_id strings whose subscriptions set contains uri.
-        """
-        ...
-
-
-class InMemorySessionStore(SessionStore):
-    """In-memory SessionStore with TTL-based expiration.
-
-    Stores sessions in a dict protected by an asyncio.Lock. Suitable for
-    single-instance deployments only; all state is lost on restart.
-
-    Attributes:
-        ttl_seconds: Seconds of inactivity before a session expires.
-
-    Example::
-
-        store = InMemorySessionStore(ttl_seconds=1800)
-        session = await store.create("2025-06-18", {}, {})
-        found = await store.get(session.session_id)
-        assert found is not None
-    """
-
-    def __init__(self, ttl_seconds: int = 3600) -> None:
-        """Initialize the store with a configurable TTL.
-
-        Args:
-            ttl_seconds: Inactivity TTL in seconds (default 3600).
-        """
-        self.ttl_seconds = ttl_seconds
-        self._sessions: dict[str, Session] = {}
-        self._lock = asyncio.Lock()
-
-    async def create(
-        self,
-        protocol_version: str,
-        client_info: dict,
-        capabilities: dict,
-    ) -> Session:
-        """Create and persist a new session.
-
-        Args:
-            protocol_version: Negotiated MCP protocol version string.
-            client_info: Client implementation info (clientInfo) from the initialize request.
-            capabilities: Client capabilities from the initialize request.
-
-        Returns:
-            Newly created Session stored in memory.
-        """
-        now = datetime.now(UTC)
-        session = Session(
-            session_id=str(uuid.uuid4()),
-            created_at=now,
-            last_activity=now,
-            protocol_version=protocol_version,
-            client_info=client_info,
-            capabilities=capabilities,
-        )
-        async with self._lock:
-            self._sessions[session.session_id] = session
-        return session
-
-    async def get(self, session_id: str) -> Session | None:
-        """Retrieve a session, returning None if expired or absent.
-
-        Updates last_activity when the session is found and still valid.
-
-        Args:
-            session_id: UUID4 string identifying the session.
-
-        Returns:
-            Session if present and not expired, None otherwise.
-        """
-        async with self._lock:
-            session = self._sessions.get(session_id)
-            if session is None:
-                return None
-            now = datetime.now(UTC)
-            if now - session.last_activity > timedelta(seconds=self.ttl_seconds):
-                del self._sessions[session_id]
-                logger.debug("Session expired and removed: %s", session_id)
-                return None
-            session.last_activity = now
-            return session
-
-    async def update(self, session: Session) -> None:
-        """Persist changes to an existing session.
-
-        Args:
-            session: Session object with updated fields.
-        """
-        async with self._lock:
-            self._sessions[session.session_id] = session
-
-    async def delete(self, session_id: str) -> None:
-        """Remove a session from the store.
-
-        Args:
-            session_id: UUID4 string identifying the session to delete.
-        """
-        async with self._lock:
-            self._sessions.pop(session_id, None)
-
-    async def enqueue_message(self, session_id: str, message: dict) -> None:
-        """Append a message to the session's queue, dropping if full.
-
-        Silently drops the message when the queue already holds 1000 messages.
-
-        Args:
-            session_id: UUID4 string identifying the target session.
-            message: JSON-RPC notification dict to enqueue.
-        """
-        async with self._lock:
-            session = self._sessions.get(session_id)
-            if session is None:
-                return
-            if len(session.message_queue) >= _QUEUE_MAX:
-                logger.warning("Message queue full for session %s; dropping message", session_id)
-                return
-            session.message_queue.append(message)
-
-    async def dequeue_messages(self, session_id: str) -> list[dict]:
-        """Return all queued messages and clear the queue atomically.
-
-        Args:
-            session_id: UUID4 string identifying the target session.
-
-        Returns:
-            List of queued message dicts; empty list if none queued or session absent.
-        """
-        async with self._lock:
-            session = self._sessions.get(session_id)
-            if session is None:
-                return []
-            messages = session.message_queue
-            session.message_queue = []
-            return messages
-
-    async def list_sessions(self) -> list[str]:
-        """Return the ids of all live (non-expired) sessions.
-
-        Expiration is judged against the current time without mutating or
-        removing expired entries; expired sessions are naturally cleaned up
-        on their next get() call.
-
-        Returns:
-            List of session_id strings for sessions currently present and unexpired.
-        """
-        async with self._lock:
-            now = datetime.now(UTC)
-            return [
-                session_id
-                for session_id, session in self._sessions.items()
-                if now - session.last_activity <= timedelta(seconds=self.ttl_seconds)
-            ]
-
-    async def find_subscribers(self, uri: str) -> list[str]:
-        """Return the ids of live sessions subscribed to the given resource URI.
-
-        Args:
-            uri: Resource URI to search subscriptions for.
-
-        Returns:
-            List of session_id strings whose subscriptions set contains uri.
-        """
-        async with self._lock:
-            now = datetime.now(UTC)
-            return [
-                session_id
-                for session_id, session in self._sessions.items()
-                if now - session.last_activity <= timedelta(seconds=self.ttl_seconds) and uri in session.subscriptions
-            ]
-
-
-class RedisSessionStore(SessionStore):
-    """Redis-backed SessionStore with TTL-based expiration.
-
-    Stores session data as a JSON string at key ``mcp:session:{session_id}``
-    and the message queue as a Redis list at ``mcp:queue:{session_id}``.
-    TTL is set on both keys after every create or update operation.
-
-    redis.asyncio is an optional dependency. Import this class only when
-    redis-py is installed; constructing it without redis installed raises
-    ``RuntimeError``.
-
-    Attributes:
-        ttl_seconds: Seconds until a session key expires in Redis.
-
-    Example::
-
-        import redis.asyncio as aioredis
-        client = aioredis.Redis.from_url("redis://localhost")
-        store = RedisSessionStore(redis_client=client, ttl_seconds=7200)
-        session = await store.create("2025-06-18", {}, {})
-        found = await store.get(session.session_id)
-        assert found is not None
-    """
-
-    def __init__(self, redis_client: object, ttl_seconds: int = 7200) -> None:
-        """Initialize with an existing async Redis connection.
-
-        Args:
-            redis_client: A ``redis.asyncio.Redis`` instance (already connected).
-            ttl_seconds: Session key TTL in seconds (default 7200).
-
-        Raises:
-            RuntimeError: If redis.asyncio is not installed.
-        """
-        if _aioredis_runtime is None:
-            raise RuntimeError("redis-py is required for RedisSessionStore. Install it with: pip install redis")
-        self._redis: _AsyncRedisClient = redis_client  # type: ignore[assignment]  # ty:ignore[invalid-assignment]
-        self.ttl_seconds = ttl_seconds
-
-    def _session_key(self, session_id: str) -> str:
-        return f"mcp:session:{session_id}"
-
-    def _queue_key(self, session_id: str) -> str:
-        return f"mcp:queue:{session_id}"
-
-    def _serialize(self, session: Session) -> str:
-        return json.dumps(
-            {
-                "session_id": session.session_id,
-                "created_at": session.created_at.isoformat(),
-                "last_activity": session.last_activity.isoformat(),
-                "protocol_version": session.protocol_version,
-                "client_info": session.client_info,
-                "capabilities": session.capabilities,
-                "subscriptions": list(session.subscriptions),
-                "owner": session.owner,
-            }
-        )
-
-    def _deserialize(self, raw: str) -> Session:
-        data = json.loads(raw)
-        return Session(
-            session_id=data["session_id"],
-            created_at=datetime.fromisoformat(data["created_at"]),
-            last_activity=datetime.fromisoformat(data["last_activity"]),
-            protocol_version=data["protocol_version"],
-            client_info=data["client_info"],
-            capabilities=data["capabilities"],
-            subscriptions=set(data.get("subscriptions", [])),
-            owner=data.get("owner"),
-        )
-
-    async def create(
-        self,
-        protocol_version: str,
-        client_info: dict,
-        capabilities: dict,
-    ) -> Session:
-        """Create and persist a new session in Redis.
-
-        Args:
-            protocol_version: Negotiated MCP protocol version string.
-            client_info: Client implementation info (clientInfo) from the initialize request.
-            capabilities: Client capabilities from the initialize request.
-
-        Returns:
-            Newly created Session stored in Redis.
-
-        Raises:
-            MCPError: -32603 if the Redis operation fails.
-        """
-        now = datetime.now(UTC)
-        session = Session(
-            session_id=str(uuid.uuid4()),
-            created_at=now,
-            last_activity=now,
-            protocol_version=protocol_version,
-            client_info=client_info,
-            capabilities=capabilities,
-        )
-        try:
-            session_key = self._session_key(session.session_id)
-            await self._redis.set(session_key, self._serialize(session))
-            await self._redis.expire(session_key, self.ttl_seconds)
-        except Exception as e:
-            raise MCPError(code=-32603, message=f"Redis error creating session: {e}") from e
-        return session
-
-    async def get(self, session_id: str) -> Session | None:
-        """Retrieve a session from Redis, returning None if absent or expired.
-
-        Updates last_activity when the session is found.
-
-        Args:
-            session_id: UUID4 string identifying the session.
-
-        Returns:
-            Session if present, None otherwise.
-
-        Raises:
-            MCPError: -32603 if the Redis operation fails.
-        """
-        try:
-            raw = await self._redis.get(self._session_key(session_id))
-        except Exception as e:
-            raise MCPError(code=-32603, message=f"Redis error fetching session: {e}") from e
-        if raw is None:
-            return None
-        session = self._deserialize(raw if isinstance(raw, str) else raw.decode())
-        session.last_activity = datetime.now(UTC)
-        try:
-            session_key = self._session_key(session_id)
-            await self._redis.set(session_key, self._serialize(session))
-            await self._redis.expire(session_key, self.ttl_seconds)
-        except Exception as e:
-            raise MCPError(code=-32603, message=f"Redis error updating session activity: {e}") from e
-        return session
-
-    async def update(self, session: Session) -> None:
-        """Persist changes to an existing session in Redis.
-
-        Args:
-            session: Session object with updated fields to persist.
-
-        Raises:
-            MCPError: -32603 if the Redis operation fails.
-        """
-        try:
-            session_key = self._session_key(session.session_id)
-            await self._redis.set(session_key, self._serialize(session))
-            await self._redis.expire(session_key, self.ttl_seconds)
-        except Exception as e:
-            raise MCPError(code=-32603, message=f"Redis error updating session: {e}") from e
-
-    async def delete(self, session_id: str) -> None:
-        """Remove a session and its message queue from Redis.
-
-        Args:
-            session_id: UUID4 string identifying the session to delete.
-
-        Raises:
-            MCPError: -32603 if the Redis operation fails.
-        """
-        try:
-            await self._redis.delete(
-                self._session_key(session_id),
-                self._queue_key(session_id),
-            )
-        except Exception as e:
-            raise MCPError(code=-32603, message=f"Redis error deleting session: {e}") from e
-
-    async def enqueue_message(self, session_id: str, message: dict) -> None:
-        """Append a message to the session's Redis list queue, dropping if full.
-
-        Silently drops the message when the queue already holds 1000 messages.
-
-        Args:
-            session_id: UUID4 string identifying the target session.
-            message: JSON-RPC notification dict to enqueue.
-
-        Raises:
-            MCPError: -32603 if the Redis operation fails.
-        """
-        queue_key = self._queue_key(session_id)
-        try:
-            current_len = await self._redis.llen(queue_key)
-            if current_len >= _QUEUE_MAX:
-                logger.warning("Message queue full for session %s; dropping message", session_id)
-                return
-            await self._redis.lpush(queue_key, json.dumps(message))
-            await self._redis.expire(queue_key, self.ttl_seconds)
-        except Exception as e:
-            raise MCPError(code=-32603, message=f"Redis error enqueuing message: {e}") from e
-
-    async def dequeue_messages(self, session_id: str) -> list[dict]:
-        """Return all queued messages and clear the queue atomically.
-
-        Uses a Redis pipeline to issue LRANGE and DEL in a single round-trip,
-        preventing a concurrent reader from observing the same messages between
-        the two commands.
-
-        Args:
-            session_id: UUID4 string identifying the target session.
-
-        Returns:
-            List of queued message dicts; empty list if none queued or session absent.
-
-        Raises:
-            MCPError: -32603 if the Redis operation fails.
-        """
-        queue_key = self._queue_key(session_id)
-        for attempt in range(2):
-            try:
-                pipe = self._redis.pipeline()
-                pipe.lrange(queue_key, 0, -1)
-                pipe.delete(queue_key)
-                results = await pipe.execute()
-                raw_messages: list[str | bytes] = results[0]  # type: ignore[assignment]  # ty:ignore[invalid-assignment]
-                if not raw_messages:
-                    return []
-                raw_messages.reverse()
-                return [json.loads(m if isinstance(m, str) else m.decode()) for m in raw_messages]
-            except MCPError:
-                raise
-            except (ConnectionError, TimeoutError, OSError) as e:
-                if attempt == 0:
-                    logger.warning("dequeue_messages transient failure for %s, retrying: %s", session_id, e)
-                    await asyncio.sleep(0.5)
-                    continue
-                raise MCPError(code=-32603, message=f"Redis error dequeuing messages: {e}") from e
-            except Exception as e:
-                raise MCPError(code=-32603, message=f"Redis error dequeuing messages: {e}") from e
-        return []  # unreachable but satisfies type checker
-
-    async def _scan_key_chunks(self, prefix: str) -> AsyncIterator[list[str]]:
-        """Yield session keys matching prefix in fixed-size chunks.
-
-        Batches the non-blocking SCAN cursor into chunks of at most
-        ``_SCAN_MGET_CHUNK_SIZE`` keys so callers can process (and, for
-        ``find_subscribers``, MGET) the keyspace incrementally instead of
-        buffering every matched key/value in memory at once. Peak memory is
-        bounded by chunk size rather than by the number of live sessions.
-
-        Args:
-            prefix: Key prefix to match, e.g. ``self._session_key("")``.
-
-        Yields:
-            Lists of decoded key strings, each with at most
-            ``_SCAN_MGET_CHUNK_SIZE`` entries.
-        """
-        chunk: list[str] = []
-        async for key in self._redis.scan_iter(match=f"{prefix}*"):  # type: ignore[attr-defined]
-            chunk.append(key if isinstance(key, str) else key.decode())
-            if len(chunk) >= _SCAN_MGET_CHUNK_SIZE:
-                yield chunk
-                chunk = []
-        if chunk:
-            yield chunk
-
-    async def list_sessions(self) -> list[str]:
-        """Return the ids of all live session keys in Redis.
-
-        Enumerates keys via non-blocking SCAN (not KEYS) over the
-        ``mcp:session:*`` namespace, processed in fixed-size chunks so peak
-        memory during enumeration is bounded rather than growing with the
-        SCAN cursor. Only unexpired keys exist in Redis (TTL-based
-        expiration removes them automatically), so every matched key
-        represents a live session.
-
-        Returns:
-            List of session_id strings for sessions currently present in Redis.
-
-        Raises:
-            MCPError: -32603 if the Redis operation fails.
-        """
-        prefix = self._session_key("")
-        try:
-            session_ids: list[str] = []
-            async for chunk in self._scan_key_chunks(prefix):
-                session_ids.extend(key[len(prefix) :] for key in chunk)
-            return session_ids
-        except Exception as e:
-            raise MCPError(code=-32603, message=f"Redis error listing sessions: {e}") from e
-
-    async def find_subscribers(self, uri: str) -> list[str]:
-        """Return the ids of live sessions subscribed to the given resource URI.
-
-        Scans session keys in fixed-size chunks, issuing one batched
-        ``MGET`` per chunk (rather than one ``GET`` per key, or a single
-        ``MGET`` across the entire keyspace) and filtering by subscription
-        incrementally. Peak memory is bounded by chunk size rather than by
-        the number of live sessions. A key that expires between its SCAN and
-        MGET yields ``None`` for that slot and is skipped.
-
-        Args:
-            uri: Resource URI to search subscriptions for.
-
-        Returns:
-            List of session_id strings whose subscriptions set contains uri.
-
-        Raises:
-            MCPError: -32603 if the Redis operation fails.
-        """
-        prefix = self._session_key("")
-        try:
-            subscriber_ids: list[str] = []
-            async for chunk in self._scan_key_chunks(prefix):
-                raw_values = await self._redis.mget(chunk)
-                for raw in raw_values:
-                    if raw is None:
-                        continue
-                    session = self._deserialize(raw if isinstance(raw, str) else raw.decode())
-                    if uri in session.subscriptions:
-                        subscriber_ids.append(session.session_id)
-            return subscriber_ids
-        except Exception as e:
-            raise MCPError(code=-32603, message=f"Redis error finding subscribers: {e}") from e
 
 
 class ProgressTracker:
@@ -1126,6 +453,144 @@ class SamplingManager:
 
         Args:
             request_id: Request ID matching the original sampling/createMessage.
+            error: JSON-RPC error object with code and message.
+            session_id: Session that sent the reply. When given, the reply is
+                ignored unless it matches the session that issued the request.
+
+        Returns:
+            None
+        """
+        future = self._owned_future(request_id, session_id)
+        if future is not None and not future.done():
+            future.set_exception(_client_error_to_mcp_error(error))
+
+
+_ELICITATION_TIMEOUT = 30.0
+
+
+class ElicitationManager:
+    """Server-to-client elicitation request manager.
+
+    Enqueues elicitation/create requests via a SessionStore and correlates
+    client responses to waiting callers using asyncio.Future objects keyed by
+    request ID. Validates accept responses against requestedSchema.
+
+    Attributes:
+        _session_store: SessionStore used to enqueue elicitation requests.
+        _pending: Map of request_id to asyncio.Future awaiting client response.
+
+    Example::
+
+        manager = ElicitationManager(session_store=store)
+        response = await manager.create(
+            session_id="sess-1",
+            message="Please confirm",
+            requested_schema={"type": "object", "properties": {}},
+        )
+        assert response["action"] in ("accept", "decline", "cancel")
+    """
+
+    def __init__(self, session_store: SessionStore) -> None:
+        """Initialize with a SessionStore.
+
+        Args:
+            session_store: SessionStore instance for enqueueing requests.
+        """
+        self._session_store = session_store
+        self._pending: dict[str, asyncio.Future] = {}
+        self._owners: dict[str, str] = {}
+
+    async def create(
+        self,
+        session_id: str,
+        message: str,
+        requested_schema: dict,
+        *,
+        send: MessageSender | None = None,
+    ) -> dict[str, object]:
+        """Send an elicitation/create request to the client and await the response.
+
+        Generates a UUID4 request_id, enqueues the request via the SessionStore,
+        registers a Future, and awaits it with a 30-second timeout. Validates
+        accept responses against requestedSchema.
+
+        Args:
+            session_id: UUID4 string identifying the target session.
+            message: Human-readable message to display to the user.
+            requested_schema: JSON Schema dict describing the expected content.
+            send: Optional sender that replaces the session queue for the request.
+
+        Returns:
+            Dict with action ("accept", "decline", "cancel") and optional content.
+
+        Raises:
+            MCPError: -32603 if the client does not respond within 30 seconds.
+            MCPError: the client's error code if the client replies with an error.
+        """
+        request_id = str(uuid4())
+        notification: dict[str, object] = {
+            "jsonrpc": "2.0",
+            "method": "elicitation/create",
+            "id": request_id,
+            "params": {
+                "message": message,
+                "requestedSchema": requested_schema,
+            },
+        }
+        future: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._pending[request_id] = future
+        self._owners[request_id] = session_id
+        try:
+            if send is not None:
+                await send(notification)
+            else:
+                await self._session_store.enqueue_message(session_id, notification)
+            client_response = await asyncio.wait_for(future, timeout=_ELICITATION_TIMEOUT)
+            return _validate_elicitation_response(client_response, requested_schema)
+        except TimeoutError as err:
+            raise MCPError(
+                code=-32603,
+                message=f"Elicitation request timed out after {_ELICITATION_TIMEOUT:.0f}s",
+            ) from err
+        finally:
+            self._pending.pop(request_id, None)
+            self._owners.pop(request_id, None)
+
+    def _owned_future(self, request_id: str, session_id: str | None) -> asyncio.Future | None:
+        """Return the pending future for request_id unless another session owns it."""
+        if session_id is not None and self._owners.get(request_id) != session_id:
+            logger.debug("Ignoring elicitation reply for request %.80r from a non-owning session", request_id)
+            return None
+        return self._pending.get(request_id)
+
+    def handle_response(self, request_id: str, response: object, *, session_id: str | None = None) -> None:
+        """Correlate a client elicitation response to the waiting create call.
+
+        Looks up the Future registered for request_id and sets its result.
+        Silently ignores unknown IDs. The response is passed through unchanged;
+        a non-object value makes the waiting create call raise MCPError -32602.
+
+        Args:
+            request_id: Request ID matching the original elicitation/create.
+            response: Raw result from the client, normally a dict containing
+                action and content.
+            session_id: Session that sent the reply. When given, the reply is
+                ignored unless it matches the session that issued the request.
+
+        Returns:
+            None
+        """
+        future = self._owned_future(request_id, session_id)
+        if future is not None and not future.done():
+            future.set_result(response)
+
+    def handle_error(self, request_id: str, error: dict, *, session_id: str | None = None) -> None:
+        """Fail the waiting create call with the client's JSON-RPC error.
+
+        Silently ignores unknown IDs.
+
+        Args:
+            request_id: Request ID matching the original elicitation/create.
             error: JSON-RPC error object with code and message.
             session_id: Session that sent the reply. When given, the reply is
                 ignored unless it matches the session that issued the request.

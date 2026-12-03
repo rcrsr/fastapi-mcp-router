@@ -1478,7 +1478,9 @@ async def test_unexpected_value_error_in_handler_returns_32603() -> None:
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        with patch("fastapi_mcp_router.router.handle_tools_list", side_effect=ValueError("unexpected value error")):
+        with patch(
+            "fastapi_mcp_router.runtime_methods.handle_tools_list", side_effect=ValueError("unexpected value error")
+        ):
             response = await client.post(
                 "/mcp",
                 json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
@@ -1511,7 +1513,9 @@ async def test_unexpected_runtime_error_in_handler_returns_32603() -> None:
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        with patch("fastapi_mcp_router.router.handle_tools_list", side_effect=RuntimeError("unexpected router error")):
+        with patch(
+            "fastapi_mcp_router.runtime_methods.handle_tools_list", side_effect=RuntimeError("unexpected router error")
+        ):
             response = await client.post(
                 "/mcp",
                 json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},

@@ -1041,3 +1041,23 @@ class _TaskSupervisor:
         for future in runtime.pending.values():
             _call_on_owner_loop(future.get_loop(), future.cancel)
         runtime.pending.clear()
+
+
+def _task_support_extension_problem(tool_name: str, task_support: str, tasks_enabled: bool) -> str | None:
+    """Describe a tool whose task_support needs the tasks extension that is not enabled.
+
+    Args:
+        tool_name: Registered tool name.
+        task_support: The tool's task_support value.
+        tasks_enabled: Whether TASKS_EXTENSION is among the router's extensions.
+
+    Returns:
+        An error message when task_support is "optional" or "required" and the
+        tasks extension is not enabled, else None.
+    """
+    if tasks_enabled or task_support not in ("optional", "required"):
+        return None
+    return (
+        f"Tool {tool_name}: task_support={task_support!r} requires the {TASKS_EXTENSION} extension; "
+        f"add {TASKS_EXTENSION!r} to extensions, or use task_support='forbidden'"
+    )

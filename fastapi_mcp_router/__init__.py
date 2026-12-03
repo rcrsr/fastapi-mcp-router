@@ -14,11 +14,13 @@ from fastapi_mcp_router.prompts import PromptRegistry
 from fastapi_mcp_router.protocol import encode_cursor, paginate
 from fastapi_mcp_router.registry import MCPToolRegistry
 from fastapi_mcp_router.resources import ResourceRegistry
-from fastapi_mcp_router.router import AuthValidator, MCPRouter, ToolFilter, create_mcp_router, create_prm_router
-from fastapi_mcp_router.session import InMemorySessionStore, SessionStore, ToolContext
+from fastapi_mcp_router.router import MCPRouter, create_mcp_router, create_prm_router
+from fastapi_mcp_router.session import ToolContext
+from fastapi_mcp_router.session_store import InMemorySessionStore, SessionStore
 from fastapi_mcp_router.tasks import TASKS_EXTENSION, InMemoryTaskStore, TaskConfig, TaskRecord, TaskStatus, TaskStore
 from fastapi_mcp_router.types import (
     AudioContent,
+    AuthValidator,
     EmbeddedResource,
     EventSubscriber,
     Icon,
@@ -31,6 +33,7 @@ from fastapi_mcp_router.types import (
     TelemetryConfig,
     TextContent,
     ToolAnnotations,
+    ToolFilter,
     ToolResponse,
 )
 

@@ -4,18 +4,38 @@ This guide explains the concepts, patterns, and features of fastapi-mcp-router. 
 
 ## Architecture
 
-The package contains 13 modules with a strict dependency flow. `tach.toml` lists every allowed import.
+The package contains 22 modules with a strict dependency flow. `tach.toml` lists every allowed import. Each line below reads "module --> modules it may import".
 
 ```
-router.py --> methods.py --> stateless.py --> registry.py --> session.py
-   |              |               |               |
-   |              |               |--> protocol.py, exceptions.py
-   |              |--> resources.py, types.py, _version.py
-   |--> tasks.py --> exceptions.py
-   |--> prompts.py --> registry.py, session.py
-   |--> telemetry.py (leaf, zero internal imports)
-   |--> protocol.py, types.py, exceptions.py
+router.py          --> runtime_post.py, prompts.py, registry.py, resources.py, session.py,
+                       session_store.py, tasks.py, telemetry.py, types.py
+runtime_post.py    --> runtime_stateless.py, runtime_sse.py, runtime_base.py, auth.py, streams.py,
+                       stateless.py, session_store.py, protocol.py, exceptions.py, types.py
+runtime_stateless.py --> runtime_methods.py, runtime_tasks.py, stateless.py, streams.py, tasks.py,
+                       session_store.py, protocol.py, exceptions.py
+runtime_sse.py     --> runtime_base.py, auth.py, stateless.py, session_store.py, types.py, exceptions.py
+runtime_methods.py --> runtime_tasks.py, runtime_base.py, methods.py, prompts.py, registry.py,
+                       resources.py, session.py, session_store.py, stateless.py, streams.py,
+                       tasks.py, telemetry.py, protocol.py, exceptions.py
+runtime_tasks.py   --> runtime_base.py, auth.py, registry.py, session.py, stateless.py, streams.py,
+                       tasks.py, protocol.py, exceptions.py
+runtime_base.py    --> methods.py, prompts.py, registry.py, resources.py, session.py,
+                       session_store.py, stateless.py, streams.py, tasks.py, telemetry.py,
+                       protocol.py, types.py
+methods.py         --> stateless.py, registry.py, resources.py, session_store.py, protocol.py,
+                       exceptions.py, types.py, _version.py
+stateless.py       --> registry.py, session.py, protocol.py, exceptions.py
+prompts.py         --> registry.py, session.py, types.py, exceptions.py
+registry.py        --> session.py, types.py, exceptions.py
+session.py         --> session_store.py, tasks.py, exceptions.py
+streams.py         --> session_store.py, protocol.py
+session_store.py   --> exceptions.py
+resources.py       --> types.py, exceptions.py
+tasks.py           --> exceptions.py
+auth.py            --> types.py
 ```
+
+`exceptions.py`, `protocol.py`, `types.py`, `telemetry.py`, and `_version.py` are leaves with zero internal imports.
 
 All MCP communication flows through a single prefix (e.g., `/mcp`) using JSON-RPC 2.0 method routing over HTTP. The library supports two modes:
 

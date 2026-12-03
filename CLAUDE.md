@@ -44,11 +44,15 @@ Git hooks in `lefthook.yml` run the same checks as CI: lint and boundaries on co
 
 Imports flow downward from `router.py` to the leaf modules. `tach.toml` is the source of truth for allowed imports; change it in the same PR as the code. Keep `fastapi_mcp_router/` flat: no sub-packages, no `utils`/`helpers` modules; put code in the module that owns the concern. Complexity, module length, and `typing.Any` are capped by ruff and `scripts/check-module-length.sh`: split code instead of adding `# noqa` or raising a cap.
 
-- **router.py**: `create_mcp_router()`, `MCPRouter`, and the private `_McpRuntime` that serves the endpoints and dispatches MCP methods.
+- **router.py**: entry points (`create_mcp_router()`, `MCPRouter`), `_McpRuntime(_PostRuntime)`, and `notify_*`.
+- **runtime_*.py**: the private runtime, layered bottom to top: `runtime_base` -> `runtime_tasks` -> `runtime_methods` -> `runtime_stateless`; `runtime_sse` sits on the base; `runtime_post` combines stateless and SSE.
+- **streams.py**: request streams and streaming responses.
+- **auth.py**: caller identity and auth.
 - **methods.py**: per-method handlers and result shaping.
 - **stateless.py**: protocol version negotiation and 2026-07-28 stateless request validation.
 - **registry.py**: tool registration, schema generation, argument validation, dependency injection.
-- **session.py**: session stores, `SamplingManager`, and `ToolContext`.
+- **session.py**: managers and `ToolContext`; re-exports the stores.
+- **session_store.py**: `Session` and the stores.
 - **tasks.py**: task stores and `_TaskSupervisor`, which runs tasks and syncs cancels and answers across workers through the store.
 - **resources.py**, **prompts.py**: resource and prompt registries.
 - **types.py**, **exceptions.py**, **protocol.py**, **telemetry.py**, **_version.py**: leaf modules for models, errors, JSON-RPC formatting, optional OTel, and the package version.

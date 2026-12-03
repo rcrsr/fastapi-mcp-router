@@ -11,7 +11,8 @@
 #      mechanical, so cross-cutting PRs collect one label per touched path.
 #      Nine areas, mapped to this repository's modules:
 #        area:router      MCP method dispatch and transport -- router.py,
-#                         stateless.py, methods.py, protocol.py, exceptions.py. JSON-RPC framing,
+#                         runtime_*.py, streams.py, auth.py, stateless.py,
+#                         methods.py, protocol.py, exceptions.py. JSON-RPC framing,
 #                         Streamable HTTP / SSE, auth validation, PRM, version
 #                         negotiation, pagination, notifications.
 #        area:registry    tool registration and schema generation --
@@ -22,7 +23,7 @@
 #                         resources.py.
 #        area:prompts     prompt registry and argument metadata -- prompts.py.
 #        area:session     session stores, Redis, sampling, roots --
-#                         session.py.
+#                         session.py, session_store.py.
 #        area:telemetry   optional OpenTelemetry tracing and metrics --
 #                         telemetry.py.
 #        area:conformance the official MCP conformance suite harness --
@@ -75,6 +76,9 @@
   - changed-files:
       - any-glob-to-any-file:
           - 'fastapi_mcp_router/router.py'
+          - 'fastapi_mcp_router/runtime_*.py'
+          - 'fastapi_mcp_router/streams.py'
+          - 'fastapi_mcp_router/auth.py'
           - 'fastapi_mcp_router/stateless.py'
           - 'fastapi_mcp_router/methods.py'
           - 'fastapi_mcp_router/protocol.py'
@@ -131,6 +135,7 @@
   - changed-files:
       - any-glob-to-any-file:
           - 'fastapi_mcp_router/session.py'
+          - 'fastapi_mcp_router/session_store.py'
           - 'tests/test_session*.py'
           - 'tests/test_redis_session.py'
           - 'tests/test_sampling.py'

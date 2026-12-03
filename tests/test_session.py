@@ -10,7 +10,11 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from fastapi_mcp_router.session import InMemorySessionStore, ProgressTracker, Session, SessionStore
+import fastapi_mcp_router.session as session_module
+import fastapi_mcp_router.session_store as session_store_module
+from fastapi_mcp_router import InMemorySessionStore, SessionStore
+from fastapi_mcp_router.session import ProgressTracker
+from fastapi_mcp_router.session_store import Session
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -576,3 +580,9 @@ async def test_progress_send_replaces_session_queue_and_keeps_int_token() -> Non
         }
     ]
     assert isinstance(sent[0]["params"]["progressToken"], int)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", ["Session", "SessionStore", "InMemorySessionStore", "RedisSessionStore"])
+def test_reexport_session_store_names_are_identical(name: str) -> None:
+    assert getattr(session_module, name) is getattr(session_store_module, name)

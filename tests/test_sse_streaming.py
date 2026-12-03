@@ -30,9 +30,8 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI, Request
 
-from fastapi_mcp_router import MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, create_mcp_router
 from fastapi_mcp_router.exceptions import MCPError
-from fastapi_mcp_router.session import InMemorySessionStore
 from fastapi_mcp_router.types import EventSubscriber, McpSessionData
 from tests.conftest import SseCapture
 
@@ -589,7 +588,7 @@ async def test_sse_keepalive_yield_fires_with_patched_sleep(session_client: Stat
     """
     session_id = await _create_session(session_client.client)
 
-    with patch("fastapi_mcp_router.router._SSE_POLL_SECONDS", 0.001):
+    with patch("fastapi_mcp_router.runtime_sse._SSE_POLL_SECONDS", 0.001):
         capture = await _run_sse_capture(
             session_client.app,
             headers={
@@ -719,7 +718,7 @@ async def test_store_stream_idle_subscriber_still_delivers_later_event(monkeypat
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _init_store_session(client)
 
-    monkeypatch.setattr("fastapi_mcp_router.router._SSE_POLL_SECONDS", 0.01)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_POLL_SECONDS", 0.01)
     capture = await _run_sse_capture(
         app,
         headers={"Authorization": "Bearer test-token", "Mcp-Session-Id": session_id},

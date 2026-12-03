@@ -970,7 +970,7 @@ async def test_unexpected_error_does_not_echo_exception_text(tool_registry: MCPT
 
 @pytest.mark.unit
 def test_non_ascii_digit_version_is_not_stateless() -> None:
-    from fastapi_mcp_router.router import _is_stateless_request
+    from fastapi_mcp_router.stateless import _is_stateless_request
 
     fullwidth = "-".join("".join(chr(0xFF10 + int(d)) for d in part) for part in VERSION.split("-"))
     assert _is_stateless_request(fullwidth, None) is False

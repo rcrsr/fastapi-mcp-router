@@ -36,8 +36,11 @@ from fastapi_mcp_router import (
     ProgressCallback,
     ToolContext,
     create_mcp_router,
+    runtime_methods,
+    runtime_stateless,
+    runtime_tasks,
 )
-from fastapi_mcp_router import router as router_module
+from fastapi_mcp_router import streams as streams_module
 from tests.conftest import SseCapture
 
 # ---------------------------------------------------------------------------
@@ -1447,7 +1450,7 @@ async def test_sse_unserializable_log_payload_is_rejected_and_stream_still_respo
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_request_stream_send_fast_path_returns_true_when_room() -> None:
-    stream = router_module._RequestStream()
+    stream = streams_module._RequestStream()
 
     sent = await asyncio.wait_for(stream.send({"jsonrpc": "2.0", "method": "x"}), timeout=_FRAME_TIMEOUT)
 
@@ -1458,13 +1461,13 @@ async def test_request_stream_send_fast_path_returns_true_when_room() -> None:
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_request_stream_blocked_send_times_out_and_returns_false(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(router_module, "_QUEUE_MAX", 1)
-    monkeypatch.setattr(router_module, "_STREAM_SEND_TIMEOUT", 0.01)
-    stream = router_module._RequestStream()
+    monkeypatch.setattr(streams_module, "_QUEUE_MAX", 1)
+    monkeypatch.setattr(streams_module, "_STREAM_SEND_TIMEOUT", 0.01)
+    stream = streams_module._RequestStream()
     assert await stream.send({"method": "first"}) is True
 
     sent = await asyncio.wait_for(
-        stream.send({"method": "second"}, timeout=router_module._STREAM_SEND_TIMEOUT), timeout=_FRAME_TIMEOUT
+        stream.send({"method": "second"}, timeout=streams_module._STREAM_SEND_TIMEOUT), timeout=_FRAME_TIMEOUT
     )
 
     assert sent is False
@@ -1476,10 +1479,14 @@ async def test_request_stream_blocked_send_times_out_and_returns_false(monkeypat
 async def test_request_stream_final_and_terminator_wait_past_notification_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(router_module, "_QUEUE_MAX", 1)
-    monkeypatch.setattr(router_module, "_STREAM_SEND_TIMEOUT", 0.01)
-    stream = router_module._RequestStream()
+    monkeypatch.setattr(streams_module, "_QUEUE_MAX", 1)
+    monkeypatch.setattr(streams_module, "_STREAM_SEND_TIMEOUT", 0.01)
+    stream = streams_module._RequestStream()
     assert await stream.send({"method": "first"}) is True
+    notification_sent = await asyncio.wait_for(
+        stream.send({"method": "second"}, timeout=streams_module._STREAM_SEND_TIMEOUT), timeout=_FRAME_TIMEOUT
+    )
+    assert notification_sent is False
     final = {"jsonrpc": "2.0", "id": 7, "result": {}}
 
     async def _finish() -> None:
@@ -1496,9 +1503,18 @@ async def test_request_stream_final_and_terminator_wait_past_notification_timeou
 
 
 @pytest.mark.unit
+def test_runtime_modules_bind_no_constant_copies() -> None:
+    assert "_STREAM_SEND_TIMEOUT" not in vars(runtime_tasks)
+    assert "_STREAM_SEND_TIMEOUT" not in vars(runtime_methods)
+    assert "_QUEUE_MAX" not in vars(runtime_tasks)
+    assert "_SUBSCRIPTIONS_MAX" not in vars(runtime_methods)
+    assert "_SUBSCRIPTIONS_MAX" not in vars(runtime_stateless)
+
+
+@pytest.mark.unit
 @pytest.mark.asyncio
 async def test_request_stream_send_rejects_nan_payload() -> None:
-    stream = router_module._RequestStream()
+    stream = streams_module._RequestStream()
 
     with pytest.raises(ValueError):
         await stream.send({"result": float("nan")})

@@ -20,6 +20,15 @@ from typing import Literal, TypeVar, get_args, get_origin, get_type_hints
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from fastapi_mcp_router.exceptions import MCPError, ToolError, _InvalidToolArguments
+from fastapi_mcp_router.session import SamplingManager, ToolContext
+from fastapi_mcp_router.types import (
+    Icon,
+    ProgressCallback,
+    ToolAnnotations,
+    any_json_output_supported,
+    icons_supported,
+    structured_output_supported,
+)
 
 F = TypeVar("F", bound=types.FunctionType)
 
@@ -159,10 +168,7 @@ def _is_progress_callback_annotation(annotation: object) -> bool:
     """Check if an annotation is the ProgressCallback type alias.
 
     Performs identity comparison against the ProgressCallback type alias
-    from fastapi_mcp_router.types. Import is deferred inside the function
-    body to respect the registry → exceptions-only import constraint at
-    module level (§LIB.3.1); types.py is a leaf module with no internal
-    imports so the deferred import introduces no circular risk.
+    from fastapi_mcp_router.types.
 
     Args:
         annotation: Type annotation to check
@@ -170,10 +176,6 @@ def _is_progress_callback_annotation(annotation: object) -> bool:
     Returns:
         True if annotation is exactly ProgressCallback
     """
-    # Deferred import: types.py is a leaf module (no internal imports).
-    # Module-level import of types.py is forbidden by §LIB.3.1.
-    from fastapi_mcp_router.types import ProgressCallback
-
     return annotation is ProgressCallback
 
 
@@ -192,10 +194,7 @@ def _annotation_allows_none(annotation: object) -> bool:
 def _is_sampling_manager_annotation(annotation: object) -> bool:
     """Check if an annotation is SamplingManager or a union containing it.
 
-    Matches ``SamplingManager`` and ``SamplingManager | None``. Import is
-    deferred inside the function body to avoid a circular import at module
-    level (§LIB.3.1); session.py imports exceptions.py (a leaf module) only,
-    so the deferred import introduces no circular risk.
+    Matches ``SamplingManager`` and ``SamplingManager | None``.
 
     Args:
         annotation: Type annotation to check
@@ -203,10 +202,6 @@ def _is_sampling_manager_annotation(annotation: object) -> bool:
     Returns:
         True if annotation is or contains SamplingManager
     """
-    # Deferred import: session.py imports only exceptions (leaf module).
-    # Module-level import of session.py is forbidden by §LIB.3.1.
-    from fastapi_mcp_router.session import SamplingManager
-
     return _is_type_or_contains_type(annotation, SamplingManager, "SamplingManager")
 
 
@@ -216,8 +211,7 @@ _TASK_SUPPORT_VALUES = ("forbidden", "optional", "required")
 def _is_tool_context_annotation(annotation: object) -> bool:
     """Check if an annotation is ToolContext or a union containing it.
 
-    Matches ``ToolContext`` and ``ToolContext | None``. The import is deferred
-    to avoid a circular dependency at module load time.
+    Matches ``ToolContext`` and ``ToolContext | None``.
 
     Args:
         annotation: The parameter annotation to check.
@@ -225,8 +219,6 @@ def _is_tool_context_annotation(annotation: object) -> bool:
     Returns:
         True if annotation is or contains ToolContext
     """
-    from fastapi_mcp_router.session import ToolContext
-
     return _is_type_or_contains_type(annotation, ToolContext, "ToolContext")
 
 
@@ -351,8 +343,6 @@ def _framework_value(
         framework type.
     """
     from fastapi import BackgroundTasks, Request
-
-    from fastapi_mcp_router.session import ToolContext
 
     annotation = param.annotation
     if _is_type_or_contains_type(annotation, Request, "Request"):
@@ -761,18 +751,10 @@ class MCPToolRegistry:
             is_gen = _is_async_generator_annotation(return_hint)
 
             if icons is not None:
-                # Deferred import: types.py is a leaf module (no internal imports).
-                # Module-level import of types.py is forbidden by §LIB.3.1.
-                from fastapi_mcp_router.types import Icon
-
                 for icon in icons:
                     Icon.model_validate(icon)
 
             if annotations is not None:
-                # Deferred import: types.py is a leaf module (no internal imports).
-                # Module-level import of types.py is forbidden by §LIB.3.1.
-                from fastapi_mcp_router.types import ToolAnnotations
-
                 # extra="allow" on ToolAnnotations preserves vendor/unknown keys
                 # verbatim while still type-checking the known hint fields.
                 ToolAnnotations.model_validate(annotations)
@@ -1020,7 +1002,7 @@ class MCPToolRegistry:
         """Format a single tool definition for the MCP wire protocol.
 
         Extracted from list_tools so callers that paginate (e.g.
-        handle_tools_list in router.py) can shape only the page of tools
+        handle_tools_list in methods.py) can shape only the page of tools
         being returned instead of the entire registry.
 
         Args:
@@ -1045,14 +1027,6 @@ class MCPToolRegistry:
             >>> registry.shape_tool(tool)["name"]  # doctest: +SKIP
             'greet'
         """
-        # Deferred import: types.py is a leaf module (no internal imports).
-        # Module-level import of types.py is forbidden by §LIB.3.1.
-        from fastapi_mcp_router.types import (
-            any_json_output_supported,
-            icons_supported,
-            structured_output_supported,
-        )
-
         tool_dict: dict[str, object] = {
             "name": tool.name,
             "description": tool.description,

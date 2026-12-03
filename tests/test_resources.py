@@ -8,6 +8,7 @@ from fastapi import Depends, FastAPI
 
 from fastapi_mcp_router import MCPRouter, MCPToolRegistry, ResourceRegistry, create_mcp_router
 from fastapi_mcp_router.exceptions import MCPError
+from fastapi_mcp_router.methods import _shape_resource, _shape_resource_template
 from fastapi_mcp_router.resources import (
     FileResourceProvider,
     Resource,
@@ -15,7 +16,6 @@ from fastapi_mcp_router.resources import (
     ResourceProvider,
     ResourceTemplate,
 )
-from fastapi_mcp_router.router import _shape_resource, _shape_resource_template
 from fastapi_mcp_router.types import Icon
 
 # ---------------------------------------------------------------------------

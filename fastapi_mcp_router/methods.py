@@ -19,7 +19,7 @@ from fastapi_mcp_router.exceptions import MCPError, ToolError, _InvalidToolArgum
 from fastapi_mcp_router.protocol import paginate
 from fastapi_mcp_router.registry import MCPToolRegistry, _json_text, _structured_result, _unknown_tool_error
 from fastapi_mcp_router.resources import Resource, ResourceTemplate
-from fastapi_mcp_router.session import SessionStore
+from fastapi_mcp_router.session_store import SessionStore
 from fastapi_mcp_router.stateless import _ALL_PROTOCOL_VERSIONS, _META_SERVER_INFO, _SUPPORTED_PROTOCOL_VERSIONS
 from fastapi_mcp_router.types import (
     AudioContent,

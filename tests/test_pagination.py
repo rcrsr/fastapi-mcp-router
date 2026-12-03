@@ -27,9 +27,9 @@ import pytest
 from fastapi import FastAPI
 
 from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router.methods import handle_tools_list
 from fastapi_mcp_router.prompts import PromptRegistry
 from fastapi_mcp_router.resources import ResourceRegistry
-from fastapi_mcp_router.router import handle_tools_list
 from tests.conftest import SseCapture
 
 _ENTRY_COUNT = 105

@@ -245,7 +245,7 @@ class PromptRegistry:
         """Format a single prompt definition for the MCP wire protocol.
 
         Extracted from list_prompts so callers that paginate (e.g.
-        prompts/list in router.py) can shape only the page of prompts being
+        prompts/list in runtime_methods.py) can shape only the page of prompts being
         returned instead of the entire registry.
 
         Args:
