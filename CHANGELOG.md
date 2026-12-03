@@ -9,15 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **No-validator warning:** The router logs a warning once per process when it is built without an `auth_validator`, because any non-empty `X-API-Key` or Bearer header is then accepted.
+- **No-validator warning:** The router logs a warning once per process when it is built without an `auth_validator`, because any non-empty `X-API-Key` or Bearer header is then accepted. ([#68](https://github.com/rcrsr/fastapi-mcp-router/pull/68))
 
 ### Changed
 
-- **BREAKING: Origin validation:** A request whose `Origin` header is neither loopback (`localhost`, `127.0.0.1`, `[::1]`) nor listed in the new `allowed_origins` option gets HTTP 403 (`-32000`, `id` null) before the 405 and authentication checks. Requests without `Origin` pass. Migration: pass `allowed_origins=[...]` for browser clients on other origins, or `"*"` when another layer validates `Origin`.
+- **BREAKING: Origin validation:** A request whose `Origin` header is neither loopback (`localhost`, `127.0.0.1`, `[::1]`) nor listed in the new `allowed_origins` option gets HTTP 403 (`-32000`, `id` null) before the 405 and authentication checks. Requests without `Origin` pass. Migration: pass `allowed_origins=[...]` for browser clients on other origins, or `"*"` when another layer validates `Origin`. ([#68](https://github.com/rcrsr/fastapi-mcp-router/pull/68))
 
 ### Fixed
 
-- **Expired sessions in `InMemorySessionStore`:** The store no longer keeps expired sessions that are never read again; `create()` sweeps them at most once per `ttl_seconds`.
+- **Expired sessions in `InMemorySessionStore`:** The store no longer keeps expired sessions that are never read again; `create()` sweeps them at most once per `ttl_seconds`. ([#68](https://github.com/rcrsr/fastapi-mcp-router/pull/68))
 
 ## [0.5.0] - 2026-12-03
 
