@@ -83,7 +83,7 @@ Keep `fastapi_mcp_router/` flat: no sub-packages and no `utils`/`helpers` module
 - A shared `TaskStore` shares task records; any worker serves `tasks/*`, and the handler's worker picks up cancels and answers by polling `get` (about 1 s). The handler and `notifications/tasks` stay in that worker.
 - `outputSchema`/`structuredContent` are omitted below 2025-06-18; non-object ones only on 2026-07-28+.
 - A setting of a multi-setting feature goes in its config object; top-level kwargs appear in both create_mcp_router and MCPRouter, enforced by the parity test.
-- Prefer `object` over `Any` in new annotations (a few existing `Any` uses remain).
+- No `typing.Any` in package code (ruff TID251): use `object`, a Protocol, or a TypeVar. Tests, conformance, and examples are exempt.
 
 ## Testing
 
