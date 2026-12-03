@@ -548,6 +548,8 @@ class _Runtime:
 
     ``request_revisions`` holds, per pending key, the revision its request write returned;
     a wait is woken only by answers stored at or after that revision.
+    ``notified_revision`` is the highest record revision already reported through ``on_change``,
+    by a local write or by the watcher.
     """
 
     runner: asyncio.Task[dict[str, object]]
@@ -555,6 +557,7 @@ class _Runtime:
     pending: dict[str, asyncio.Future[None]] = field(default_factory=dict)
     request_revisions: dict[str, int] = field(default_factory=dict)
     watcher: asyncio.Task[None] | None = None
+    notified_revision: int = 0
 
 
 class _TaskSupervisor:
@@ -581,7 +584,9 @@ class _TaskSupervisor:
                 so the event may belong to any event loop.
             on_change: Called synchronously with the stored record after each successful write
                 by this supervisor, and for a remote cancel or answer its watcher observes; never
-                on create or for a no-op. It must not raise.
+                on create or for a no-op. Each record revision is reported at most once per task,
+                so a watcher does not repeat a change a local write already reported. It must
+                not raise.
         """
         self._store = store
         self._max_per_caller = max_per_caller
@@ -842,6 +847,9 @@ class _TaskSupervisor:
                 return None
             stored = await self._store.update(desired)
             if stored is not None:
+                runtime = self._runtimes.get(task_id)
+                if runtime is not None:
+                    runtime.notified_revision = max(runtime.notified_revision, stored.revision)
                 self._on_change(stored)
                 return stored
             await asyncio.sleep(0)
@@ -870,7 +878,9 @@ class _TaskSupervisor:
         a missing or cancelled record stops the local runner without any write, a completed or
         failed one is left to the runner, and answers stored by another worker wake local waits.
         A cancel or answer made by another worker is reported through ``on_change`` here, because
-        this worker never wrote it. Polls instead of awaiting the event, so the event may belong
+        this worker never wrote it, once per revision: a revision already reported by a local
+        write or an earlier tick is not reported again, though the runner cancel and the wait
+        wake still happen on every tick. Polls instead of awaiting the event, so the event may belong
         to any event loop. The watcher never writes outside the shutdown and expiry branch.
         An unexpected error in a tick is logged and the next tick retries; only the first of
         consecutive failures is logged at error level.
@@ -892,11 +902,16 @@ class _TaskSupervisor:
                     _call_on_owner_loop(runtime.runner.get_loop(), runtime.runner.cancel)
                     return
                 if record.status == "cancelled":
-                    self._notify_remote_change(task_id, record)
+                    if record.revision > runtime.notified_revision:
+                        self._notify_remote_change(task_id, runtime, record)
                     _call_on_owner_loop(runtime.runner.get_loop(), runtime.runner.cancel)
                     return
-                if not record.is_terminal and self._wake_answered(runtime, record):
-                    self._notify_remote_change(task_id, record)
+                if (
+                    not record.is_terminal
+                    and self._wake_answered(runtime, record)
+                    and record.revision > runtime.notified_revision
+                ):
+                    self._notify_remote_change(task_id, runtime, record)
                 failing = False
             except Exception:
                 if failing:
@@ -906,8 +921,13 @@ class _TaskSupervisor:
                     logger.exception("Task watcher tick failed for task %s", task_log_tag(task_id))
             await asyncio.sleep(_TASK_WATCH_POLL_SECONDS)
 
-    def _notify_remote_change(self, task_id: str, record: TaskRecord) -> None:
-        """Report a change another worker wrote; a failing ``on_change`` is logged, never raised."""
+    def _notify_remote_change(self, task_id: str, runtime: _Runtime, record: TaskRecord) -> None:
+        """Report a change another worker wrote, once per revision.
+
+        Marks ``record.revision`` as notified before calling ``on_change``, so a failing
+        ``on_change`` is logged, never raised, and not retried on every tick.
+        """
+        runtime.notified_revision = record.revision
         try:
             self._on_change(record)
         except Exception:

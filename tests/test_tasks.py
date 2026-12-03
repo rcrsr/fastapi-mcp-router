@@ -2474,6 +2474,67 @@ async def test_remote_answer_is_reported_to_the_handlers_on_change(monkeypatch):
     runner.cancel()
 
 
+class _HeldReadTaskStore(InMemoryTaskStore):
+    """Holds the next ``get`` after ``hold_next_read`` is called until ``release`` is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.holding = False
+        self.blocked = asyncio.Event()
+        self.release = asyncio.Event()
+
+    def hold_next_read(self) -> None:
+        self.holding = True
+
+    async def get(self, task_id: str) -> TaskRecord | None:
+        if self.holding:
+            self.holding = False
+            self.blocked.set()
+            await self.release.wait()
+        return await super().get(task_id)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_local_cancel_is_reported_once_when_a_watcher_read_sees_it(monkeypatch):
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
+    store = _HeldReadTaskStore()
+    supervisor, events = _new_supervisor(store=store)
+    record, runner = await _start(supervisor)
+    store.hold_next_read()
+    await asyncio.wait_for(store.blocked.wait(), 2)
+
+    await supervisor.cancel(record.task_id, "a")
+    store.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(runner, timeout=2)
+    await asyncio.sleep(0.1)
+
+    assert [event[0] for event in events] == ["cancelled"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_local_answer_is_reported_once_while_a_wait_stays_unwoken(monkeypatch):
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
+    store = InMemoryTaskStore()
+    supervisor, events = _new_supervisor(store=store)
+    record, runner = await _start(supervisor)
+    waiter = asyncio.create_task(supervisor.await_input(record.task_id, "k", _REQUEST))
+    await _wait_until_stored(store, record.task_id, lambda r: "k" in r.input_requests)
+    # A wait owned by a loop that is not running: waking it is scheduled, never completed here.
+    other_loop = asyncio.new_event_loop()
+    supervisor._runtimes[record.task_id].pending["k"] = other_loop.create_future()
+
+    await supervisor.answer(record.task_id, "a", {"k": _roots("x")})
+    await asyncio.sleep(0.1)
+
+    assert [event[0] for event in events] == ["input_required", "working"]
+    waiter.cancel()
+    runner.cancel()
+    other_loop.close()
+
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_watcher_leaves_a_runner_whose_record_is_completed_running(monkeypatch):
