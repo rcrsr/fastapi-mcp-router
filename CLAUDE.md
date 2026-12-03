@@ -44,11 +44,11 @@ Git hooks live in `lefthook.yml`: pre-commit runs ruff on staged files plus tach
 
 Dependency flow is downward from `router.py`; leaf modules (`protocol.py`, `types.py`, `exceptions.py`, `telemetry.py`) import no internal modules; never import upward at module top level. `tach.toml` lists each module's allowed internal imports, deferred ones included; `tach check --exact` enforces it.
 
-Ruff caps complexity at 10 (C901, PLR0911/0912/0915); the 19 existing `# noqa` markers are a baseline to remove, never to extend. `scripts/check-module-length.sh` caps modules at 1500 lines; its baseline ceilings only go down.
+Ruff caps complexity at 10 (C901, PLR0911/0912/0915); never silence it with `# noqa`; split the function instead. `scripts/check-module-length.sh` caps modules at 1500 lines; its baseline ceilings only go down.
 
 Keep `fastapi_mcp_router/` flat: no sub-packages and no `utils`/`helpers` modules; add code to the module that owns the concern.
 
-**router.py** — `create_mcp_router()` factory (validates options, then builds the private `_McpRuntime`, whose methods are the endpoints and helpers sharing per-router state; inbound methods go through a method-to-handler table) and `MCPRouter` class. Dispatches inbound MCP methods (plus outbound `sampling/createMessage` and `elicitation/create`). Streamable HTTP POST returns `JSONResponse` or `StreamingResponse` based on `Accept` header. `legacy_sse=True` registers GET endpoint for backward compatibility. OTel instrumentation via `telemetry.py`.
+**router.py** — `create_mcp_router()` factory (builds the private `_McpRuntime`, which validates options and whose methods are the endpoints and helpers sharing per-router state; inbound methods go through a method-to-handler table) and `MCPRouter` class. Dispatches inbound MCP methods (plus outbound `sampling/createMessage` and `elicitation/create`). Streamable HTTP POST returns `JSONResponse` or `StreamingResponse` based on `Accept` header. `legacy_sse=True` registers GET endpoint for backward compatibility. OTel instrumentation via `telemetry.py`.
 
 **registry.py** — `MCPToolRegistry` stores tool definitions registered via `@registry.tool()` decorator. Auto-generates JSON schemas from function signatures using Pydantic `TypeAdapter`. Filters out FastAPI `Depends()`, `Request`, and `BackgroundTasks` parameters from schemas. Validates and coerces arguments for generated-schema tools (not `input_schema` tools).
 

@@ -11,13 +11,13 @@
 #      mechanical, so cross-cutting PRs collect one label per touched path.
 #      Nine areas, mapped to this repository's modules:
 #        area:router      MCP method dispatch and transport -- router.py,
-#                         protocol.py, exceptions.py. JSON-RPC framing,
+#                         stateless.py, methods.py, protocol.py, exceptions.py. JSON-RPC framing,
 #                         Streamable HTTP / SSE, auth validation, PRM, version
 #                         negotiation, pagination, notifications.
 #        area:registry    tool registration and schema generation --
 #                         registry.py, types.py. Decorators, TypeAdapter
 #                         schemas, Depends/Request/BackgroundTasks injection,
-#                         content blocks, annotations, icons.
+#                         annotations, icons.
 #        area:resources   resource registry, providers, URI templates --
 #                         resources.py.
 #        area:prompts     prompt registry and argument metadata -- prompts.py.
@@ -75,6 +75,8 @@
   - changed-files:
       - any-glob-to-any-file:
           - 'fastapi_mcp_router/router.py'
+          - 'fastapi_mcp_router/stateless.py'
+          - 'fastapi_mcp_router/methods.py'
           - 'fastapi_mcp_router/protocol.py'
           - 'fastapi_mcp_router/exceptions.py'
           - 'tests/test_router*.py'
