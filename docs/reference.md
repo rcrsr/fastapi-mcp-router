@@ -1045,6 +1045,7 @@ Abstract base class for session persistence. All methods are async.
 ```python
 async SessionStore.create(protocol_version: str, client_info: dict, capabilities: dict) -> Session
 async SessionStore.get(session_id: str) -> Session | None
+async SessionStore.peek(session_id: str) -> Session | None
 async SessionStore.update(session: Session) -> None
 async SessionStore.delete(session_id: str) -> None
 async SessionStore.enqueue_message(session_id: str, message: dict) -> None
@@ -1057,6 +1058,7 @@ async SessionStore.find_subscribers(uri: str) -> list[str]
 |--------|-------------|
 | `create` | Creates session with UUID4 id and UTC timestamps. Raises `MCPError` when the session cannot be created: `-32000` from a full `InMemorySessionStore(max_sessions=...)`, `-32603` from a `RedisSessionStore` failure |
 | `get` | Returns session or `None` if expired/absent; updates `last_activity` |
+| `peek` | Returns session or `None` like `get` without updating `last_activity` or the TTL. Abstract: implement it as a read-only lookup. The router uses it before the owner check so a non-owner cannot keep another caller's session alive |
 | `update` | Persists changes to an existing session |
 | `delete` | Removes a session |
 | `enqueue_message` | Appends to queue (max 1000; silently drops if full) |

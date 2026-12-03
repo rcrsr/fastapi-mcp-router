@@ -98,6 +98,10 @@ class SessionStore(ABC):
         class RedisSessionStore(SessionStore):
             async def create(self, protocol_version, client_info, capabilities):
                 ...
+
+            async def peek(self, session_id):
+                # read-only lookup: GET + deserialize, no write or TTL refresh
+                ...
     """
 
     @abstractmethod
@@ -127,6 +131,21 @@ class SessionStore(ABC):
         """Retrieve a session by ID, returning None if expired or absent.
 
         Updates last_activity on the session when found and not expired.
+
+        Args:
+            session_id: UUID4 string identifying the session.
+
+        Returns:
+            Session if found and not expired, None otherwise.
+        """
+        ...
+
+    @abstractmethod
+    async def peek(self, session_id: str) -> Session | None:
+        """Return a session without refreshing its activity or TTL.
+
+        The router calls ``peek()`` before checking the session owner so a non-owner
+        cannot keep another caller's session alive.
 
         Args:
             session_id: UUID4 string identifying the session.
@@ -344,6 +363,25 @@ class InMemorySessionStore(SessionStore):
                 logger.debug("Session expired and removed: %s", session_id)
                 return None
             session.last_activity = now
+            return session
+
+    async def peek(self, session_id: str) -> Session | None:
+        """Retrieve a session without updating last_activity, returning None if expired or absent.
+
+        Args:
+            session_id: UUID4 string identifying the session.
+
+        Returns:
+            Session if present and not expired, None otherwise.
+        """
+        async with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                return None
+            if datetime.now(UTC) - session.last_activity > timedelta(seconds=self.ttl_seconds):
+                del self._sessions[session_id]
+                logger.debug("Session expired and removed: %s", session_id)
+                return None
             return session
 
     async def update(self, session: Session) -> None:
@@ -572,6 +610,26 @@ class RedisSessionStore(SessionStore):
         except Exception as e:
             raise MCPError(code=-32603, message=f"Redis error updating session activity: {e}") from e
         return session
+
+    async def peek(self, session_id: str) -> Session | None:
+        """Retrieve a session from Redis without refreshing last_activity or the TTL.
+
+        Args:
+            session_id: UUID4 string identifying the session.
+
+        Returns:
+            Session if present, None otherwise.
+
+        Raises:
+            MCPError: -32603 if the Redis operation fails.
+        """
+        try:
+            raw = await self._redis.get(self._session_key(session_id))
+        except Exception as e:
+            raise MCPError(code=-32603, message=f"Redis error fetching session: {e}") from e
+        if raw is None:
+            return None
+        return self._deserialize(raw if isinstance(raw, str) else raw.decode())
 
     async def update(self, session: Session) -> None:
         """Persist changes to an existing session in Redis.

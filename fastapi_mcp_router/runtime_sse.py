@@ -320,12 +320,14 @@ class _SseRuntime(_RuntimeBase):
                     "error_description": "Mcp-Session-Id header required. Call POST initialize first.",
                 },
             )
-        store_session = await store.get(session_id_hdr)
+        store_session = await store.peek(session_id_hdr)
         if store_session is not None and _session_owner_mismatch(
             store_session, _caller_identity(request, api_key, bearer_token)
         ):
             logger.warning("Session owner mismatch on GET: %.80r", session_id_hdr)
             store_session = None
+        if store_session is not None:
+            store_session = await store.get(session_id_hdr)
         if store_session is None:
             logger.warning("Session not found in store: %.80r", session_id_hdr)
             return JSONResponse(
@@ -662,7 +664,7 @@ class _SseRuntime(_RuntimeBase):
         session_id_hdr = request.headers.get("Mcp-Session-Id")
         if not session_id_hdr:
             return JSONResponse(status_code=404, content={"error": "session_not_found"})
-        found = await self.session_store.get(session_id_hdr)
+        found = await self.session_store.peek(session_id_hdr)
         if found is not None and _session_owner_mismatch(found, _caller_identity(request, _api_key, _bearer_token)):
             logger.warning("Session owner mismatch on DELETE: %.80r", session_id_hdr)
             found = None

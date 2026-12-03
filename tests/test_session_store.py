@@ -22,12 +22,12 @@ from tests.conftest import SseCapture
 
 
 @pytest.mark.unit
-def test_session_store_abc_has_eight_abstract_methods() -> None:
-    """SessionStore defines exactly 8 abstract methods."""
+def test_session_store_abc_has_nine_abstract_methods() -> None:
+    """SessionStore defines exactly 9 abstract methods."""
     abstract_methods = {
         name for name, method in inspect.getmembers(SessionStore) if getattr(method, "__isabstractmethod__", False)
     }
-    assert len(abstract_methods) == 8
+    assert len(abstract_methods) == 9
 
 
 # ---------------------------------------------------------------------------

@@ -359,7 +359,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         result = await self._validate_session_header(
             request,
             method,
-            store.get,
+            store.peek,
             "session_store",
             "Mcp-Session-Id header required. Call initialize first.",
             caller,
@@ -367,6 +367,16 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         if isinstance(result, JSONResponse):
             return result
         active_session_id, session_protocol_version = result
+        if await store.get(active_session_id) is None:
+            logger.warning("Session expired before refresh: %.80r", active_session_id)
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "error": "session_expired",
+                    "error_description": f"Session {active_session_id} not found or expired",
+                    "action": "reconnect",
+                },
+            )
         return (active_session_id, None, session_protocol_version or protocol_version)
 
     async def _create_store_session(
@@ -871,7 +881,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             The 202 accepted response.
         """
         reply_sid = request.headers.get("Mcp-Session-Id")
-        lookup = self.session_store.get if self.session_store is not None else self.session_getter
+        lookup = self.session_store.peek if self.session_store is not None else self.session_getter
         if lookup is not None and reply_sid:
             reply_session = await lookup(reply_sid)
             if reply_session is not None and _session_owner_mismatch(
@@ -879,6 +889,8 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             ):
                 logger.warning("Ignoring client reply from non-owner for session: %.80r", reply_sid)
                 return self._accepted_response()
+            if reply_session is not None and self.session_store is not None:
+                await self.session_store.get(reply_sid)
         return self._correlate_client_reply(body, reply_sid)
 
     async def _handle_session_call(
