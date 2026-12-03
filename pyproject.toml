@@ -78,19 +78,23 @@ target-version = "py311"
 line-length = 120
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "D", "T20", "C901", "PLR0911", "PLR0912", "PLR0915"]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "D", "T20", "C901", "PLR0911", "PLR0912", "PLR0915", "TID251"]
 ignore = ["SIM102", "SIM108", "D212"]
 
 [tool.ruff.lint.mccabe]
 max-complexity = 10
 
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"typing.Any".msg = "Use `object`, a Protocol, or a TypeVar instead of Any."
+"typing_extensions.Any".msg = "Use `object`, a Protocol, or a TypeVar instead of Any."
+
 [tool.ruff.lint.pydocstyle]
 convention = "google"
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["B008", "D", "C901", "PLR0911", "PLR0912", "PLR0915"]
-"conformance/*" = ["D", "C901", "PLR0911", "PLR0912", "PLR0915"]
-"examples/*" = ["D", "C901", "PLR0911", "PLR0912", "PLR0915"]
+"tests/*" = ["B008", "D", "TID251", "C901", "PLR0911", "PLR0912", "PLR0915"]
+"conformance/*" = ["D", "TID251", "C901", "PLR0911", "PLR0912", "PLR0915"]
+"examples/*" = ["D", "TID251", "C901", "PLR0911", "PLR0912", "PLR0915"]
 
 [tool.ty.environment]
 python-version = "3.11"

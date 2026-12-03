@@ -7,6 +7,7 @@ telemetry is explicitly disabled via enable=False.
 import contextlib
 import logging
 from collections.abc import Generator
+from typing import Protocol, cast
 
 try:
     from opentelemetry import trace as _otel_trace  # type: ignore[import-untyped]
@@ -26,6 +27,55 @@ except ImportError:
     _otel_propagate = None
 
 logger = logging.getLogger(__name__)
+
+
+class SpanLike(Protocol):
+    """The span method this package calls; satisfied by an OpenTelemetry Span."""
+
+    def set_attribute(self, key: str, value: object) -> None:
+        """Set one attribute on the span."""
+        ...
+
+
+class SpanContextManagerLike(Protocol):
+    """The span context manager this package drives by hand; satisfied by the one start_as_current_span returns."""
+
+    def __enter__(self) -> SpanLike:
+        """Make the span current and return it."""
+        ...
+
+    def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> object:
+        """End the span, recording the exception when one is passed."""
+        ...
+
+
+Spans = tuple[SpanContextManagerLike | None, SpanLike | None]
+"""A span context manager and its span, or (None, None) when no span was started."""
+
+
+class TracerLike(Protocol):
+    """The tracer method this package calls; satisfied by an OpenTelemetry Tracer."""
+
+    def start_as_current_span(self, name: str) -> SpanContextManagerLike:
+        """Start a span named ``name`` as a context manager that makes it current."""
+        ...
+
+
+class CounterLike(Protocol):
+    """The counter method this package calls; satisfied by an OpenTelemetry Counter."""
+
+    def add(self, amount: int, attributes: dict[str, str]) -> object:
+        """Add ``amount`` to the counter with the given attributes."""
+        ...
+
+
+class MeterLike(Protocol):
+    """The meter method this package calls; satisfied by an OpenTelemetry Meter."""
+
+    def create_counter(self, name: str) -> CounterLike:
+        """Create a counter instrument named ``name``."""
+        ...
+
 
 _TRACE_CONTEXT_KEYS = ("traceparent", "tracestate")
 
@@ -48,7 +98,7 @@ def _get_otel_provider(enable: bool, module: object, factory: str) -> object:
     return getattr(module, factory)("fastapi-mcp-router")
 
 
-def get_tracer(enable: bool) -> object:
+def get_tracer(enable: bool) -> TracerLike | None:
     """Return an OpenTelemetry tracer, or None when tracing is unavailable.
 
     Args:
@@ -64,10 +114,11 @@ def get_tracer(enable: bool) -> object:
         ...     with tracer.start_as_current_span("my-span"):
         ...         pass
     """
-    return _get_otel_provider(enable, _otel_trace, "get_tracer")
+    # cast: the provider is an untyped OTel object; the Protocol names the subset used here.
+    return cast("TracerLike | None", _get_otel_provider(enable, _otel_trace, "get_tracer"))
 
 
-def get_meter(enable: bool) -> object:
+def get_meter(enable: bool) -> MeterLike | None:
     """Return an OpenTelemetry meter, or None when metrics are unavailable.
 
     Args:
@@ -82,7 +133,8 @@ def get_meter(enable: bool) -> object:
         >>> if meter is not None:
         ...     counter = meter.create_counter("requests")
     """
-    return _get_otel_provider(enable, _otel_metrics, "get_meter")
+    # cast: the provider is an untyped OTel object; the Protocol names the subset used here.
+    return cast("MeterLike | None", _get_otel_provider(enable, _otel_metrics, "get_meter"))
 
 
 @contextlib.contextmanager

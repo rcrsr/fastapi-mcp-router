@@ -45,7 +45,7 @@ import sys
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Generator
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast
+from typing import Literal, cast
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Request
@@ -130,7 +130,7 @@ from fastapi_mcp_router.tasks import (
     _validate_input,
     task_log_tag,
 )
-from fastapi_mcp_router.telemetry import get_meter, get_tracer, trace_context_from_meta
+from fastapi_mcp_router.telemetry import CounterLike, Spans, TracerLike, get_meter, get_tracer, trace_context_from_meta
 from fastapi_mcp_router.types import (
     _MIN_REQUEST_STATE_SECRET_BYTES,
     EventSubscriber,
@@ -143,7 +143,7 @@ from fastapi_mcp_router.types import (
 logger = logging.getLogger(__name__)
 
 # Type alias for authentication validator callback
-AuthValidator = Callable[[str | None, str | None], Awaitable[Any]]
+AuthValidator = Callable[[str | None, str | None], Awaitable[object]]
 
 # Type aliases for session management callbacks
 SessionGetter = Callable[[str], Awaitable[McpSessionData | None]]
@@ -1010,7 +1010,7 @@ async def _delete_session_quietly(store: SessionStore, session_id: str) -> None:
 async def _check_authentication(
     request: Request,
     auth_validator: AuthValidator | None = None,
-) -> tuple[str | None, str | None, Any]:
+) -> tuple[str | None, str | None, object]:
     """
     Check authentication headers and validate credentials.
 
@@ -1452,7 +1452,7 @@ class _McpRuntime:
         # Open listen streams per caller key; in-process only, so the cap applies per worker.
         self.open_listen_streams: dict[str | None, int] = {}
         # Strong references keep streaming tools/call tasks alive until they finish.
-        self._running_calls: set[asyncio.Task[Any]] = set()
+        self._running_calls: set[asyncio.Task[object]] = set()
 
     def _init_tasks(self, tasks: TaskConfig | None) -> None:
         """Create the task supervisor when the tasks extension is enabled and warn about mismatched tools.
@@ -1481,9 +1481,9 @@ class _McpRuntime:
 
     def _init_telemetry(self) -> None:
         """Create the tracer and the request counter."""
-        self._tracer: Any = get_tracer(self.telemetry.enabled)
-        meter: Any = get_meter(self.telemetry.enabled)
-        self._request_counter: Any = None
+        self._tracer: TracerLike | None = get_tracer(self.telemetry.enabled)
+        meter = get_meter(self.telemetry.enabled)
+        self._request_counter: CounterLike | None = None
         if meter is None:
             return
         try:
@@ -3230,7 +3230,7 @@ class _McpRuntime:
             with contextlib.suppress(Exception):
                 trace_ctx_cm.__exit__(None, None, None)
 
-    def _start_tools_call_span(self, tool_name: object) -> tuple[Any, Any]:
+    def _start_tools_call_span(self, tool_name: object) -> Spans:
         """Start the tools/call span when a tracer is available.
 
         Args:
@@ -3636,7 +3636,7 @@ class _McpRuntime:
         raw_body = response.body
         return bytes(raw_body).decode() if isinstance(raw_body, memoryview) else raw_body.decode()
 
-    def _hold_task(self, task: asyncio.Task[Any]) -> None:
+    def _hold_task(self, task: asyncio.Task[object]) -> None:
         """Keep a strong reference to a task until it finishes.
 
         Args:
