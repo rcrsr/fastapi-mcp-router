@@ -95,6 +95,27 @@ check_tasks_gate() {
   fi
 }
 
+# Tripwire for #44: the runner skips tasks-status-notifications until its harness
+# moves to subscriptions/listen. Fail once the scenario runs (or disappears), so
+# the runner bump that ships its checks also gets them reviewed; then delete this.
+check_status_notifications_skipped() {
+  local dir="$1" f found=0
+  for f in "$dir"/server-tasks-status-notifications-*/checks.json; do
+    [ -f "$f" ] || continue
+    found=1
+    if ! grep -q '"status": *"SKIPPED"' "$f" || grep -q '"status": *"\(SUCCESS\|FAILURE\|WARNING\)"' "$f"; then
+      echo "ERROR: tasks-status-notifications now runs checks ($f)." >&2
+      echo "Review the results, baseline any gaps, and remove check_status_notifications_skipped (#44)." >&2
+      return 1
+    fi
+  done
+  if [ "$found" -ne 1 ]; then
+    echo "ERROR: no tasks-status-notifications result under $dir; the scenario was renamed or removed." >&2
+    echo "Re-check its coverage and remove check_status_notifications_skipped (#44)." >&2
+    return 1
+  fi
+}
+
 # The tasks gate needs the full scenario set, so it is skipped when a scenario
 # selection flag narrows the run.
 GATE=1
@@ -116,7 +137,7 @@ case " $* " in
     done
     rc=0
     run_requirements "$rev" --output-dir "$RESULTS" "${args[@]}" || rc=1
-    if [ "$GATE" -eq 1 ]; then check_tasks_gate "$RESULTS" || rc=1; fi
+    if [ "$GATE" -eq 1 ]; then check_tasks_gate "$RESULTS" || rc=1; check_status_notifications_skipped "$RESULTS" || rc=1; fi
     exit $rc
     ;;
 esac
@@ -129,6 +150,9 @@ done
 for rev in $REQUIREMENTS; do
   echo "=== conformance: requirements $rev ==="
   run_requirements "$rev" --output-dir "$RESULTS/requirements-$rev" "$@" || status=1
-  if [ "$GATE" -eq 1 ]; then check_tasks_gate "$RESULTS/requirements-$rev" || status=1; fi
+  if [ "$GATE" -eq 1 ]; then
+    check_tasks_gate "$RESULTS/requirements-$rev" || status=1
+    check_status_notifications_skipped "$RESULTS/requirements-$rev" || status=1
+  fi
 done
 exit $status
