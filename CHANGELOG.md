@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-03
+
 ### Added
 
 - **`TASKS_EXTENSION`:** The identifier of the tasks extension (`"io.modelcontextprotocol/tasks"`) is exported from the top-level package; use it as the `extensions` key instead of the raw string. ([#55](https://github.com/rcrsr/fastapi-mcp-router/pull/55))
