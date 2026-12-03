@@ -3,9 +3,11 @@
 A ``TaskStore`` holds every task record and is the single source of task state.
 ``_TaskSupervisor`` applies the tasks/* operations to a store with compare-and-set
 writes, and keeps only process-local handles: the runner of each escalated task,
-the futures its handler waits on for input, and a watcher that cancels the task on
-shutdown or expiry. The first terminal write wins; later writes find the record
-terminal and stop.
+the futures its handler waits on for input, and a watcher. About once per second the
+watcher cancels the task on shutdown or expiry, stops the runner when the stored record
+is gone or cancelled by another worker, and wakes input waits whose answers another
+worker stored. The first terminal write wins; later writes find the record terminal
+and stop.
 """
 
 import asyncio
@@ -33,8 +35,12 @@ TaskStatus = Literal["working", "input_required", "completed", "failed", "cancel
 
 _DEFAULT_MAX_TASKS_PER_CALLER = 100
 _TASK_TTL_MS = 3_600_000
-_TASK_SHUTDOWN_POLL_SECONDS = 1.0
-"""Seconds between shutdown and expiry checks per running task; module-level so tests can shorten it."""
+_TASK_WATCH_POLL_SECONDS = 1.0
+"""Seconds between watcher ticks per running task; module-level so tests can shorten it."""
+_TASK_WATCH_READ_TIMEOUT_POLLS = 3
+"""A watcher read slower than this many poll intervals counts as a failed tick."""
+_TASK_WATCH_MISSING_READS = 2
+"""Consecutive missing reads before the watcher treats a record as gone."""
 _TERMINAL_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled"})
 _UNKNOWN_TASK_MESSAGE = "Unknown task"
 
@@ -123,7 +129,12 @@ class TaskStore(ABC):
 
     @abstractmethod
     async def get(self, task_id: str) -> TaskRecord | None:
-        """Return a copy of the record, or None when absent or expired. No owner check."""
+        """Return a copy of the record, or None when absent or expired. No owner check.
+
+        The worker running a task calls this about once per second for that task. A read
+        after a successful ``create`` or ``update`` must see that write (read-your-writes);
+        a store that can return None for a record it has stored risks cancelling a live task.
+        """
 
     @abstractmethod
     async def update(self, record: TaskRecord) -> TaskRecord | None:
@@ -539,19 +550,28 @@ def _call_on_owner_loop(loop: asyncio.AbstractEventLoop, callback: Callable[[], 
 
 @dataclass
 class _Runtime:
-    """Process-local handles of one escalated task; every piece of task state lives in the store."""
+    """Process-local handles of one escalated task; every piece of task state lives in the store.
+
+    ``request_revisions`` holds, per pending key, the revision its request write returned;
+    a wait is woken only by answers stored at or after that revision.
+    ``notified_revision`` is the highest record revision already reported through ``on_change``,
+    by a local write or by the watcher.
+    """
 
     runner: asyncio.Task[dict[str, object]]
     expires_at: float
     pending: dict[str, asyncio.Future[None]] = field(default_factory=dict)
+    request_revisions: dict[str, int] = field(default_factory=dict)
     watcher: asyncio.Task[None] | None = None
+    notified_revision: int = 0
 
 
 class _TaskSupervisor:
     """Applies the tasks/* operations to a ``TaskStore`` and supervises escalated runners.
 
     Every write is a compare-and-set that re-reads and recomputes on conflict and stops
-    once the record is terminal or absent. ``on_change`` fires once per successful write.
+    once the record is terminal or absent. ``on_change`` fires once per record revision: for each
+    successful local write, and from the watcher for a remote cancel or answer.
     """
 
     def __init__(
@@ -569,8 +589,11 @@ class _TaskSupervisor:
             max_per_caller: Most non-terminal tasks one owner may hold; None is unlimited.
             shutdown_event: When set, running tasks are cancelled. Only ``is_set()`` is called,
                 so the event may belong to any event loop.
-            on_change: Called synchronously with the stored record after each successful write,
-                never on create or for a no-op. It must not raise.
+            on_change: Called synchronously with the stored record after each successful write
+                by this supervisor, and for a remote cancel or answer its watcher observes; never
+                on create or for a no-op. Each record revision is reported at most once per task,
+                so a watcher does not repeat a change a local write already reported. It must
+                not raise.
         """
         self._store = store
         self._max_per_caller = max_per_caller
@@ -667,6 +690,7 @@ class _TaskSupervisor:
         existing = runtime.pending.get(key)
         if existing is not None and not existing.done():
             raise MCPError(code=-32602, message=f"Input request key {key!r} is already pending")
+        runtime.request_revisions.pop(key, None)
         future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         runtime.pending[key] = future
 
@@ -683,9 +707,11 @@ class _TaskSupervisor:
 
         requested = False
         try:
-            if await self._write(task_id, add_request) is None:
+            written = await self._write(task_id, add_request)
+            if written is None:
                 raise asyncio.CancelledError
             requested = True
+            runtime.request_revisions[key] = written.revision
             await future
             record = await self._store.get(task_id)
             if record is None or key not in record.input_responses:
@@ -694,6 +720,7 @@ class _TaskSupervisor:
         finally:
             if runtime.pending.get(key) is future:
                 del runtime.pending[key]
+                runtime.request_revisions.pop(key, None)
             if requested:
                 try:
                     await self._drop_request(task_id, key)
@@ -705,7 +732,8 @@ class _TaskSupervisor:
 
         Terminal tasks, and answers for keys that are no longer pending, are ignored. Every
         answer is validated before anything is written, so one invalid answer rejects the call.
-        The task returns to working once no request remains pending.
+        The task returns to working once no request remains pending. Waits of this process are
+        woken right after the write; a wait in another worker is woken by that worker's watcher.
 
         Args:
             task_id: Task identifier.
@@ -737,9 +765,7 @@ class _TaskSupervisor:
         runtime = self._runtimes.get(task_id)
         if stored is None or runtime is None:
             return
-        for key, future in list(runtime.pending.items()):
-            if key in stored.input_responses and key not in stored.input_requests:
-                _call_on_owner_loop(future.get_loop(), partial(_resolve, future))
+        self._wake_answered(runtime, stored)
 
     async def cancel(self, task_id: str, owner: str | None) -> None:
         """Cancel a task (tasks/cancel); a no-op when it is already terminal.
@@ -755,7 +781,7 @@ class _TaskSupervisor:
         try:
             await self.finish(task_id, "cancelled")
         finally:
-            # A shared store may already hold another process's terminal write; the local runner still stops.
+            # The local runner stops even when the write failed or another worker's terminal write won.
             runtime = self._runtimes.get(task_id)
             if runtime is not None:
                 _call_on_owner_loop(runtime.runner.get_loop(), runtime.runner.cancel)
@@ -794,6 +820,15 @@ class _TaskSupervisor:
         stored = await self._write(task_id, terminal)
         runtime = self._runtimes.get(task_id)
         if runtime is not None:
+            if stored is None:
+                # Another worker already made it terminal; report it before the runner's release
+                # stops the watcher, which may not have ticked since.
+                try:
+                    current = await self._store.get(task_id)
+                    if current is not None:
+                        self._report_change(task_id, runtime, current)
+                except Exception:
+                    logger.exception("Failed to report a remote change to task %s", task_log_tag(task_id))
             self._cancel_pending(runtime)
         return stored is not None
 
@@ -819,6 +854,8 @@ class _TaskSupervisor:
             The stored record after a successful write, or None when the record is absent,
             terminal, or ``compute`` returned None.
         """
+        # Captured before any await: the runner may finish, and release its runtime, mid-write.
+        runtime = self._runtimes.get(task_id)
         for _ in range(_MAX_WRITE_ATTEMPTS):
             current = await self._store.get(task_id)
             if current is None or current.is_terminal:
@@ -828,7 +865,7 @@ class _TaskSupervisor:
                 return None
             stored = await self._store.update(desired)
             if stored is not None:
-                self._on_change(stored)
+                self._report_change(task_id, runtime, stored)
                 return stored
             await asyncio.sleep(0)
         raise RuntimeError(f"Task write lost the compare-and-set {_MAX_WRITE_ATTEMPTS} times in a row")
@@ -850,21 +887,97 @@ class _TaskSupervisor:
         await self._write(task_id, remove)
 
     async def _watch(self, task_id: str, runtime: _Runtime) -> None:
-        """Cancel the task once the shutdown event is set or the task expires.
+        """Supervise one running task, ticking every ``_TASK_WATCH_POLL_SECONDS``.
 
-        Polls instead of awaiting the event, so the event may belong to any event loop.
+        The first tick comes one interval after the start. Each tick cancels the task on shutdown
+        or expiry. Otherwise it reads the stored record, giving up on a read slower than
+        ``_TASK_WATCH_READ_TIMEOUT_POLLS`` intervals as a failed tick: a record missing on
+        ``_TASK_WATCH_MISSING_READS`` consecutive reads or a cancelled one stops the local runner
+        without any write, a completed or failed one is left to the runner, and answers stored by
+        another worker wake local waits. A revision this worker did not write, such as a remote
+        cancel or answer, is reported through ``on_change`` once; a revision already reported by
+        a local write or an earlier tick is not reported again. Polls instead of awaiting the
+        event, so the event may belong to any event loop. The watcher never writes outside the
+        shutdown and expiry branch. An unexpected error in a tick is logged and the next tick
+        retries; only the first of consecutive failures is logged at error level.
         """
+        failing = False
+        missing = 0
         while not runtime.runner.done():
-            shutting_down = self._shutdown_event is not None and self._shutdown_event.is_set()
-            if shutting_down or time.time() >= runtime.expires_at:
-                try:
-                    await self.finish(task_id, "cancelled")
-                except Exception:
-                    logger.exception("Failed to record task cancellation for task %s", task_log_tag(task_id))
-                finally:
+            await asyncio.sleep(_TASK_WATCH_POLL_SECONDS)
+            try:
+                shutting_down = self._shutdown_event is not None and self._shutdown_event.is_set()
+                if shutting_down or time.time() >= runtime.expires_at:
+                    try:
+                        await self.finish(task_id, "cancelled")
+                    except Exception:
+                        logger.exception("Failed to record task cancellation for task %s", task_log_tag(task_id))
+                    finally:
+                        _call_on_owner_loop(runtime.runner.get_loop(), runtime.runner.cancel)
+                    return
+                record = await asyncio.wait_for(
+                    self._store.get(task_id), timeout=_TASK_WATCH_READ_TIMEOUT_POLLS * _TASK_WATCH_POLL_SECONDS
+                )
+                if record is None:
+                    missing += 1
+                    if missing >= _TASK_WATCH_MISSING_READS:
+                        _call_on_owner_loop(runtime.runner.get_loop(), runtime.runner.cancel)
+                        return
+                    continue
+                missing = 0
+                if record.status == "cancelled":
+                    self._report_change(task_id, runtime, record)
                     _call_on_owner_loop(runtime.runner.get_loop(), runtime.runner.cancel)
+                    return
+                if not record.is_terminal:
+                    self._wake_answered(runtime, record)
+                    self._report_change(task_id, runtime, record)
+                failing = False
+            except Exception:
+                missing = 0
+                if failing:
+                    logger.debug("Task watcher tick failed again for task %s", task_log_tag(task_id), exc_info=True)
+                else:
+                    failing = True
+                    logger.exception("Task watcher tick failed for task %s", task_log_tag(task_id))
+
+    def _report_change(self, task_id: str, runtime: _Runtime | None, record: TaskRecord) -> None:
+        """Report ``record`` through ``on_change`` once per revision.
+
+        With a runtime, a revision at or below ``notified_revision`` is skipped and a reported one
+        is marked before the call, so a failing ``on_change`` is logged, never raised, and not
+        retried on every tick. Without a runtime there is no watcher to dedupe against, so it
+        always reports.
+        """
+        if runtime is not None:
+            if record.revision <= runtime.notified_revision:
                 return
-            await asyncio.sleep(_TASK_SHUTDOWN_POLL_SECONDS)
+            runtime.notified_revision = record.revision
+        try:
+            self._on_change(record)
+        except Exception:
+            logger.exception("Failed to report a change to task %s", task_log_tag(task_id))
+
+    @staticmethod
+    def _wake_answered(runtime: _Runtime, record: TaskRecord) -> bool:
+        """Wake each input wait whose answer is stored, on the loop that owns the wait.
+
+        A wait is woken only once its request write has landed, its key has a stored answer
+        and no open request, and the request was written at or before ``record.revision``.
+        A wait that is already resolved is skipped.
+
+        Returns:
+            True when at least one wait was woken by this call.
+        """
+        woke = False
+        for key, future in list(runtime.pending.items()):
+            request_revision = runtime.request_revisions.get(key)
+            if future.done() or request_revision is None or request_revision > record.revision:
+                continue
+            if key in record.input_responses and key not in record.input_requests:
+                _call_on_owner_loop(future.get_loop(), partial(_resolve, future))
+                woke = True
+        return woke
 
     def _release(self, task_id: str) -> None:
         """Drop the local handles of a finished runner; never touches the store."""

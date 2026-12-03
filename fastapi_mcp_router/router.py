@@ -1576,7 +1576,7 @@ def create_mcp_router(
         raise ValueError(f"tasks requires the {TASKS_EXTENSION} extension.")
     tasks_config = tasks if tasks is not None else TaskConfig()
     # Per-stream task notification feeds, keyed by task id. In-process only: each stream feeds on this
-    # router's own writes.
+    # router's own writes and on remote cancels and answers its task watcher observes.
     task_feeds: dict[str, list[list[dict]]] = {}
 
     def _task_notification(record: TaskRecord) -> dict | None:
@@ -3907,7 +3907,9 @@ def create_mcp_router(
         agreed ids (owned, unexpired; others are silently omitted), a current
         state notification follows per agreed task, then one per status change.
         Task notifications travel an in-process per-stream feed, not the session
-        store, so they are per-process; delivery is best-effort. A full feed sheds
+        store, so they are per-process: a worker pushes the changes it writes and, for tasks
+        it runs, the remote cancels and answers its watcher picks up (within about 1 s).
+        Delivery is best-effort. A full feed sheds
         its oldest non-terminal notification to make room, so a terminal status is
         never lost; only when every queued notification is terminal is a new
         non-terminal one dropped.

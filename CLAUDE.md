@@ -57,7 +57,7 @@ Keep `fastapi_mcp_router/` flat: no sub-packages and no `utils`/`helpers` module
 
 **exceptions.py** — `MCPError` (protocol-level, JSON-RPC error codes -32700 to -32603) vs `ToolError` (business logic, returns `isError: true` so LLM can recover). `TaskExistsError` (a `ValueError`) is raised by `TaskStore.create` for a duplicate task id.
 
-**tasks.py** — `TASKS_EXTENSION`, `TaskConfig`, `TaskRecord`, `TaskStore` ABC (`create`, `get`, `update` with compare-and-set on `revision`), `InMemoryTaskStore`, the elicitation/sampling/roots answer validators, and `_TaskSupervisor`: applies `tasks/*` operations to the store and keeps process-local runner handles, pending input futures, and a per-task watcher that cancels on shutdown or expiry. Bound to the caller, capped by `TaskConfig.max_per_caller` per store.
+**tasks.py** — `TASKS_EXTENSION`, `TaskConfig`, `TaskRecord`, `TaskStore` ABC (`create`, `get`, `update` with compare-and-set on `revision`), `InMemoryTaskStore`, the elicitation/sampling/roots answer validators, and `_TaskSupervisor`: applies `tasks/*` operations to the store and keeps process-local runner handles, pending input futures, and a per-task watcher that polls the store about once per second: it cancels on shutdown or expiry, stops the runner when the record is gone or cancelled elsewhere, and wakes input waits answered by another worker, reporting those remote cancels and answers through `on_change` so streams on the handler's worker see them. Bound to the caller, capped by `TaskConfig.max_per_caller` per store.
 
 **session.py** — `SessionStore` ABC, `InMemorySessionStore`, `RedisSessionStore`, `SamplingManager`, `ToolContext` (injected per-request handle for progress, log, sample, elicit, elicit_url, list_roots, start_task).
 
@@ -73,7 +73,7 @@ Keep `fastapi_mcp_router/` flat: no sub-packages and no `utils`/`helpers` module
 - Invalid tool arguments are `-32602`: an `isError` result on 2025-11-25+, a JSON-RPC error earlier. An unknown or `tool_filter`-excluded tool is a `-32602` protocol error. A non-strict-JSON tool result (NaN, non-serializable) becomes an `isError` result.
 - Versions: `2026-07-28` (stateless), `2025-11-25`, `2025-06-18`, `2025-03-26`. Legacy requests clamp down to the highest legacy version <= the request; stateless versions never clamp (unsupported is `-32022`).
 - Sessions and tasks are bound to the creating caller; another caller gets 404, and legacy DELETE without auth gets 401.
-- A shared `TaskStore` shares task records only; the running handler, pending input, and cancellation stay in the worker that started it.
+- A shared `TaskStore` shares task records; any worker serves `tasks/*`, and the handler's worker picks up cancels and answers by polling `get` (about 1 s). The handler and `notifications/tasks` stay in that worker.
 - `outputSchema`/`structuredContent` are omitted below 2025-06-18; non-object ones only on 2026-07-28+.
 - A setting of a multi-setting feature goes in its config object; top-level kwargs appear in both create_mcp_router and MCPRouter, enforced by the parity test.
 - Prefer `object` over `Any` in new annotations (a few existing `Any` uses remain).

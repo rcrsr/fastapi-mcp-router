@@ -7,6 +7,7 @@ import json
 import logging
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Literal, cast
@@ -364,7 +365,7 @@ async def test_write_that_never_wins_the_compare_and_set_fails_loudly_instead_of
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_expired_task_is_unknown_and_its_runner_is_cancelled_without_a_notification(monkeypatch):
-    monkeypatch.setattr(tasks_module, "_TASK_SHUTDOWN_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
     supervisor, events = _new_supervisor()
     record, runner = await _start(supervisor)
     monkeypatch.setattr(tasks_module, "time", SimpleNamespace(time=lambda: record.expires_at))
@@ -1655,7 +1656,7 @@ async def test_start_task_after_shutdown_is_refused():
 
 @pytest.mark.integration
 def test_shutdown_event_cancels_tasks_across_event_loops_without_leaking_pollers(monkeypatch):
-    monkeypatch.setattr(tasks_module, "_TASK_SHUTDOWN_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
     caller_event = asyncio.Event()
     registry = _escalating_registry(asyncio.Event())
     handler_cancelled = threading.Event()
@@ -2296,3 +2297,521 @@ async def test_task_handler_runs_once_after_start_task_despite_input_requests():
 
     assert done["result"]["content"][0]["text"] == "hello Ada"
     assert len(runs) == 1
+
+
+class _GetFailsTaskStore(InMemoryTaskStore):
+    """Raises from ``get`` while ``fail_reads`` is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fail_reads = False
+
+    async def get(self, task_id: str) -> TaskRecord | None:
+        if self.fail_reads:
+            raise RuntimeError("store unavailable")
+        return await super().get(task_id)
+
+
+class _PausedSecondAskTaskStore(InMemoryTaskStore):
+    """Holds the write of the second input request for key ``k`` until ``release`` is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.asks = 0
+        self.paused = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def update(self, record: TaskRecord) -> TaskRecord | None:
+        if record.status == "input_required" and "k" in record.input_requests:
+            self.asks += 1
+            if self.asks == 2:
+                self.paused.set()
+                await self.release.wait()
+        return await super().update(record)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_answer_from_another_supervisor_wakes_the_waiting_handler(monkeypatch):
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
+    shared = InMemoryTaskStore()
+    first, _ = _new_supervisor(store=shared)
+    second, _ = _new_supervisor(store=shared)
+    record, runner = await _start(first)
+    waiter = asyncio.create_task(first.await_input(record.task_id, "k", _REQUEST))
+    await _wait_until_stored(shared, record.task_id, lambda r: "k" in r.input_requests)
+
+    await second.answer(record.task_id, "a", {"k": _roots("x")})
+
+    assert await asyncio.wait_for(waiter, 2) == _roots("x")
+    stored = await shared.get(record.task_id)
+    assert stored is not None and stored.status == "working"
+    runner.cancel()
+
+
+async def _wait_until_stored(store: InMemoryTaskStore, task_id: str, predicate: Callable[[TaskRecord], bool]) -> None:
+    for _ in range(200):
+        stored = await store.get(task_id)
+        if stored is not None and predicate(stored):
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("stored record never matched")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_cancel_from_another_supervisor_cancels_the_runner(monkeypatch):
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
+    shared = InMemoryTaskStore()
+    first, _ = _new_supervisor(store=shared)
+    second, _ = _new_supervisor(store=shared)
+    record, runner = await _start(first)
+
+    await second.cancel(record.task_id, "a")
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(runner, timeout=2)
+    stored = await shared.get(record.task_id)
+    assert stored is not None and stored.status == "cancelled"
+    await asyncio.sleep(0.05)
+    assert first._runtimes == {}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_stale_answer_for_a_reasked_key_never_wakes_the_new_wait(monkeypatch):
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
+    store = _PausedSecondAskTaskStore()
+    first, _ = _new_supervisor(store=store)
+    second, _ = _new_supervisor(store=store)
+    record, runner = await _start(first)
+    initial = asyncio.create_task(first.await_input(record.task_id, "k", _REQUEST))
+    await _wait_until_stored(store, record.task_id, lambda r: "k" in r.input_requests)
+    await second.answer(record.task_id, "a", {"k": _roots("old")})
+    assert await asyncio.wait_for(initial, 2) == _roots("old")
+
+    reasked = asyncio.create_task(first.await_input(record.task_id, "k", _REQUEST))
+    await asyncio.wait_for(store.paused.wait(), 2)
+    await asyncio.sleep(0.1)
+
+    assert not reasked.done()
+    assert not runner.done()
+    store.release.set()
+    await _wait_until_stored(store, record.task_id, lambda r: "k" in r.input_requests)
+    await second.answer(record.task_id, "a", {"k": _roots("new")})
+    assert await asyncio.wait_for(reasked, 2) == _roots("new")
+    runner.cancel()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_wake_answered_ignores_an_answer_older_than_the_request_revision():
+    store = InMemoryTaskStore()
+    supervisor, _ = _new_supervisor(store=store)
+    record, runner = await _start(supervisor)
+    runtime = supervisor._runtimes[record.task_id]
+    future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    runtime.pending["k"] = future
+    runtime.request_revisions["k"] = record.revision + 5
+    stale = replace(record, input_responses={"k": _roots("old")}, input_requests={})
+
+    woke = _TaskSupervisor._wake_answered(runtime, stale)
+
+    assert woke is False
+    assert not future.done()
+    runtime.pending.clear()
+    runner.cancel()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_watcher_cancels_the_runner_when_the_stored_record_disappears(monkeypatch):
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
+    store = InMemoryTaskStore()
+    supervisor, _ = _new_supervisor(store=store)
+    record, runner = await _start(supervisor)
+
+    del store._records[record.task_id]
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(runner, timeout=2)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_remote_cancel_is_reported_to_the_handlers_on_change(monkeypatch):
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
+    shared = InMemoryTaskStore()
+    first, first_events = _new_supervisor(store=shared)
+    second, second_events = _new_supervisor(store=shared)
+    record, runner = await _start(first)
+
+    await second.cancel(record.task_id, "a")
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(runner, timeout=2)
+
+    assert [event[0] for event in first_events] == ["cancelled"]
+    assert [event[0] for event in second_events] == ["cancelled"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_remote_answer_is_reported_to_the_handlers_on_change(monkeypatch):
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
+    shared = InMemoryTaskStore()
+    first, first_events = _new_supervisor(store=shared)
+    second, second_events = _new_supervisor(store=shared)
+    record, runner = await _start(first)
+    waiter = asyncio.create_task(first.await_input(record.task_id, "k", _REQUEST))
+    await _wait_until_stored(shared, record.task_id, lambda r: "k" in r.input_requests)
+
+    await second.answer(record.task_id, "a", {"k": _roots("x")})
+    assert await asyncio.wait_for(waiter, 2) == _roots("x")
+    await asyncio.sleep(0.1)
+
+    assert [event[0] for event in first_events] == ["input_required", "working"]
+    assert [event[0] for event in second_events] == ["working"]
+    runner.cancel()
+
+
+class _HeldReadTaskStore(InMemoryTaskStore):
+    """Holds the next ``get`` after ``hold_next_read`` is called until ``release`` is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.holding = False
+        self.blocked = asyncio.Event()
+        self.release = asyncio.Event()
+
+    def hold_next_read(self) -> None:
+        self.holding = True
+
+    async def get(self, task_id: str) -> TaskRecord | None:
+        if self.holding:
+            self.holding = False
+            self.blocked.set()
+            await self.release.wait()
+        return await super().get(task_id)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_local_cancel_is_reported_once_when_a_watcher_read_sees_it(monkeypatch):
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
+    store = _HeldReadTaskStore()
+    supervisor, events = _new_supervisor(store=store)
+    record, runner = await _start(supervisor)
+    store.hold_next_read()
+    await asyncio.wait_for(store.blocked.wait(), 2)
+
+    await supervisor.cancel(record.task_id, "a")
+    store.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(runner, timeout=2)
+    await asyncio.sleep(0.1)
+
+    assert [event[0] for event in events] == ["cancelled"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_local_answer_is_reported_once_while_a_wait_stays_unwoken(monkeypatch):
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
+    store = InMemoryTaskStore()
+    supervisor, events = _new_supervisor(store=store)
+    record, runner = await _start(supervisor)
+    waiter = asyncio.create_task(supervisor.await_input(record.task_id, "k", _REQUEST))
+    await _wait_until_stored(store, record.task_id, lambda r: "k" in r.input_requests)
+    # A wait owned by a loop that is not running: waking it is scheduled, never completed here.
+    other_loop = asyncio.new_event_loop()
+    supervisor._runtimes[record.task_id].pending["k"] = other_loop.create_future()
+
+    await supervisor.answer(record.task_id, "a", {"k": _roots("x")})
+    await asyncio.sleep(0.1)
+
+    assert [event[0] for event in events] == ["input_required", "working"]
+    waiter.cancel()
+    runner.cancel()
+    other_loop.close()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_watcher_leaves_a_runner_whose_record_is_completed_running(monkeypatch):
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
+    store = InMemoryTaskStore()
+    supervisor, _ = _new_supervisor(store=store)
+    record, runner = await _start(supervisor)
+    current = await store.get(record.task_id)
+    assert current is not None
+
+    await store.update(replace(current, status="completed", result={}))
+    await asyncio.sleep(0.1)
+
+    assert not runner.done()
+    runner.cancel()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_watcher_survives_a_store_read_error(monkeypatch, caplog: pytest.LogCaptureFixture):
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
+    store = _GetFailsTaskStore()
+    supervisor, _ = _new_supervisor(store=store)
+    record, runner = await _start(supervisor)
+    tag = tasks_module.task_log_tag(record.task_id)
+
+    with caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.tasks"):
+        store.fail_reads = True
+        await asyncio.sleep(0.1)
+        store.fail_reads = False
+
+    assert any(r.levelno == logging.ERROR and tag in r.getMessage() for r in caplog.records)
+    current = await store.get(record.task_id)
+    assert current is not None
+    await store.update(replace(current, status="cancelled"))
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(runner, timeout=2)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_tasks_update_through_another_router_completes_the_task(monkeypatch):
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
+    shared = InMemoryTaskStore()
+    async with (
+        _tool_client(_ask_one_registry(), {_TASKS_KEY: {}}, tasks=TaskConfig(store=shared)) as first,
+        _tool_client(_ask_one_registry(), {_TASKS_KEY: {}}, tasks=TaskConfig(store=shared)) as second,
+    ):
+        task_id = (await _call(first, "ask_one", caps=_FULL_CAPS)).json()["result"]["taskId"]
+        await _wait_for_status(second, task_id, "input_required", caps=_FULL_CAPS)
+        await _rpc(
+            second, "tasks/update", {"taskId": task_id, "inputResponses": {"a": _ANSWER}}, name=task_id, caps=_FULL_CAPS
+        )
+        done = await _wait_for_status(second, task_id, "completed", caps=_FULL_CAPS)
+
+    assert done["result"]["content"][0]["text"].startswith("hello-")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_tasks_cancel_through_another_router_cancels_the_handler(monkeypatch):
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
+    shared = InMemoryTaskStore()
+    cancelled = asyncio.Event()
+    async with (
+        _tool_client(
+            _cancel_recording_registry(asyncio.Event(), cancelled), {_TASKS_KEY: {}}, tasks=TaskConfig(store=shared)
+        ) as first,
+        _tool_client(
+            _cancel_recording_registry(asyncio.Event(), asyncio.Event()),
+            {_TASKS_KEY: {}},
+            tasks=TaskConfig(store=shared),
+        ) as second,
+    ):
+        task_id = (await _call(first, "work")).json()["result"]["taskId"]
+
+        await _rpc(second, "tasks/cancel", {"taskId": task_id}, name=task_id)
+
+        await asyncio.wait_for(cancelled.wait(), 2)
+        detail = await _get_task(first, task_id)
+    assert detail["status"] == "cancelled"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_remote_cancel_is_reported_when_the_runner_finishes_before_a_watcher_tick():
+    shared = InMemoryTaskStore()
+    first, first_events = _new_supervisor(store=shared)
+    second, _ = _new_supervisor(store=shared)
+    record, runner = await _start(first)
+
+    await second.cancel(record.task_id, "a")
+    await first.finish(record.task_id, "cancelled")
+
+    assert [event[0] for event in first_events] == ["cancelled"]
+    runner.cancel()
+
+
+class _OneMissedReadTaskStore(InMemoryTaskStore):
+    """Returns None for the first ``get`` after ``missing`` is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.missing = False
+
+    async def get(self, task_id: str) -> TaskRecord | None:
+        if self.missing:
+            self.missing = False
+            return None
+        return await super().get(task_id)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_watcher_keeps_the_runner_after_a_single_missed_read(monkeypatch):
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
+    store = _OneMissedReadTaskStore()
+    supervisor, _ = _new_supervisor(store=store)
+    _, runner = await _start(supervisor)
+
+    store.missing = True
+    await asyncio.sleep(0.1)
+
+    assert not runner.done()
+    runner.cancel()
+
+
+class _HungReadTaskStore(InMemoryTaskStore):
+    """Hangs the first ``get`` after ``hanging`` is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.hanging = False
+        self.hung = asyncio.Event()
+
+    async def get(self, task_id: str) -> TaskRecord | None:
+        if self.hanging:
+            self.hanging = False
+            self.hung.set()
+            await asyncio.sleep(60)
+        return await super().get(task_id)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_watcher_abandons_a_hung_read_and_keeps_watching(monkeypatch):
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
+    store = _HungReadTaskStore()
+    first, _ = _new_supervisor(store=store)
+    second, _ = _new_supervisor(store=store)
+    record, runner = await _start(first)
+    store.hanging = True
+    await asyncio.wait_for(store.hung.wait(), 2)
+
+    await second.cancel(record.task_id, "a")
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(runner, timeout=2)
+
+
+class _SuspendAfterUpdateTaskStore(InMemoryTaskStore):
+    """Applies the next ``update`` but resumes its caller only once ``release`` is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.suspending = False
+        self.applied = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def update(self, record: TaskRecord) -> TaskRecord | None:
+        stored = await super().update(record)
+        if self.suspending:
+            self.suspending = False
+            self.applied.set()
+            await self.release.wait()
+        return stored
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_write_does_not_repeat_a_revision_a_watcher_tick_already_reported(monkeypatch):
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
+    store = _SuspendAfterUpdateTaskStore()
+    supervisor, events = _new_supervisor(store=store)
+    record, runner = await _start(supervisor)
+    store.suspending = True
+
+    canceller = asyncio.create_task(supervisor.cancel(record.task_id, "a"))
+    await asyncio.wait_for(store.applied.wait(), 2)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(runner, timeout=2)
+    store.release.set()
+    await canceller
+
+    assert [event[0] for event in events] == ["cancelled"]
+
+
+class _ScriptedReadTaskStore(InMemoryTaskStore):
+    """Serves each queued ``get`` outcome ("missing" or "error") once, then reads normally."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.script: list[str] = []
+
+    async def get(self, task_id: str) -> TaskRecord | None:
+        if self.script:
+            outcome = self.script.pop(0)
+            if outcome == "error":
+                raise RuntimeError("store unavailable")
+            return None
+        return await super().get(task_id)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_watcher_keeps_the_runner_when_a_failed_read_separates_two_missed_reads(monkeypatch):
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
+    store = _ScriptedReadTaskStore()
+    supervisor, _ = _new_supervisor(store=store)
+    _, runner = await _start(supervisor)
+
+    store.script = ["missing", "error", "missing"]
+    await asyncio.sleep(0.2)
+
+    assert store.script == []
+    assert not runner.done()
+    runner.cancel()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_watcher_cancels_the_runner_after_two_consecutive_missed_reads(monkeypatch):
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
+    store = _ScriptedReadTaskStore()
+    supervisor, _ = _new_supervisor(store=store)
+    _, runner = await _start(supervisor)
+
+    store.script = ["missing", "missing"]
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(runner, timeout=2)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_finish_still_cancels_pending_waits_when_the_remote_change_read_fails():
+    store = _ScriptedReadTaskStore()
+    first, _ = _new_supervisor(store=store)
+    second, _ = _new_supervisor(store=store)
+    record, runner = await _start(first)
+    waiter = asyncio.create_task(first.await_input(record.task_id, "k", _REQUEST))
+    await _wait_until_stored(store, record.task_id, lambda r: "k" in r.input_requests)
+    await second.cancel(record.task_id, "a")
+
+    store.script = ["missing", "error"]
+    await first.finish(record.task_id, "cancelled")
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(waiter, timeout=2)
+    runner.cancel()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_remote_answer_is_reported_when_it_wakes_no_local_wait(monkeypatch):
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
+    shared = InMemoryTaskStore()
+    first, first_events = _new_supervisor(store=shared)
+    second, _ = _new_supervisor(store=shared)
+    record, runner = await _start(first)
+    waiter = asyncio.create_task(first.await_input(record.task_id, "k", _REQUEST))
+    await _wait_until_stored(shared, record.task_id, lambda r: "k" in r.input_requests)
+    del first._runtimes[record.task_id].pending["k"]
+
+    await second.answer(record.task_id, "a", {"k": _roots("x")})
+    await asyncio.sleep(0.1)
+
+    assert [event[0] for event in first_events] == ["input_required", "working"]
+    waiter.cancel()
+    runner.cancel()
