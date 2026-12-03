@@ -41,7 +41,7 @@ paths:
 - `tasks/get`, `tasks/update`, `tasks/cancel` are routable only when enabled; `tasks/result` and `tasks/list` return `-32601`.
 - `extensions` is advertised in `server/discover` and `initialize` (the tasks key is omitted from `initialize`); validated and deep-copied at construction (`ValueError` on bad input).
 - `tasks=` (`TaskConfig`) requires the tasks key in `extensions` (`ValueError` otherwise). `TaskConfig.max_per_caller` is counted per store.
-- With a shared store, any worker can serve `tasks/update` and `tasks/cancel`; the handler's worker picks the change up within about 1 s. `notifications/tasks` stay per process.
+- With a shared store, any worker can serve `tasks/update` and `tasks/cancel`; the handler's worker picks the change up within about 1 s. The handler's worker also pushes the remote cancels and answers its watcher picks up; `notifications/tasks` reach only streams on the worker that wrote or observed the change.
 - Store `get`/`update` treat `now >= expires_at` as absent; `update` is a compare-and-set on `TaskRecord.revision` and never changes a terminal record.
 
 ## Telemetry

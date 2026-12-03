@@ -579,8 +579,9 @@ class _TaskSupervisor:
             max_per_caller: Most non-terminal tasks one owner may hold; None is unlimited.
             shutdown_event: When set, running tasks are cancelled. Only ``is_set()`` is called,
                 so the event may belong to any event loop.
-            on_change: Called synchronously with the stored record after each successful write,
-                never on create or for a no-op. It must not raise.
+            on_change: Called synchronously with the stored record after each successful write
+                by this supervisor, and for a remote cancel or answer its watcher observes; never
+                on create or for a no-op. It must not raise.
         """
         self._store = store
         self._max_per_caller = max_per_caller
@@ -677,6 +678,7 @@ class _TaskSupervisor:
         existing = runtime.pending.get(key)
         if existing is not None and not existing.done():
             raise MCPError(code=-32602, message=f"Input request key {key!r} is already pending")
+        runtime.request_revisions.pop(key, None)
         future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         runtime.pending[key] = future
 
@@ -867,44 +869,70 @@ class _TaskSupervisor:
         Each tick cancels the task on shutdown or expiry. Otherwise it reads the stored record:
         a missing or cancelled record stops the local runner without any write, a completed or
         failed one is left to the runner, and answers stored by another worker wake local waits.
-        Polls instead of awaiting the event, so the event may belong to any event loop. The
-        watcher never writes outside the shutdown and expiry branch.
+        A cancel or answer made by another worker is reported through ``on_change`` here, because
+        this worker never wrote it. Polls instead of awaiting the event, so the event may belong
+        to any event loop. The watcher never writes outside the shutdown and expiry branch.
+        An unexpected error in a tick is logged and the next tick retries; only the first of
+        consecutive failures is logged at error level.
         """
+        failing = False
         while not runtime.runner.done():
-            shutting_down = self._shutdown_event is not None and self._shutdown_event.is_set()
-            if shutting_down or time.time() >= runtime.expires_at:
-                try:
-                    await self.finish(task_id, "cancelled")
-                except Exception:
-                    logger.exception("Failed to record task cancellation for task %s", task_log_tag(task_id))
-                finally:
-                    _call_on_owner_loop(runtime.runner.get_loop(), runtime.runner.cancel)
-                return
             try:
+                shutting_down = self._shutdown_event is not None and self._shutdown_event.is_set()
+                if shutting_down or time.time() >= runtime.expires_at:
+                    try:
+                        await self.finish(task_id, "cancelled")
+                    except Exception:
+                        logger.exception("Failed to record task cancellation for task %s", task_log_tag(task_id))
+                    finally:
+                        _call_on_owner_loop(runtime.runner.get_loop(), runtime.runner.cancel)
+                    return
                 record = await self._store.get(task_id)
-            except Exception:
-                logger.exception("Failed to read task %s while watching it", task_log_tag(task_id))
-            else:
-                if record is None or record.status == "cancelled":
+                if record is None:
                     _call_on_owner_loop(runtime.runner.get_loop(), runtime.runner.cancel)
                     return
-                if not record.is_terminal:
-                    self._wake_answered(runtime, record)
+                if record.status == "cancelled":
+                    self._notify_remote_change(task_id, record)
+                    _call_on_owner_loop(runtime.runner.get_loop(), runtime.runner.cancel)
+                    return
+                if not record.is_terminal and self._wake_answered(runtime, record):
+                    self._notify_remote_change(task_id, record)
+                failing = False
+            except Exception:
+                if failing:
+                    logger.debug("Task watcher tick failed again for task %s", task_log_tag(task_id), exc_info=True)
+                else:
+                    failing = True
+                    logger.exception("Task watcher tick failed for task %s", task_log_tag(task_id))
             await asyncio.sleep(_TASK_WATCH_POLL_SECONDS)
 
+    def _notify_remote_change(self, task_id: str, record: TaskRecord) -> None:
+        """Report a change another worker wrote; a failing ``on_change`` is logged, never raised."""
+        try:
+            self._on_change(record)
+        except Exception:
+            logger.exception("Failed to report a change to task %s", task_log_tag(task_id))
+
     @staticmethod
-    def _wake_answered(runtime: _Runtime, record: TaskRecord) -> None:
+    def _wake_answered(runtime: _Runtime, record: TaskRecord) -> bool:
         """Wake each input wait whose answer is stored, on the loop that owns the wait.
 
         A wait is woken only once its request write has landed, its key has a stored answer
         and no open request, and the request was written at or before ``record.revision``.
+        A wait that is already resolved is skipped.
+
+        Returns:
+            True when at least one wait was woken by this call.
         """
+        woke = False
         for key, future in list(runtime.pending.items()):
             request_revision = runtime.request_revisions.get(key)
-            if request_revision is None or request_revision > record.revision:
+            if future.done() or request_revision is None or request_revision > record.revision:
                 continue
             if key in record.input_responses and key not in record.input_requests:
                 _call_on_owner_loop(future.get_loop(), partial(_resolve, future))
+                woke = True
+        return woke
 
     def _release(self, task_id: str) -> None:
         """Drop the local handles of a finished runner; never touches the store."""

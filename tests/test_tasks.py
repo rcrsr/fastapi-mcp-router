@@ -2405,6 +2405,77 @@ async def test_stale_answer_for_a_reasked_key_never_wakes_the_new_wait(monkeypat
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_wake_answered_ignores_an_answer_older_than_the_request_revision():
+    store = InMemoryTaskStore()
+    supervisor, _ = _new_supervisor(store=store)
+    record, runner = await _start(supervisor)
+    runtime = supervisor._runtimes[record.task_id]
+    future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    runtime.pending["k"] = future
+    runtime.request_revisions["k"] = record.revision + 5
+    stale = replace(record, input_responses={"k": _roots("old")}, input_requests={})
+
+    woke = _TaskSupervisor._wake_answered(runtime, stale)
+
+    assert woke is False
+    assert not future.done()
+    runtime.pending.clear()
+    runner.cancel()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_watcher_cancels_the_runner_when_the_stored_record_disappears(monkeypatch):
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
+    store = InMemoryTaskStore()
+    supervisor, _ = _new_supervisor(store=store)
+    record, runner = await _start(supervisor)
+
+    del store._records[record.task_id]
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(runner, timeout=2)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_remote_cancel_is_reported_to_the_handlers_on_change(monkeypatch):
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
+    shared = InMemoryTaskStore()
+    first, first_events = _new_supervisor(store=shared)
+    second, second_events = _new_supervisor(store=shared)
+    record, runner = await _start(first)
+
+    await second.cancel(record.task_id, "a")
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(runner, timeout=2)
+
+    assert [event[0] for event in first_events] == ["cancelled"]
+    assert [event[0] for event in second_events] == ["cancelled"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_remote_answer_is_reported_to_the_handlers_on_change(monkeypatch):
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
+    shared = InMemoryTaskStore()
+    first, first_events = _new_supervisor(store=shared)
+    second, second_events = _new_supervisor(store=shared)
+    record, runner = await _start(first)
+    waiter = asyncio.create_task(first.await_input(record.task_id, "k", _REQUEST))
+    await _wait_until_stored(shared, record.task_id, lambda r: "k" in r.input_requests)
+
+    await second.answer(record.task_id, "a", {"k": _roots("x")})
+    assert await asyncio.wait_for(waiter, 2) == _roots("x")
+    await asyncio.sleep(0.1)
+
+    assert [event[0] for event in first_events] == ["input_required", "working"]
+    assert [event[0] for event in second_events] == ["working"]
+    runner.cancel()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_watcher_leaves_a_runner_whose_record_is_completed_running(monkeypatch):
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
     store = InMemoryTaskStore()

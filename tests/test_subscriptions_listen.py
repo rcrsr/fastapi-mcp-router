@@ -1136,7 +1136,10 @@ class _FlakyTerminalTaskStore(InMemoryTaskStore):
 
 
 class _SuspendingGetTaskStore(InMemoryTaskStore):
-    """Once armed, the next get reads the record, then suspends until released."""
+    """Once armed, the next get reads the record, then suspends until released.
+
+    Tests that arm it raise the watcher poll interval first, so no watcher read can take the suspension.
+    """
 
     def __init__(self) -> None:
         super().__init__()
@@ -1146,9 +1149,7 @@ class _SuspendingGetTaskStore(InMemoryTaskStore):
 
     async def get(self, task_id: str) -> TaskRecord | None:
         record = await super().get(task_id)
-        current = asyncio.current_task()
-        from_watcher = current is not None and getattr(current.get_coro(), "__qualname__", "").endswith("_watch")
-        if self.armed and not from_watcher:
+        if self.armed:
             self.armed = False
             self.suspended.set()
             await self.release.wait()
@@ -1219,7 +1220,8 @@ async def test_cancel_landing_inside_the_handlers_completed_write_notifies_one_c
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_change_made_while_ownership_is_being_read_is_not_missed() -> None:
+async def test_change_made_while_ownership_is_being_read_is_not_missed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 3600)
     gates = {"a": asyncio.Event()}
     store = _SuspendingGetTaskStore()
     mcp, app, _ = _build(tasks=True, gates=gates, task_store=store)
