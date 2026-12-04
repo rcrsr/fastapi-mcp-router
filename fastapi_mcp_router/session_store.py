@@ -360,6 +360,28 @@ def _resolve_max_sessions_per_caller(
     return max_sessions_per_caller
 
 
+def _stored_owner(raw: str | bytes) -> str | _Unset | None:
+    """Return the owner in a stored session record, or _UNSET when it cannot be read.
+
+    Reads only the owner field, so a record that _deserialize would reject still
+    yields its owner when that field is a str or None.
+
+    Args:
+        raw: The serialized session record from Redis.
+
+    Returns:
+        The owner string, None for an anonymous session, or _UNSET when the record
+        is not JSON, not an object, or holds an owner that is not a str or None.
+    """
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        logger.warning("Unreadable session record; skipping owner cleanup")
+        return _UNSET
+    owner = data.get("owner") if isinstance(data, dict) else _UNSET
+    return owner if owner is None or isinstance(owner, str) else _UNSET
+
+
 class InMemorySessionStore(SessionStore):
     """In-memory SessionStore with TTL-based expiration.
 
@@ -705,7 +727,7 @@ class RedisSessionStore(SessionStore):
     therefore binds the session without the limit check, and that update() is
     not refused (the router always calls update() right after create()).
     delete() reads the session first to
-    find its owner, one extra round trip. On standalone Redis the prune, ZADD and
+    find its owner and removes the owner entry, two extra round trips. On standalone Redis the prune, ZADD and
     ZCARD run in one MULTI/EXEC transaction, so concurrent bindings cannot
     overshoot: a binding never succeeds past the limit. The refused entry counts
     until it is removed (one more round trip), so a concurrent binding in that
@@ -963,7 +985,9 @@ class RedisSessionStore(SessionStore):
         """Remove a session and its message queue from Redis.
 
         With a per-caller limit it first reads the session to find its owner and
-        removes it from the owner set; an absent session skips that step.
+        removes it from the owner set before deleting the key, so a failure leaves
+        the session intact for a retry. An absent session, or a record whose owner
+        cannot be read, skips that step and is still deleted.
 
         Args:
             session_id: UUID4 string identifying the session to delete.
@@ -972,16 +996,17 @@ class RedisSessionStore(SessionStore):
             MCPError: -32603 if the Redis operation fails.
         """
         try:
-            raw = await self._redis.get(self._session_key(session_id)) if self.max_sessions_per_caller else None
+            if self.max_sessions_per_caller is not None:
+                raw = await self._redis.get(self._session_key(session_id))
+                owner = _UNSET if raw is None else _stored_owner(raw)
+                if owner is not _UNSET:
+                    await self._redis.zrem(self._owner_key(owner), session_id)
             await self._redis.delete(
                 self._session_key(session_id),
                 self._queue_key(session_id),
             )
             if self.max_sessions is not None:
                 await self._redis.zrem(self._index_key(), session_id)
-            if raw is not None:
-                owner = self._deserialize(raw if isinstance(raw, str) else raw.decode()).owner
-                await self._redis.zrem(self._owner_key(owner), session_id)
         except Exception as e:
             raise _redis_error("deleting session", e) from e
 

@@ -10,7 +10,7 @@ import hashlib
 import json
 import logging
 from collections.abc import Awaitable, Callable
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import httpx2
 import pytest
@@ -1050,9 +1050,68 @@ async def test_update_binding_pipelines_are_transactional():
     with pytest.raises(MCPError):
         await store.update(_owned_session("alice", "sid-1"))
 
-    assert redis_mock.pipeline.call_count >= 1
-    assert all(call.kwargs.get("transaction", True) for call in redis_mock.pipeline.call_args_list)
-    assert all(not call.args or call.args[0] for call in redis_mock.pipeline.call_args_list)
+    assert redis_mock.pipeline.call_args_list == [call(), call()]
+    names = [c[0] for c in pipe.mock_calls]
+    bind = names[: names.index("execute")]
+    assert bind == ["set", "expire", "zadd", "zremrangebyscore", "zadd", "zcard", "expire"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_accepts_new_binding_at_limit():
+    """A new binding that brings the owner's count to exactly the limit is accepted."""
+    store, redis_mock = _make_store(max_sessions_per_caller=3)
+    pipe = _pipe(redis_mock)
+    pipe.execute.return_value = _bind_results(1, 3)
+
+    await store.update(_owned_session("alice"))
+
+    assert pipe.execute.await_count == 1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_refuses_over_limit_without_max_sessions():
+    """Without the index, the shorter pipeline still refuses and cleanup skips the index."""
+    store, redis_mock = _make_store(max_sessions=None, max_sessions_per_caller=3)
+    pipe = _pipe(redis_mock)
+    pipe.execute.side_effect = [[True, True, 0, 1, 4, True], [1, 1]]
+
+    with pytest.raises(MCPError) as excinfo:
+        await store.update(_owned_session("alice", "sid-5"))
+
+    assert excinfo.value.code == -32000
+    pipe.zrem.assert_called_once_with(_owner_key("alice"), "sid-5")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_accepts_at_limit_without_max_sessions():
+    """Without the index, a binding at exactly the limit is accepted."""
+    store, redis_mock = _make_store(max_sessions=None, max_sessions_per_caller=3)
+    pipe = _pipe(redis_mock)
+    pipe.execute.return_value = [True, True, 0, 1, 3, True]
+
+    await store.update(_owned_session("alice"))
+
+    assert pipe.execute.await_count == 1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_after_get_binding_is_not_refused():
+    """A get() before the first update() binds the session, so that update() is not refused."""
+    store, redis_mock = _make_store(max_sessions_per_caller=3)
+    session = _owned_session("alice", "sid-6")
+    redis_mock.get.return_value = store._serialize(session)
+    pipe = _pipe(redis_mock)
+
+    await store.get("sid-6")
+    pipe.execute.return_value = _bind_results(0, 9)
+    await store.update(session)
+
+    assert redis_mock.delete.await_count == 0
+    pipe.zrem.assert_not_called()
 
 
 @pytest.mark.unit
@@ -1129,6 +1188,48 @@ async def test_delete_absent_session_sends_no_owner_zrem():
 
     redis_mock.delete.assert_awaited_once()
     assert _owner_calls(redis_mock.zrem.call_args_list) == []
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", ["not json", "[1, 2]", '{"owner": 7}', b"\xff\xfe"])
+async def test_delete_unreadable_record_still_deletes_and_skips_owner_zrem(raw: object):
+    """A record whose owner cannot be read is still deleted without an error or owner ZREM."""
+    store, redis_mock = _make_store()
+    redis_mock.get.return_value = raw
+
+    await store.delete("sid-7")
+
+    redis_mock.delete.assert_awaited_once_with("mcp:session:sid-7", "mcp:queue:sid-7")
+    assert _owner_calls(redis_mock.zrem.call_args_list) == []
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_delete_reads_owner_from_record_deserialize_rejects():
+    """delete() needs only the owner field, so a record missing other fields still cleans the owner set."""
+    store, redis_mock = _make_store()
+    redis_mock.get.return_value = '{"owner": "alice"}'
+
+    await store.delete("sid-8")
+
+    redis_mock.zrem.assert_any_await(_owner_key("alice"), "sid-8")
+    redis_mock.delete.assert_awaited_once()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_delete_owner_zrem_failure_keeps_session_key():
+    """If the owner ZREM fails, delete() raises -32603 before deleting the session key."""
+    store, redis_mock = _make_store()
+    redis_mock.get.return_value = store._serialize(_owned_session("alice", "sid-9"))
+    redis_mock.zrem = AsyncMock(side_effect=ConnectionError("down"))
+
+    with pytest.raises(MCPError) as excinfo:
+        await store.delete("sid-9")
+
+    assert excinfo.value.code == -32603
+    redis_mock.delete.assert_not_awaited()
 
 
 @pytest.mark.unit
