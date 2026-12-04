@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-04
+
 ### Added
 
 - **Session cap:** `InMemorySessionStore(max_sessions=...)` limits live sessions. A full store sweeps expired sessions (at most once per `min(1 s, ttl_seconds)`), then rejects `create()` with `-32000` ("Too many active sessions"). The default is 10,000 (`None` is unlimited). `max_sessions_per_caller=...` sets the per-caller limit (it defaults on; see the `max_sessions_per_caller` bullet under Changed), checked in `update()` when the router binds the owner during `initialize` and `subscriptions/listen`; it rejects with `-32000` ("Too many active sessions for this caller"), must be less than `max_sessions` (default 10,000) unless that is `None`, and is per process (`RedisSessionStore` counts across workers; see its bullet). The router now also calls `update()` after `create()` for anonymous `initialize`, which custom stores can observe. ([#66](https://github.com/rcrsr/fastapi-mcp-router/issues/66), [#69](https://github.com/rcrsr/fastapi-mcp-router/issues/69), [#68](https://github.com/rcrsr/fastapi-mcp-router/pull/68), [#70](https://github.com/rcrsr/fastapi-mcp-router/pull/70))
