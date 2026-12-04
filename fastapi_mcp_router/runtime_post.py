@@ -415,7 +415,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         try:
             await store.update(store_new)
             persisted = await store.get(store_new.session_id) if caller is not None else None
-        except Exception:
+        except BaseException:
             await _delete_session_quietly(store, store_new.session_id)
             raise
         if caller is not None and (persisted is None or persisted.owner != caller):

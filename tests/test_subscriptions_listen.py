@@ -680,6 +680,7 @@ async def test_listen_rejects_caller_past_per_caller_session_limit() -> None:
 
         assert response.status_code == 200
         assert response.json()["error"]["code"] == -32000
+        assert "for this caller" in response.json()["error"]["message"]
         assert len(await store.list_sessions()) == 1
 
 
