@@ -405,7 +405,7 @@ def _context_param_names(func: Callable) -> list[str]:
     Returns:
         Parameter names that receive the injected context
     """
-    # Deferred import: registry.py must not be imported at module load (§LIB.3.1).
+    # Deferred import: registry.py must not be imported at module load (§LIB.3.2).
     from fastapi_mcp_router.registry import _is_tool_context_annotation
 
     return [
@@ -428,7 +428,7 @@ def _extract_arguments(func: Callable) -> list[PromptArgument]:
     Returns:
         List of PromptArgument descriptors ordered by signature position
     """
-    # Deferred import: registry.py must not be imported at module load (§LIB.3.1).
+    # Deferred import: registry.py must not be imported at module load (§LIB.3.2).
     from fastapi_mcp_router.registry import _is_tool_context_annotation
 
     sig = inspect.signature(func)
