@@ -69,7 +69,7 @@ Imports flow downward from `router.py` to the leaf modules. `tach.toml` is the s
 - Invalid tool arguments are `-32602`: an `isError` result on 2025-11-25+, a JSON-RPC error earlier. An unknown or `tool_filter`-excluded tool is a `-32602` protocol error. A non-strict-JSON tool result (NaN, non-serializable) becomes an `isError` result.
 - Versions: `2026-07-28` (stateless), `2025-11-25`, `2025-06-18`, `2025-03-26`. Legacy requests clamp down to the highest legacy version <= the request; stateless versions never clamp (unsupported is `-32022`).
 - Sessions and tasks are bound to the creating caller; another caller gets 404, and legacy DELETE without auth gets 401. An unbound session serves only anonymous callers.
-- Without `auth_validator`, only direct loopback peers (no `Forwarded`, `X-Forwarded-For`, or `X-Real-IP` header) with a credential header are accepted; everything else gets 401.
+- Without `auth_validator`, only direct loopback peers (no `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, `X-Client-IP`, `Via`, `CF-Connecting-IP`, or `True-Client-IP` header) with a credential header are accepted; everything else gets 401.
 - Resource limits default on (POST body `max_body_bytes` 4 MiB, `max_sessions` 10,000 for both stores); `None` opts out.
 - A shared `TaskStore` shares task records; any worker serves `tasks/*`, and the handler's worker picks up cancels and answers by polling `get` (about 1 s). The handler and `notifications/tasks` stay in that worker.
 - `outputSchema`/`structuredContent` are omitted below 2025-06-18; non-object ones only on 2026-07-28+.

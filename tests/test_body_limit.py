@@ -183,3 +183,66 @@ async def test_tool_handler_request_body_equals_posted_bytes() -> None:
 
     assert response.status_code == 200
     assert seen == [body]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_post_huge_digit_content_length_returns_413() -> None:
+    """A Content-Length with thousands of digits is over the limit, not a server error."""
+    transport = httpx2.ASGITransport(app=_build_app(limit=_LIMIT), raise_app_exceptions=False)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/mcp",
+            content=b"{}",
+            headers={"Content-Type": "application/json", "X-API-Key": "valid-key", "Content-Length": "9" * 5000},
+        )
+
+    assert response.status_code == 413
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_post_stateless_over_limit_returns_413_not_validation_400() -> None:
+    """An oversized 2026-07-28 request gets 413 with -32600 before header validation."""
+    headers = {"MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "ping"}
+
+    response = await _post(_build_app(limit=_LIMIT), b"x" * (_LIMIT + 1), headers)
+
+    assert response.status_code == 413
+    assert response.json()["error"]["code"] == -32600
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_post_non_numeric_content_length_falls_back_to_stream_check() -> None:
+    """A non-numeric Content-Length skips the header fast path and the streamed size still rejects."""
+    transport = httpx2.ASGITransport(app=_build_app(limit=_LIMIT))
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/mcp",
+            content=b"x" * (_LIMIT + 1),
+            headers={"Content-Type": "application/json", "X-API-Key": "valid-key", "Content-Length": "abc"},
+        )
+
+    assert response.status_code == 413
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_post_declared_large_content_length_with_tiny_body_returns_413() -> None:
+    """The declared Content-Length alone triggers the 413 without reading the body."""
+    response = await _post(_build_app(limit=_LIMIT), b"{}", {"Content-Length": str(_LIMIT + 1)})
+
+    assert response.status_code == 413
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_post_over_limit_through_mcp_router_returns_413() -> None:
+    """MCPRouter enforces max_body_bytes like create_mcp_router."""
+    app = FastAPI()
+    app.include_router(MCPRouter(max_body_bytes=_LIMIT), prefix="/mcp")
+
+    response = await _post(app, b"x" * (_LIMIT + 1))
+
+    assert response.status_code == 413

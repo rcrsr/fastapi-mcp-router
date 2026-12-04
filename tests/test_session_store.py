@@ -711,7 +711,53 @@ async def test_callback_initialize_fails_closed_when_creator_stores_no_ids(caplo
     assert resp.status_code == 500
     assert resp.json() == {"error": "internal_error", "error_description": "Failed to create session"}
     assert "Mcp-Session-Id" not in resp.headers
-    assert any(r.levelname == "ERROR" for r in caplog.records)
+    assert any(r.levelname == "ERROR" and "not bound to its creator" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_callback_initialize_with_empty_ids_returns_401_without_calling_creator() -> None:
+    """Empty-string ids count as unset: initialize gets 401 and session_creator never runs."""
+    created: list[str] = []
+
+    async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
+        """Record the call."""
+        created.append("called")
+        return "s-1"
+
+    async def getter(session_id: str) -> McpSessionData | None:
+        """Never find a session."""
+        return None
+
+    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+        """Accept every caller."""
+        return True
+
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def set_empty_ids(request: Request, call_next):
+        """Set empty-string identity ids on request.state."""
+        request.state.oauth_client_id = ""
+        request.state.connection_id = ""
+        return await call_next(request)
+
+    app.include_router(
+        create_mcp_router(
+            MCPToolRegistry(),
+            auth_validator=auth_validator,
+            session_getter=getter,
+            session_creator=creator,
+            legacy_sse=True,
+        ),
+        prefix="/mcp",
+    )
+
+    async with _client(app) as client:
+        resp = await client.post("/mcp", json=_INIT_BODY, headers={"Authorization": "Bearer tok-a"})
+
+    assert resp.status_code == 401
+    assert created == []
 
 
 @pytest.mark.integration

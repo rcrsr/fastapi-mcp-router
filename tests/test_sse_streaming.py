@@ -34,7 +34,7 @@ from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, create_mcp
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.session_store import Session
 from fastapi_mcp_router.types import EventSubscriber, McpSessionData
-from tests.conftest import SseCapture
+from tests.conftest import SseCapture, bearer_identity
 
 # ---------------------------------------------------------------------------
 # Local session_client fixture (shadows conftest.py for this file)
@@ -110,8 +110,7 @@ async def session_client_fixture() -> AsyncGenerator[StatefulSession]:
         """Set oauth_client_id and connection_id on request.state for Bearer tokens."""
         auth_header = request.headers.get("authorization", "")
         if auth_header.lower().startswith("bearer "):
-            request.state.oauth_client_id = UUID(int=1)
-            request.state.connection_id = UUID(int=2)
+            request.state.oauth_client_id, request.state.connection_id = bearer_identity(auth_header)
         response = await call_next(request)
         return response
 
@@ -450,8 +449,7 @@ async def test_sse_session_getter_returns_none_after_create_returns_500() -> Non
         """Set oauth_client_id and connection_id on request.state for Bearer tokens."""
         auth_header = request.headers.get("authorization", "")
         if auth_header.lower().startswith("bearer "):
-            request.state.oauth_client_id = UUID(int=1)
-            request.state.connection_id = UUID(int=2)
+            request.state.oauth_client_id, request.state.connection_id = bearer_identity(auth_header)
         response = await call_next(request)
         return response
 

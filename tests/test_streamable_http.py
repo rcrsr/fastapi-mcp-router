@@ -39,7 +39,7 @@ from fastapi_mcp_router import (
     runtime_tasks,
 )
 from fastapi_mcp_router import streams as streams_module
-from tests.conftest import SseCapture
+from tests.conftest import SseCapture, bearer_identity
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -262,12 +262,10 @@ def _build_legacy_sse_app() -> FastAPI:
     @fastapi_app.middleware("http")
     async def set_bearer_state(request: Request, call_next):  # type: ignore[no-untyped-def]
         """Set request.state fields so session_creator can run for Bearer tokens."""
-        from uuid import UUID
 
         auth_header = request.headers.get("authorization", "")
         if auth_header.lower().startswith("bearer "):
-            request.state.oauth_client_id = UUID(int=1)
-            request.state.connection_id = UUID(int=2)
+            request.state.oauth_client_id, request.state.connection_id = bearer_identity(auth_header)
         return await call_next(request)
 
     mcp_router = create_mcp_router(

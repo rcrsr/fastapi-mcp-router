@@ -719,7 +719,17 @@ def test_loopback_peer_with_api_key_and_no_validator_is_accepted(registry: MCPTo
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "forwarding_header",
-    [("X-Forwarded-For", "203.0.113.7"), ("Forwarded", "for=203.0.113.7"), ("X-Real-IP", "203.0.113.7")],
+    [
+        ("X-Forwarded-For", "203.0.113.7"),
+        ("Forwarded", "for=203.0.113.7"),
+        ("X-Real-IP", "203.0.113.7"),
+        ("X-Forwarded-Host", "example.com"),
+        ("X-Forwarded-Proto", "https"),
+        ("Via", "1.1 proxy"),
+        ("CF-Connecting-IP", "203.0.113.7"),
+        ("True-Client-IP", "203.0.113.7"),
+        ("X-Client-IP", "203.0.113.7"),
+    ],
 )
 def test_loopback_peer_with_forwarding_header_and_no_validator_gets_401(
     registry: MCPToolRegistry, forwarding_header: tuple[str, str]

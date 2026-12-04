@@ -26,6 +26,7 @@ from fastapi_mcp_router import (
 from fastapi_mcp_router.session import SamplingManager
 from fastapi_mcp_router.stateless import _negotiate_protocol_version
 from fastapi_mcp_router.types import McpSessionData, ServerInfo
+from tests.conftest import bearer_identity
 
 # Test fixtures
 
@@ -918,8 +919,7 @@ async def test_session_creation_failure_returns_500() -> None:
     async def set_bearer_state(request: Request, call_next):
         auth_header = request.headers.get("authorization", "")
         if auth_header.lower().startswith("bearer "):
-            request.state.oauth_client_id = UUID(int=1)
-            request.state.connection_id = UUID(int=2)
+            request.state.oauth_client_id, request.state.connection_id = bearer_identity(auth_header)
         response = await call_next(request)
         return response
 

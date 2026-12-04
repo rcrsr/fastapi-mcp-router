@@ -26,7 +26,7 @@ The router dispatches the inbound methods below. On legacy stateful sessions it 
 | `notifications/initialized` | Notification | Post-init acknowledgment (returns 202) |
 | `notifications/cancelled` | Notification | Request cancellation |
 | `server/discover` | Request | Capabilities and versions (`2026-07-28` only) |
-| `subscriptions/listen` | Request | Notification stream (`2026-07-28`, needs `session_store`); `clientInfo` plus `capabilities` over 16,384 bytes get `-32602` |
+| `subscriptions/listen` | Request | Notification stream (`2026-07-28`, needs `session_store`); `_meta` `clientInfo` plus `clientCapabilities` over 16,384 bytes get `-32602` |
 | `tasks/get`, `tasks/update`, `tasks/cancel` | Request | Task polling and control (`2026-07-28`, tasks enabled) |
 
 ## Protocol Version Negotiation

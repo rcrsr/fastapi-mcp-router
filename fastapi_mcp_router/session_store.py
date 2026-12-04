@@ -29,6 +29,9 @@ class _AsyncRedisPipeline(Protocol):
 
     def lrange(self, name: str, start: int, end: int) -> object: ...
     def delete(self, *names: str) -> object: ...
+    def set(self, name: str, value: str) -> object: ...
+    def expire(self, name: str, time: int) -> object: ...
+    def zadd(self, name: str, mapping: dict[str, float]) -> object: ...
     async def execute(self) -> list[object]: ...
 
 
@@ -690,11 +693,15 @@ class RedisSessionStore(SessionStore):
     def _index_key(self) -> str:
         return "mcp:session-index"
 
-    async def _refresh_index_score(self, session_id: str) -> None:
-        """Score the session id by its key's new expiry time; no-op without a cap."""
-        if self.max_sessions is None:
-            return
-        await self._redis.zadd(self._index_key(), {session_id: time.time() + self.ttl_seconds})
+    async def _write_session(self, session: Session) -> None:
+        """Persist the session, refresh its TTL, and, with a cap, its index score in one round trip."""
+        session_key = self._session_key(session.session_id)
+        pipe = self._redis.pipeline()
+        pipe.set(session_key, self._serialize(session))
+        pipe.expire(session_key, self.ttl_seconds)
+        if self.max_sessions is not None:
+            pipe.zadd(self._index_key(), {session.session_id: time.time() + self.ttl_seconds})
+        await pipe.execute()
 
     async def _reserve_slot(self) -> None:
         """Prune expired index entries and refuse a new session at the cap."""
@@ -761,10 +768,7 @@ class RedisSessionStore(SessionStore):
         try:
             if self.max_sessions is not None:
                 await self._reserve_slot()
-            session_key = self._session_key(session.session_id)
-            await self._redis.set(session_key, self._serialize(session))
-            await self._redis.expire(session_key, self.ttl_seconds)
-            await self._refresh_index_score(session.session_id)
+            await self._write_session(session)
         except MCPError:
             raise
         except Exception as e:
@@ -795,10 +799,7 @@ class RedisSessionStore(SessionStore):
         session = self._deserialize(raw if isinstance(raw, str) else raw.decode())
         session.last_activity = datetime.now(UTC)
         try:
-            session_key = self._session_key(session_id)
-            await self._redis.set(session_key, self._serialize(session))
-            await self._redis.expire(session_key, self.ttl_seconds)
-            await self._refresh_index_score(session_id)
+            await self._write_session(session)
         except Exception as e:
             raise _redis_error("updating session activity", e) from e
         return session
@@ -835,10 +836,7 @@ class RedisSessionStore(SessionStore):
             MCPError: -32603 if the Redis operation fails.
         """
         try:
-            session_key = self._session_key(session.session_id)
-            await self._redis.set(session_key, self._serialize(session))
-            await self._redis.expire(session_key, self.ttl_seconds)
-            await self._refresh_index_score(session.session_id)
+            await self._write_session(session)
         except Exception as e:
             raise _redis_error("updating session", e) from e
 

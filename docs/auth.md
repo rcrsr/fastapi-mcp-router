@@ -51,7 +51,7 @@ When no `auth_validator` is configured, the router accepts a request only when t
 
 - **Loopback peer:** The ASGI peer address is a loopback IP (`127.0.0.0/8`, `::1`, or an IPv4-mapped loopback address) or the host `localhost` or `testclient`. A scope with no client address, such as a Unix socket, is not loopback.
 - **Credential header present:** The request carries a non-empty `X-API-Key` or `Authorization: Bearer` header. The value is not validated.
-- **No forwarded headers:** The request has none of `Forwarded`, `X-Forwarded-For`, or `X-Real-IP`. A proxy that sets one makes the request count as remote.
+- **No forwarded headers:** The request has none of `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, `X-Client-IP`, `Via`, `CF-Connecting-IP`, or `True-Client-IP`. A proxy that sets one makes the request count as remote.
 
 The router logs a warning once per process when it is built without an `auth_validator`, and a second warning once per process on the first rejected remote or proxied request.
 

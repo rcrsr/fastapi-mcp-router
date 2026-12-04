@@ -18,6 +18,7 @@ from fastapi import FastAPI, Request
 import fastapi_mcp_router
 from fastapi_mcp_router import MCPToolRegistry, create_mcp_router
 from fastapi_mcp_router.types import McpSessionData
+from tests.conftest import bearer_identity
 
 # ---------------------------------------------------------------------------
 # All expected exports present in __all__
@@ -275,8 +276,7 @@ async def session_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
         """Set oauth_client_id and connection_id on request.state for Bearer tokens."""
         auth_header = request.headers.get("authorization", "")
         if auth_header.lower().startswith("bearer "):
-            request.state.oauth_client_id = UUID(int=1)
-            request.state.connection_id = UUID(int=2)
+            request.state.oauth_client_id, request.state.connection_id = bearer_identity(auth_header)
         response = await call_next(request)
         return response
 

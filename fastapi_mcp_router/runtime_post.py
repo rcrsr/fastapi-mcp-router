@@ -834,9 +834,10 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         limit = self._max_body_bytes
         if limit is None:
             return await request.body()
-        declared = request.headers.get("content-length", "")
-        if declared.isascii() and declared.isdigit() and int(declared) > limit:
-            logger.info("Rejected POST with Content-Length %s over the body limit", declared)
+        declared = request.headers.get("content-length", "").lstrip("0") or "0"
+        # A digit string longer than the limit's is over it; int() rejects strings past 4300 digits.
+        if declared.isascii() and declared.isdigit() and (len(declared) > len(str(limit)) or int(declared) > limit):
+            logger.info("Rejected POST with Content-Length %.20s over the body limit", declared)
             return self._body_too_large_response()
         chunks: list[bytes] = []
         total = 0

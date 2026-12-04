@@ -105,7 +105,17 @@ def _warn_if_no_auth_validator(auth_validator: AuthValidator | None) -> None:
 
 
 _non_loopback_rejection_warned = False
-_FORWARDING_HEADERS = ("forwarded", "x-forwarded-for", "x-real-ip")
+_FORWARDING_HEADERS = (
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+    "x-client-ip",
+    "via",
+    "cf-connecting-ip",
+    "true-client-ip",
+)
 
 
 def _is_loopback_peer(request: Request) -> bool:

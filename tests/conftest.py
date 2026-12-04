@@ -15,7 +15,7 @@ Also provides one shared ASGI helper class:
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from datetime import UTC, datetime
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import httpx2
 import pytest
@@ -24,6 +24,14 @@ from fastapi import FastAPI, Request
 
 from fastapi_mcp_router import MCPToolRegistry, create_mcp_router
 from fastapi_mcp_router.types import McpSessionData
+
+
+def bearer_identity(authorization: str) -> tuple[UUID, UUID]:
+    """Derive a distinct (oauth_client_id, connection_id) pair from an Authorization header value.
+
+    Different tokens map to different callers, so tests exercise per-caller ownership.
+    """
+    return uuid5(NAMESPACE_URL, f"oauth:{authorization}"), uuid5(NAMESPACE_URL, f"conn:{authorization}")
 
 
 @pytest.fixture(name="registry")
@@ -154,8 +162,7 @@ async def session_client_fixture(
         """Set oauth_client_id and connection_id on request.state for Bearer tokens."""
         auth_header = request.headers.get("authorization", "")
         if auth_header.lower().startswith("bearer "):
-            request.state.oauth_client_id = UUID(int=1)
-            request.state.connection_id = UUID(int=2)
+            request.state.oauth_client_id, request.state.connection_id = bearer_identity(auth_header)
         response = await call_next(request)
         return response
 
