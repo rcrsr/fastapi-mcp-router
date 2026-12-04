@@ -228,38 +228,17 @@ async def test_list_method_final_page_omits_next_cursor_key(method: str, result_
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_valid_cursor_returns_next_batch_without_overlap() -> None:
-    """A valid cursor returns the next batch after the cursor position."""
-    app = _build_stateless_app()
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(
-        transport=transport, base_url="http://test", headers={"X-API-Key": "test-key"}
-    ) as client:
-        first = await client.post("/mcp", json=_rpc_body("tools/list"))
-        first_names = {t["name"] for t in first.json()["result"]["tools"]}
-        next_cursor = first.json()["result"]["nextCursor"]
-
-        second = await client.post("/mcp", json=_rpc_body("tools/list", cursor=next_cursor))
-        second_names = {t["name"] for t in second.json()["result"]["tools"]}
-
-    assert first_names.isdisjoint(second_names)
-    assert len(second_names) == _ENTRY_COUNT - 100
-
-
-@pytest.mark.asyncio
-@pytest.mark.integration
 @pytest.mark.parametrize(
     ("method", "result_key"),
     [
+        ("tools/list", "tools"),
         ("resources/list", "resources"),
         ("prompts/list", "prompts"),
         ("resources/templates/list", "resourceTemplates"),
     ],
 )
-async def test_valid_cursor_returns_next_batch_without_overlap_for_other_list_methods(
-    method: str, result_key: str
-) -> None:
-    """A valid cursor advances resources/list, prompts/list, and templates/list too."""
+async def test_valid_cursor_returns_next_batch_without_overlap(method: str, result_key: str) -> None:
+    """A valid cursor returns the next batch after the cursor position on every list method."""
     app = _build_stateless_app()
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(
@@ -281,24 +260,6 @@ async def test_valid_cursor_returns_next_batch_without_overlap_for_other_list_me
 # ---------------------------------------------------------------------------
 # Invalid cursor -> -32602, no leaked offset
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.integration
-async def test_malformed_cursor_returns_invalid_params_without_leaking_offset() -> None:
-    """A garbage cursor returns -32602 with a message naming an invalid cursor."""
-    app = _build_stateless_app()
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(
-        transport=transport, base_url="http://test", headers={"X-API-Key": "test-key"}
-    ) as client:
-        response = await client.post("/mcp", json=_rpc_body("tools/list", cursor="not-a-valid-cursor!!"))
-
-    error = response.json()["error"]
-    assert error["code"] == -32602
-    assert "cursor" in error["message"].lower()
-    # No decoded offset digits leaked into the message.
-    assert not any(str(n) in error["message"] for n in range(_ENTRY_COUNT))
 
 
 @pytest.mark.asyncio
@@ -344,21 +305,6 @@ async def test_malformed_cursor_returns_invalid_params_on_every_list_method(meth
 
 
 @pytest.mark.unit
-def test_handle_tools_list_default_page_size_is_100() -> None:
-    """handle_tools_list defaults to a page size of 100 when unspecified."""
-    registry = MCPToolRegistry()
-    for i in range(_ENTRY_COUNT):
-        registry.tool(name=f"tool_{i:03d}")(_make_tool(i))
-
-    result = handle_tools_list(registry)
-    tools = result["tools"]
-    assert isinstance(tools, list)
-
-    assert len(tools) == 100
-    assert "nextCursor" in result
-
-
-@pytest.mark.unit
 def test_handle_tools_list_page_size_is_configurable() -> None:
     """handle_tools_list honors a caller-supplied page_size override."""
     registry = MCPToolRegistry()
@@ -380,8 +326,9 @@ def test_handle_tools_list_page_size_is_configurable() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_sse_streams_single_authoritative_frame_carrying_next_cursor() -> None:
-    """Under Accept: text/event-stream, tools/list streams exactly one frame
+@pytest.mark.parametrize(("method", "result_key"), [("tools/list", "tools"), ("resources/list", "resources")])
+async def test_sse_streams_single_authoritative_frame_carrying_next_cursor(method: str, result_key: str) -> None:
+    """Under Accept: text/event-stream, a list method streams exactly one frame
     carrying the full page plus nextCursor, not one frame per item."""
     store = InMemorySessionStore()
     app = _build_stateful_app(store)
@@ -393,7 +340,7 @@ async def test_sse_streams_single_authoritative_frame_carrying_next_cursor() -> 
 
         response = await client.post(
             "/mcp",
-            json=_rpc_body("tools/list"),
+            json=_rpc_body(method),
             headers={
                 "X-API-Key": "test-key",
                 "MCP-Protocol-Version": "2025-06-18",
@@ -409,7 +356,7 @@ async def test_sse_streams_single_authoritative_frame_carrying_next_cursor() -> 
     assert len(data_frames) == 1
 
     final = json.loads(data_frames[0].split("data: ", 1)[1])
-    assert len(final["result"]["tools"]) == 100
+    assert len(final["result"][result_key]) == 100
     assert "nextCursor" in final["result"]
 
 
@@ -455,40 +402,6 @@ async def test_sse_final_page_frame_omits_next_cursor_key() -> None:
     final_payload = json.loads(data_frames[-1].split("data: ", 1)[1])
 
     assert "nextCursor" not in final_payload["result"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.integration
-async def test_sse_streams_resources_list_single_authoritative_frame() -> None:
-    """The single-frame SSE contract applies to resources/list too, not just tools/list."""
-    store = InMemorySessionStore()
-    app = _build_stateful_app(store)
-
-    capture = SseCapture(app)
-    transport = httpx2.ASGITransport(app=capture)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        session_id = await _initialize(client, extra_headers={"Accept": "application/json"})
-
-        response = await client.post(
-            "/mcp",
-            json=_rpc_body("resources/list"),
-            headers={
-                "X-API-Key": "test-key",
-                "MCP-Protocol-Version": "2025-06-18",
-                "Mcp-Session-Id": session_id,
-                "Accept": "text/event-stream",
-            },
-        )
-
-    assert "text/event-stream" in response.headers.get("content-type", "")
-
-    frames = [chunk for chunk in "".join(capture.chunks).split("\n\n") if chunk.strip()]
-    data_frames = [f for f in frames if "data:" in f]
-    assert len(data_frames) == 1
-
-    final = json.loads(data_frames[0].split("data: ", 1)[1])
-    assert len(final["result"]["resources"]) == 100
-    assert "nextCursor" in final["result"]
 
 
 # ---------------------------------------------------------------------------

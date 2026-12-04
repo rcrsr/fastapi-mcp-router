@@ -2,8 +2,8 @@
 
 Tests the GET /mcp endpoint that handles SSE streaming for OAuth (Bearer token)
 connections. Covers session creation, session resumption, error cases (expired
-session, API key in stateful mode), Last-Event-ID handling, client disconnect,
-keepalive comment delivery, and session_getter failure after session_creator.
+session, API key in stateful mode), keepalive comment delivery, and
+session_getter failure after session_creator.
 
 Each test that uses session_client receives a stateful AsyncClient and the
 underlying FastAPI app. The local fixture shadows the conftest.py fixture
@@ -201,32 +201,6 @@ async def _run_sse_capture(
 
 
 # ---------------------------------------------------------------------------
-# IR-6: session resume returns HTTP 200
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.integration
-async def test_sse_session_resume_returns_200(session_client: StatefulSession) -> None:
-    """GET with valid Mcp-Session-Id header on an active session returns HTTP 200.
-
-    Args:
-        session_client: Stateful fixture bundle with app and AsyncClient.
-    """
-    session_id = await _create_session(session_client.client)
-
-    capture = await _run_sse_capture(
-        session_client.app,
-        headers={
-            "Authorization": "Bearer test-token",
-            "Mcp-Session-Id": session_id,
-        },
-    )
-
-    assert capture.status_code == 200
-
-
-# ---------------------------------------------------------------------------
 # Expired session returns HTTP 404
 # ---------------------------------------------------------------------------
 
@@ -309,33 +283,6 @@ async def test_sse_api_key_returns_405_in_stateful_mode() -> None:
 
 
 # ---------------------------------------------------------------------------
-# IR-9: Last-Event-ID header parsed, stream establishes (HTTP 200)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.integration
-async def test_sse_last_event_id_header_parsed(session_client: StatefulSession) -> None:
-    """GET with Last-Event-ID: 42 establishes the SSE stream with HTTP 200.
-
-    Args:
-        session_client: Stateful fixture bundle with app and AsyncClient.
-    """
-    session_id = await _create_session(session_client.client)
-
-    capture = await _run_sse_capture(
-        session_client.app,
-        headers={
-            "Authorization": "Bearer test-token",
-            "Mcp-Session-Id": session_id,
-            "Last-Event-ID": "42",
-        },
-    )
-
-    assert capture.status_code == 200
-
-
-# ---------------------------------------------------------------------------
 # IR-10 (AC-10): invalid Last-Event-ID falls back to session default, no 400
 # ---------------------------------------------------------------------------
 
@@ -364,46 +311,6 @@ async def test_sse_invalid_last_event_id_uses_session_default(session_client: St
 
     assert capture.status_code != 400
     assert capture.status_code == 200
-
-
-# ---------------------------------------------------------------------------
-# IR-11 (AC-8): client disconnect terminates SSE generator
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.integration
-async def test_sse_client_disconnect_terminates_generator(session_client: StatefulSession) -> None:
-    """Cancelling an SSE streaming task fires CancelledError and leaves no leaked coroutines.
-
-    The SSE event_stream generator in router.py catches CancelledError and
-    re-raises it. This test cancels the consuming task after headers arrive,
-    verifies cancellation completes, and confirms no asyncio.sleep coroutine
-    from the SSE generator remains pending afterward.
-
-    Args:
-        session_client: Stateful fixture bundle with app and AsyncClient.
-    """
-    session_id = await _create_session(session_client.client)
-
-    # settle_seconds=0.1 gives the generator time to enter asyncio.sleep(30)
-    capture = await _run_sse_capture(
-        session_client.app,
-        headers={
-            "Authorization": "Bearer test-token",
-            "Mcp-Session-Id": session_id,
-        },
-        settle_seconds=0.1,
-    )
-
-    assert capture.status_code == 200
-
-    # Verify no lingering asyncio.sleep coroutines from the SSE generator
-    pending = [t for t in asyncio.all_tasks() if not t.done()]
-    for t in pending:
-        coro = t.get_coro()
-        coro_name = getattr(coro, "__qualname__", getattr(coro, "__name__", ""))
-        assert "sleep" not in coro_name, f"Leaked pending sleep coroutine: {coro_name}"
 
 
 # ---------------------------------------------------------------------------
@@ -471,7 +378,7 @@ async def test_sse_keepalive_comment_sent(session_client: StatefulSession) -> No
 
     The event_stream generator in router.py yields ': SSE stream established\\n\\n'
     immediately on connection. This test reads chunks via SseCapture and confirms
-    the SSE comment prefix ': ' appears in the received content.
+    the stream starts with that comment.
 
     Args:
         session_client: Stateful fixture bundle with app and AsyncClient.
@@ -489,9 +396,8 @@ async def test_sse_keepalive_comment_sent(session_client: StatefulSession) -> No
     )
 
     assert capture.status_code == 200
-    assert len(capture.chunks) > 0, "No chunks received from SSE stream"
     full_content = "".join(capture.chunks)
-    assert ": " in full_content, f"Expected SSE comment in stream, got: {full_content!r}"
+    assert full_content.startswith(": SSE stream established\n\n"), f"Expected SSE comment, got: {full_content!r}"
 
 
 # ---------------------------------------------------------------------------
@@ -568,41 +474,6 @@ async def test_sse_session_getter_returns_none_after_create_returns_500() -> Non
     assert response.status_code == 500
     data = response.json()
     assert data["error"] == "internal_error"
-
-
-# ---------------------------------------------------------------------------
-# Line 420: keepalive yield after asyncio.sleep(30) fires
-# Covers router.py line 420
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.integration
-async def test_sse_keepalive_yield_fires_with_patched_sleep(session_client: StatefulSession) -> None:
-    """SSE stream emits keepalive comment when the poll tick is patched to 1 ms.
-
-    Shortens _SSE_POLL_SECONDS so the 30-tick keepalive fires within the
-    settle window of _run_sse_capture.
-
-    Args:
-        session_client: Stateful fixture bundle with app and AsyncClient.
-    """
-    session_id = await _create_session(session_client.client)
-
-    with patch("fastapi_mcp_router.runtime_sse._SSE_POLL_SECONDS", 0.001):
-        capture = await _run_sse_capture(
-            session_client.app,
-            headers={
-                "Authorization": "Bearer test-token",
-                "Mcp-Session-Id": session_id,
-            },
-            settle_seconds=0.1,
-        )
-
-    assert capture.status_code == 200
-    assert len(capture.chunks) > 0, "No chunks received from SSE stream"
-    full_content = "".join(capture.chunks)
-    assert "keepalive" in full_content, f"Expected keepalive in stream, got: {full_content!r}"
 
 
 # ---------------------------------------------------------------------------

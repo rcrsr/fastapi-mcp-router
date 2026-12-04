@@ -50,8 +50,8 @@ def client_fixture(app: FastAPI) -> TestClient:
 
 
 @pytest.mark.integration
-def test_tool_without_annotations_has_no_annotations_field(client: TestClient):
-    """Test that tools without annotations don't include annotations field."""
+def test_tools_list_emits_annotations_only_when_set(client: TestClient):
+    """Test tools/list carries each tool's annotations verbatim and omits the field when unset."""
     request = {
         "jsonrpc": "2.0",
         "method": "tools/list",
@@ -65,96 +65,10 @@ def test_tool_without_annotations_has_no_annotations_field(client: TestClient):
     )
 
     assert response.status_code == 200
-    data = response.json()
-    tools = data["result"]["tools"]
-
-    # Find simple_tool
-    simple_tool = next(tool for tool in tools if tool["name"] == "simple_tool")
-    assert "annotations" not in simple_tool
-
-
-@pytest.mark.integration
-def test_tool_with_annotations_includes_annotations_field(client: TestClient):
-    """Test that tools with annotations include annotations field."""
-    request = {
-        "jsonrpc": "2.0",
-        "method": "tools/list",
-        "id": 1,
-    }
-
-    response = client.post(
-        "/mcp",
-        json=request,
-        headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"},
-    )
-
-    assert response.status_code == 200
-    data = response.json()
-    tools = data["result"]["tools"]
-
-    # Find readonly_tool
-    readonly_tool = next(tool for tool in tools if tool["name"] == "readonly_tool")
-    assert "annotations" in readonly_tool
-    assert readonly_tool["annotations"]["readOnlyHint"] is True
-
-
-@pytest.mark.integration
-def test_annotations_with_multiple_fields(client: TestClient):
-    """Test that tools can have multiple annotation fields."""
-    request = {
-        "jsonrpc": "2.0",
-        "method": "tools/list",
-        "id": 1,
-    }
-
-    response = client.post(
-        "/mcp",
-        json=request,
-        headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"},
-    )
-
-    assert response.status_code == 200
-    data = response.json()
-    tools = data["result"]["tools"]
-
-    # Find write_tool
-    write_tool = next(tool for tool in tools if tool["name"] == "write_tool")
-    assert "annotations" in write_tool
-    assert write_tool["annotations"]["readOnlyHint"] is False
-    assert write_tool["annotations"]["custom"] == "value"
-
-
-@pytest.mark.unit
-def test_list_tools_direct_call_includes_annotations():
-    """Test that list_tools() method directly includes annotations."""
-    registry = MCPToolRegistry()
-
-    @registry.tool(annotations={"readOnlyHint": True})
-    async def test_tool(value: str) -> str:
-        """Test tool."""
-        return value
-
-    tools = registry.list_tools()
-    assert len(tools) == 1
-    assert tools[0]["name"] == "test_tool"
-    assert "annotations" in tools[0]
-    assert tools[0]["annotations"]["readOnlyHint"] is True
-
-
-@pytest.mark.unit
-def test_list_tools_without_annotations_excludes_field():
-    """Test that list_tools() excludes annotations field when None."""
-    registry = MCPToolRegistry()
-
-    @registry.tool()
-    async def test_tool(value: str) -> str:
-        """Test tool."""
-        return value
-
-    tools = registry.list_tools()
-    assert len(tools) == 1
-    assert tools[0]["name"] == "test_tool"
-    assert "annotations" not in tools[0]
+    tools = {tool["name"]: tool for tool in response.json()["result"]["tools"]}
+    assert "annotations" not in tools["simple_tool"]
+    assert tools["readonly_tool"]["annotations"] == {"readOnlyHint": True}
+    assert tools["write_tool"]["annotations"] == {"readOnlyHint": False, "custom": "value"}
 
 
 @pytest.mark.integration
@@ -195,7 +109,7 @@ def test_tool_annotations_model_dump_used_as_annotations_argument():
 
     Exercises the intended usage path for the typed ToolAnnotations model: build one,
     dump it to a dict, and confirm the resulting tools/list wire shape matches what raw
-    dict-based annotations already produce (see test_tool_with_annotations_includes_annotations_field).
+    dict-based annotations already produce (see test_tools_list_emits_annotations_only_when_set).
     registry.tool() also validates the dict against ToolAnnotations at registration
     time (see test_tool_annotations_invalid_hint_type_rejected for the negative path).
     """

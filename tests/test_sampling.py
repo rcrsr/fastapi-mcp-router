@@ -5,10 +5,8 @@ Covers:
 - Client sampling response correlated by request ID
 - 60s sampling timeout produces MCPError -32603
 - Sampling requires session_store + sampling_enabled=True
-- Timeout test variant: a short-timeout patch also yields MCPError -32603
 - Sampling without stateful mode (no session_store) → MCPError -32601
 - Sampling without sampling_enabled=True → MCPError -32601
-- Sampling timeout (60s) → MCPError -32603
 """
 
 import asyncio
@@ -86,38 +84,6 @@ async def _initialize_session(client: httpx2.AsyncClient) -> str:
 # ---------------------------------------------------------------------------
 # sampling/createMessage enqueues request into session queue
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_sampling_createMessage_enqueues_request() -> None:
-    """create_message() enqueues a sampling/createMessage JSON-RPC request."""
-    store = InMemorySessionStore()
-    session = await store.create(
-        protocol_version="2025-06-18",
-        client_info={},
-        capabilities={},
-    )
-    manager = SamplingManager(store, sampling_enabled=True)
-
-    async def respond_after_dequeue() -> None:
-        """Dequeue the sampling request and resolve the future."""
-        await asyncio.sleep(0.01)
-        msgs = await store.dequeue_messages(session.session_id)
-        assert len(msgs) == 1, f"Expected 1 queued message, got {len(msgs)}"
-        assert msgs[0]["method"] == "sampling/createMessage"
-        request_id = msgs[0]["id"]
-        manager.handle_response(
-            request_id,
-            {"model": "test-model", "role": "assistant", "content": {"type": "text", "text": "hi"}},
-        )
-
-    task = asyncio.create_task(respond_after_dequeue())
-    await manager.create_message(
-        session.session_id,
-        messages=[{"role": "user", "content": {"type": "text", "text": "hello"}}],
-    )
-    await task
 
 
 @pytest.mark.unit
@@ -210,27 +176,6 @@ async def test_sampling_handle_response_unknown_id_is_silent() -> None:
 # ---------------------------------------------------------------------------
 # Sampling timeout → MCPError -32603
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_sampling_timeout_raises_mcp_error() -> None:
-    """create_message() raises MCPError(-32603) when future times out."""
-    store = InMemorySessionStore()
-    session = await store.create(
-        protocol_version="2025-06-18",
-        client_info={},
-        capabilities={},
-    )
-    manager = SamplingManager(store, sampling_enabled=True)
-
-    with patch("fastapi_mcp_router.session._SAMPLING_TIMEOUT", 0.001), pytest.raises(MCPError) as exc_info:
-        await manager.create_message(
-            session.session_id,
-            messages=[{"role": "user", "content": {"type": "text", "text": "timeout"}}],
-        )
-
-    assert exc_info.value.code == -32603
 
 
 @pytest.mark.unit

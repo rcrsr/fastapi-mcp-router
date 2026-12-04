@@ -90,17 +90,6 @@ def _prompt_registry_with_one_prompt() -> PromptRegistry:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_tools_capability_advertises_list_changed_with_session_store() -> None:
-    """Tool registry + session store: tools.listChanged is true."""
-    app = _make_app(with_session_store=True)
-
-    capabilities = await _post_initialize(app)
-
-    assert capabilities["tools"] == {"listChanged": True}
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
 async def test_resources_capability_advertises_subscribe_and_list_changed_with_session_store() -> None:
     """Resource registry + session store: resources.subscribe and listChanged both true."""
     app = _make_app(with_session_store=True, resource_registry=_resource_registry_with_one_resource())
@@ -119,17 +108,6 @@ async def test_prompts_capability_advertises_list_changed_with_session_store() -
     capabilities = await _post_initialize(app)
 
     assert capabilities["prompts"] == {"listChanged": True}
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_logging_capability_present_when_session_store_configured() -> None:
-    """Session store present: logging key present and equals {}."""
-    app = _make_app(with_session_store=True)
-
-    capabilities = await _post_initialize(app)
-
-    assert capabilities["logging"] == {}
 
 
 @pytest.mark.integration

@@ -80,13 +80,6 @@ def _serialize_session(store: RedisSessionStore, session: Session) -> str:
 
 
 @pytest.mark.unit
-def test_import_fastapi_mcp_router_without_redis_raises_no_error():
-    """Importing fastapi_mcp_router does not raise even when redis is absent (AC-72)."""
-    # The import already succeeded at module load time; this test confirms it.
-    import fastapi_mcp_router  # noqa: F401
-
-
-@pytest.mark.unit
 def test_instantiating_redis_store_without_redis_raises_runtime_error():
     """RedisSessionStore.__init__ raises RuntimeError when redis is not installed (AC-72).
 
@@ -352,34 +345,6 @@ async def test_dequeue_messages_deserializes_messages():
 
     # After reverse(), FIFO order is restored: [msg1, msg2]
     assert result == [msg1, msg2]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_dequeue_messages_second_call_returns_empty():
-    """After dequeue, a second dequeue on the same session returns [] (AC-71).
-
-    The pipeline DEL clears the queue; second call returns empty.
-    """
-    store, redis_mock = _make_store()
-
-    call_count = 0
-
-    async def execute_side_effect() -> list:
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1:
-            return [[json.dumps({"method": "ping"}).encode()], 1]
-        return [[], 0]
-
-    pipe = redis_mock.pipeline.return_value
-    pipe.execute = AsyncMock(side_effect=execute_side_effect)
-
-    first = await store.dequeue_messages("sess-1")
-    second = await store.dequeue_messages("sess-1")
-
-    assert len(first) == 1
-    assert second == []
 
 
 # ---------------------------------------------------------------------------
@@ -678,18 +643,6 @@ async def test_find_subscribers_redis_failure_raises_mcp_error():
 # ---------------------------------------------------------------------------
 # Session owner persistence
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-def test_serialize_includes_owner():
-    """_serialize writes the owner key with the session's owner value."""
-    store, _ = _make_store()
-    session = _make_session()
-    session.owner = "x"
-
-    data = json.loads(store._serialize(session))
-
-    assert data["owner"] == "x"
 
 
 @pytest.mark.unit

@@ -83,19 +83,6 @@ def test_build_content_block_resource_link_minimum_shape_omits_unset_fields():
 
 
 @pytest.mark.unit
-def test_build_content_block_resource_link_includes_set_optional_fields():
-    # Arrange
-    block = ResourceLinkContent(uri="file:///tmp/report.csv", name="report.csv", mimeType="text/csv")
-
-    # Act
-    result = build_content_block(block, "2025-11-25")
-
-    # Assert
-    assert result is not None
-    assert result["mimeType"] == "text/csv"
-
-
-@pytest.mark.unit
 def test_build_content_block_resource_link_full_shape_with_all_optional_fields_set():
     # Arrange
     block = ResourceLinkContent(
@@ -128,6 +115,7 @@ def test_build_content_block_resource_link_full_shape_with_all_optional_fields_s
 @pytest.mark.parametrize(
     "block",
     [
+        TextContent(text="hello"),
         ImageContent(data="aGVsbG8=", mimeType="image/png"),
         AudioContent(data="ZmFrZQ==", mimeType="audio/wav"),
         ResourceLinkContent(uri="file:///tmp/report.csv", name="report.csv"),
@@ -141,18 +129,6 @@ def test_build_content_block_not_gated_below_2025_11_25(block, negotiated_versio
     # Assert
     assert result is not None
     assert result["type"] == block.type
-
-
-@pytest.mark.unit
-def test_build_content_block_text_never_gated_below_2025_11_25():
-    # Arrange
-    block = TextContent(text="hello")
-
-    # Act
-    result = build_content_block(block, "2025-03-26")
-
-    # Assert
-    assert result == {"type": "text", "text": "hello"}
 
 
 @pytest.mark.unit
@@ -195,97 +171,9 @@ def test_build_content_block_audio_data_uri_scheme_raises_mcp_error():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_handle_tools_call_mixed_content_all_blocks_present():
-    # Arrange
-    registry = MCPToolRegistry()
-
-    @registry.tool()
-    async def mixed_content_tool() -> list[TextContent | ImageContent]:
-        return [TextContent(text="caption"), ImageContent(data="aGVsbG8=", mimeType="image/png")]
-
-    # Act
-    result = await handle_tools_call(
-        registry,
-        {"name": "mixed_content_tool", "arguments": {}},
-        request=cast(Request, None),
-        background_tasks=cast(BackgroundTasks, None),
-        negotiated_version="2025-11-25",
-    )
-
-    # Assert
-    assert result["content"] == [
-        {"type": "text", "text": "caption"},
-        {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"},
-    ]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_handle_tools_call_all_content_block_types_present_and_in_order():
-    # Arrange
-    registry = MCPToolRegistry()
-
-    @registry.tool()
-    async def all_types_tool() -> list[TextContent | ImageContent | AudioContent | ResourceLinkContent]:
-        return [
-            TextContent(text="caption"),
-            ImageContent(data="aGVsbG8=", mimeType="image/png"),
-            AudioContent(data="ZmFrZQ==", mimeType="audio/wav"),
-            ResourceLinkContent(uri="file:///tmp/report.csv", name="report.csv"),
-        ]
-
-    # Act
-    result = await handle_tools_call(
-        registry,
-        {"name": "all_types_tool", "arguments": {}},
-        request=cast(Request, None),
-        background_tasks=cast(BackgroundTasks, None),
-        negotiated_version="2025-11-25",
-    )
-
-    # Assert
-    assert result["content"] == [
-        {"type": "text", "text": "caption"},
-        {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"},
-        {"type": "audio", "data": "ZmFrZQ==", "mimeType": "audio/wav"},
-        {"type": "resource_link", "uri": "file:///tmp/report.csv", "name": "report.csv"},
-    ]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-@pytest.mark.parametrize("negotiated_version", ["2025-06-18", "2025-03-26"])
-async def test_handle_tools_call_emits_image_block_below_2025_11_25(
-    negotiated_version,
-):
-    # Arrange
-    registry = MCPToolRegistry()
-
-    @registry.tool()
-    async def mixed_content_tool() -> list[TextContent | ImageContent]:
-        return [TextContent(text="caption"), ImageContent(data="aGVsbG8=", mimeType="image/png")]
-
-    # Act
-    result = await handle_tools_call(
-        registry,
-        {"name": "mixed_content_tool", "arguments": {}},
-        request=cast(Request, None),
-        background_tasks=cast(BackgroundTasks, None),
-        negotiated_version=negotiated_version,
-    )
-
-    # Assert
-    assert result["content"] == [
-        {"type": "text", "text": "caption"},
-        {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"},
-    ]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-@pytest.mark.parametrize("negotiated_version", ["2025-06-18", "2025-03-26"])
-async def test_handle_tools_call_emits_all_content_types_below_2025_11_25(negotiated_version):
-    """Image, audio, and resource_link blocks are all emitted for pre-2025-11-25 clients, no omission."""
+@pytest.mark.parametrize("negotiated_version", ["2025-11-25", "2025-06-18", "2025-03-26"])
+async def test_handle_tools_call_emits_all_content_types_in_order(negotiated_version):
+    """Text, image, audio, and resource_link blocks are all emitted in order on every version, no omission."""
     # Arrange
     registry = MCPToolRegistry()
 
@@ -315,18 +203,6 @@ async def test_handle_tools_call_emits_all_content_types_below_2025_11_25(negoti
         {"type": "resource_link", "uri": "file:///tmp/report.csv", "name": "report.csv"},
     ]
     assert "isError" not in result or result["isError"] is False
-
-
-@pytest.mark.unit
-def test_build_content_block_accepts_dict_input():
-    # Arrange
-    block: dict[str, object] = {"type": "text", "text": "hi"}
-
-    # Act
-    result = build_content_block(block, "2025-06-18")
-
-    # Assert
-    assert result == {"type": "text", "text": "hi"}
 
 
 @pytest.mark.unit
@@ -361,95 +237,6 @@ def _rpc_call_body(name: str) -> dict[str, object]:
         "method": "tools/call",
         "params": {"name": name, "arguments": {}},
     }
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_tools_call_image_content_over_http_flat_shape():
-    """Integration: tools/call over HTTP returns a flat image block for a 2025-11-25 client."""
-    # Arrange
-    registry = MCPToolRegistry()
-
-    @registry.tool()
-    async def photo_tool() -> list[ImageContent]:
-        return [ImageContent(data="aGVsbG8=", mimeType="image/png")]
-
-    router = create_mcp_router(registry)
-    app = FastAPI()
-    app.include_router(router, prefix="/mcp")
-
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(
-        transport=transport,
-        base_url="http://test",
-        headers={"X-API-Key": "test-key", "MCP-Protocol-Version": "2025-11-25"},
-    ) as client:
-        # Act
-        response = await client.post("/mcp", json=_rpc_call_body("photo_tool"))
-
-    # Assert
-    body = response.json()
-    assert body["result"]["content"] == [{"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"}]
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_tools_call_audio_content_over_http_flat_shape():
-    """Integration: tools/call over HTTP returns a flat audio block for a 2025-11-25 client."""
-    # Arrange
-    registry = MCPToolRegistry()
-
-    @registry.tool()
-    async def voice_memo_tool() -> list[AudioContent]:
-        return [AudioContent(data="ZmFrZQ==", mimeType="audio/wav")]
-
-    router = create_mcp_router(registry)
-    app = FastAPI()
-    app.include_router(router, prefix="/mcp")
-
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(
-        transport=transport,
-        base_url="http://test",
-        headers={"X-API-Key": "test-key", "MCP-Protocol-Version": "2025-11-25"},
-    ) as client:
-        # Act
-        response = await client.post("/mcp", json=_rpc_call_body("voice_memo_tool"))
-
-    # Assert
-    body = response.json()
-    assert body["result"]["content"] == [{"type": "audio", "data": "ZmFrZQ==", "mimeType": "audio/wav"}]
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_tools_call_resource_link_content_over_http_flat_shape():
-    """Integration: tools/call over HTTP returns a flat resource_link block for a 2025-11-25 client."""
-    # Arrange
-    registry = MCPToolRegistry()
-
-    @registry.tool()
-    async def export_tool() -> list[ResourceLinkContent]:
-        return [ResourceLinkContent(uri="file:///tmp/report.csv", name="report.csv")]
-
-    router = create_mcp_router(registry)
-    app = FastAPI()
-    app.include_router(router, prefix="/mcp")
-
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(
-        transport=transport,
-        base_url="http://test",
-        headers={"X-API-Key": "test-key", "MCP-Protocol-Version": "2025-11-25"},
-    ) as client:
-        # Act
-        response = await client.post("/mcp", json=_rpc_call_body("export_tool"))
-
-    # Assert
-    body = response.json()
-    assert body["result"]["content"] == [
-        {"type": "resource_link", "uri": "file:///tmp/report.csv", "name": "report.csv"}
-    ]
 
 
 @pytest.mark.integration
@@ -496,9 +283,9 @@ async def test_tools_call_resource_link_content_with_icon_over_http_flat_shape()
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-@pytest.mark.parametrize("protocol_version", ["2025-06-18", "2025-03-26"])
-async def test_tools_call_all_content_blocks_emitted_over_http_for_older_clients(protocol_version: str):
-    """Integration: image/audio/resource_link blocks are emitted (not omitted) for older clients."""
+@pytest.mark.parametrize("protocol_version", ["2025-11-25", "2025-06-18", "2025-03-26"])
+async def test_tools_call_all_content_blocks_emitted_over_http(protocol_version: str):
+    """Integration: flat image/audio/resource_link blocks are emitted (not omitted) on every version."""
     # Arrange
     registry = MCPToolRegistry()
 
@@ -703,23 +490,6 @@ async def test_handle_tools_call_list_with_non_block_dict_falls_back_to_json_tex
 
     # Assert
     assert result["content"] == [{"type": "text", "text": json.dumps(items)}]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_handle_tools_call_valid_block_dict_yields_content_block():
-    # Arrange
-    registry = MCPToolRegistry()
-
-    @registry.tool()
-    async def block_tool() -> dict[str, object]:
-        return {"type": "text", "text": "hi"}
-
-    # Act
-    result = await _call_tool(registry, "block_tool")
-
-    # Assert
-    assert result["content"] == [{"type": "text", "text": "hi"}]
 
 
 _BLOCKS_WITH_OPTIONAL_KEYS = [

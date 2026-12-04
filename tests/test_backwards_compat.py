@@ -79,24 +79,6 @@ def test_spec_compliance_export_present_in_dunder_all(name: str) -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "name",
-    [
-        "AudioContent",
-        "Icon",
-        "ImageContent",
-        "ResourceLinkContent",
-        "ToolAnnotations",
-        "encode_cursor",
-        "paginate",
-    ],
-)
-def test_spec_compliance_export_importable_from_top_level(name: str) -> None:
-    """Test each 0.4.0 spec-compliance symbol is importable from the top-level package."""
-    assert hasattr(fastapi_mcp_router, name), f"{name!r} in __all__ but not importable"
-
-
-@pytest.mark.unit
 def test_all_exports_importable_from_top_level():
     """Test every name in __all__ is importable from the top-level package.
 

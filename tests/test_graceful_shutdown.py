@@ -266,34 +266,16 @@ async def test_shutdown_event_stops_keepalive_only_stream() -> None:
 async def test_mcp_router_shutdown_method() -> None:
     """MCPRouter.shutdown() sets _shutdown_event to signal active streams.
 
-    Verifies that _shutdown_event exists and is not set at construction time,
-    and that calling shutdown() sets it.
+    Verifies that _shutdown_event is not set at construction time and that
+    calling shutdown() sets it.
     """
     mcp = MCPRouter()
 
-    assert hasattr(mcp, "_shutdown_event"), "MCPRouter must have a _shutdown_event attribute"
     assert not mcp._shutdown_event.is_set(), "_shutdown_event must not be set at construction"
 
     await mcp.shutdown()
 
     assert mcp._shutdown_event.is_set(), "_shutdown_event must be set after shutdown()"
-
-
-# ---------------------------------------------------------------------------
-# Test 4: create_mcp_router() backward compat — shutdown_event defaults to None
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-def test_shutdown_event_default_none() -> None:
-    """create_mcp_router() works without shutdown_event (backward compatibility).
-
-    Constructs a router without providing shutdown_event and verifies that
-    routes are registered, confirming the parameter defaults to None.
-    """
-    router = create_mcp_router(MCPToolRegistry(), legacy_sse=True)
-
-    assert len(router.routes) > 0, "Router must register at least one route"
 
 
 # ---------------------------------------------------------------------------

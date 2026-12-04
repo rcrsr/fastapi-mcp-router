@@ -7,12 +7,9 @@ Covers:
 - POST with Accept: text/event-stream + method=initialize returns
   StreamingResponse with Content-Type: text/event-stream and Mcp-Session-Id header.
 - POST with Accept: application/json returns JSONResponse (existing behavior).
-- Initialize stores clientInfo from params; session_store.get() reflects it.
-- Initialize stores capabilities from params; session_store.get() reflects it.
-- legacy_sse=True registers GET endpoint; client receives SSE stream via GET.
+- Initialize stores clientInfo and capabilities from params; session_store.get() reflects them.
 - legacy_sse=False (default) omits GET endpoint; GET returns 405.
 - legacy_sse=True serves both GET SSE and POST Streamable HTTP simultaneously.
-- Client with protocolVersion: "2025-03-26" receives "2025-03-26" in response.
 
 SSE response reading strategy:
   httpx2.AsyncClient with ASGITransport accumulates SSE body automatically.
@@ -103,38 +100,6 @@ async def _post_initialize(
 
 
 # ---------------------------------------------------------------------------
-# POST with Accept: text/event-stream returns StreamingResponse
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.integration
-async def test_post_sse_accept_returns_streaming_response_with_headers() -> None:
-    """POST initialize with Accept: text/event-stream returns StreamingResponse.
-
-    Verifies that the response Content-Type is text/event-stream and that
-    the Mcp-Session-Id header is set when session_store is configured.
-    """
-    store = InMemorySessionStore()
-    app = _build_stateful_app(store)
-
-    capture = SseCapture(app)
-    transport = httpx2.ASGITransport(app=capture)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await _post_initialize(
-            client,
-            extra_headers={"Accept": "text/event-stream"},
-        )
-
-    assert response.status_code == 200
-    content_type = response.headers.get("content-type", "")
-    assert "text/event-stream" in content_type, f"Expected text/event-stream, got: {content_type!r}"
-    assert "mcp-session-id" in response.headers, "Expected Mcp-Session-Id header in response"
-    session_id = response.headers["mcp-session-id"]
-    assert session_id, "Mcp-Session-Id must be non-empty"
-
-
-# ---------------------------------------------------------------------------
 # SSE response body contains a valid JSON-RPC data event
 # ---------------------------------------------------------------------------
 
@@ -173,18 +138,15 @@ async def test_post_sse_body_contains_jsonrpc_data_event() -> None:
 
 
 # ---------------------------------------------------------------------------
-# POST with Accept: application/json returns JSONResponse unchanged
+# POST without an SSE Accept returns JSONResponse unchanged
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_post_json_accept_returns_json_response() -> None:
-    """POST initialize with Accept: application/json returns JSONResponse.
-
-    Verifies the existing behavior is unaffected: a standard JSON-RPC response
-    with Content-Type application/json and Mcp-Session-Id header is returned.
-    """
+@pytest.mark.parametrize("accept", ["application/json", "text/xml"])
+async def test_post_non_sse_accept_returns_json_response(accept: str) -> None:
+    """POST initialize with Accept: application/json, or an unknown media type, returns JSONResponse."""
     store = InMemorySessionStore()
     app = _build_stateful_app(store)
 
@@ -192,7 +154,7 @@ async def test_post_json_accept_returns_json_response() -> None:
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await _post_initialize(
             client,
-            extra_headers={"Accept": "application/json"},
+            extra_headers={"Accept": accept},
         )
 
     assert response.status_code == 200
@@ -206,28 +168,25 @@ async def test_post_json_accept_returns_json_response() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Initialize stores clientInfo from params
+# Initialize stores clientInfo and capabilities from params
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_initialize_stores_client_info_in_session() -> None:
-    """Initialize stores clientInfo from params; session_store.get() has client_info.
-
-    Sends initialize with clientInfo: {name: 'test-client', version: '1.0'} and
-    verifies the created session reflects that value.
-    """
+async def test_initialize_stores_client_info_and_capabilities_in_session() -> None:
+    """Initialize stores clientInfo and capabilities from params in the created session."""
     store = InMemorySessionStore()
     app = _build_stateful_app(store)
 
     client_info = {"name": "test-client", "version": "1.0"}
+    capabilities = {"roots": {"listChanged": True}}
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await _post_initialize(
             client,
-            params={"clientInfo": client_info},
+            params={"clientInfo": client_info, "capabilities": capabilities},
         )
 
     assert response.status_code == 200
@@ -237,39 +196,6 @@ async def test_initialize_stores_client_info_in_session() -> None:
     session = await store.get(session_id)
     assert session is not None, f"Session {session_id!r} not found in store after initialize"
     assert session.client_info == client_info, f"Expected client_info={client_info!r}, got {session.client_info!r}"
-
-
-# ---------------------------------------------------------------------------
-# Initialize stores capabilities from params
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.integration
-async def test_initialize_stores_capabilities_in_session() -> None:
-    """Initialize stores capabilities from params; session_store.get() has capabilities.
-
-    Sends initialize with capabilities: {roots: {listChanged: True}} and verifies
-    the created session reflects that value.
-    """
-    store = InMemorySessionStore()
-    app = _build_stateful_app(store)
-
-    capabilities = {"roots": {"listChanged": True}}
-
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await _post_initialize(
-            client,
-            params={"capabilities": capabilities},
-        )
-
-    assert response.status_code == 200
-    session_id = response.headers.get("mcp-session-id")
-    assert session_id, "initialize must return Mcp-Session-Id header"
-
-    session = await store.get(session_id)
-    assert session is not None, f"Session {session_id!r} not found in store after initialize"
     assert session.capabilities == capabilities, f"Expected capabilities={capabilities!r}, got {session.capabilities!r}"
 
 
@@ -354,36 +280,6 @@ def _build_legacy_sse_app() -> FastAPI:
     return fastapi_app
 
 
-@pytest.mark.asyncio
-@pytest.mark.integration
-async def test_legacy_sse_true_get_returns_200_sse_stream() -> None:
-    """legacy_sse=True registers GET endpoint; GET returns 200 with SSE stream.
-
-    Sends a GET /mcp with a Bearer token (which triggers session_creator) and
-    verifies the response status is 200 with Content-Type text/event-stream.
-    """
-    import asyncio
-    import contextlib
-
-    fastapi_app = _build_legacy_sse_app()
-    capture = SseCapture(fastapi_app)
-    transport = httpx2.ASGITransport(app=capture)
-
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        task = asyncio.create_task(client.get("/mcp", headers={"Authorization": "Bearer test-token"}))
-
-        with contextlib.suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(asyncio.shield(capture.headers_received.wait()), timeout=5.0)
-
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await task
-
-    assert capture.status_code == 200, f"Expected 200 from GET /mcp with legacy_sse=True, got {capture.status_code}"
-    content_type = capture.headers.get("content-type", "")
-    assert "text/event-stream" in content_type, f"Expected text/event-stream, got: {content_type!r}"
-
-
 # ---------------------------------------------------------------------------
 # legacy_sse=False (default) omits GET endpoint; GET returns 405
 # ---------------------------------------------------------------------------
@@ -441,6 +337,8 @@ async def test_legacy_sse_true_serves_both_get_and_post() -> None:
             await task
 
     assert capture.status_code == 200, f"GET /mcp expected 200, got {capture.status_code}"
+    content_type = capture.headers.get("content-type", "")
+    assert "text/event-stream" in content_type, f"Expected text/event-stream, got: {content_type!r}"
 
     # Verify POST returns 200 with SSE accept header
     transport_post = httpx2.ASGITransport(app=fastapi_app)
@@ -464,48 +362,6 @@ async def test_legacy_sse_true_serves_both_get_and_post() -> None:
     data = response.json()
     assert data.get("jsonrpc") == "2.0", f"Expected JSON-RPC 2.0 response from POST, got: {data!r}"
     assert "result" in data, f"Expected 'result' key in POST response: {data!r}"
-
-
-# ---------------------------------------------------------------------------
-# protocolVersion: "2025-03-26" in request reflected in server response
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.integration
-async def test_protocol_version_2025_03_26_reflected_in_response() -> None:
-    """Client sending protocolVersion: "2025-03-26" receives "2025-03-26" in response.
-
-    Sends initialize with protocolVersion "2025-03-26" in both the params and the
-    MCP-Protocol-Version header, then verifies the JSON-RPC result contains the
-    same version string.
-    """
-    registry = MCPToolRegistry()
-    mcp_router = create_mcp_router(registry)
-    app = FastAPI()
-    app.include_router(mcp_router, prefix="/mcp")
-
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.post(
-            "/mcp",
-            json={
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {"protocolVersion": "2025-03-26"},
-            },
-            headers={"MCP-Protocol-Version": "2025-03-26", "X-API-Key": "test-key"},
-        )
-
-    assert response.status_code == 200, f"Expected 200, got {response.status_code}"
-    data = response.json()
-    assert data.get("jsonrpc") == "2.0"
-    assert "result" in data, f"Expected 'result' key in response: {data!r}"
-    result = data["result"]
-    assert result.get("protocolVersion") == "2025-03-26", (
-        f"Expected protocolVersion '2025-03-26' in result, got: {result.get('protocolVersion')!r}"
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -557,18 +413,14 @@ async def test_post_sse_accept_stateless_returns_json_response() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Initialize without clientInfo defaults to client_info={}
+# Initialize without clientInfo or capabilities defaults both to {}
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_initialize_without_client_info_stores_empty_dict() -> None:
-    """Initialize request without clientInfo creates session with client_info={}.
-
-    When params contains no clientInfo key, the router defaults to {} and stores
-    that value in the session. session_store.get() must reflect client_info={}.
-    """
+async def test_initialize_without_client_info_or_capabilities_stores_empty_dicts() -> None:
+    """Initialize without clientInfo or capabilities stores {} for both in the session."""
     store = InMemorySessionStore()
     app = _build_stateful_app(store)
 
@@ -583,34 +435,6 @@ async def test_initialize_without_client_info_stores_empty_dict() -> None:
     session = await store.get(session_id)
     assert session is not None, f"Session {session_id!r} not found in store"
     assert session.client_info == {}, f"Expected client_info={{}} when clientInfo omitted, got {session.client_info!r}"
-
-
-# ---------------------------------------------------------------------------
-# Initialize without capabilities defaults to capabilities={}
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.integration
-async def test_initialize_without_capabilities_stores_empty_dict() -> None:
-    """Initialize request without capabilities creates session with capabilities={}.
-
-    When params contains no capabilities key, the router defaults to {} and stores
-    that value in the session. session_store.get() must reflect capabilities={}.
-    """
-    store = InMemorySessionStore()
-    app = _build_stateful_app(store)
-
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await _post_initialize(client)
-
-    assert response.status_code == 200
-    session_id = response.headers.get("mcp-session-id")
-    assert session_id, "initialize must return Mcp-Session-Id header"
-
-    session = await store.get(session_id)
-    assert session is not None, f"Session {session_id!r} not found in store"
     assert session.capabilities == {}, (
         f"Expected capabilities={{}} when capabilities omitted, got {session.capabilities!r}"
     )
@@ -644,40 +468,6 @@ async def test_post_combined_accept_header_chooses_sse() -> None:
     assert "text/event-stream" in content_type, (
         f"Expected text/event-stream when Accept includes text/event-stream, got: {content_type!r}"
     )
-
-
-# ---------------------------------------------------------------------------
-# Accept with unknown media type defaults to JSON response
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.integration
-async def test_post_unknown_accept_header_defaults_to_json() -> None:
-    """POST with Accept: text/xml falls back to JSONResponse.
-
-    When the Accept header contains no recognized media types, the router
-    treats the request as application/json (fallback behavior).
-    """
-    store = InMemorySessionStore()
-    app = _build_stateful_app(store)
-
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await _post_initialize(
-            client,
-            extra_headers={"Accept": "text/xml"},
-        )
-
-    assert response.status_code == 200
-    content_type = response.headers.get("content-type", "")
-    assert "application/json" in content_type, (
-        f"Expected application/json fallback for Accept: text/xml, got: {content_type!r}"
-    )
-    assert "text/event-stream" not in content_type
-    data = response.json()
-    assert data.get("jsonrpc") == "2.0"
-    assert "result" in data
 
 
 # ---------------------------------------------------------------------------

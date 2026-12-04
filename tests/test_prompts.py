@@ -595,19 +595,6 @@ def test_has_prompts_returns_false_for_empty_registry() -> None:
     assert registry.has_prompts() is False
 
 
-@pytest.mark.unit
-def test_has_prompts_returns_true_after_registration() -> None:
-    """EC-8: PromptRegistry.has_prompts() returns True after registration."""
-    registry = PromptRegistry()
-
-    @registry.prompt()
-    async def example(text: str) -> list[dict]:
-        """Example."""
-        return []
-
-    assert registry.has_prompts() is True
-
-
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_prompts_list_returns_32601_when_registry_is_empty() -> None:

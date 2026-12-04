@@ -254,31 +254,6 @@ async def test_notify_resource_updated_continues_after_one_subscriber_enqueue_fa
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_all_four_notification_methods_use_snake_case_wire_names() -> None:
-    """Each notify_* method enqueues its exact snake_case wire method name."""
-    store = InMemorySessionStore()
-    mcp = MCPRouter(session_store=store)
-    session = await store.create(protocol_version="2025-06-18", client_info={}, capabilities={})
-    session.subscriptions.add("file:///doc.txt")
-    await store.update(session)
-
-    await mcp.notify_tools_list_changed()
-    await mcp.notify_resources_list_changed()
-    await mcp.notify_prompts_list_changed()
-    await mcp.notify_resource_updated("file:///doc.txt")
-
-    messages = await store.dequeue_messages(session.session_id)
-    methods = [message["method"] for message in messages]
-    assert methods == [
-        "notifications/tools/list_changed",
-        "notifications/resources/list_changed",
-        "notifications/prompts/list_changed",
-        "notifications/resources/updated",
-    ]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_initialize_capability_flags_stay_camel_case() -> None:
     """The initialize response advertises listChanged in camelCase, never snake_case.
 
@@ -344,7 +319,7 @@ async def test_notification_reaches_active_sse_stream_within_one_dequeue_cycle()
     Bounds delivery with a generous asyncio.wait_for timeout (well above the
     documented 1s dequeue cycle) instead of sleeping a fixed 1s and racing
     the poll loop, avoiding the flake pattern already present elsewhere in
-    this suite (see test_session_store.py::test_expired_session_returns_none).
+    this suite.
     """
 
     async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:

@@ -1,7 +1,6 @@
 """Tests for tool output schema support (IC-42).
 
-Covers AC-67 through AC-70:
-- AC-67: output_schema parameter accepted by @tool() decorator
+Covers AC-68 through AC-70:
 - AC-68: outputSchema included in tools/list response
 - AC-69: structuredContent returned when outputSchema present
 - AC-70: text content returned (no structuredContent) when no output_schema
@@ -19,7 +18,6 @@ from fastapi import BackgroundTasks, FastAPI, Request
 
 from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, StatelessConfig, ToolContext, create_mcp_router
 from fastapi_mcp_router.methods import handle_tools_call
-from fastapi_mcp_router.registry import ToolDefinition  # internal symbol — submodule import per §LIB.2.2
 from tests.test_streamable_http import _call_body, _initialize, _start_call, _stream_app
 
 _HEADERS = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
@@ -58,55 +56,16 @@ async def output_schema_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
 
 
 # ---------------------------------------------------------------------------
-# AC-67: @tool(output_schema={...}) stores schema in ToolDefinition
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-def test_output_schema_stored_in_tool_definition() -> None:
-    """AC-67: output_schema parameter stored in ToolDefinition without error.
-
-    Verifies the decorator accepts output_schema and the ToolDefinition
-    reflects the value exactly as passed.
-    """
-    registry = MCPToolRegistry()
-    schema: dict[str, object] = {"type": "object", "properties": {"score": {"type": "number"}}}
-
-    @registry.tool(output_schema=schema)
-    async def analyze(text: str) -> dict:
-        """Analyze text."""
-        return {"score": 0.9}
-
-    # Access internal ToolDefinition (internal symbol — submodule import per §LIB.2.2)
-    tool_def: ToolDefinition = registry._tools["analyze"]
-    assert tool_def.output_schema == schema
-
-
-@pytest.mark.unit
-def test_no_output_schema_stores_none() -> None:
-    """AC-67 complement: omitting output_schema leaves ToolDefinition.output_schema as None."""
-    registry = MCPToolRegistry()
-
-    @registry.tool()
-    async def plain(message: str) -> str:
-        """Plain tool."""
-        return message
-
-    tool_def: ToolDefinition = registry._tools["plain"]
-    assert tool_def.output_schema is None
-
-
-# ---------------------------------------------------------------------------
 # AC-68: outputSchema included in tools/list response
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_tools_list_includes_output_schema(
+async def test_tools_list_includes_output_schema_only_when_set(
     output_schema_client: httpx2.AsyncClient,
 ) -> None:
-    """AC-68: tools/list includes outputSchema key for tools that set output_schema."""
+    """AC-68: tools/list includes outputSchema for tools that set output_schema and omits it otherwise."""
     payload = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -121,40 +80,12 @@ async def test_tools_list_includes_output_schema(
     )
 
     assert response.status_code == 200
-    body = response.json()
-    tools = body["result"]["tools"]
-    analyze_tool = next(t for t in tools if t["name"] == "analyze")
-    assert "outputSchema" in analyze_tool
-    assert analyze_tool["outputSchema"] == {
+    tools = {tool["name"]: tool for tool in response.json()["result"]["tools"]}
+    assert tools["analyze"]["outputSchema"] == {
         "type": "object",
         "properties": {"score": {"type": "number"}},
     }
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_tools_list_omits_output_schema_when_not_set(
-    output_schema_client: httpx2.AsyncClient,
-) -> None:
-    """AC-68 complement: tools/list omits outputSchema key for tools without output_schema."""
-    payload = {
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/list",
-        "params": {},
-    }
-
-    response = await output_schema_client.post(
-        "/mcp",
-        json=payload,
-        headers=_HEADERS,
-    )
-
-    assert response.status_code == 200
-    body = response.json()
-    tools = body["result"]["tools"]
-    plain_tool = next(t for t in tools if t["name"] == "plain")
-    assert "outputSchema" not in plain_tool
+    assert "outputSchema" not in tools["plain"]
 
 
 # ---------------------------------------------------------------------------
@@ -164,10 +95,10 @@ async def test_tools_list_omits_output_schema_when_not_set(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_tools_call_returns_structured_content_when_output_schema_set(
+async def test_tools_call_returns_structured_content_and_text_when_output_schema_set(
     output_schema_client: httpx2.AsyncClient,
 ) -> None:
-    """AC-69: tools/call returns structuredContent at top level when output_schema present."""
+    """AC-69: tools/call returns structuredContent plus backward-compatible text content."""
     payload = {
         "jsonrpc": "2.0",
         "id": 3,
@@ -185,41 +116,9 @@ async def test_tools_call_returns_structured_content_when_output_schema_set(
     )
 
     assert response.status_code == 200
-    body = response.json()
-    result = body["result"]
-    assert "structuredContent" in result
+    result = response.json()["result"]
     assert result["structuredContent"] == {"score": 0.95}
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_tools_call_structured_content_includes_backward_compat_text(
-    output_schema_client: httpx2.AsyncClient,
-) -> None:
-    """AC-69: tools/call includes backward-compatible text content alongside structuredContent."""
-    payload = {
-        "jsonrpc": "2.0",
-        "id": 4,
-        "method": "tools/call",
-        "params": {
-            "name": "analyze",
-            "arguments": {"text": "hello world"},
-        },
-    }
-
-    response = await output_schema_client.post(
-        "/mcp",
-        json=payload,
-        headers=_HEADERS,
-    )
-
-    assert response.status_code == 200
-    body = response.json()
-    result = body["result"]
-    assert "content" in result
-    assert len(result["content"]) == 1
-    assert result["content"][0]["type"] == "text"
-    assert result["content"][0]["text"] == '{"score": 0.95}'
+    assert result["content"] == [{"type": "text", "text": '{"score": 0.95}'}]
 
 
 # ---------------------------------------------------------------------------
