@@ -67,7 +67,7 @@ async def accept_all(api_key: str | None, bearer_token: str | None) -> bool:
 mcp = MCPRouter(auth_validator=accept_all)
 ```
 
-Only do this when nothing but the gateway can reach the endpoint. Caller identity still comes from the credential digest, `oauth_client_id`, or `connection_id`, so set `connection_id` in a real validator when callers need separate sessions.
+Only do this when nothing but the gateway can reach the endpoint. Caller identity still comes from the credential digest, `oauth_client_id`, or `connection_id`, so set `connection_id` in a real validator, and leave `oauth_client_id` unset because it takes precedence, when callers need separate sessions (see [Session ownership](sessions.md#session-ownership)).
 
 Authentication applies to POST, GET, and DELETE on the MCP endpoint.
 

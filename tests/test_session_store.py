@@ -561,6 +561,7 @@ def test_caller_identity_namespaces_state_ids_and_digests() -> None:
 
     assert _caller_identity(_identity_request(oauth_client_id="abc"), None, None) == "oauth:abc"
     assert _caller_identity(_identity_request(connection_id="abc"), None, None) == "conn:abc"
+    assert _caller_identity(_identity_request(oauth_client_id="app", connection_id="u1"), None, None) == "oauth:app"
     assert str(_caller_identity(_identity_request(), None, "tok")).startswith("sha256:")
     assert str(_caller_identity(_identity_request(), "key", None)).startswith("sha256:")
     assert _caller_identity(_identity_request(), None, None) is None
@@ -1390,3 +1391,84 @@ async def test_initialize_oversized_input_never_reaches_custom_store_create() ->
 
     assert resp.json()["error"]["code"] == -32602
     assert store.create_calls == 0
+
+
+@pytest.mark.unit
+def test_init_defaults_max_sessions_per_caller_to_tenth_of_default_max_sessions() -> None:
+    """The default per-caller limit is 1,000, an int, at the default max_sessions."""
+    store = InMemorySessionStore()
+
+    assert store.max_sessions_per_caller == 1000
+    assert type(store.max_sessions_per_caller) is int
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({"max_sessions": 50}, 5),
+        ({"max_sessions": 5}, 1),
+        ({"max_sessions": None}, None),
+        ({"max_sessions_per_caller": None}, None),
+        ({"max_sessions": None, "max_sessions_per_caller": 7}, 7),
+    ],
+)
+def test_init_resolves_max_sessions_per_caller_default(kwargs: dict[str, object], expected: int | None) -> None:
+    """The per-caller limit derives from max_sessions unless passed explicitly, None included."""
+    store = InMemorySessionStore(**kwargs)  # type: ignore[arg-type]
+
+    assert store.max_sessions_per_caller == expected
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_enforces_derived_per_caller_limit_without_explicit_argument() -> None:
+    """With max_sessions=20 the derived limit is 2: a third binding for one owner is refused."""
+    store = InMemorySessionStore(max_sessions=20)
+    for _ in range(2):
+        await store.update(await _create_owned(store, "a"))
+    third = await _create_owned(store, "a")
+
+    with pytest.raises(MCPError) as excinfo:
+        await store.update(third)
+
+    assert excinfo.value.code == -32000
+    assert "for this caller" in excinfo.value.message
+    assert third.session_id not in store._sessions
+    await store.update(await _create_owned(store, "b"))
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_initialize_rejects_third_session_under_derived_per_caller_limit() -> None:
+    """With max_sessions=20 the third initialize for key-a is refused; key-b still succeeds."""
+    store = InMemorySessionStore(max_sessions=20)
+    async with _client(_build_owner_app(store)) as client:
+        headers_a = {"X-API-Key": "key-a"}
+        await _init(client, headers_a)
+        await _init(client, headers_a)
+
+        rejected = await client.post("/mcp", json=_INIT_BODY, headers=headers_a)
+
+        assert rejected.status_code == 200
+        assert rejected.json()["error"]["code"] == -32000
+        assert "for this caller" in rejected.json()["error"]["message"]
+        assert "Mcp-Session-Id" not in rejected.headers
+
+        await _init(client, {"X-API-Key": "key-b"})
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_initialize_rejects_third_anonymous_session_under_derived_per_caller_limit() -> None:
+    """Anonymous callers share one bucket, so the third anonymous initialize is refused."""
+    store = InMemorySessionStore(max_sessions=20)
+    async with _client(_build_owner_app(store, allow_anonymous=True)) as client:
+        await _init(client, {})
+        await _init(client, {})
+
+        rejected = await client.post("/mcp", json=_INIT_BODY)
+
+        assert rejected.status_code == 200
+        assert rejected.json()["error"]["code"] == -32000
+        assert "Mcp-Session-Id" not in rejected.headers
