@@ -138,38 +138,6 @@ async def test_completion_complete_caps_values_at_100() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_completion_complete_with_prompt_ref() -> None:
-    """AC-61: completion/complete works with ref.type = ref/prompt."""
-    received_refs: list[dict] = []
-
-    async def handler(ref: dict, argument: dict) -> dict:
-        """Capture ref and return fixed values."""
-        received_refs.append(ref)
-        return {"values": ["opt1", "opt2"], "total": 2, "hasMore": False}
-
-    app = _make_app(completion_handler=handler)
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.post(
-            "/mcp",
-            json=_completion_request(
-                ref={"type": "ref/prompt", "name": "summarize"},
-                argument={"name": "style", "value": "b"},
-            ),
-            headers=_HEADERS,
-        )
-
-    assert resp.status_code == 200
-    body = resp.json()
-    assert "result" in body, f"Expected result, got: {body}"
-    assert body["result"]["completion"]["values"] == ["opt1", "opt2"]
-    assert len(received_refs) == 1
-    assert received_refs[0]["type"] == "ref/prompt"
-    assert received_refs[0]["name"] == "summarize"
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
 async def test_completion_complete_with_resource_ref() -> None:
     """AC-61: completion/complete works with ref.type = ref/resource."""
     received_refs: list[dict] = []

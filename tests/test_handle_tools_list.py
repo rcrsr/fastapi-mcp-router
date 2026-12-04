@@ -43,132 +43,23 @@ def _get_tool_names(result: dict[str, object]) -> list[str]:
     return [t["name"] for t in tools]  # type: ignore[index]
 
 
-# Test: default behavior without exclusions
-
-
 @pytest.mark.unit
-def test_handle_tools_list_without_exclusions_returns_all_tools(
-    registry: MCPToolRegistry,
+@pytest.mark.parametrize(
+    ("excluded_tools", "expected"),
+    [
+        (None, ["tool_a", "tool_b", "tool_c"]),
+        ([], ["tool_a", "tool_b", "tool_c"]),
+        (["tool_b"], ["tool_a", "tool_c"]),
+        (["tool_a", "tool_c"], ["tool_b"]),
+        (["nonexistent_tool"], ["tool_a", "tool_b", "tool_c"]),
+        (["tool_a", "nonexistent_tool", "another_missing"], ["tool_b", "tool_c"]),
+    ],
+    ids=["none", "empty", "one", "multiple", "nonexistent", "mixed"],
+)
+def test_handle_tools_list_filters_excluded_tools(
+    registry: MCPToolRegistry, excluded_tools: list[str] | None, expected: list[str]
 ) -> None:
-    """Verify handle_tools_list returns all registered tools when excluded_tools is None."""
-    # Act
-    result = handle_tools_list(registry)
+    """Verify handle_tools_list drops excluded tools and ignores names that are not registered."""
+    result = handle_tools_list(registry, excluded_tools=excluded_tools)
 
-    # Assert
-    tool_names = _get_tool_names(result)
-    assert len(tool_names) == 3
-    assert "tool_a" in tool_names
-    assert "tool_b" in tool_names
-    assert "tool_c" in tool_names
-
-
-# Test: exclusions filter tools correctly
-
-
-@pytest.mark.unit
-def test_handle_tools_list_with_exclusions_filters_tools(
-    registry: MCPToolRegistry,
-) -> None:
-    """Verify handle_tools_list filters out tools specified in excluded_tools list."""
-    # Act
-    result = handle_tools_list(registry, excluded_tools=["tool_b"])
-
-    # Assert
-    tool_names = _get_tool_names(result)
-    assert len(tool_names) == 2
-    assert "tool_a" in tool_names
-    assert "tool_b" not in tool_names
-    assert "tool_c" in tool_names
-
-
-@pytest.mark.unit
-def test_handle_tools_list_with_multiple_exclusions_filters_all(
-    registry: MCPToolRegistry,
-) -> None:
-    """Verify handle_tools_list filters out multiple tools when specified."""
-    # Act
-    result = handle_tools_list(registry, excluded_tools=["tool_a", "tool_c"])
-
-    # Assert
-    tool_names = _get_tool_names(result)
-    assert len(tool_names) == 1
-    assert "tool_a" not in tool_names
-    assert "tool_b" in tool_names
-    assert "tool_c" not in tool_names
-
-
-# Test: empty exclusion list returns all tools
-
-
-@pytest.mark.unit
-def test_handle_tools_list_with_empty_exclusions_returns_all_tools(
-    registry: MCPToolRegistry,
-) -> None:
-    """Verify handle_tools_list returns all tools when excluded_tools is an empty list."""
-    # Act
-    result = handle_tools_list(registry, excluded_tools=[])
-
-    # Assert
-    tool_names = _get_tool_names(result)
-    assert len(tool_names) == 3
-    assert "tool_a" in tool_names
-    assert "tool_b" in tool_names
-    assert "tool_c" in tool_names
-
-
-# Test: non-existent exclusion names handled gracefully
-
-
-@pytest.mark.unit
-def test_handle_tools_list_with_nonexistent_exclusion_returns_all_tools(
-    registry: MCPToolRegistry,
-) -> None:
-    """Verify handle_tools_list ignores non-existent tool names in excluded_tools."""
-    # Act
-    result = handle_tools_list(registry, excluded_tools=["nonexistent_tool"])
-
-    # Assert
-    tool_names = _get_tool_names(result)
-    assert len(tool_names) == 3
-    assert "tool_a" in tool_names
-    assert "tool_b" in tool_names
-    assert "tool_c" in tool_names
-
-
-@pytest.mark.unit
-def test_handle_tools_list_with_mixed_existent_and_nonexistent_exclusions(
-    registry: MCPToolRegistry,
-) -> None:
-    """Verify handle_tools_list filters existing tools and ignores non-existent ones."""
-    # Act
-    result = handle_tools_list(registry, excluded_tools=["tool_a", "nonexistent_tool", "another_missing"])
-
-    # Assert
-    tool_names = _get_tool_names(result)
-    assert len(tool_names) == 2
-    assert "tool_a" not in tool_names
-    assert "tool_b" in tool_names
-    assert "tool_c" in tool_names
-
-
-# Test: response structure
-
-
-@pytest.mark.unit
-def test_handle_tools_list_returns_correct_structure(
-    registry: MCPToolRegistry,
-) -> None:
-    """Verify handle_tools_list returns dict with 'tools' key containing list."""
-    # Act
-    result = handle_tools_list(registry, excluded_tools=["tool_a"])
-
-    # Assert
-    assert isinstance(result, dict)
-    assert "tools" in result
-    tools = result["tools"]
-    assert isinstance(tools, list)
-    for tool in tools:
-        assert isinstance(tool, dict)
-        assert "name" in tool
-        assert "description" in tool
-        assert "inputSchema" in tool
+    assert sorted(_get_tool_names(result)) == expected

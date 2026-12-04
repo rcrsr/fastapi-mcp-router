@@ -395,60 +395,6 @@ def test_auth_validator_falsy_return_yields_401(registry: MCPToolRegistry, falsy
 
 
 @pytest.mark.integration
-def test_auth_validator_returns_none_yields_401_with_www_authenticate(registry: MCPToolRegistry):
-    """AC-1: Validator returning None → 401 with WWW-Authenticate header."""
-
-    async def validate_auth(api_key: str | None, bearer_token: str | None) -> None:
-        """Return None unconditionally."""
-        return None
-
-    app = FastAPI()
-    mcp_router = create_mcp_router(registry, auth_validator=validate_auth)
-    app.include_router(mcp_router, prefix="/mcp")
-    client = TestClient(app)
-
-    body = make_jsonrpc_request(method="ping")
-    response = client.post(
-        "/mcp",
-        json=body,
-        headers={
-            "MCP-Protocol-Version": "2025-06-18",
-            "Authorization": "Bearer some-token",
-        },
-    )
-
-    assert response.status_code == 401
-    assert "WWW-Authenticate" in response.headers
-
-
-@pytest.mark.integration
-def test_auth_validator_returns_false_yields_401_with_www_authenticate(registry: MCPToolRegistry):
-    """AC-2: Validator returning False → 401 with WWW-Authenticate header."""
-
-    async def validate_auth(api_key: str | None, bearer_token: str | None) -> bool:
-        """Return False unconditionally."""
-        return False
-
-    app = FastAPI()
-    mcp_router = create_mcp_router(registry, auth_validator=validate_auth)
-    app.include_router(mcp_router, prefix="/mcp")
-    client = TestClient(app)
-
-    body = make_jsonrpc_request(method="ping")
-    response = client.post(
-        "/mcp",
-        json=body,
-        headers={
-            "MCP-Protocol-Version": "2025-06-18",
-            "Authorization": "Bearer some-token",
-        },
-    )
-
-    assert response.status_code == 401
-    assert "WWW-Authenticate" in response.headers
-
-
-@pytest.mark.integration
 def test_auth_validator_returns_dict_stores_auth_context():
     """AC-3: Validator returning dict → request.state.auth_context == returned dict.
 

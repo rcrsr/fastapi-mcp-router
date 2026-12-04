@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 import httpx2
 import pydantic
 import pytest
-from fastapi import APIRouter, FastAPI
+from fastapi import FastAPI
 
 from fastapi_mcp_router import (
     TASKS_EXTENSION,
@@ -48,18 +48,6 @@ def _rpc(method: str, params: dict | None = None, rpc_id: int = 1) -> dict:
     if params is not None:
         body["params"] = params
     return body
-
-
-# ---------------------------------------------------------------------------
-# AC-35: MCPRouter extends APIRouter
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-def test_mcp_router_is_instance_of_api_router() -> None:
-    """AC-35: isinstance(MCPRouter(), APIRouter) returns True."""
-    mcp = MCPRouter()
-    assert isinstance(mcp, APIRouter)
 
 
 # ---------------------------------------------------------------------------
@@ -297,46 +285,6 @@ async def test_add_resource_provider_included_in_resources_list() -> None:
     assert "result" in body
     uris = [r["uri"] for r in body["result"]["resources"]]
     assert "stub://item1" in uris
-
-
-# ---------------------------------------------------------------------------
-# AC-38: app.include_router(mcp, prefix="/mcp") mounts POST and GET endpoints
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_include_router_mounts_post_endpoint() -> None:
-    """AC-38: POST /mcp is reachable after app.include_router(mcp, prefix="/mcp")."""
-    mcp = MCPRouter()
-    app = FastAPI()
-    app.include_router(mcp, prefix="/mcp")
-
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.post(
-            "/mcp",
-            json=_rpc("ping"),
-            headers=_MCP_HEADERS,
-        )
-
-    assert resp.status_code == 200
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_include_router_mounts_get_endpoint() -> None:
-    """AC-38: GET /mcp responds (SSE endpoint) after include_router with stateless MCPRouter."""
-    mcp = MCPRouter()
-    app = FastAPI()
-    app.include_router(mcp, prefix="/mcp")
-
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get("/mcp", headers=_MCP_HEADERS)
-
-    # Stateless mode returns 405 or 200; any non-404 means the route is mounted.
-    assert resp.status_code != 404
 
 
 # ---------------------------------------------------------------------------

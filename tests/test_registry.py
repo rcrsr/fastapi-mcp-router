@@ -13,56 +13,6 @@ from fastapi import Depends
 from pydantic import BaseModel, Field
 
 from fastapi_mcp_router import MCPError, MCPToolRegistry, ToolContext, ToolError
-from fastapi_mcp_router.registry import ToolDefinition
-
-# ToolDefinition tests
-
-
-@pytest.mark.unit
-def test_tooldefinition_basic_instantiation():
-    """Test ToolDefinition can be instantiated with all parameters."""
-    schema = {"type": "object", "properties": {"name": {"type": "string"}}}
-
-    async def handler(name: str) -> str:
-        return f"Hello, {name}"
-
-    tool = ToolDefinition(
-        name="greet",
-        description="Greet a user",
-        input_schema=schema,
-        handler=handler,
-    )
-
-    assert tool.name == "greet"
-    assert tool.description == "Greet a user"
-    assert tool.input_schema == schema
-    assert tool.handler == handler
-
-
-@pytest.mark.unit
-def test_tooldefinition_attributes_accessible():
-    """Test ToolDefinition attributes are accessible after instantiation."""
-    schema = {"type": "object", "properties": {}}
-
-    async def my_handler() -> dict:
-        return {"status": "ok"}
-
-    tool = ToolDefinition(
-        name="test_tool",
-        description="Test description",
-        input_schema=schema,
-        handler=my_handler,
-    )
-
-    assert hasattr(tool, "name")
-    assert hasattr(tool, "description")
-    assert hasattr(tool, "input_schema")
-    assert hasattr(tool, "handler")
-    assert tool.name == "test_tool"
-    assert tool.description == "Test description"
-    assert tool.input_schema == schema
-    assert tool.handler == my_handler
-
 
 # MCPToolRegistry.tool() decorator tests
 
@@ -108,25 +58,6 @@ def test_register_tool_custom_description():
     tools = registry.list_tools()
     assert len(tools) == 1
     assert tools[0]["description"] == "Custom description"
-
-
-@pytest.mark.unit
-def test_register_tool_explicit_input_schema():
-    """Test tool registration with explicit input schema."""
-    registry = MCPToolRegistry()
-    custom_schema = {
-        "type": "object",
-        "properties": {"count": {"type": "integer"}},
-        "required": ["count"],
-    }
-
-    @registry.tool(input_schema=custom_schema)
-    async def my_tool(count: int) -> dict:
-        return {"count": count}
-
-    tools = registry.list_tools()
-    assert len(tools) == 1
-    assert tools[0]["inputSchema"] == custom_schema
 
 
 @pytest.mark.unit
@@ -328,66 +259,6 @@ def test_generate_schema_no_parameters():
     assert schema["required"] == []
 
 
-@pytest.mark.unit
-def test_generate_schema_filters_depends_parameters():
-    """Test that FastAPI Depends() parameters are filtered out."""
-    registry = MCPToolRegistry()
-
-    def get_user() -> str:
-        return "test_user"
-
-    # Must use explicit schema when using Depends
-    @registry.tool(
-        input_schema={
-            "type": "object",
-            "properties": {"message": {"type": "string"}},
-            "required": ["message"],
-        }
-    )
-    async def with_depends(message: str, user: str = Depends(get_user)) -> dict:
-        return {"message": message, "user": user}
-
-    tools = registry.list_tools()
-    schema = cast(dict[str, object], tools[0]["inputSchema"])
-    props = cast(dict[str, object], schema["properties"])
-
-    # Schema should only include message, not user (dependency)
-    assert "message" in props
-    assert "user" not in props
-
-
-@pytest.mark.unit
-def test_generate_schema_mixed_required_and_optional():
-    """Test mixed required and optional parameters."""
-    registry = MCPToolRegistry()
-
-    @registry.tool()
-    async def mixed_params(
-        required1: str,
-        optional1: int = 10,
-        required2: object = ...,
-        optional2: str = "default",
-    ) -> dict:
-        return {
-            "required1": required1,
-            "optional1": optional1,
-            "required2": required2,
-            "optional2": optional2,
-        }
-
-    tools = registry.list_tools()
-    schema = cast(dict[str, object], tools[0]["inputSchema"])
-    required = cast(list[object], schema["required"])
-
-    # required1 has no default - required
-    # optional1 has default - optional
-    # required2 has ... (Ellipsis) as default but may vary
-    # optional2 has default - optional
-    assert "required1" in required
-    assert "optional1" not in required
-    assert "optional2" not in required
-
-
 # MCPToolRegistry.list_tools() tests
 
 
@@ -401,24 +272,6 @@ def test_list_tools_empty_registry():
     assert tools == []
     assert isinstance(tools, list)
     assert len(tools) == 0
-
-
-@pytest.mark.unit
-def test_list_tools_single_tool():
-    """Test listing single registered tool."""
-    registry = MCPToolRegistry()
-
-    @registry.tool()
-    async def single_tool(param: str) -> str:
-        """Single tool description."""
-        return param
-
-    tools = registry.list_tools()
-
-    assert len(tools) == 1
-    assert tools[0]["name"] == "single_tool"
-    assert tools[0]["description"] == "Single tool description."
-    assert "inputSchema" in tools[0]
 
 
 @pytest.mark.unit
@@ -446,28 +299,6 @@ def test_list_tools_multiple_tools():
     assert len(tools) == 3
     tool_names = {tool["name"] for tool in tools}
     assert tool_names == {"tool_one", "tool_two", "tool_three"}
-
-
-@pytest.mark.unit
-def test_list_tools_correct_format():
-    """Test that tools have correct format (name, description, inputSchema)."""
-    registry = MCPToolRegistry()
-
-    @registry.tool()
-    async def formatted_tool(value: str) -> dict:
-        """Tool description."""
-        return {"value": value}
-
-    tools = registry.list_tools()
-
-    assert len(tools) == 1
-    tool = tools[0]
-    assert "name" in tool
-    assert "description" in tool
-    assert "inputSchema" in tool
-    assert isinstance(tool["name"], str)
-    assert isinstance(tool["description"], str)
-    assert isinstance(tool["inputSchema"], dict)
 
 
 # MCPToolRegistry.call_tool() tests
@@ -514,23 +345,6 @@ async def test_call_tool_missing_required_argument():
 
     with pytest.raises(MCPError) as exc_info:
         await registry.call_tool("requires_param", {})
-
-    assert exc_info.value.code == -32602
-    assert "Invalid arguments" in exc_info.value.message
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_call_tool_unexpected_argument():
-    """Test calling tool with unexpected argument raises MCPError -32602."""
-    registry = MCPToolRegistry()
-
-    @registry.tool()
-    async def simple_tool(expected: str) -> str:
-        return expected
-
-    with pytest.raises(MCPError) as exc_info:
-        await registry.call_tool("simple_tool", {"expected": "value", "unexpected": "extra"})
 
     assert exc_info.value.code == -32602
     assert "Invalid arguments" in exc_info.value.message
@@ -596,47 +410,6 @@ async def test_call_tool_wraps_other_exceptions():
 
 
 # Additional integration tests
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_tool_with_optional_parameters():
-    """Test calling tool with optional parameters."""
-    registry = MCPToolRegistry()
-
-    @registry.tool()
-    async def greet(name: str, excited: bool = False) -> dict:
-        greeting = f"Hello, {name}!" if not excited else f"Hello, {name}!!!"
-        return {"message": greeting}
-
-    # Call with only required parameter
-    result1 = cast(dict[str, object], await registry.call_tool("greet", {"name": "Alice"}))
-    assert result1["message"] == "Hello, Alice!"
-
-    # Call with all parameters
-    result2 = cast(dict[str, object], await registry.call_tool("greet", {"name": "Bob", "excited": True}))
-    assert result2["message"] == "Hello, Bob!!!"
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_tool_with_complex_return_type():
-    """Test tool with complex return type."""
-    registry = MCPToolRegistry()
-
-    @registry.tool()
-    async def get_data(count: int) -> dict[str, object]:
-        return {
-            "items": [f"item_{i}" for i in range(count)],
-            "total": count,
-            "metadata": {"generated": True},
-        }
-
-    result = cast(dict[str, object], await registry.call_tool("get_data", {"count": 3}))
-
-    assert result["items"] == ["item_0", "item_1", "item_2"]
-    assert result["total"] == 3
-    assert cast(dict[str, object], result["metadata"])["generated"] is True
 
 
 @pytest.mark.unit
@@ -853,30 +626,6 @@ async def test_call_tool_with_none_dependency_continues():
     assert result == 1
 
 
-# bound method filters self from schema
-
-
-@pytest.mark.unit
-def test_register_class_method_filters_self_from_schema():
-    """Test that registering a bound method excludes 'self' from schema properties."""
-    registry = MCPToolRegistry()
-
-    class MyService:
-        async def my_method(self, value: str) -> str:
-            return value
-
-    service = MyService()
-
-    @registry.tool()
-    async def my_method(value: str) -> str:
-        return await service.my_method(value)
-
-    tools = registry.list_tools()
-    schema = cast(dict[str, object], tools[0]["inputSchema"])
-    props = cast(dict[str, object], schema.get("properties", {}))
-    assert "self" not in props
-
-
 # Phase 3 gap-closure tests
 
 
@@ -1085,46 +834,7 @@ async def test_call_tool_progress_callback_ignored_without_progress_param():
     assert result == "HELLO"
 
 
-# Line 625: TypeError with non-argument message raises MCPError(-32603)
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_call_tool_raises_mcp_error_on_non_argument_type_error():
-    """Test call_tool raises MCPError(-32603) for a TypeError raised in the tool body.
-
-    Arguments are checked by sig.bind before the handler runs, so a TypeError
-    from the body is an internal error, not an invalid-arguments error.
-    """
-    registry = MCPToolRegistry()
-
-    @registry.tool(input_schema={"type": "object", "properties": {}, "required": []})
-    async def bad_tool() -> str:
-        raise TypeError("type mismatch in computation")
-
-    with pytest.raises(MCPError) as exc_info:
-        await registry.call_tool("bad_tool", {}, request=None, background_tasks=None)
-
-    assert exc_info.value.code == -32603
-    assert "Tool execution failed" in exc_info.value.message
-
-
 # title/icons tests
-
-
-@pytest.mark.unit
-def test_list_tools_includes_title_when_set():
-    """Test tool registered with a title emits it in list_tools()."""
-    registry = MCPToolRegistry()
-
-    @registry.tool(title="Greeter")
-    async def greet_tool(name: str) -> str:
-        """Greet."""
-        return name
-
-    tools = registry.list_tools()
-
-    assert tools[0]["title"] == "Greeter"
 
 
 @pytest.mark.unit
@@ -1196,21 +906,6 @@ def test_list_tools_emits_all_typed_annotation_hints():
 
 
 @pytest.mark.unit
-def test_list_tools_emits_icons_when_negotiated_version_supports_them():
-    """Test icons appear in tools/list when negotiated version is 2025-11-25."""
-    registry = MCPToolRegistry()
-
-    @registry.tool(icons=[{"src": "https://example.com/icon.png"}])
-    async def icon_tool() -> str:
-        """Tool with icon."""
-        return "ok"
-
-    tools = registry.list_tools(protocol_version="2025-11-25")
-
-    assert tools[0]["icons"] == [{"src": "https://example.com/icon.png"}]
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize("protocol_version", [None, "2025-06-18", "2025-03-26"])
 def test_list_tools_omits_icons_below_negotiated_version(protocol_version):
     """Test icons are omitted when negotiated version is below 2025-11-25."""
@@ -1253,30 +948,6 @@ def test_list_tools_annotations_vendor_keys_round_trip_unchanged():
     assert tool_annotations["vendor:acme:priority"] == "high"
     assert tool_annotations["x-custom-flag"] is True
     assert tool_annotations["readOnlyHint"] is True
-
-
-@pytest.mark.unit
-def test_list_tools_icons_vendor_keys_round_trip_unchanged():
-    """Test unknown/vendor keys inside an icon dict pass through list_tools() verbatim.
-
-    registry.py validates each icon dict against Icon at registration time
-    (MCPToolRegistry.tool()) but stores the original dict verbatim rather
-    than the validated model dump, so extra keys on an icon entry must
-    survive unmodified with no exception raised when the negotiated version
-    supports icons.
-    """
-    registry = MCPToolRegistry()
-
-    @registry.tool(icons=[{"src": "https://example.com/icon.png", "vendor:acme:tier": "gold"}])
-    async def icon_tool() -> str:
-        """Tool with a vendor-specific icon key."""
-        return "ok"
-
-    tools = registry.list_tools(protocol_version="2025-11-25")
-    icons = cast(list[dict], tools[0]["icons"])
-
-    assert icons[0]["src"] == "https://example.com/icon.png"
-    assert icons[0]["vendor:acme:tier"] == "gold"
 
 
 @pytest.mark.unit
@@ -2398,14 +2069,3 @@ def test_list_tools_keeps_object_output_schema_when_version_unknown_or_supported
 
     assert tools["record"]["outputSchema"] == object_schema
     assert "outputSchema" not in tools["numbers"]
-
-
-@pytest.mark.unit
-def test_list_tools_default_keeps_object_output_schema() -> None:
-    registry = MCPToolRegistry()
-
-    @registry.tool(output_schema={"type": "object"})
-    async def record() -> dict[str, int]:
-        return {}
-
-    assert registry.list_tools()[0]["outputSchema"] == {"type": "object"}

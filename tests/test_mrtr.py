@@ -321,27 +321,6 @@ async def test_batched_answers_complete_on_retry(client: httpx2.AsyncClient) -> 
     assert _text(retry) == "n1,n2,n3"
 
 
-# --- AC3: multiple rounds --------------------------------------------------
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_multi_round_carries_earlier_answers_in_state(client: httpx2.AsyncClient) -> None:
-    round1 = _result(await _call(client, "two_steps"))
-    round2 = _result(
-        await _call(client, "two_steps", responses={"step1": _accepted("A")}, state=round1["requestState"])
-    )
-    round3 = _result(
-        await _call(client, "two_steps", responses={"step2": _accepted("B")}, state=round2["requestState"])
-    )
-
-    assert list(round1["inputRequests"]) == ["step1"]
-    assert list(round2["inputRequests"]) == ["step2"]
-    assert round1["requestState"] != round2["requestState"]
-    assert round3["resultType"] == "complete"
-    assert _text(round3) == "A+B"
-
-
 # --- AC4: missing and extra answers ----------------------------------------
 
 

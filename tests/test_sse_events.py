@@ -12,7 +12,6 @@ import asyncio
 import contextlib
 import json
 from collections.abc import AsyncGenerator
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import patch
@@ -20,31 +19,11 @@ from uuid import UUID, uuid4
 
 import httpx2
 import pytest
-import pytest_asyncio
 from fastapi import FastAPI, Request
 
 from fastapi_mcp_router import MCPToolRegistry, create_mcp_router
 from fastapi_mcp_router.types import EventSubscriber, McpSessionData
 from tests.conftest import SseCapture
-
-# ---------------------------------------------------------------------------
-# Stateful fixture bundle
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class StatefulApp:
-    """Bundle of stateful FastAPI app and AsyncClient for SSE event tests.
-
-    Attributes:
-        app: FastAPI app configured with session callbacks.
-        client: httpx2.AsyncClient backed by ASGITransport.
-        session_store: In-memory session store backing the app.
-    """
-
-    app: FastAPI
-    client: httpx2.AsyncClient
-    session_store: dict[str, McpSessionData]
 
 
 def _build_stateful_app(
@@ -117,19 +96,6 @@ def _build_stateful_app(
     fastapi_app.include_router(mcp_router, prefix="/mcp")
 
     return fastapi_app, session_store
-
-
-@pytest_asyncio.fixture(name="stateful_app")
-async def stateful_app_fixture() -> AsyncGenerator[StatefulApp]:
-    """Create a StatefulApp with Bearer auth and no event_subscriber.
-
-    Yields:
-        StatefulApp with app, client, and session_store configured.
-    """
-    fastapi_app, session_store = _build_stateful_app(event_subscriber=None)
-    transport = httpx2.ASGITransport(app=fastapi_app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as async_client:
-        yield StatefulApp(app=fastapi_app, client=async_client, session_store=session_store)
 
 
 # ---------------------------------------------------------------------------
@@ -311,11 +277,9 @@ async def test_sse_event_format() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_sse_last_event_id_passed_to_subscriber() -> None:
-    """Last-Event-ID header value is forwarded to event_subscriber as last_event_id.
-
-    Sends Last-Event-ID: 5 and confirms the subscriber receives int 5.
-    """
+@pytest.mark.parametrize(("header", "expected"), [("5", 5), ("0", 0), (None, None)])
+async def test_sse_last_event_id_passed_to_subscriber(header: str | None, expected: int | None) -> None:
+    """Last-Event-ID header value is forwarded to event_subscriber as an int; 0 stays 0, absent is None."""
     captured_last_event_id: list[int | None] = []
 
     async def event_subscriber(
@@ -338,18 +302,12 @@ async def test_sse_last_event_id_passed_to_subscriber() -> None:
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _create_session(client)
 
-    await _run_sse_capture(
-        fastapi_app,
-        headers={
-            "Authorization": "Bearer test-token",
-            "Mcp-Session-Id": session_id,
-            "Last-Event-ID": "5",
-        },
-        settle_seconds=0.1,
-    )
+    headers = {"Authorization": "Bearer test-token", "Mcp-Session-Id": session_id}
+    if header is not None:
+        headers["Last-Event-ID"] = header
+    await _run_sse_capture(fastapi_app, headers=headers, settle_seconds=0.1)
 
-    assert len(captured_last_event_id) >= 1, "event_subscriber was not called"
-    assert captured_last_event_id[0] == 5, f"Expected last_event_id=5, got {captured_last_event_id[0]!r}"
+    assert captured_last_event_id == [expected]
 
 
 # ---------------------------------------------------------------------------
@@ -475,10 +433,8 @@ async def test_sse_client_disconnect_logged(caplog: Any) -> None:
     assert capture.status_code == 200
 
     # Router must log cancellation without crashing
-    cancel_logged = any(
-        "cancelled" in record.message.lower() or "SSE stream" in record.message for record in caplog.records
-    )
-    assert cancel_logged, f"Expected cancellation log entry, got records: {[r.message for r in caplog.records]}"
+    messages = [record.getMessage() for record in caplog.records]
+    assert f"SSE stream cancelled for session: {session_id}" in messages, f"Expected cancellation log, got: {messages}"
 
 
 # ---------------------------------------------------------------------------
@@ -529,7 +485,8 @@ async def test_sse_empty_generator_closes_cleanly() -> None:
     """SSE stream closes without error when event_subscriber yields nothing.
 
     An async generator that returns immediately (StopAsyncIteration) must
-    cause the stream to close cleanly. The response must be HTTP 200.
+    cause the stream to close by itself (no client cancel) after the
+    establishment comment, with HTTP 200 and no keepalive.
     """
 
     async def empty_subscriber(
@@ -550,117 +507,13 @@ async def test_sse_empty_generator_closes_cleanly() -> None:
 
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _create_session(client)
+        response = await asyncio.wait_for(
+            client.get("/mcp", headers={"Authorization": "Bearer test-token", "Mcp-Session-Id": session_id}),
+            timeout=5.0,
+        )
 
-    capture = await _run_sse_capture(
-        fastapi_app,
-        headers={
-            "Authorization": "Bearer test-token",
-            "Mcp-Session-Id": session_id,
-        },
-        settle_seconds=0.1,
-    )
-
-    # Stream must start successfully — router must not crash on StopAsyncIteration
-    assert capture.status_code == 200
-
-
-# ---------------------------------------------------------------------------
-# AC-95: Last-Event-ID: 0 → subscriber receives int 0 (not None)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.integration
-async def test_sse_last_event_id_zero_passed_as_int() -> None:
-    """Last-Event-ID: 0 is forwarded as integer 0, not None.
-
-    Verifies the router parses the string "0" to int 0 and passes it to
-    event_subscriber. The subscriber must NOT receive None.
-    """
-    captured: list[int | None] = []
-
-    async def event_subscriber(
-        session_id: str,
-        last_event_id: int | None,
-    ) -> AsyncGenerator[tuple[int, dict]]:
-        """Record last_event_id then stop.
-
-        Args:
-            session_id: MCP session ID.
-            last_event_id: Last-Event-ID value from header, or None.
-        """
-        captured.append(last_event_id)
-        return
-        yield  # make this an async generator
-
-    fastapi_app, _ = _build_stateful_app(event_subscriber=event_subscriber)
-    transport = httpx2.ASGITransport(app=fastapi_app)
-
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        session_id = await _create_session(client)
-
-    await _run_sse_capture(
-        fastapi_app,
-        headers={
-            "Authorization": "Bearer test-token",
-            "Mcp-Session-Id": session_id,
-            "Last-Event-ID": "0",
-        },
-        settle_seconds=0.1,
-    )
-
-    assert len(captured) >= 1, "event_subscriber was not called"
-    assert captured[0] == 0, f"Expected last_event_id=0 (int), got {captured[0]!r}"
-    assert captured[0] is not None, "Expected int 0, got None"
-
-
-# ---------------------------------------------------------------------------
-# AC-96: Last-Event-ID absent → subscriber receives None
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.integration
-async def test_sse_last_event_id_absent_passed_as_none() -> None:
-    """Absent Last-Event-ID header causes subscriber to receive None.
-
-    When no Last-Event-ID header is present, event_subscriber's
-    last_event_id parameter must be None.
-    """
-    captured: list[int | None] = []
-
-    async def event_subscriber(
-        session_id: str,
-        last_event_id: int | None,
-    ) -> AsyncGenerator[tuple[int, dict]]:
-        """Record last_event_id then stop.
-
-        Args:
-            session_id: MCP session ID.
-            last_event_id: Last-Event-ID value from header, or None.
-        """
-        captured.append(last_event_id)
-        return
-        yield  # make this an async generator
-
-    fastapi_app, _ = _build_stateful_app(event_subscriber=event_subscriber)
-    transport = httpx2.ASGITransport(app=fastapi_app)
-
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        session_id = await _create_session(client)
-
-    await _run_sse_capture(
-        fastapi_app,
-        headers={
-            "Authorization": "Bearer test-token",
-            "Mcp-Session-Id": session_id,
-            # No Last-Event-ID header
-        },
-        settle_seconds=0.1,
-    )
-
-    assert len(captured) >= 1, "event_subscriber was not called"
-    assert captured[0] is None, f"Expected last_event_id=None, got {captured[0]!r}"
+    assert response.status_code == 200
+    assert response.text == ": SSE stream established\n\n"
 
 
 # ---------------------------------------------------------------------------

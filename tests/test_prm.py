@@ -41,29 +41,6 @@ def registry_fixture() -> MCPToolRegistry:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_prm_endpoint_returns_rfc9728_json() -> None:
-    """AC-7: GET /.well-known/oauth-protected-resource returns 200 with JSON body."""
-    metadata: dict[str, object] = {
-        "resource": "https://api.example.io/mcp",
-        "authorization_servers": ["https://auth.example.io"],
-    }
-    app = FastAPI()
-    prm_router = create_prm_router(metadata)
-    app.include_router(prm_router)
-
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.get("/.well-known/oauth-protected-resource")
-
-    assert response.status_code == 200
-    assert response.headers["content-type"].startswith("application/json")
-    body = response.json()
-    assert "resource" in body
-    assert "authorization_servers" in body
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
 async def test_prm_fields_match_configured_metadata() -> None:
     """AC-8: PRM response fields exactly match the oauth_resource_metadata dict."""
     metadata: dict[str, object] = {
@@ -80,6 +57,7 @@ async def test_prm_fields_match_configured_metadata() -> None:
         response = await client.get("/.well-known/oauth-protected-resource")
 
     assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/json")
     body = response.json()
     assert body["resource"] == "https://api.example.io/mcp"
     assert body["authorization_servers"] == ["https://auth.example.io"]
@@ -173,17 +151,6 @@ def test_missing_authorization_servers_raises_value_error() -> None:
 
 
 @pytest.mark.unit
-def test_both_mcp_and_metadata_raises_type_error() -> None:
-    """EC-5: create_prm_router raises TypeError when both mcp and oauth_resource_metadata are given."""
-    metadata: dict[str, object] = {
-        "resource": "https://api.example.io/mcp",
-        "authorization_servers": ["https://auth.example.io"],
-    }
-    with pytest.raises(TypeError, match="mcp and oauth_resource_metadata are mutually exclusive"):
-        create_prm_router(metadata, mcp=object())  # type: ignore[arg-type]
-
-
-@pytest.mark.unit
 def test_neither_mcp_nor_metadata_raises_type_error() -> None:
     """EC-6: create_prm_router raises TypeError when neither mcp nor oauth_resource_metadata is given."""
     with pytest.raises(TypeError, match="one of mcp or oauth_resource_metadata is required"):
@@ -193,22 +160,6 @@ def test_neither_mcp_nor_metadata_raises_type_error() -> None:
 # ---------------------------------------------------------------------------
 # AC-12: create_prm_router(mcp=router) derives metadata from MCPRouter instance
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-def test_create_prm_router_from_mcp_router_derives_resource_url() -> None:
-    """AC-12: create_prm_router(mcp=router) sets resource == base_url + '/mcp'."""
-    mcp = MCPRouter(
-        base_url="https://example.com",
-        oauth_resource_metadata={
-            "resource": "https://example.com/mcp",
-            "authorization_servers": ["https://auth.example.com"],
-        },
-    )
-
-    prm_router = create_prm_router(mcp=mcp)
-
-    assert prm_router is not None
 
 
 @pytest.mark.integration

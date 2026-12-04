@@ -1023,18 +1023,6 @@ def test_create_router_warns_at_construction_for_registered_task_support_tool(ca
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_construction_warning_not_repeated_on_tools_call(caplog: pytest.LogCaptureFixture):
-    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
-        async with _tool_client(_two_tool_registry(), None) as client:
-            await _call(client, "first")
-            await _call(client, "first")
-
-    warnings = _task_support_warnings(caplog)
-    assert sum("first" in w for w in warnings) == 1
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
 async def test_tools_call_non_string_name_does_not_warn(caplog: pytest.LogCaptureFixture):
     registry = MCPToolRegistry()
     with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
@@ -2330,25 +2318,6 @@ class _PausedSecondAskTaskStore(InMemoryTaskStore):
         return await super().update(record)
 
 
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_answer_from_another_supervisor_wakes_the_waiting_handler(monkeypatch):
-    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
-    shared = InMemoryTaskStore()
-    first, _ = _new_supervisor(store=shared)
-    second, _ = _new_supervisor(store=shared)
-    record, runner = await _start(first)
-    waiter = asyncio.create_task(first.await_input(record.task_id, "k", _REQUEST))
-    await _wait_until_stored(shared, record.task_id, lambda r: "k" in r.input_requests)
-
-    await second.answer(record.task_id, "a", {"k": _roots("x")})
-
-    assert await asyncio.wait_for(waiter, 2) == _roots("x")
-    stored = await shared.get(record.task_id)
-    assert stored is not None and stored.status == "working"
-    runner.cancel()
-
-
 async def _wait_until_stored(store: InMemoryTaskStore, task_id: str, predicate: Callable[[TaskRecord], bool]) -> None:
     for _ in range(200):
         stored = await store.get(task_id)
@@ -2360,11 +2329,11 @@ async def _wait_until_stored(store: InMemoryTaskStore, task_id: str, predicate: 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_cancel_from_another_supervisor_cancels_the_runner(monkeypatch):
+async def test_cancel_from_another_supervisor_cancels_the_runner_and_is_reported(monkeypatch):
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
     shared = InMemoryTaskStore()
-    first, _ = _new_supervisor(store=shared)
-    second, _ = _new_supervisor(store=shared)
+    first, first_events = _new_supervisor(store=shared)
+    second, second_events = _new_supervisor(store=shared)
     record, runner = await _start(first)
 
     await second.cancel(record.task_id, "a")
@@ -2375,6 +2344,8 @@ async def test_cancel_from_another_supervisor_cancels_the_runner(monkeypatch):
     assert stored is not None and stored.status == "cancelled"
     await asyncio.sleep(0.05)
     assert first._runtimes == {}
+    assert [event[0] for event in first_events] == ["cancelled"]
+    assert [event[0] for event in second_events] == ["cancelled"]
 
 
 @pytest.mark.unit
@@ -2439,24 +2410,7 @@ async def test_watcher_cancels_the_runner_when_the_stored_record_disappears(monk
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_remote_cancel_is_reported_to_the_handlers_on_change(monkeypatch):
-    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
-    shared = InMemoryTaskStore()
-    first, first_events = _new_supervisor(store=shared)
-    second, second_events = _new_supervisor(store=shared)
-    record, runner = await _start(first)
-
-    await second.cancel(record.task_id, "a")
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(runner, timeout=2)
-
-    assert [event[0] for event in first_events] == ["cancelled"]
-    assert [event[0] for event in second_events] == ["cancelled"]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_remote_answer_is_reported_to_the_handlers_on_change(monkeypatch):
+async def test_answer_from_another_supervisor_wakes_the_handler_and_is_reported(monkeypatch):
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
     shared = InMemoryTaskStore()
     first, first_events = _new_supervisor(store=shared)
@@ -2469,6 +2423,8 @@ async def test_remote_answer_is_reported_to_the_handlers_on_change(monkeypatch):
     assert await asyncio.wait_for(waiter, 2) == _roots("x")
     await asyncio.sleep(0.1)
 
+    stored = await shared.get(record.task_id)
+    assert stored is not None and stored.status == "working"
     assert [event[0] for event in first_events] == ["input_required", "working"]
     assert [event[0] for event in second_events] == ["working"]
     runner.cancel()
@@ -2590,7 +2546,7 @@ async def test_tasks_update_through_another_router_completes_the_task(monkeypatc
         )
         done = await _wait_for_status(second, task_id, "completed", caps=_FULL_CAPS)
 
-    assert done["result"]["content"][0]["text"].startswith("hello-")
+    assert done["result"]["content"][0]["text"] == "hello-Ada"
 
 
 @pytest.mark.integration

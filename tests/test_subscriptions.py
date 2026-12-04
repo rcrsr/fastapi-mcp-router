@@ -209,8 +209,7 @@ async def test_duplicate_subscribe_is_idempotent() -> None:
 
     session = await store.get(session_id)
     assert session is not None
-    uri_count = sum(1 for uri in session.subscriptions if uri == "file:///doc.txt")
-    assert uri_count == 1, f"URI must appear exactly once in subscriptions set, found {uri_count}"
+    assert session.subscriptions == {"file:///doc.txt"}
 
 
 # ---------------------------------------------------------------------------
@@ -242,21 +241,22 @@ async def test_unsubscribe_nonsubscribed_uri_is_noop() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-48/AC-78/EC-15: Subscribe without stateful mode → MCPError -32601
+# AC-48/AC-78/EC-15: (Un)subscribe without stateful mode → MCPError -32601
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_subscribe_without_stateful_returns_32601() -> None:
-    """AC-48/AC-78/EC-15: resources/subscribe on a stateless router returns MCPError -32601."""
+@pytest.mark.parametrize("method", ["resources/subscribe", "resources/unsubscribe"])
+async def test_subscription_method_without_stateful_returns_32601(method: str) -> None:
+    """AC-48/AC-78/EC-15: resources/(un)subscribe on a stateless router returns MCPError -32601."""
     app = _make_stateless_app()
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
             "/mcp",
-            json=_rpc("resources/subscribe", {"uri": "file:///doc.txt"}),
+            json=_rpc(method, {"uri": "file:///doc.txt"}),
             headers=_HEADERS,
         )
 
@@ -267,39 +267,15 @@ async def test_subscribe_without_stateful_returns_32601() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-48/AC-78/EC-15: Unsubscribe without stateful mode → MCPError -32601
+# EC-16: Missing uri in (un)subscribe params → MCPError -32602
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_unsubscribe_without_stateful_returns_32601() -> None:
-    """AC-48/AC-78/EC-15: resources/unsubscribe on a stateless router returns MCPError -32601."""
-    app = _make_stateless_app()
-
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.post(
-            "/mcp",
-            json=_rpc("resources/unsubscribe", {"uri": "file:///doc.txt"}),
-            headers=_HEADERS,
-        )
-
-    assert resp.status_code == 200
-    body = resp.json()
-    assert "error" in body, f"Expected error, got: {body}"
-    assert body["error"]["code"] == -32601
-
-
-# ---------------------------------------------------------------------------
-# EC-16: Missing uri in subscribe params → MCPError -32602
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_subscribe_missing_uri_returns_32602() -> None:
-    """EC-16: resources/subscribe with empty params (missing uri) returns MCPError -32602."""
+@pytest.mark.parametrize("method", ["resources/subscribe", "resources/unsubscribe"])
+async def test_subscription_method_missing_uri_returns_32602(method: str) -> None:
+    """EC-16: resources/(un)subscribe with empty params (missing uri) returns MCPError -32602."""
     store = InMemorySessionStore()
     app = _make_stateful_app(store)
 
@@ -309,35 +285,7 @@ async def test_subscribe_missing_uri_returns_32602() -> None:
 
         resp = await client.post(
             "/mcp",
-            json=_rpc("resources/subscribe", {}),
-            headers={**_HEADERS, "Mcp-Session-Id": session_id},
-        )
-
-    assert resp.status_code == 200
-    body = resp.json()
-    assert "error" in body, f"Expected error, got: {body}"
-    assert body["error"]["code"] == -32602
-
-
-# ---------------------------------------------------------------------------
-# EC-16: Missing uri in unsubscribe params → MCPError -32602
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_unsubscribe_missing_uri_returns_32602() -> None:
-    """EC-16: resources/unsubscribe with empty params (missing uri) returns MCPError -32602."""
-    store = InMemorySessionStore()
-    app = _make_stateful_app(store)
-
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        session_id = await _initialize_session(client)
-
-        resp = await client.post(
-            "/mcp",
-            json=_rpc("resources/unsubscribe", {}),
+            json=_rpc(method, {}),
             headers={**_HEADERS, "Mcp-Session-Id": session_id},
         )
 

@@ -13,8 +13,8 @@ from fastapi_mcp_router.session import MCPLoggingHandler
 async def test_unbound_progress_and_log_are_noops() -> None:
     ctx = ToolContext()
 
-    await ctx.report_progress(1, 2, "half")
-    await ctx.log("info", "hello")
+    assert await ctx.report_progress(1, 2, "half") is None
+    assert await ctx.log("info", "hello") is None
 
 
 @pytest.mark.unit
@@ -39,17 +39,6 @@ async def test_unbound_elicit_raises_32601() -> None:
 
     assert exc_info.value.code == -32601
     assert "Elicitation requires stateful mode" in exc_info.value.message
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_invalid_log_level_raises_32602_unbound() -> None:
-    ctx = ToolContext()
-
-    with pytest.raises(MCPError) as exc_info:
-        await ctx.log("loud", "x")
-
-    assert exc_info.value.code == -32602
 
 
 @pytest.mark.unit

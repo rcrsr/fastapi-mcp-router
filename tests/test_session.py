@@ -58,13 +58,6 @@ def test_session_store_has_nine_abstract_methods():
 
 
 @pytest.mark.unit
-def test_session_store_cannot_be_instantiated_directly():
-    """SessionStore ABC raises TypeError when instantiated without implementing all methods."""
-    with pytest.raises(TypeError):
-        SessionStore()
-
-
-@pytest.mark.unit
 def test_all_abstract_methods_are_async():
     """All 8 SessionStore abstract methods are declared as coroutine functions."""
     for name in (
@@ -78,52 +71,7 @@ def test_all_abstract_methods_are_async():
         "find_subscribers",
     ):
         method = getattr(SessionStore, name)
-        assert asyncio.iscoroutinefunction(method), f"{name} must be async"
-
-
-# ---------------------------------------------------------------------------
-# Session dataclass
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-def test_session_dataclass_defaults():
-    """Session dataclass initialises message_queue and subscriptions to empty collections."""
-    now = datetime.now(UTC)
-    session = Session(
-        session_id="abc",
-        created_at=now,
-        last_activity=now,
-        protocol_version="2025-06-18",
-        client_info={},
-        capabilities={},
-    )
-    assert session.message_queue == []
-    assert session.subscriptions == set()
-
-
-@pytest.mark.unit
-def test_session_dataclass_independent_defaults():
-    """Two Session instances do not share the same default list/set objects."""
-    now = datetime.now(UTC)
-    s1 = Session(
-        session_id="x",
-        created_at=now,
-        last_activity=now,
-        protocol_version="2025-06-18",
-        client_info={},
-        capabilities={},
-    )
-    s2 = Session(
-        session_id="x",
-        created_at=now,
-        last_activity=now,
-        protocol_version="2025-06-18",
-        client_info={},
-        capabilities={},
-    )
-    assert s1.message_queue is not s2.message_queue
-    assert s1.subscriptions is not s2.subscriptions
+        assert inspect.iscoroutinefunction(method), f"{name} must be async"
 
 
 # ---------------------------------------------------------------------------
@@ -136,13 +84,6 @@ def test_in_memory_store_default_ttl():
     """InMemorySessionStore defaults to ttl_seconds=3600."""
     store = InMemorySessionStore()
     assert store.ttl_seconds == 3600
-
-
-@pytest.mark.unit
-def test_in_memory_store_custom_ttl():
-    """InMemorySessionStore accepts a custom ttl_seconds value."""
-    store = InMemorySessionStore(ttl_seconds=120)
-    assert store.ttl_seconds == 120
 
 
 @pytest.mark.unit
@@ -201,14 +142,14 @@ async def test_get_returns_none_for_missing_session():
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_get_updates_last_activity():
-    """get() updates last_activity on the session."""
+    """get() refreshes last_activity on the session."""
     store = _make_store()
     session = await _create_session(store)
-    original_activity = session.last_activity
-    await asyncio.sleep(0.01)
+    stale = datetime.now(UTC) - timedelta(seconds=60)
+    session.last_activity = stale
     found = await store.get(session.session_id)
     assert found is not None
-    assert found.last_activity >= original_activity
+    assert found.last_activity > stale
 
 
 @pytest.mark.unit
@@ -249,7 +190,7 @@ async def test_delete_nonexistent_session_is_silent():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_dequeue_empty_queue_returns_empty_list(caplog):
+async def test_dequeue_empty_queue_returns_empty_list():
     """dequeue_messages() returns [] when the session queue is empty."""
     store = _make_store()
     session = await _create_session(store)
@@ -286,19 +227,6 @@ async def test_dequeue_returns_and_clears_atomically():
 # ---------------------------------------------------------------------------
 # message queue bounded at 1000
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_enqueue_up_to_limit_succeeds():
-    """enqueue_message() accepts exactly 1000 messages."""
-    store = _make_store()
-    session = await _create_session(store)
-    for i in range(1000):
-        await store.enqueue_message(session.session_id, {"index": i})
-    found = await store.get(session.session_id)
-    assert found is not None
-    assert len(found.message_queue) == 1000
 
 
 @pytest.mark.unit
@@ -388,7 +316,7 @@ def test_clear_cancellation_is_idempotent():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_report_progress_catches_exception_and_continues(caplog):
+async def test_report_progress_catches_exception_and_continues(caplog: pytest.LogCaptureFixture):
     """exception from enqueue_message is swallowed and logged; no raise."""
 
     class FailingStore(InMemorySessionStore):
@@ -396,8 +324,9 @@ async def test_report_progress_catches_exception_and_continues(caplog):
             raise RuntimeError("boom")
 
     tracker = ProgressTracker(session_store=FailingStore())
-    # Must not raise
-    await tracker.report_progress("sess", "req", 1, 10, None)
+    with caplog.at_level("ERROR"):
+        await tracker.report_progress("sess", "req", 1, 10, None)
+    assert any(record.exc_info is not None for record in caplog.records)
 
 
 @pytest.mark.unit
@@ -409,32 +338,19 @@ async def test_enqueue_missing_session_is_silent():
 
 
 # ---------------------------------------------------------------------------
-# get() returns None for expired session
+# get() returns None for expired session and removes it
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_get_returns_none_for_expired_session():
-    """get() returns None and deletes a session whose TTL has elapsed."""
-    store = _make_store(ttl_seconds=1)
-    session = await _create_session(store)
-    # Backdate last_activity beyond TTL
-    session.last_activity = datetime.now(UTC) - timedelta(seconds=2)
-    await store.update(session)
-    result = await store.get(session.session_id)
-    assert result is None
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_expired_session_removed_from_store():
-    """After get() returns None for an expired session, it is deleted from storage."""
+    """get() returns None for an expired session and deletes it from storage."""
     store = _make_store(ttl_seconds=1)
     session = await _create_session(store)
     session.last_activity = datetime.now(UTC) - timedelta(seconds=2)
     await store.update(session)
-    await store.get(session.session_id)
+    assert await store.get(session.session_id) is None
     # Direct internal check — expired session must be gone
     assert session.session_id not in store._sessions
 

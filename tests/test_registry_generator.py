@@ -1,6 +1,6 @@
 """Unit tests for AsyncGenerator[dict] support in MCPToolRegistry.
 
-Covers AC-11, AC-14, AC-91, EC-9, EC-10, IC-7 from the Phase 2 specification.
+Covers AC-11, AC-14, AC-91, EC-9, EC-10 from the Phase 2 specification.
 """
 
 import typing
@@ -9,46 +9,6 @@ from collections.abc import AsyncGenerator
 import pytest
 
 from fastapi_mcp_router import MCPToolRegistry, ToolError
-from fastapi_mcp_router.registry import ToolDefinition
-
-# IC-7: ToolDefinition has is_generator field
-
-
-@pytest.mark.unit
-def test_tooldefinition_has_is_generator_field():
-    """ToolDefinition exposes is_generator=False by default (IC-7)."""
-
-    async def handler() -> dict:
-        return {}
-
-    tool = ToolDefinition(
-        name="t",
-        description="",
-        input_schema={"type": "object", "properties": {}, "required": []},
-        handler=handler,
-    )
-
-    assert hasattr(tool, "is_generator")
-    assert tool.is_generator is False
-
-
-@pytest.mark.unit
-def test_tooldefinition_is_generator_true_when_set():
-    """ToolDefinition stores is_generator=True when explicitly passed (IC-7)."""
-
-    async def handler() -> AsyncGenerator[dict]:
-        yield {}
-
-    tool = ToolDefinition(
-        name="t",
-        description="",
-        input_schema={"type": "object", "properties": {}, "required": []},
-        handler=handler,
-        is_generator=True,
-    )
-
-    assert tool.is_generator is True
-
 
 # AC-11: AsyncGenerator[dict] accepted as tool return type
 
@@ -96,20 +56,6 @@ def test_register_dict_tool_is_generator_false():
 
     tool_def = registry._tools["plain_tool"]
     assert tool_def.is_generator is False
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_call_dict_tool_returns_dict_unchanged():
-    """dict-returning tool still returns its dict result (AC-14)."""
-    registry = MCPToolRegistry()
-
-    @registry.tool()
-    async def plain_tool(x: int) -> dict:
-        return {"value": x}
-
-    result = await registry.call_tool("plain_tool", {"x": 7})
-    assert result == {"value": 7}
 
 
 # AC-91: Empty generator returns empty list

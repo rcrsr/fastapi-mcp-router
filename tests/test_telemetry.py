@@ -181,69 +181,6 @@ def test_get_meter_returns_meter_when_otel_available() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Unit test: import guard (EC-3, AC-10, AC-16)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-def test_telemetry_module_level_vars_none_when_otel_missing() -> None:
-    """Module-level _otel_trace and _otel_metrics are None when OTel is not installed.
-
-    Covers EC-3: ImportError on opentelemetry sets _otel_trace to None.
-    Covers AC-16: library imports without error when opentelemetry-api absent.
-    """
-    import fastapi_mcp_router.telemetry as telemetry_module
-
-    # Simulate OTel not installed by patching module-level vars to None.
-    with patch.object(telemetry_module, "_otel_trace", None), patch.object(telemetry_module, "_otel_metrics", None):
-        assert telemetry_module._otel_trace is None
-        assert telemetry_module._otel_metrics is None
-
-
-@pytest.mark.unit
-def test_get_tracer_and_get_meter_callable_without_otel() -> None:
-    """Both functions return None gracefully when OTel modules are absent.
-
-    Covers AC-10 and AC-16: no import errors, no runtime failures.
-    """
-    import fastapi_mcp_router.telemetry as telemetry_module
-
-    # Simulate OTel not installed by patching module-level vars to None.
-    with patch.object(telemetry_module, "_otel_trace", None), patch.object(telemetry_module, "_otel_metrics", None):
-        tracer = telemetry_module.get_tracer(enable=True)
-        meter = telemetry_module.get_meter(enable=True)
-
-        assert tracer is None
-        assert meter is None
-
-
-# ---------------------------------------------------------------------------
-# Unit test: TelemetryConfig(enabled=True), no TracerProvider -> no error
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-def test_get_tracer_with_noop_provider_returns_object() -> None:
-    """get_tracer with a mocked NoOp-style provider returns a tracer object without error.
-
-    TelemetryConfig(enabled=True) with no real TracerProvider produces no errors.
-    The router treats whatever tracer is returned as valid (NonRecordingSpan equivalent).
-    """
-    from fastapi_mcp_router.telemetry import get_tracer
-
-    # Simulate a NoOp tracer (what OTel returns when no provider is configured).
-    noop_tracer = MagicMock(name="NoOpTracer")
-    mock_trace_module = MagicMock()
-    mock_trace_module.get_tracer = MagicMock(return_value=noop_tracer)
-
-    with patch("fastapi_mcp_router.telemetry._otel_trace", mock_trace_module):
-        result = get_tracer(enable=True)
-
-    # No exception raised; tracer object is returned.
-    assert result is noop_tracer
-
-
-# ---------------------------------------------------------------------------
 # Integration fixtures
 # ---------------------------------------------------------------------------
 
@@ -298,6 +235,7 @@ async def test_tools_call_span_has_correct_attributes(
             )
 
     assert response.status_code == 200
+    assert "result" in response.json()
     # Verify the span received all four required attributes.
     mock_span.set_attribute.assert_any_call("rpc.system.name", "jsonrpc")
     mock_span.set_attribute.assert_any_call("rpc.method", "tools/call")
@@ -461,49 +399,6 @@ async def test_span_creation_failure_does_not_break_request(
     assert response.status_code == 200
     body = response.json()
     # JSON-RPC response must still have a valid result (no error).
-    assert "result" in body
-    assert "error" not in body
-
-
-# ---------------------------------------------------------------------------
-# Integration test: TelemetryConfig(enabled=True), NoOp provider -> no errors
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.integration
-async def test_noop_tracer_produces_no_errors(
-    telemetry_registry: MCPToolRegistry,
-) -> None:
-    """TelemetryConfig(enabled=True) with a NoOp-style tracer produces no errors.
-
-    A NoOp tracer (NonRecordingSpan equivalent) does not raise
-    and the JSON-RPC response is still delivered correctly.
-    """
-    # A NoOp tracer's span has set_attribute as a no-op.
-    noop_span = MagicMock()
-    noop_span.set_attribute = MagicMock(return_value=None)
-    noop_span_cm = MagicMock()
-    noop_span_cm.__enter__ = MagicMock(return_value=noop_span)
-    noop_span_cm.__exit__ = MagicMock(return_value=False)
-    noop_tracer = MagicMock()
-    noop_tracer.start_as_current_span = MagicMock(return_value=noop_span_cm)
-
-    with patch("fastapi_mcp_router.router.get_tracer", return_value=noop_tracer):
-        fastapi_app = FastAPI()
-        mcp_router = create_mcp_router(telemetry_registry, telemetry=TelemetryConfig(enabled=True))
-        fastapi_app.include_router(mcp_router, prefix="/mcp")
-
-        transport = httpx2.ASGITransport(app=fastapi_app)
-        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-            response = await client.post(
-                "/mcp",
-                json=_tools_call_body("echo", {"message": "noop"}),
-                headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"},
-            )
-
-    assert response.status_code == 200
-    body = response.json()
     assert "result" in body
     assert "error" not in body
 

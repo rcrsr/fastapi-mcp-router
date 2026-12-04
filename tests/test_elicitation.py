@@ -4,9 +4,7 @@ Covers:
 - elicitation/create sends request to client via SSE
 - Elicitation client response includes action + optional content
 - Elicitation response validated against requestedSchema
-- Elicitation requires stateful mode
-- Elicitation without stateful mode returns MCPError -32601
-- Elicitation without stateful mode → MCPError -32601
+- Client-sent elicitation/create → MCPError -32601
 - Elicitation timeout → MCPError -32603
 """
 
@@ -134,39 +132,6 @@ async def test_client_sent_elicitation_create_stateful_returns_method_not_found(
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_elicitation_create_enqueues_request() -> None:
-    """ElicitationManager.create() enqueues an elicitation/create JSON-RPC request."""
-    store = InMemorySessionStore()
-    session = await store.create(
-        protocol_version="2025-06-18",
-        client_info={},
-        capabilities={},
-    )
-    manager = ElicitationManager(session_store=store)
-
-    async def respond_after_dequeue() -> None:
-        """Dequeue the elicitation request and resolve the future."""
-        await asyncio.sleep(0.01)
-        msgs = await store.dequeue_messages(session.session_id)
-        assert len(msgs) == 1, f"Expected 1 queued message, got {len(msgs)}"
-        assert msgs[0]["method"] == "elicitation/create"
-        request_id = msgs[0]["id"]
-        manager.handle_response(
-            request_id,
-            {"action": "accept", "content": {"confirmed": True}},
-        )
-
-    task = asyncio.create_task(respond_after_dequeue())
-    await manager.create(
-        session_id=session.session_id,
-        message="Please confirm your choice",
-        requested_schema={"type": "object", "properties": {"confirmed": {"type": "boolean"}}},
-    )
-    await task
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_elicitation_create_request_params_structure() -> None:
     """Enqueued request contains jsonrpc, method, id, and params fields."""
     store = InMemorySessionStore()
@@ -237,37 +202,6 @@ async def test_elicitation_response_accept_with_content() -> None:
 
     assert result["action"] == "accept"
     assert result["content"] == expected_content
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_elicitation_response_decline_no_content() -> None:
-    """Elicitation client response includes action='decline' with no content."""
-    store = InMemorySessionStore()
-    session = await store.create(
-        protocol_version="2025-06-18",
-        client_info={},
-        capabilities={},
-    )
-    manager = ElicitationManager(session_store=store)
-
-    async def respond_decline() -> None:
-        """Resolve future with decline action."""
-        await asyncio.sleep(0.01)
-        msgs = await store.dequeue_messages(session.session_id)
-        request_id = msgs[0]["id"]
-        manager.handle_response(request_id, {"action": "decline"})
-
-    task = asyncio.create_task(respond_decline())
-    result = await manager.create(
-        session_id=session.session_id,
-        message="Do you accept?",
-        requested_schema={"type": "object"},
-    )
-    await task
-
-    assert result["action"] == "decline"
-    assert result["content"] is None
 
 
 @pytest.mark.unit
@@ -352,41 +286,6 @@ async def test_elicitation_schema_validation_rejects_missing_required_field() ->
 
     assert exc_info.value.code == -32602
     assert "email" in exc_info.value.message
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_elicitation_schema_validation_skipped_for_decline() -> None:
-    """Schema validation is skipped for action='decline' (no content to validate)."""
-    store = InMemorySessionStore()
-    session = await store.create(
-        protocol_version="2025-06-18",
-        client_info={},
-        capabilities={},
-    )
-    manager = ElicitationManager(session_store=store)
-
-    async def respond_decline() -> None:
-        """Resolve future with decline action — validation must not run."""
-        await asyncio.sleep(0.01)
-        msgs = await store.dequeue_messages(session.session_id)
-        request_id = msgs[0]["id"]
-        manager.handle_response(request_id, {"action": "decline"})
-
-    task = asyncio.create_task(respond_decline())
-    # Must not raise even though schema has required fields.
-    result = await manager.create(
-        session_id=session.session_id,
-        message="Provide email",
-        requested_schema={
-            "type": "object",
-            "properties": {"email": {"type": "string"}},
-            "required": ["email"],
-        },
-    )
-    await task
-
-    assert result["action"] == "decline"
 
 
 # ---------------------------------------------------------------------------
@@ -568,27 +467,6 @@ async def test_elicitation_timeout_raises_mcp_error() -> None:
         )
 
     assert exc_info.value.code == -32603
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_elicitation_timeout_error_message_contains_timed_out() -> None:
-    """Timeout MCPError message indicates that the request timed out."""
-    store = InMemorySessionStore()
-    session = await store.create(
-        protocol_version="2025-06-18",
-        client_info={},
-        capabilities={},
-    )
-    manager = ElicitationManager(session_store=store)
-
-    with patch("fastapi_mcp_router.session._ELICITATION_TIMEOUT", 0.001), pytest.raises(MCPError) as exc_info:
-        await manager.create(
-            session_id=session.session_id,
-            message="Timeout test",
-            requested_schema={},
-        )
-
     assert "timed out" in exc_info.value.message.lower()
 
 

@@ -218,48 +218,6 @@ async def test_stateful_progress_without_token_emits_nothing() -> None:
     assert await store.dequeue_messages(session_id) == []
 
 
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_stateful_progress_echoes_integer_token_unchanged() -> None:
-    """An integer progressToken is echoed on the wire as the same integer."""
-    registry = MCPToolRegistry()
-
-    @registry.tool()
-    async def int_token_tool(progress: ProgressCallback) -> dict:
-        """Tool that emits one progress notification."""
-        await progress(1, 2, None)
-        return {"done": True}
-
-    store = InMemorySessionStore()
-    app = _make_stateful_app(registry, store)
-
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        session_id = await _initialize_session(client)
-
-        resp = await client.post(
-            "/mcp",
-            json={
-                "jsonrpc": "2.0",
-                "id": 5,
-                "method": "tools/call",
-                "params": {
-                    "name": "int_token_tool",
-                    "arguments": {},
-                    "_meta": {"progressToken": 42},
-                },
-            },
-            headers={**_HEADERS, "Mcp-Session-Id": session_id},
-        )
-
-    assert resp.status_code == 200
-    messages = await store.dequeue_messages(session_id)
-    assert len(messages) == 1
-    token = messages[0]["params"]["progressToken"]
-    assert token == 42
-    assert isinstance(token, int)
-
-
 # ---------------------------------------------------------------------------
 # Stateless progress silently dropped
 # ---------------------------------------------------------------------------
@@ -340,43 +298,6 @@ async def test_tool_without_progress_stateless_unaffected() -> None:
     assert content == {"echo": "hello"}
 
 
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_tool_without_progress_stateful_unaffected() -> None:
-    """Tool with no progress parameter works normally in stateful mode."""
-    registry = MCPToolRegistry()
-
-    @registry.tool()
-    async def no_progress_stateful(value: str) -> dict:
-        """Tool with no progress parameter in stateful mode."""
-        return {"echo": value}
-
-    store = InMemorySessionStore()
-    app = _make_stateful_app(registry, store)
-
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        session_id = await _initialize_session(client)
-
-        resp = await client.post(
-            "/mcp",
-            json={
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {"name": "no_progress_stateful", "arguments": {"value": "world"}},
-            },
-            headers={**_HEADERS, "Mcp-Session-Id": session_id},
-        )
-
-    assert resp.status_code == 200
-    body = resp.json()
-    assert "result" in body
-    assert body["result"].get("isError") is not True
-    content = json.loads(body["result"]["content"][0]["text"])
-    assert content == {"echo": "world"}
-
-
 # ---------------------------------------------------------------------------
 # Progress callback error logged; tool continues
 # ---------------------------------------------------------------------------
@@ -421,227 +342,6 @@ async def test_progress_error_does_not_break_tool() -> None:
     assert body["result"].get("isError") is not True
     content = json.loads(body["result"]["content"][0]["text"])
     assert content == {"finished": True}
-
-
-# ---------------------------------------------------------------------------
-# notifications/cancelled stores cancellation token
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_cancelled_notification_stores_token() -> None:
-    """notifications/cancelled marks the tools/call id as cancelled in the tracker.
-
-    Cancellation is keyed on the tools/call JSON-RPC id (not the progress token);
-    a later call with that id sees asyncio.CancelledError from the progress callback.
-    """
-    registry = MCPToolRegistry()
-    cancelled_error_raised: list[bool] = []
-    started, release = asyncio.Event(), asyncio.Event()
-
-    @registry.tool()
-    async def verify_cancel_tool(progress: ProgressCallback) -> dict:
-        """Tool that detects CancelledError from the progress callback."""
-        started.set()
-        await release.wait()
-        try:
-            await progress(1, 10, "check")
-            cancelled_error_raised.append(False)
-        except asyncio.CancelledError:
-            cancelled_error_raised.append(True)
-        return {"checked": True}
-
-    store = InMemorySessionStore()
-    app = _make_stateful_app(registry, store)
-
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        session_id = await _initialize_session(client)
-
-        call = asyncio.create_task(
-            client.post(
-                "/mcp",
-                json={
-                    "jsonrpc": "2.0",
-                    "id": "tool-call-99",
-                    "method": "tools/call",
-                    "params": {
-                        "name": "verify_cancel_tool",
-                        "arguments": {},
-                        "_meta": {"progressToken": "req-99"},
-                    },
-                },
-                headers={**_HEADERS, "Mcp-Session-Id": session_id},
-            )
-        )
-        await asyncio.wait_for(started.wait(), timeout=5)
-
-        # Cancel the in-flight tools/call id "tool-call-99": the progress callback must
-        # raise CancelledError (the progressToken "req-99" is unrelated to cancellation).
-        cancel_resp = await client.post(
-            "/mcp",
-            json={
-                "jsonrpc": "2.0",
-                "method": "notifications/cancelled",
-                "params": {"requestId": "tool-call-99"},
-            },
-            headers={**_HEADERS, "Mcp-Session-Id": session_id},
-        )
-        assert cancel_resp.status_code == 202
-        release.set()
-        resp = await call
-
-    assert resp.status_code == 200
-    body = resp.json()
-    assert "result" in body, f"Expected result, got: {body}"
-    assert cancelled_error_raised == [True], "Token not stored: progress callback did not raise CancelledError"
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_cancelled_notification_stateless_returns_202() -> None:
-    """notifications/cancelled in stateless mode returns 202 without error."""
-    registry = MCPToolRegistry()
-    app = _make_stateless_app(registry)
-
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        cancel_resp = await client.post(
-            "/mcp",
-            json={
-                "jsonrpc": "2.0",
-                "method": "notifications/cancelled",
-                "params": {"requestId": "req-1"},
-            },
-            headers=_HEADERS,
-        )
-
-    assert cancel_resp.status_code == 202
-
-
-# ---------------------------------------------------------------------------
-# Tools can check is_cancelled() via progress callback
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_progress_callback_raises_cancelled_error_when_token_cancelled() -> None:
-    """progress callback raises asyncio.CancelledError when the tools/call id is cancelled."""
-    registry = MCPToolRegistry()
-    cancelled_error_raised: list[bool] = []
-    started, release = asyncio.Event(), asyncio.Event()
-
-    @registry.tool()
-    async def cancellable_tool(progress: ProgressCallback) -> dict:
-        """Tool that catches CancelledError from progress callback."""
-        started.set()
-        await release.wait()
-        try:
-            await progress(1, 10, "check")
-            cancelled_error_raised.append(False)
-        except asyncio.CancelledError:
-            cancelled_error_raised.append(True)
-        return {"checked": True}
-
-    store = InMemorySessionStore()
-    app = _make_stateful_app(registry, store)
-
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        session_id = await _initialize_session(client)
-
-        # Call the tool with id 3; the progress token is unrelated to cancellation
-        call = asyncio.create_task(
-            client.post(
-                "/mcp",
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "cancellable_tool",
-                        "arguments": {},
-                        "_meta": {"progressToken": "tok-cancel"},
-                    },
-                },
-                headers={**_HEADERS, "Mcp-Session-Id": session_id},
-            )
-        )
-        await asyncio.wait_for(started.wait(), timeout=5)
-
-        # Cancel the in-flight tools/call id (3)
-        await client.post(
-            "/mcp",
-            json={
-                "jsonrpc": "2.0",
-                "method": "notifications/cancelled",
-                "params": {"requestId": 3},
-            },
-            headers={**_HEADERS, "Mcp-Session-Id": session_id},
-        )
-        release.set()
-        resp = await call
-
-    assert resp.status_code == 200
-    body = resp.json()
-    assert "result" in body, f"Expected result, got: {body}"
-    # Tool must have received CancelledError from the progress callback
-    assert cancelled_error_raised == [True], "Expected CancelledError to be raised in progress callback"
-    # A cancelled request must not enqueue any progress notification
-    queued = await store.dequeue_messages(session_id)
-    assert not [m for m in queued if m.get("method") == "notifications/progress"]
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_progress_callback_no_cancelled_error_when_not_cancelled() -> None:
-    """progress callback does not raise when request is not cancelled."""
-    registry = MCPToolRegistry()
-    cancelled_error_raised: list[bool] = []
-
-    @registry.tool()
-    async def non_cancelled_tool(progress: ProgressCallback) -> dict:
-        """Tool that checks if progress raises unexpectedly."""
-        try:
-            await progress(1, 10, "step")
-            cancelled_error_raised.append(False)
-        except asyncio.CancelledError:
-            cancelled_error_raised.append(True)
-        return {"checked": True}
-
-    store = InMemorySessionStore()
-    app = _make_stateful_app(registry, store)
-
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        session_id = await _initialize_session(client)
-
-        resp = await client.post(
-            "/mcp",
-            json={
-                "jsonrpc": "2.0",
-                "id": 5,
-                "method": "tools/call",
-                "params": {
-                    "name": "non_cancelled_tool",
-                    "arguments": {},
-                    "_meta": {"progressToken": "tok-active"},
-                },
-            },
-            headers={**_HEADERS, "Mcp-Session-Id": session_id},
-        )
-
-    assert resp.status_code == 200
-    body = resp.json()
-    assert "result" in body
-    assert cancelled_error_raised == [False], "CancelledError must not be raised when not cancelled"
-    # Positive control: an uncancelled request does enqueue exactly one progress notification
-    queued = await store.dequeue_messages(session_id)
-    progress_msgs = [m for m in queued if m.get("method") == "notifications/progress"]
-    assert len(progress_msgs) == 1
-    assert progress_msgs[0]["params"]["progressToken"] == "tok-active"
 
 
 # ---------------------------------------------------------------------------
@@ -716,17 +416,16 @@ async def _call_probe_cancelled_in_flight(
     cancel_id: str | int | None = None,
     cancel_session_id: str | None = None,
     extra_headers: dict[str, str] | None = None,
+    token: str | None = "tok",
 ) -> httpx2.Response:
     """Start a gated probe_tool call, cancel while it is in flight, then release it."""
+    params: dict[str, object] = {"name": "probe_tool", "arguments": {}}
+    if token is not None:
+        params["_meta"] = {"progressToken": token}
     call = asyncio.create_task(
         client.post(
             "/mcp",
-            json={
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "method": "tools/call",
-                "params": {"name": "probe_tool", "arguments": {}, "_meta": {"progressToken": "tok"}},
-            },
+            json={"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": params},
             headers={**_HEADERS, "Mcp-Session-Id": session_id, **(extra_headers or {})},
         )
     )
@@ -822,8 +521,15 @@ async def test_reused_id_not_precancelled_after_uncancelled_call() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_cancelled_request_without_token_raises_and_emits_nothing() -> None:
-    """Progress checks cancellation even without a progressToken, and queues no notification."""
+@pytest.mark.parametrize(
+    ("request_id", "token"),
+    [("tool-call-99", "req-99"), (3, "tok-cancel"), (0, "tok"), (11, None)],
+)
+async def test_cancelled_request_raises_in_progress_and_emits_nothing(request_id: str | int, token: str | None) -> None:
+    """Cancelling an in-flight tools/call id (string, int, or 0; with or without a progressToken)
+    makes the progress callback raise CancelledError, queues no progress notification, and the
+    call still returns its result.
+    """
     seen: list[bool] = []
     started, release = asyncio.Event(), asyncio.Event()
     store = InMemorySessionStore()
@@ -832,27 +538,12 @@ async def test_cancelled_request_without_token_raises_and_emits_nothing() -> Non
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
-        await _call_probe_cancelled_in_flight(client, session_id, 11, started, release)
+        resp = await _call_probe_cancelled_in_flight(client, session_id, request_id, started, release, token=token)
 
+    assert resp.status_code == 200
+    assert "result" in resp.json()
     assert seen == [True]
     assert [m for m in await store.dequeue_messages(session_id) if m.get("method") == "notifications/progress"] == []
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_cancelled_request_id_zero_is_cancelled() -> None:
-    """A JSON-RPC id of 0 can be cancelled."""
-    seen: list[bool] = []
-    started, release = asyncio.Event(), asyncio.Event()
-    store = InMemorySessionStore()
-    app = _make_stateful_app(_make_cancel_probe_registry(seen, started, release), store)
-
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        session_id = await _initialize_session(client)
-        await _call_probe_cancelled_in_flight(client, session_id, 0, started, release)
-
-    assert seen == [True]
 
 
 @pytest.mark.integration

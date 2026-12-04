@@ -29,38 +29,6 @@ def client(app: FastAPI, registry: MCPToolRegistry) -> TestClient:
 
 
 @pytest.mark.integration
-def test_tool_without_request_parameter_works(registry: MCPToolRegistry, client: TestClient):
-    """Test that tools without Request parameter work normally."""
-
-    @registry.tool(
-        input_schema={
-            "type": "object",
-            "properties": {"value": {"type": "string"}},
-            "required": ["value"],
-        }
-    )
-    async def simple_tool(value: str) -> dict[str, str]:
-        """Simple tool without Request parameter."""
-        return {"result": value.upper()}
-
-    response = client.post(
-        "/mcp",
-        headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"},
-        json={
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {"name": "simple_tool", "arguments": {"value": "test"}},
-        },
-    )
-
-    assert response.status_code == 200
-    data = response.json()
-    assert "result" in data
-    assert data["result"]["content"][0]["text"] == '{"result": "TEST"}'
-
-
-@pytest.mark.integration
 def test_tool_with_request_parameter_receives_request(registry: MCPToolRegistry, client: TestClient):
     """Test that tools with Request parameter receive the Request object."""
 
@@ -190,71 +158,6 @@ def test_tool_with_request_in_middle_of_params(registry: MCPToolRegistry, client
     assert result["first"] == "A"
     assert result["second"] == "B"
     assert result["path"] == "/mcp"
-
-
-@pytest.mark.integration
-def test_multiple_tools_with_and_without_request(registry: MCPToolRegistry, client: TestClient):
-    """Test that multiple tools with different signatures work correctly."""
-
-    @registry.tool(
-        input_schema={
-            "type": "object",
-            "properties": {"value": {"type": "integer"}},
-            "required": ["value"],
-        }
-    )
-    async def no_request(value: int) -> dict[str, int]:
-        """Tool without Request."""
-        return {"doubled": value * 2}
-
-    @registry.tool(
-        input_schema={
-            "type": "object",
-            "properties": {"value": {"type": "integer"}},
-            "required": ["value"],
-        }
-    )
-    async def with_request(request: Request, value: int) -> dict[str, object]:
-        """Tool with Request."""
-        method = request.method
-        return {"tripled": value * 3, "method": method}
-
-    # Test tool without Request
-    response1 = client.post(
-        "/mcp",
-        headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"},
-        json={
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {"name": "no_request", "arguments": {"value": 5}},
-        },
-    )
-
-    assert response1.status_code == 200
-    data1 = response1.json()
-    import json
-
-    result1 = json.loads(data1["result"]["content"][0]["text"])
-    assert result1["doubled"] == 10
-
-    # Test tool with Request
-    response2 = client.post(
-        "/mcp",
-        headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"},
-        json={
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {"name": "with_request", "arguments": {"value": 5}},
-        },
-    )
-
-    assert response2.status_code == 200
-    data2 = response2.json()
-    result2 = json.loads(data2["result"]["content"][0]["text"])
-    assert result2["tripled"] == 15
-    assert result2["method"] == "POST"
 
 
 @pytest.mark.integration

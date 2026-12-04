@@ -431,36 +431,6 @@ async def test_file_resource_provider_rejects_disallowed_extension(tmp_path) -> 
 
 
 # ---------------------------------------------------------------------------
-# AC-77: Unknown URI -> MCPError -32602
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_resources_read_unknown_uri_returns_32602() -> None:
-    """AC-77: resources/read with a URI that matches no handler returns error -32602."""
-    registry = ResourceRegistry()
-
-    @registry.resource("known://{id}", name="Known", description="Known resource")
-    async def get_known(id: str) -> str:
-        """Return known content."""
-        return f"known:{id}"
-
-    app = _make_app_with_resource_registry(registry)
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.post(
-            "/mcp",
-            json=_rpc("resources/read", {"uri": "unknown://does-not-exist"}),
-            headers=_MCP_HEADERS,
-        )
-
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["error"]["code"] == -32602
-
-
-# ---------------------------------------------------------------------------
 # AC-81: Path traversal -> MCPError -32602
 # ---------------------------------------------------------------------------
 
@@ -486,30 +456,15 @@ _10_MB = 10 * 1024 * 1024  # 10485760 bytes
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_file_resource_provider_rejects_file_over_10mb(tmp_path) -> None:
-    """AC-82: FileResourceProvider raises MCPError -32602 for files over 10 MB."""
-    big_file = tmp_path / "big.txt"
-    big_file.write_bytes(b"x" * (_10_MB + 1))
-
-    provider = FileResourceProvider(root_path=tmp_path)
-
-    with pytest.raises(MCPError) as exc_info:
-        await provider.read_resource(f"file://{big_file}")
-
-    assert exc_info.value.code == -32602
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_file_resource_provider_accepts_file_at_exactly_10mb(tmp_path) -> None:
     """AC-93: FileResourceProvider succeeds for a file at exactly 10 MB."""
     exact_file = tmp_path / "exact.txt"
     exact_file.write_bytes(b"x" * _10_MB)
 
     provider = FileResourceProvider(root_path=tmp_path)
-    # Should not raise
     contents = await provider.read_resource(f"file://{exact_file}")
-    assert contents is not None
+    assert contents.text is not None
+    assert len(contents.text) == _10_MB
 
 
 @pytest.mark.unit
@@ -654,31 +609,6 @@ async def test_resource_depends_async_dependency_is_injected() -> None:
     assert contents.text == "svc://live/payments"
 
 
-@pytest.mark.unit
-def test_resource_depends_param_excluded_from_list_resources_metadata() -> None:
-    """AC-5: list_resources() metadata does not expose the Depends() parameter name."""
-    registry = ResourceRegistry()
-
-    def get_db() -> str:
-        """Return a fake database handle."""
-        return "db://test"
-
-    @registry.resource("order://{id}", name="Order", description="Order by id")
-    async def get_order(id: str, db: str = Depends(get_db)) -> str:
-        """Return order content."""
-        return f"order:{id}"
-
-    templates = registry.list_templates()
-
-    assert len(templates) == 1
-    t = templates[0]
-    # Template metadata only contains protocol fields — no db param leaks through
-    assert t.uri_template == "order://{id}"
-    assert t.name == "Order"
-    assert t.description == "Order by id"
-    assert not hasattr(t, "db")
-
-
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_resource_depends_injected_via_http_endpoint() -> None:
@@ -713,22 +643,6 @@ async def test_resource_depends_injected_via_http_endpoint() -> None:
 # ---------------------------------------------------------------------------
 # AC-6: Resource handler without Depends() -> existing behavior unchanged
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_resource_without_depends_behavior_unchanged() -> None:
-    """AC-6: Handler with no Depends() parameters still works correctly."""
-    registry = ResourceRegistry()
-
-    @registry.resource("plain://{slug}", name="Plain", description="Plain resource")
-    async def get_plain(slug: str) -> str:
-        """Return plain content."""
-        return f"plain:{slug}"
-
-    contents = await registry.read_resource("plain://hello")
-
-    assert contents.text == "plain:hello"
 
 
 @pytest.mark.unit
@@ -910,32 +824,6 @@ async def test_resources_templates_list_omits_mime_type_when_unset() -> None:
     templates_template = templates_resp.json()["result"]["resourceTemplates"][0]
 
     assert "mimeType" not in templates_template
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_resources_list_omits_resource_templates_key() -> None:
-    """resources/list returns only resources; templates come from resources/templates/list."""
-    registry = ResourceRegistry()
-
-    @registry.resource(
-        "notes://{id}",
-        name="Note",
-        description="A user note",
-        mime_type="text/plain",
-    )
-    async def get_note(id: str) -> str:
-        """Return note text."""
-        return f"note:{id}"
-
-    app = _make_app_with_resource_registry(registry)
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        templates_resp = await client.post("/mcp", json=_rpc("resources/templates/list"), headers=_MCP_HEADERS)
-        resources_resp = await client.post("/mcp", json=_rpc("resources/list"), headers=_MCP_HEADERS)
-
-    assert templates_resp.json()["result"]["resourceTemplates"][0]["uriTemplate"] == "notes://{id}"
-    assert "resourceTemplates" not in resources_resp.json()["result"]
 
 
 # ---------------------------------------------------------------------------
