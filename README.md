@@ -3,19 +3,19 @@
 [![CI](https://github.com/rcrsr/fastapi-mcp-router/actions/workflows/ci.yml/badge.svg)](https://github.com/rcrsr/fastapi-mcp-router/actions/workflows/ci.yml)
 [![PyPI version](https://img.shields.io/pypi/v/fastapi-mcp-router)](https://pypi.org/project/fastapi-mcp-router/)
 [![Python versions](https://img.shields.io/pypi/pyversions/fastapi-mcp-router)](https://pypi.org/project/fastapi-mcp-router/)
-[![License](https://img.shields.io/pypi/l/fastapi-mcp-router)](https://github.com/rcrsr/fastapi-mcp-router/blob/main/LICENSE)
+[![License](https://img.shields.io/pypi/l/fastapi-mcp-router)](LICENSE)
 
-Add MCP to your existing FastAPI app. Register tools, resources, and prompts with decorators. Use `Depends()`, `Request`, and `BackgroundTasks` the same way you already do.
+Add MCP to the FastAPI app you already run. The MCP endpoint is an `APIRouter`: mount it with `include_router()`, and tools use the same `Depends()`, `Request`, and `BackgroundTasks` as your routes.
 
 ## Why fastapi-mcp-router
 
-- **It's just an `APIRouter`.** Mount it like any other router. No separate framework, no new server process.
-- **Your DI still works.** `Depends()`, `Request`, `BackgroundTasks` — same patterns, same middleware.
-- **2 dependencies.** FastAPI and Pydantic. Nothing else.
-- **No lock-in.** Tools are regular async functions. Call them from tests, CLI scripts, or other endpoints without MCP.
-- **Lambda-ready.** Stateless mode + Mangum. No adapter layer.
-
-**Use FastMCP instead** if you need STDIO transport, OpenAPI spec imports, or managed hosting.
+- **It is an `APIRouter`, not a second app.** One `include_router()` call. No mounted sub-app, no lifespan wiring, no separate server process. Your middleware and route dependencies apply to MCP requests.
+- **FastAPI dependency injection works in tools.** Reuse the `Depends()` functions that already give your routes a database session or the current user. See [Dependency Injection](docs/tools.md#dependency-injection).
+- **Nothing new to install.** The only requirements are FastAPI and Pydantic, which your app already has. Redis and OpenTelemetry are opt-in extras.
+- **Current spec, verified.** Serves `2026-07-28` (stateless) down to `2025-03-26` from one endpoint. Passes every server scenario of the [official MCP conformance suite](https://github.com/modelcontextprotocol/conformance) for `2025-06-18`, `2025-11-25`, and `2026-07-28` with zero expected failures. Reproduce it with `bash conformance/run.sh`.
+- **Runs on AWS Lambda.** Stateless requests need no session and no sticky routing; wrap the app with Mangum. See [AWS Lambda](docs/operations.md#aws-lambda).
+- **Safe defaults.** `Origin` validation is on by default, sessions and tasks are bound to the caller that created them, and unhandled exception text is logged instead of returned to clients.
+- **No lock-in.** Tools are regular async functions. Call them from tests, scripts, or other endpoints without MCP.
 
 ## Install
 
@@ -56,11 +56,11 @@ That's it. Your FastAPI app now speaks MCP over Streamable HTTP.
 
 ## What You Get
 
-- **Protocol versions** `2026-07-28`, `2025-11-25`, `2025-06-18`, and `2025-03-26`. Legacy requests clamp down; see [Request modes](https://github.com/rcrsr/fastapi-mcp-router/blob/main/docs/router.md#request-modes).
-- **Stateless `2026-07-28` core** with no `initialize` or session, plus `server/discover`. See [Request modes](https://github.com/rcrsr/fastapi-mcp-router/blob/main/docs/router.md#request-modes).
-- **Multi round-trip input**: `ctx.elicit()`, `ctx.sample()`, and `ctx.list_roots()` work statelessly. See [Asking the client for input](https://github.com/rcrsr/fastapi-mcp-router/blob/main/docs/tool-context.md#asking-the-client-for-input-2026-07-28).
-- **`subscriptions/listen`** streams list-changed and resource-updated notifications. See [Listening](https://github.com/rcrsr/fastapi-mcp-router/blob/main/docs/sessions.md#listening-for-notifications-2026-07-28).
-- **Tasks extension** for long-running calls polled with `tasks/get`. See [Tasks](https://github.com/rcrsr/fastapi-mcp-router/blob/main/docs/tasks.md).
+- **Protocol versions** `2026-07-28`, `2025-11-25`, `2025-06-18`, and `2025-03-26`. Legacy requests clamp down; see [Request modes](docs/router.md#request-modes).
+- **Stateless `2026-07-28` core** with no `initialize` or session, plus `server/discover`. See [Request modes](docs/router.md#request-modes).
+- **Multi round-trip input**: `ctx.elicit()`, `ctx.sample()`, and `ctx.list_roots()` work statelessly. See [Asking the client for input](docs/tool-context.md#asking-the-client-for-input-2026-07-28).
+- **`subscriptions/listen`** streams list-changed and resource-updated notifications. See [Listening](docs/sessions.md#listening-for-notifications-2026-07-28).
+- **Tasks extension** for long-running calls polled with `tasks/get`. See [Tasks](docs/tasks.md).
 - **Pagination**: every `*/list` method, including `resources/templates/list`, takes a `cursor`.
 - **Notifications**: `notify_tools_list_changed()` and siblings push list changes to sessions and listen streams.
 - **Content blocks**: image, audio, resource link, and embedded resource results on `2025-11-25`+.
@@ -70,17 +70,41 @@ That's it. Your FastAPI app now speaks MCP over Streamable HTTP.
 - **Sessions**: in-memory and Redis stores for stateful connections.
 - **ToolContext**: one injected handle for progress, logging, sampling, elicitation, and tasks.
 - **Auth**: `auth_validator` callback and OAuth 2.1 Protected Resource Metadata (RFC 9728).
+- **Origin validation**: on by default; allow browser origins with `allowed_origins`. See [Origin Validation](docs/auth.md#origin-validation).
 - **OpenTelemetry**: spans and counters with `pip install fastapi-mcp-router[otel]`.
+
+## How It Compares
+
+For a team adding MCP to an existing FastAPI app. Facts are from each project's documentation, package metadata, and conformance baseline on 2026-12-03.
+
+| | fastapi-mcp-router | [FastMCP](https://github.com/PrefectHQ/fastmcp) 4.2.6 | [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) 2.3.0 |
+|---|---|---|---|
+| Integration with a FastAPI app | `include_router()` | Mounted ASGI app; host app must adopt its lifespan | Mounted ASGI app; host app must run its session manager |
+| FastAPI `Depends()` in tools | Yes | No, its own `Depends` | No |
+| Required packages beyond FastAPI and Pydantic | 0 | Installs 61 packages in a clean environment | 13 required packages |
+| Tasks extension (`io.modelcontextprotocol/tasks`) | Yes | Yes, in the separate `fastmcp-tasks` package | Not implemented |
+| `Origin` validation | On by default | Off by default | On by default |
+| Server conformance expected failures | 0 | 3 | 0 |
+
+**Choose something else when you need:**
+
+- **STDIO transport or an MCP client library.** This library is an HTTP server only. FastMCP and the SDK ship both.
+- **A built-in OAuth server, OAuth proxy, or identity-provider integrations.** This library validates credentials through your `auth_validator` and serves Protected Resource Metadata; it does not issue tokens or register clients. FastMCP has these built in.
+- **Tools generated from an OpenAPI spec or from existing endpoints.** Tools here are written by hand, by design: a tool serves a model and an endpoint serves a developer. See [Designing Tools](docs/tool-design.md). FastMCP imports OpenAPI specs.
+- **Server composition, proxying, or managed hosting.** FastMCP provides them.
+
+**Status:** Beta. Breaking changes are possible before 1.0 and are marked BREAKING in the [changelog](CHANGELOG.md).
 
 ## Documentation
 
-- [Quick Start](https://github.com/rcrsr/fastapi-mcp-router/blob/main/docs/quickstart.md) — install, first tool, stateful mode, Lambda
-- [Documentation index](https://github.com/rcrsr/fastapi-mcp-router/blob/main/docs/README.md) — every page, grouped by task
-- [Router Setup and Request Modes](https://github.com/rcrsr/fastapi-mcp-router/blob/main/docs/router.md) — the three request modes
-- [API Reference](https://github.com/rcrsr/fastapi-mcp-router/blob/main/docs/reference.md) — all 36 exports
-- [Protocol Reference](https://github.com/rcrsr/fastapi-mcp-router/blob/main/docs/protocol.md) — methods, validation, status and error codes
-- [Examples](https://github.com/rcrsr/fastapi-mcp-router/blob/main/examples/README.md) — runnable servers for stateful, stateless input, and tasks
-- [Changelog](https://github.com/rcrsr/fastapi-mcp-router/blob/main/CHANGELOG.md) — release notes and breaking changes, including the 0.4.0 Roots removal
+- [Quick Start](docs/quickstart.md) — install, first tool, stateful mode, Lambda
+- [Documentation index](docs/README.md) — every page, grouped by task
+- [Router Setup and Request Modes](docs/router.md) — the three request modes
+- [Designing Tools](docs/tool-design.md) — why tools are not endpoints, with a worked example
+- [API Reference](docs/reference.md) — all 36 exports
+- [Protocol Reference](docs/protocol.md) — methods, validation, status and error codes
+- [Examples](examples/README.md) — runnable servers for stateful, stateless input, and tasks
+- [Changelog](CHANGELOG.md) — release notes and breaking changes, including the 0.4.0 Roots removal
 
 ## License
 
