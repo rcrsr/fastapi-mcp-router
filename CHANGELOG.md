@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **BREAKING: Origin validation:** A request whose `Origin` header (rejections are logged at INFO) is neither loopback (`localhost`, `127.0.0.1`, `[::1]`) nor listed in the new `allowed_origins` option gets HTTP 403 (`-32000`, `id` null) before the handler's 405 and authentication checks (route dependencies and Starlette's 405 for unregistered methods run earlier). Requests without `Origin` pass. Migration: pass `allowed_origins=[...]` for browser clients on other origins, or `"*"` when another layer validates `Origin`. ([#68](https://github.com/rcrsr/fastapi-mcp-router/pull/68))
 - **BREAKING: custom `SessionStore` subclasses must implement `peek()`:** `SessionStore.peek(session_id)` is a new abstract method, so a subclass without it raises `TypeError` on instantiation. Migration: add `async def peek(self, session_id) -> Session | None` that does a read-only lookup (same expiry semantics as `get()`) without refreshing `last_activity` or the TTL. ([#68](https://github.com/rcrsr/fastapi-mcp-router/pull/68))
-- **Test suite audit:** Removes 262 redundant tests and fixes 9 that could not fail; coverage stays at 96.04%. ([#71](https://github.com/rcrsr/fastapi-mcp-router/pull/71))
+- **Test suite audit:** Removes 261 redundant test functions (1939 to 1727 collected tests) and fixes 9 that could not fail; coverage stays at 96.04%. ([#71](https://github.com/rcrsr/fastapi-mcp-router/pull/71))
 
 ### Fixed
 

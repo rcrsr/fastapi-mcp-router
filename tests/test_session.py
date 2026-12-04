@@ -1,6 +1,6 @@
 """Unit tests for fastapi_mcp_router.session module.
 
-Tests SessionStore ABC, Session dataclass, and InMemorySessionStore,
+Tests the SessionStore ABC and InMemorySessionStore,
 including ABC method set, TTL, empty-queue dequeue, queue bound, expiry, and concurrent enqueue.
 """
 

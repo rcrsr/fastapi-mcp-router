@@ -2,8 +2,8 @@
 
 Tests the GET /mcp endpoint that handles SSE streaming for OAuth (Bearer token)
 connections. Covers session creation, session resumption, error cases (expired
-session, API key in stateful mode), Last-Event-ID handling, client disconnect,
-keepalive comment delivery, and session_getter failure after session_creator.
+session, API key in stateful mode), keepalive comment delivery, and
+session_getter failure after session_creator.
 
 Each test that uses session_client receives a stateful AsyncClient and the
 underlying FastAPI app. The local fixture shadows the conftest.py fixture

@@ -1,6 +1,6 @@
 """Tests for tool output schema support (IC-42).
 
-Covers AC-67 through AC-70:
+Covers AC-68 through AC-70:
 - AC-68: outputSchema included in tools/list response
 - AC-69: structuredContent returned when outputSchema present
 - AC-70: text content returned (no structuredContent) when no output_schema

@@ -319,7 +319,7 @@ async def test_notification_reaches_active_sse_stream_within_one_dequeue_cycle()
     Bounds delivery with a generous asyncio.wait_for timeout (well above the
     documented 1s dequeue cycle) instead of sleeping a fixed 1s and racing
     the poll loop, avoiding the flake pattern already present elsewhere in
-    this suite (see test_session_store.py::test_expired_session_returns_none).
+    this suite.
     """
 
     async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:

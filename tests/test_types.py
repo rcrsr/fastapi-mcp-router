@@ -86,10 +86,29 @@ def _b64_svg(raw: bytes) -> str:
             id="percent-encoded-xml-entity",
         ),
         pytest.param(_b64_svg(b'<!DOCTYPE svg [<!ENTITY xxe "boom">]><svg>&xxe;</svg>'), id="base64-xml-entity"),
+        # The scan must not be gated on an "svg" media-type hint: a data: URI
+        # with another or no media type still gets its payload scanned.
+        pytest.param(
+            "data:text/html;base64," + base64.b64encode(b"<script>alert(1)</script>").decode(),
+            id="non-svg-media-type-base64-script",
+        ),
+        pytest.param("data:,<script>alert(1)</script>", id="no-media-type-script"),
+        pytest.param("data:image/png,<script>alert(1)</script>", id="mismatched-media-type-script"),
     ],
 )
 def test_icon_rejects_executable_content(src: str) -> None:
     with pytest.raises(ValueError, match="executable content"):
+        Icon(src=src)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("src", "scheme"),
+    [("http://example.com/icon.png", "http"), ("file:///etc/passwd", "file")],
+    ids=["http", "file"],
+)
+def test_icon_rejects_disallowed_scheme_naming_scheme(src: str, scheme: str) -> None:
+    with pytest.raises(ValueError, match=scheme):
         Icon(src=src)
 
 

@@ -5,7 +5,9 @@ connections, ensuring the initialize method creates sessions and subsequent
 requests validate them properly.
 """
 
+from collections.abc import Callable
 from datetime import datetime
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -338,12 +340,24 @@ def test_oauth_request_without_session_id_returns_400(
 
 
 @pytest.mark.integration
-def test_oauth_tools_call_with_valid_session_succeeds(
+@pytest.mark.parametrize(
+    ("method", "params", "check"),
+    [
+        ("tools/call", {"name": "ping", "arguments": {}}, lambda r: r["content"][0]["text"] == "pong"),
+        ("ping", None, lambda r: r == {}),
+        ("tools/list", None, lambda r: "ping" in [t["name"] for t in r["tools"]]),
+    ],
+    ids=["tools-call", "ping", "tools-list"],
+)
+def test_oauth_request_with_valid_session_succeeds(
     registry: MCPToolRegistry,
     session_store: dict[str, McpSessionData],
     connection_id: UUID,
+    method: str,
+    params: dict[str, object] | None,
+    check: Callable[[dict[str, Any]], bool],
 ):
-    """Test OAuth tools/call and ping succeed with valid session ID."""
+    """Test OAuth tools/call, ping, and tools/list succeed with a valid session ID."""
     # Pre-create session
     session_id = f"session_{uuid4()}"
     session_store[session_id] = McpSessionData(
@@ -384,14 +398,9 @@ def test_oauth_tools_call_with_valid_session_succeeds(
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
 
-    request = make_jsonrpc_request(
-        method="tools/call",
-        params={"name": "ping", "arguments": {}},
-    )
-
     response = client.post(
         "/mcp",
-        json=request,
+        json=make_jsonrpc_request(method=method, params=params),
         headers={
             "MCP-Protocol-Version": "2025-06-18",
             "Authorization": "Bearer valid-token",
@@ -400,21 +409,7 @@ def test_oauth_tools_call_with_valid_session_succeeds(
     )
 
     assert response.status_code == 200
-    data = response.json()
-    assert "result" in data
-    assert data["result"]["content"][0]["text"] == "pong"
-
-    ping_response = client.post(
-        "/mcp",
-        json=make_jsonrpc_request(method="ping"),
-        headers={
-            "MCP-Protocol-Version": "2025-06-18",
-            "Authorization": "Bearer valid-token",
-            "Mcp-Session-Id": session_id,
-        },
-    )
-    assert ping_response.status_code == 200
-    assert ping_response.json()["result"] == {}
+    assert check(response.json()["result"])
 
 
 @pytest.mark.integration

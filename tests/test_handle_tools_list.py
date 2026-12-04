@@ -5,6 +5,7 @@ Tests the tool filtering logic in handle_tools_list to verify:
 - Exclusions correctly filter out specified tools
 - Empty exclusion list does not filter any tools
 - Non-existent exclusion names are handled gracefully
+- Each listed tool carries name, description, and inputSchema
 """
 
 import pytest
@@ -63,3 +64,7 @@ def test_handle_tools_list_filters_excluded_tools(
     result = handle_tools_list(registry, excluded_tools=excluded_tools)
 
     assert sorted(_get_tool_names(result)) == expected
+    tools = result["tools"]
+    assert isinstance(tools, list)
+    for tool in tools:
+        assert {"name", "description", "inputSchema"} <= tool.keys()

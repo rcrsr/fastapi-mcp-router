@@ -1,7 +1,7 @@
 """Unit tests for fastapi-mcp-router exceptions module.
 
-Tests MCPError and ToolError exception classes for proper instantiation,
-attribute access, inheritance, and behavior across various error scenarios.
+Tests MCPError and ToolError defaults, string form, inheritance, and that the
+two classes stay distinct.
 """
 
 import pytest

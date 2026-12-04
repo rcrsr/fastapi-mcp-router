@@ -1,6 +1,6 @@
 """Unit tests for fastapi-mcp-router registry module.
 
-Tests MCPToolRegistry and ToolDefinition classes for tool registration,
+Tests MCPToolRegistry for tool registration,
 schema generation, tool listing, and tool execution across various scenarios.
 """
 

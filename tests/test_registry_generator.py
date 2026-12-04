@@ -1,6 +1,6 @@
 """Unit tests for AsyncGenerator[dict] support in MCPToolRegistry.
 
-Covers AC-11, AC-14, AC-91, EC-9, EC-10 from the Phase 2 specification.
+Covers AC-11, AC-91, EC-9, EC-10 from the Phase 2 specification.
 """
 
 import typing
