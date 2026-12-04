@@ -182,7 +182,7 @@ Available on `2026-07-28` only when a `session_store` is configured (otherwise `
 | `taskIds` is not an array of strings, or has more than 100 ids | 200 | `-32602` |
 | Request `id` is neither a string nor an integer | 400 | `-32600` |
 | Caller is over `StatelessConfig.max_listen_streams_per_caller` open streams | 429 | `-32000` |
-| The session store cannot create the listen session (for example `InMemorySessionStore.max_sessions` reached; unlike the stream cap above, which returns 429) | 200 | `-32000` |
+| The session store cannot create the listen session (for example `InMemorySessionStore.max_sessions` or `max_sessions_per_caller` reached; unlike the stream cap above, which returns 429) | 200 | `-32000` |
 
 Without the tasks extension, `taskIds` is ignored like any unknown key.
 
@@ -257,7 +257,7 @@ Standard JSON-RPC codes plus the codes this library defines:
 | `-32601` | Method not found | Unknown or unroutable method; a `ToolContext` operation that is unavailable in the request mode |
 | `-32602` | Invalid params | Unknown tool, invalid arguments on versions before `2025-11-25`, bad cursor, bad `requestState`, unknown task |
 | `-32603` | Internal error | Unexpected handler or store failure |
-| `-32000` | Limit reached, or Origin not allowed | Too many active tasks (`ctx.start_task()`), too many listen streams (HTTP 429), or too many sessions (`InMemorySessionStore.max_sessions`; HTTP 200, on `initialize` and on `subscriptions/listen`); a disallowed `Origin` header on any request, with `id` null (HTTP 403, see [Origin Validation](auth.md#origin-validation)) |
+| `-32000` | Limit reached, or Origin not allowed | Too many active tasks (`ctx.start_task()`), too many listen streams (HTTP 429), or too many sessions (`InMemorySessionStore.max_sessions` or `max_sessions_per_caller`; HTTP 200, on `initialize` and on `subscriptions/listen`); a disallowed `Origin` header on any request, with `id` null (HTTP 403, see [Origin Validation](auth.md#origin-validation)) |
 | `-32020` | Header mismatch | A `2026-07-28` routing header is missing or disagrees with the body (HTTP 400) |
 | `-32021` | Missing client capability | The client did not declare a capability the call needs; see `data.requiredCapabilities` (HTTP 400 before any SSE frame) |
 | `-32022` | Unsupported protocol version | A stateless version the server does not speak; see `data.supported` and `data.requested` (HTTP 400) |
