@@ -13,6 +13,7 @@ fastapi-mcp-router adds the Model Context Protocol (MCP) to a FastAPI app. Start
 
 | Page | Read it when you want to |
 |------|--------------------------|
+| [Designing Tools](tool-design.md) | Decide what to expose as a tool before wrapping an existing REST API |
 | [Tools](tools.md) | Register tools, shape schemas and results, and raise errors |
 | [Resources, Prompts, and Completions](resources-prompts.md) | Expose data, prompt templates, and argument completion |
 | [ToolContext](tool-context.md) | Report progress, log, sample, or ask the user for input from a tool |

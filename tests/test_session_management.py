@@ -389,6 +389,13 @@ def test_oauth_request_with_valid_session_succeeds(
         return bearer_token == "valid-token"
 
     app = FastAPI()
+
+    @app.middleware("http")
+    async def set_connection_id(request: Request, call_next):
+        """Set the connection id the pre-created session is bound to."""
+        request.state.connection_id = connection_id
+        return await call_next(request)
+
     mcp_router = create_mcp_router(
         registry,
         auth_validator=auth_validator,

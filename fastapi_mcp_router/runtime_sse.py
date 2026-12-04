@@ -14,13 +14,12 @@ from fastapi_mcp_router.auth import (
     _caller_identity,
     _check_authentication,
     _session_owner_mismatch,
-    _warn_if_owner_unset,
 )
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.runtime_base import _RuntimeBase
 from fastapi_mcp_router.session_store import SessionStore, _session_refresh_seconds
 from fastapi_mcp_router.stateless import _SUPPORTED_PROTOCOL_VERSIONS, _is_stateless_request
-from fastapi_mcp_router.types import McpSessionData, SessionCreator, SessionGetter
+from fastapi_mcp_router.types import McpSessionData, SessionCreator, SessionGetter, _format_owner
 
 # Keep the router logger name: caplog tests and operators filter on it.
 logger = logging.getLogger("fastapi_mcp_router.router")
@@ -546,22 +545,26 @@ class _SseRuntime(_RuntimeBase):
     ) -> tuple[str, McpSessionData] | JSONResponse:
         """Create a session for the identity the auth validator set on request.state.
 
+        The creator is not called when both ids are unset or empty. The creator
+        must bind the ids it receives to the session, because a session that ``session_getter`` returns unbound
+        is refused after creation and stays in the user's store: there is no delete hook.
+
         Args:
             session_getter: Callback returning session data by id.
             session_creator: Callback creating a session for an identity.
             request: FastAPI Request object.
-            caller: Caller identity recorded as the owner check.
+            caller: Caller identity the created session must be bound to.
             via_initialize: Whether an initialize request (not a GET) triggers the creation; only changes log text.
 
         Returns:
             The id the creator returned with the new session data, or a 401 JSONResponse when no identity was set,
-            or 500 when it cannot be read back.
+            or 500 when it cannot be read back or is not bound to the caller.
         """
         suffix = " via initialize" if via_initialize else ""
         # Auth validator sets either oauth_client_id (OAuth) or connection_id (API key)
         oauth_client_id = getattr(request.state, "oauth_client_id", None)
         connection_id = getattr(request.state, "connection_id", None)
-        identifier = oauth_client_id or connection_id
+        identifier = _format_owner(oauth_client_id, connection_id)
         if identifier is None:
             return self._no_identity_response(request)
 
@@ -580,7 +583,15 @@ class _SseRuntime(_RuntimeBase):
                     "error_description": "Failed to create session",
                 },
             )
-        _warn_if_owner_unset(session_data, caller)
+        if _session_owner_mismatch(session_data, caller):
+            logger.error("Created session %s is not bound to its creator; refusing to serve it", session_id)
+            return JSONResponse(
+                status_code=500,
+                content={
+                    "error": "internal_error",
+                    "error_description": "Failed to create session",
+                },
+            )
         logger.info("New session created%s: %s", suffix, session_id)
         return session_id, session_data
 

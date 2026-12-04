@@ -22,7 +22,7 @@ from fastapi_mcp_router.protocol import json_rpc_error
 from fastapi_mcp_router.runtime_base import _MethodCall
 from fastapi_mcp_router.runtime_sse import _keep_session_alive, _SseRuntime
 from fastapi_mcp_router.runtime_stateless import _StatelessRuntime
-from fastapi_mcp_router.session_store import SessionStore
+from fastapi_mcp_router.session_store import SessionStore, _check_client_params_size
 from fastapi_mcp_router.stateless import (
     _is_stateless_request,
     _negotiate_protocol_version,
@@ -286,8 +286,8 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                 when no session (or no stored version) is available.
             caller: Caller identity from ``_caller_identity``. Recorded as the
                 session owner on initialize (session_store path) and checked
-                on later requests. On the callback-based path the owner lives
-                in ``McpSessionData.owner``, which the callbacks must persist.
+                on later requests. On the callback-based path the owner is derived
+                from the ids in ``McpSessionData``, which the callbacks must persist.
 
         Returns:
             Tuple (active_session_id, session_id_to_return,
@@ -394,16 +394,20 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             The new session id.
 
         Raises:
-            MCPError: When the store did not persist the owner, or when update() refuses the
+            MCPError: Code -32602 when clientInfo and capabilities are oversized. Also raised when the
+                store did not persist the owner, or when update() refuses the
                 session (for example a per-caller session limit, code -32000). The created
                 session is deleted before the error propagates. Anonymous callers also go
                 through update() so a per-caller limit applies, but skip the owner check.
         """
         init_params = body.get("params", {})
+        client_info = init_params.get("clientInfo", {})
+        capabilities = init_params.get("capabilities", {})
+        _check_client_params_size(client_info, capabilities)
         store_new = await store.create(
             protocol_version=protocol_version,
-            client_info=init_params.get("clientInfo", {}),
-            capabilities=init_params.get("capabilities", {}),
+            client_info=client_info,
+            capabilities=capabilities,
         )
         if caller is None:
             logger.warning(
@@ -814,6 +818,55 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             logger.error("Internal error: %s", e, exc_info=True)
             return json_rpc_error(request_id=state.request_id, code=-32603, message="Internal error")
 
+    async def _read_limited_body(self, request: Request) -> bytes | Response:
+        """Read the request body, refusing one over ``max_body_bytes``.
+
+        Rejects on Content-Length without reading; otherwise stops reading once the
+        running total passes the limit. The bytes are cached on the request so a tool
+        handler can still await ``request.body()``.
+
+        Args:
+            request: FastAPI Request object.
+
+        Returns:
+            The body bytes, or the 413 response.
+        """
+        limit = self._max_body_bytes
+        if limit is None:
+            return await request.body()
+        declared = request.headers.get("content-length", "").lstrip("0") or "0"
+        # A digit string longer than the limit's is over it; int() rejects strings past 4300 digits.
+        if declared.isascii() and declared.isdigit() and (len(declared) > len(str(limit)) or int(declared) > limit):
+            logger.info("Rejected POST with Content-Length %.20s over the body limit", declared)
+            return self._body_too_large_response()
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > limit:
+                logger.info("Rejected POST whose body passed the %d-byte limit", limit)
+                return self._body_too_large_response()
+            chunks.append(chunk)
+        body = b"".join(chunks)
+        # Starlette serves request.body() and request.stream() from this cache.
+        request._body = body
+        return body
+
+    async def _read_and_parse(self, request: Request) -> tuple[dict, str | None, object, dict] | Response:
+        """Read the body within the size limit, then parse it.
+
+        Args:
+            request: FastAPI Request object.
+
+        Returns:
+            Tuple (body, method, request_id, params) on success, or a Response
+            for a body over the limit, a parse failure, or a client response.
+        """
+        raw_body = await self._read_limited_body(request)
+        if isinstance(raw_body, Response):
+            return raw_body
+        return self._parse_and_validate(raw_body)
+
     async def _process_post(self, request: Request, background_tasks: BackgroundTasks, state: "_PostState") -> Response:
         """Authenticate and parse a POST, then route it to the stateless or the session-based flow.
 
@@ -839,9 +892,8 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             logger.warning("Unauthenticated POST request to MCP endpoint")
             return self._unauthenticated_response(request)
 
-        # 2. Parse
-        raw_body = await request.body()
-        parsed = self._parse_and_validate(raw_body)
+        # 2. Size limit, then parse
+        parsed = await self._read_and_parse(request)
         if isinstance(parsed, Response):
             return parsed
         body, method, request_id, params = parsed

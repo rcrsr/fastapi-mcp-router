@@ -52,7 +52,7 @@ npx @modelcontextprotocol/inspector
 
 Set transport to **Streamable HTTP** and URL to `http://localhost:8000/mcp`. Add a custom header `X-API-Key: dev` under the authentication settings.
 
-Without an `auth_validator`, the router accepts any request that carries an `X-API-Key` or `Authorization: Bearer` header and rejects others with HTTP 401. Add an `auth_validator` before you deploy; see [Authentication](auth.md).
+Without an `auth_validator`, the router accepts only direct loopback clients that carry an `X-API-Key` or `Authorization: Bearer` header, and rejects every other request with HTTP 401. That is enough for local development against `localhost`. Remote clients need an `auth_validator`; add one before you deploy (see [Authentication](auth.md)). The same applies on Lambda, where requests do not come from loopback.
 
 ## Test with curl
 
@@ -142,6 +142,6 @@ See [Deployment and Operations](operations.md) before you run more than one cont
 
 - [Router Setup and Request Modes](router.md) explains the three request modes every other page refers to.
 - [Tools](tools.md) covers schemas, injection, result types, and errors.
-- [Authentication](auth.md) replaces the header-presence check with real validation.
+- [Authentication](auth.md) replaces the loopback-only header-presence check with real validation.
 - [Examples](../examples/README.md) has runnable servers for stateful sessions, stateless input, and tasks.
 - The [documentation index](README.md) lists every page.

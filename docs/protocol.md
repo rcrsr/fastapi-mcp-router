@@ -26,7 +26,7 @@ The router dispatches the inbound methods below. On legacy stateful sessions it 
 | `notifications/initialized` | Notification | Post-init acknowledgment (returns 202) |
 | `notifications/cancelled` | Notification | Request cancellation |
 | `server/discover` | Request | Capabilities and versions (`2026-07-28` only) |
-| `subscriptions/listen` | Request | Notification stream (`2026-07-28`, needs `session_store`) |
+| `subscriptions/listen` | Request | Notification stream (`2026-07-28`, needs `session_store`); `_meta` `clientInfo` plus `clientCapabilities` over 16,384 bytes get `-32602` |
 | `tasks/get`, `tasks/update`, `tasks/cancel` | Request | Task polling and control (`2026-07-28`, tasks enabled) |
 
 ## Protocol Version Negotiation
@@ -182,7 +182,8 @@ Available on `2026-07-28` only when a `session_store` is configured (otherwise `
 | `taskIds` is not an array of strings, or has more than 100 ids | 200 | `-32602` |
 | Request `id` is neither a string nor an integer | 400 | `-32600` |
 | Caller is over `StatelessConfig.max_listen_streams_per_caller` open streams | 429 | `-32000` |
-| The session store cannot create the listen session (for example `InMemorySessionStore.max_sessions` or `max_sessions_per_caller` reached; unlike the stream cap above, which returns 429) | 200 | `-32000` |
+| `_meta` `clientInfo` plus `clientCapabilities` exceed 16,384 bytes of compact JSON | 200 | `-32602` |
+| The session store cannot create the listen session (for example `InMemorySessionStore.max_sessions` or `max_sessions_per_caller`, or `RedisSessionStore.max_sessions`, reached; unlike the stream cap above, which returns 429) | 200 | `-32000` |
 
 Without the tasks extension, `taskIds` is ignored like any unknown key.
 
@@ -253,13 +254,13 @@ Standard JSON-RPC codes plus the codes this library defines:
 | Code | Meaning | Where it is raised |
 |------|---------|--------------------|
 | `-32700` | Parse error (invalid JSON) | Any request |
-| `-32600` | Invalid request | Any request |
+| `-32600` | Invalid request | Any request; a POST body over `max_body_bytes` (HTTP 413, `id` null) |
 | `-32601` | Method not found | Unknown or unroutable method; a `ToolContext` operation that is unavailable in the request mode |
-| `-32602` | Invalid params | Unknown tool, invalid arguments on versions before `2025-11-25`, bad cursor, bad `requestState`, unknown task |
+| `-32602` | Invalid params | `clientInfo` plus `capabilities` over 16,384 bytes on `initialize`, unknown tool, invalid arguments on versions before `2025-11-25`, bad cursor, bad `requestState`, unknown task |
 | `-32603` | Internal error | Unexpected handler or store failure |
-| `-32000` | Limit reached, or Origin not allowed | Too many active tasks (`ctx.start_task()`), too many listen streams (HTTP 429), or too many sessions (`InMemorySessionStore.max_sessions` or `max_sessions_per_caller`; HTTP 200, on `initialize` and on `subscriptions/listen`); a disallowed `Origin` header on any request, with `id` null (HTTP 403, see [Origin Validation](auth.md#origin-validation)) |
+| `-32000` | Limit reached, or Origin not allowed | Too many active tasks (`ctx.start_task()`), too many listen streams (HTTP 429), or too many sessions (`InMemorySessionStore.max_sessions`, `InMemorySessionStore.max_sessions_per_caller`, or `RedisSessionStore.max_sessions`; HTTP 200, on `initialize` and on `subscriptions/listen`); a disallowed `Origin` header on any request, with `id` null (HTTP 403, see [Origin Validation](auth.md#origin-validation)) |
 | `-32020` | Header mismatch | A `2026-07-28` routing header is missing or disagrees with the body (HTTP 400) |
 | `-32021` | Missing client capability | The client did not declare a capability the call needs; see `data.requiredCapabilities` (HTTP 400 before any SSE frame) |
 | `-32022` | Unsupported protocol version | A stateless version the server does not speak; see `data.supported` and `data.requested` (HTTP 400) |
 
-Legacy versions answer every JSON-RPC error with HTTP 200, except the Origin rejection, which is HTTP 403 on every version (see [Origin Validation](auth.md#origin-validation)). The order of `2026-07-28` checks is under [Stateless request validation and errors](#stateless-request-validation-and-errors).
+Legacy versions answer every JSON-RPC error with HTTP 200, except the Origin rejection, which is HTTP 403 on every version (see [Origin Validation](auth.md#origin-validation)), and a body over `max_body_bytes`, which is HTTP 413 on every version. Authentication failures are HTTP 401: without an `auth_validator`, that includes every request that is not a direct loopback request (see [Authentication](auth.md#auth-validator)). The handler checks Origin (403), then authentication (401), then the body size (413). The order of `2026-07-28` checks is under [Stateless request validation and errors](#stateless-request-validation-and-errors).

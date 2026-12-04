@@ -514,18 +514,13 @@ async def test_get_without_legacy_sse_is_405(client: httpx2.AsyncClient) -> None
 @pytest.mark.asyncio
 async def test_legacy_delete_still_returns_204(tool_registry: MCPToolRegistry) -> None:
     store = InMemorySessionStore()
-    session = await store.create("2025-06-18", {}, {})
     app = _build_app(tool_registry, session_store=store)
+    headers = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
 
     async with _client(app) as client:
-        response = await client.delete(
-            "/mcp",
-            headers={
-                "MCP-Protocol-Version": "2025-06-18",
-                "Mcp-Session-Id": session.session_id,
-                "X-API-Key": "test-key",
-            },
-        )
+        created = await client.post("/mcp", json=init, headers=headers)
+        response = await client.delete("/mcp", headers={**headers, "Mcp-Session-Id": created.headers["Mcp-Session-Id"]})
 
     assert response.status_code == 204
 

@@ -2,6 +2,7 @@
 
 import asyncio
 import dataclasses
+import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
@@ -11,7 +12,7 @@ import pytest
 from fastapi import FastAPI, Request
 
 from fastapi_mcp_router import InMemorySessionStore, MCPError, MCPToolRegistry, create_mcp_router
-from fastapi_mcp_router.session_store import Session
+from fastapi_mcp_router.session_store import Session, _check_client_params_size
 from fastapi_mcp_router.types import McpSessionData
 from tests.conftest import SseCapture
 
@@ -476,14 +477,18 @@ async def test_connection_id_takes_priority_over_api_key() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_unowned_session_can_be_deleted_by_any_authenticated_caller() -> None:
-    """A session created directly in the store has no owner."""
+async def test_unowned_session_can_be_deleted_only_by_anonymous_caller() -> None:
+    """A session created directly in the store has no owner: an identified caller gets 404, an anonymous one 204."""
     store = InMemorySessionStore()
     session = await store.create(protocol_version="2025-06-18", client_info={}, capabilities={})
     assert session.owner is None
-    async with _client(_build_owner_app(store)) as client:
-        resp = await client.delete("/mcp", headers={"X-API-Key": "key-b", "Mcp-Session-Id": session.session_id})
-        assert resp.status_code == 204
+    headers = {"Mcp-Session-Id": session.session_id}
+    async with _client(_build_owner_app(store, allow_anonymous=True)) as client:
+        identified = await client.delete("/mcp", headers={**headers, "X-API-Key": "key-b"})
+        assert identified.status_code == 404
+        assert await store.peek(session.session_id) is not None
+        anonymous = await client.delete("/mcp", headers=headers)
+        assert anonymous.status_code == 204
 
 
 @pytest.mark.integration
@@ -615,8 +620,8 @@ async def test_initialize_deletes_session_when_update_raises() -> None:
     assert store._sessions == {}  # type: ignore[attr-defined]
 
 
-def _build_callback_app(sessions: dict[str, McpSessionData], set_owner: bool = True) -> FastAPI:
-    """Build a callback-session app that records the creator's identity as owner."""
+def _build_callback_app(sessions: dict[str, McpSessionData], store_none_ids: bool = False) -> FastAPI:
+    """Build a callback-session app whose creator stores the caller's ids, or None ids when asked."""
     registry = MCPToolRegistry()
 
     async def getter(session_id: str) -> McpSessionData | None:
@@ -624,15 +629,14 @@ def _build_callback_app(sessions: dict[str, McpSessionData], set_owner: bool = T
         return sessions.get(session_id)
 
     async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
-        """Create a session owned by the oauth client."""
+        """Create a session bound to the caller's ids, or to no ids."""
         sid = f"s-{uuid4()}"
         sessions[sid] = McpSessionData(
             session_id=sid,
-            oauth_client_id=oauth_client_id,
-            connection_id=connection_id,
+            oauth_client_id=None if store_none_ids else oauth_client_id,
+            connection_id=None if store_none_ids else connection_id,
             last_event_id=0,
             created_at=datetime.now(),
-            owner=f"oauth:{oauth_client_id}" if set_owner else None,
         )
         return sid
 
@@ -699,18 +703,144 @@ async def test_client_reply_from_non_owner_is_ignored_with_202() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_callback_session_without_owner_logs_warning(caplog: pytest.LogCaptureFixture) -> None:
-    """A creator that does not persist the owner triggers a warning; one that does is silent."""
-    async with _client(_build_callback_app({}, set_owner=True)) as client:
-        with caplog.at_level("WARNING", logger="fastapi_mcp_router.router"):
-            await client.post("/mcp", json=_INIT_BODY, headers={"Authorization": "Bearer tok-a"})
-    assert not any("not bound to its creator" in r.getMessage() for r in caplog.records)
+async def test_callback_initialize_fails_closed_when_creator_stores_no_ids(caplog: pytest.LogCaptureFixture) -> None:
+    """A creator that stores None ids makes initialize return 500 with no session id."""
+    with caplog.at_level("ERROR", logger="fastapi_mcp_router.router"):
+        async with _client(_build_callback_app({}, store_none_ids=True)) as client:
+            resp = await client.post("/mcp", json=_INIT_BODY, headers={"Authorization": "Bearer tok-a"})
+    assert resp.status_code == 500
+    assert resp.json() == {"error": "internal_error", "error_description": "Failed to create session"}
+    assert "Mcp-Session-Id" not in resp.headers
+    assert any(r.levelname == "ERROR" and "not bound to its creator" in r.getMessage() for r in caplog.records)
 
-    caplog.clear()
-    async with _client(_build_callback_app({}, set_owner=False)) as client:
-        with caplog.at_level("WARNING", logger="fastapi_mcp_router.router"):
-            await client.post("/mcp", json=_INIT_BODY, headers={"Authorization": "Bearer tok-a"})
-    assert any("not bound to its creator" in r.getMessage() for r in caplog.records)
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_callback_initialize_with_empty_ids_returns_401_without_calling_creator() -> None:
+    """Empty-string ids count as unset: initialize gets 401 and session_creator never runs."""
+    created: list[str] = []
+
+    async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
+        """Record the call."""
+        created.append("called")
+        return "s-1"
+
+    async def getter(session_id: str) -> McpSessionData | None:
+        """Never find a session."""
+        return None
+
+    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+        """Accept every caller."""
+        return True
+
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def set_empty_ids(request: Request, call_next):
+        """Set empty-string identity ids on request.state."""
+        request.state.oauth_client_id = ""
+        request.state.connection_id = ""
+        return await call_next(request)
+
+    app.include_router(
+        create_mcp_router(
+            MCPToolRegistry(),
+            auth_validator=auth_validator,
+            session_getter=getter,
+            session_creator=creator,
+            legacy_sse=True,
+        ),
+        prefix="/mcp",
+    )
+
+    async with _client(app) as client:
+        resp = await client.post("/mcp", json=_INIT_BODY, headers={"Authorization": "Bearer tok-a"})
+
+    assert resp.status_code == 401
+    assert created == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_callback_get_without_session_id_fails_closed_when_creator_stores_no_ids() -> None:
+    """A GET that triggers session creation returns 500 when the creator stores None ids."""
+    async with _client(_build_callback_app({}, store_none_ids=True)) as client:
+        resp = await client.get("/mcp", headers={"Authorization": "Bearer tok-a"})
+    assert resp.status_code == 500
+    assert resp.json()["error"] == "internal_error"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_unbound_callback_session_is_rejected_for_identified_caller() -> None:
+    """A pre-existing session with None ids returns 404 on POST and GET and ignores replies."""
+    from unittest.mock import patch
+
+    from fastapi_mcp_router.session import SamplingManager
+
+    sessions = {
+        "unbound": McpSessionData(
+            session_id="unbound", oauth_client_id=None, connection_id=None, last_event_id=0, created_at=datetime.now()
+        )
+    }
+    reply = {"jsonrpc": "2.0", "id": "r1", "result": {}}
+    headers = {"Authorization": "Bearer tok-a", "Mcp-Session-Id": "unbound"}
+    async with _client(_build_callback_app(sessions)) as client:
+        post = await _list(client, "unbound", {"Authorization": "Bearer tok-a"})
+        get = await client.get("/mcp", headers=headers)
+        with patch.object(SamplingManager, "handle_response") as handle:
+            answered = await client.post("/mcp", json=reply, headers=headers)
+            handle.assert_not_called()
+    assert post.status_code == 404
+    assert post.json()["error"] == "session_expired"
+    assert get.status_code == 404
+    assert answered.status_code == 202
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_anonymous_store_session_is_rejected_for_identified_caller_only() -> None:
+    """A session created by an anonymous caller returns 404 to an identified caller and 200 to an anonymous one."""
+    async with _client(_build_owner_app(InMemorySessionStore(), allow_anonymous=True)) as client:
+        sid = await _init(client, {})
+        identified = await _list(client, sid, {"X-API-Key": "key-a"})
+        anonymous = await _list(client, sid, {})
+    assert identified.status_code == 404
+    assert anonymous.status_code == 200
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("oauth_id", "connection_id"),
+    [(UUID(int=1), None), (None, UUID(int=2)), (UUID(int=1), UUID(int=2)), (None, None)],
+)
+def test_session_data_owner_matches_caller_identity(oauth_id: UUID | None, connection_id: UUID | None) -> None:
+    """The derived owner equals the caller identity for the same state ids."""
+    from fastapi_mcp_router.auth import _caller_identity
+
+    data = McpSessionData(
+        session_id="s",
+        oauth_client_id=oauth_id,
+        connection_id=connection_id,
+        last_event_id=0,
+        created_at=datetime.now(),
+    )
+    request = _identity_request(oauth_client_id=oauth_id, connection_id=connection_id)
+    assert data.owner == _caller_identity(request, None, None)
+
+
+@pytest.mark.unit
+def test_session_data_rejects_owner_argument() -> None:
+    """Passing owner= to McpSessionData raises TypeError."""
+    with pytest.raises(TypeError):
+        McpSessionData(  # type: ignore[call-arg]
+            session_id="s",
+            oauth_client_id=None,
+            connection_id=None,
+            last_event_id=0,
+            created_at=datetime.now(),
+            owner="x",
+        )
 
 
 @pytest.mark.integration
@@ -877,12 +1007,12 @@ def test_init_rejects_max_sessions_per_caller_not_below_max_sessions(per_caller:
 
 
 @pytest.mark.unit
-def test_init_accepts_max_sessions_per_caller_without_max_sessions() -> None:
-    """A per-caller limit alone is valid."""
+def test_init_accepts_max_sessions_per_caller_below_default_max_sessions() -> None:
+    """A per-caller limit alone is valid while below the default max_sessions."""
     store = InMemorySessionStore(max_sessions_per_caller=2)
 
     assert store.max_sessions_per_caller == 2
-    assert store.max_sessions is None
+    assert store.max_sessions == 10000
 
 
 async def _create_owned(store: InMemorySessionStore, owner: str | None) -> Session:
@@ -1146,3 +1276,117 @@ async def test_initialize_returns_32000_at_http_200_when_store_is_full() -> None
     assert second.status_code == 200
     assert second.json()["error"]["code"] == -32000
     assert "Mcp-Session-Id" not in second.headers
+
+
+@pytest.mark.unit
+def test_init_defaults_max_sessions_to_10000_and_none_opts_out() -> None:
+    """The default cap is 10000; an explicit None is unlimited."""
+    assert InMemorySessionStore().max_sessions == 10000
+    assert InMemorySessionStore(max_sessions=None).max_sessions is None
+
+
+@pytest.mark.unit
+def test_init_rejects_per_caller_limit_equal_to_default_max_sessions() -> None:
+    """A per-caller limit alone must still be below the default cap, and the error names it."""
+    with pytest.raises(ValueError, match=r"must be less than max_sessions \(default 10000\)\."):
+        InMemorySessionStore(max_sessions_per_caller=10000)
+
+
+class _SpyStore(InMemorySessionStore):
+    """A store that counts create() calls."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.create_calls = 0
+
+    async def create(
+        self, protocol_version: str, client_info: dict[str, object], capabilities: dict[str, object]
+    ) -> Session:
+        self.create_calls += 1
+        return await super().create(protocol_version, client_info, capabilities)
+
+
+def _init_with_client_info(client_info: object) -> dict[str, object]:
+    return {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "clientInfo": client_info, "capabilities": {}},
+    }
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_initialize_accepts_client_info_and_capabilities_at_exactly_16384_bytes() -> None:
+    """Compact JSON of clientInfo plus capabilities at the limit creates a session."""
+    store = InMemorySessionStore()
+    async with _client(_build_owner_app(store)) as client:
+        resp = await client.post(
+            "/mcp", json=_init_with_client_info({"x": "A" * 16374}), headers={"X-API-Key": "key-a"}
+        )
+
+    assert resp.status_code == 200
+    assert "Mcp-Session-Id" in resp.headers
+    assert len(await store.list_sessions()) == 1
+
+
+@pytest.mark.unit
+def test_check_client_params_size_counts_lone_surrogate_as_three_bytes_at_limit() -> None:
+    """A lone surrogate measures 3 bytes, so this input is exactly 16384 bytes and passes."""
+    assert _check_client_params_size({"x": "\ud800" + "A" * 16371}, {}) is None
+
+
+@pytest.mark.unit
+def test_check_client_params_size_rejects_lone_surrogate_one_byte_over_limit() -> None:
+    """One more byte than the lone-surrogate limit raises -32602."""
+    with pytest.raises(MCPError) as exc_info:
+        _check_client_params_size({"x": "\ud800" + "A" * 16372}, {})
+
+    assert exc_info.value.code == -32602
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_initialize_accepts_client_info_with_lone_surrogate() -> None:
+    """A lone surrogate in clientInfo is measured, not a -32603 crash, and creates a session."""
+    store = InMemorySessionStore()
+    body = json.dumps(_init_with_client_info({"name": "\ud800"})).encode()
+    async with _client(_build_owner_app(store)) as client:
+        resp = await client.post(
+            "/mcp", content=body, headers={"X-API-Key": "key-a", "content-type": "application/json"}
+        )
+
+    assert resp.status_code == 200
+    assert "Mcp-Session-Id" in resp.headers
+    assert "error" not in resp.json()
+    assert len(await store.list_sessions()) == 1
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client_info", [{"x": "A" * 16375}, "A" * 16400, ["A" * 16400]])
+async def test_initialize_rejects_oversized_client_info_without_creating_session(client_info: object) -> None:
+    """One byte over the limit, of any JSON type, is -32602 at HTTP 200 with no session."""
+    store = InMemorySessionStore()
+    async with _client(_build_owner_app(store)) as client:
+        resp = await client.post("/mcp", json=_init_with_client_info(client_info), headers={"X-API-Key": "key-a"})
+
+    assert resp.status_code == 200
+    assert "Mcp-Session-Id" not in resp.headers
+    assert resp.json()["error"]["code"] == -32602
+    assert resp.json()["error"]["message"] == "Invalid params: clientInfo and capabilities exceed 16384 bytes"
+    assert await store.list_sessions() == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_initialize_oversized_input_never_reaches_custom_store_create() -> None:
+    """The size check runs at router level, so a custom store's create() is never called."""
+    store = _SpyStore()
+    async with _client(_build_owner_app(store)) as client:
+        resp = await client.post(
+            "/mcp", json=_init_with_client_info({"x": "A" * 16375}), headers={"X-API-Key": "key-a"}
+        )
+
+    assert resp.json()["error"]["code"] == -32602
+    assert store.create_calls == 0

@@ -16,7 +16,7 @@ from fastapi import FastAPI, Request
 
 from fastapi_mcp_router import MCPRouter, MCPToolRegistry, create_mcp_router
 from fastapi_mcp_router.types import EventSubscriber, McpSessionData
-from tests.conftest import SseCapture
+from tests.conftest import SseCapture, bearer_identity
 
 # ---------------------------------------------------------------------------
 # Shared helpers
@@ -97,8 +97,7 @@ def _build_app(
         """
         auth_header = request.headers.get("authorization", "")
         if auth_header.lower().startswith("bearer "):
-            request.state.oauth_client_id = uuid4()
-            request.state.connection_id = uuid4()
+            request.state.oauth_client_id, request.state.connection_id = bearer_identity(auth_header)
         return await call_next(request)
 
     mcp_router = create_mcp_router(
