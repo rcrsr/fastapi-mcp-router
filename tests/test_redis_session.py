@@ -6,10 +6,11 @@ Tests cover:
 - AC-84 / EC-27: Redis connection failure raises MCPError -32603
 """
 
+import hashlib
 import json
 import logging
 from collections.abc import Awaitable, Callable
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import httpx2
 import pytest
@@ -17,7 +18,7 @@ from fastapi import FastAPI
 
 from fastapi_mcp_router import MCPRouter
 from fastapi_mcp_router.exceptions import MCPError
-from fastapi_mcp_router.session_store import RedisSessionStore, Session
+from fastapi_mcp_router.session_store import _UNSET, RedisSessionStore, Session
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -52,6 +53,9 @@ def _make_redis_mock() -> MagicMock:
     pipe.set = MagicMock()
     pipe.expire = MagicMock()
     pipe.zadd = MagicMock()
+    pipe.zremrangebyscore = MagicMock()
+    pipe.zcard = MagicMock()
+    pipe.zrem = MagicMock()
     pipe.execute = AsyncMock(return_value=[[], 0])
     redis.pipeline = MagicMock(return_value=pipe)
 
@@ -63,11 +67,18 @@ def _pipe(redis_mock: MagicMock) -> MagicMock:
     return redis_mock.pipeline.return_value
 
 
-def _make_store(ttl_seconds: int = 7200, max_sessions: int | None = 10_000) -> tuple[RedisSessionStore, MagicMock]:
+def _make_store(
+    ttl_seconds: int = 7200,
+    max_sessions: int | None = 10_000,
+    max_sessions_per_caller: object = _UNSET,
+) -> tuple[RedisSessionStore, MagicMock]:
     """Return a (store, redis_mock) pair with redis availability patched in."""
     redis_mock = _make_redis_mock()
+    kwargs: dict[str, object] = {}
+    if max_sessions_per_caller is not _UNSET:
+        kwargs["max_sessions_per_caller"] = max_sessions_per_caller
     with patch("fastapi_mcp_router.session_store._aioredis_runtime", new=object()):
-        store = RedisSessionStore(redis_client=redis_mock, ttl_seconds=ttl_seconds, max_sessions=max_sessions)
+        store = RedisSessionStore(redis_client=redis_mock, ttl_seconds=ttl_seconds, max_sessions=max_sessions, **kwargs)  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]
     return store, redis_mock
 
 
@@ -200,7 +211,7 @@ async def test_get_returns_none_when_key_absent():
 @pytest.mark.asyncio
 async def test_get_refreshes_last_activity_in_redis():
     """get() re-persists the session with updated last_activity (AC-71)."""
-    store, redis_mock = _make_store()
+    store, redis_mock = _make_store(max_sessions_per_caller=None)
     session = _make_session()
     redis_mock.get = AsyncMock(return_value=_serialize_session(store, session).encode())
 
@@ -221,7 +232,7 @@ async def test_get_refreshes_last_activity_in_redis():
 @pytest.mark.asyncio
 async def test_update_calls_set_and_expire():
     """update() persists the session JSON and refreshes the TTL (AC-71)."""
-    store, redis_mock = _make_store()
+    store, redis_mock = _make_store(max_sessions_per_caller=None)
     session = _make_session()
 
     await store.update(session)
@@ -237,7 +248,7 @@ async def test_update_calls_set_and_expire():
 @pytest.mark.asyncio
 async def test_update_serializes_changed_field():
     """update() persists mutations to a session field (AC-71)."""
-    store, redis_mock = _make_store()
+    store, redis_mock = _make_store(max_sessions_per_caller=None)
     session = _make_session()
     session.protocol_version = "2025-03-26"
 
@@ -730,7 +741,7 @@ async def test_get_resaves_session_with_owner_kept():
 @pytest.mark.asyncio
 async def test_update_saves_owner():
     """update() persists the session owner."""
-    store, redis_mock = _make_store()
+    store, redis_mock = _make_store(max_sessions_per_caller=None)
     session = _make_session()
     session.owner = "x"
 
@@ -814,7 +825,7 @@ def _record_call_order(redis_mock: MagicMock, names: tuple[str, ...]) -> list[st
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_get_rescores_index_after_expire_at_patched_time():
-    store, redis_mock = _make_store(ttl_seconds=100, max_sessions=2)
+    store, redis_mock = _make_store(ttl_seconds=100, max_sessions=2, max_sessions_per_caller=None)
     session, serialized = _make_old_serialized_session(store)
     redis_mock.get.return_value = serialized
     order = _record_call_order(redis_mock, ("set", "expire", "zadd"))
@@ -830,7 +841,7 @@ async def test_get_rescores_index_after_expire_at_patched_time():
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_update_rescores_index_after_expire_at_patched_time():
-    store, redis_mock = _make_store(ttl_seconds=100, max_sessions=2)
+    store, redis_mock = _make_store(ttl_seconds=100, max_sessions=2, max_sessions_per_caller=None)
     session, _ = _make_old_serialized_session(store)
     order = _record_call_order(redis_mock, ("set", "expire", "zadd"))
 
@@ -917,3 +928,332 @@ def test_session_index_key_is_outside_scan_namespace():
     store, _ = _make_store()
 
     assert not store._index_key().startswith("mcp:session:")
+
+
+# ---------------------------------------------------------------------------
+# Per-caller session limit
+# ---------------------------------------------------------------------------
+
+
+def _owner_key(owner: str) -> str:
+    return "mcp:session-owner:" + hashlib.sha256(owner.encode(errors="surrogatepass")).hexdigest()
+
+
+def _owned_session(owner: str | None, session_id: str = "sess-owned") -> Session:
+    session = _make_session(session_id)
+    session.owner = owner
+    return session
+
+
+def _owner_calls(mock_calls: list) -> list:
+    return [c for c in mock_calls if c.args and str(c.args[0]).startswith("mcp:session-owner:")]
+
+
+def _bind_results(added: int, count: int) -> list[object]:
+    """Pipeline results for update() with the default index: set, expire, index zadd, then owner commands."""
+    return [True, True, 1, 0, added, count, True]
+
+
+@pytest.mark.unit
+def test_init_defaults_redis_max_sessions_per_caller_to_1000():
+    """The default per-caller limit is 1,000 at the default max_sessions."""
+    store, _ = _make_store()
+
+    assert store.max_sessions_per_caller == 1000
+
+
+@pytest.mark.unit
+def test_init_redis_per_caller_is_none_without_max_sessions():
+    """max_sessions=None resolves the per-caller default to None."""
+    store, _ = _make_store(max_sessions=None)
+
+    assert store.max_sessions_per_caller is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, "3", 10_000, 10_001])
+def test_init_rejects_bad_redis_max_sessions_per_caller(value: object):
+    """Non-positive, non-int, or >= max_sessions values raise ValueError."""
+    with pytest.raises(ValueError, match=r"RedisSessionStore\.max_sessions_per_caller"):
+        _make_store(max_sessions_per_caller=value)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_makes_no_owner_key_call():
+    """create() leaves the session unbound: no call touches an owner key."""
+    store, redis_mock = _make_store()
+
+    await store.create("2025-06-18", {}, {})
+
+    calls = _owner_calls(redis_mock.method_calls) + _owner_calls(_pipe(redis_mock).method_calls)
+    assert calls == []
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_first_binding_sends_owner_commands():
+    """update() adds ZREMRANGEBYSCORE, ZADD, ZCARD and EXPIRE on the hashed owner key."""
+    store, redis_mock = _make_store()
+    pipe = _pipe(redis_mock)
+    pipe.execute.return_value = _bind_results(1, 1)
+    key = _owner_key("alice")
+
+    await store.update(_owned_session("alice"))
+
+    assert pipe.zremrangebyscore.call_args.args[0] == key
+    assert pipe.zadd.call_args_list[-1].args[0] == key
+    assert pipe.zcard.call_args.args == (key,)
+    assert pipe.expire.call_args_list[-1].args == (key, 7200)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_anonymous_owner_uses_anonymous_key():
+    """An owner of None maps to mcp:session-owner:anonymous."""
+    store, redis_mock = _make_store()
+    pipe = _pipe(redis_mock)
+    pipe.execute.return_value = _bind_results(1, 1)
+
+    await store.update(_owned_session(None))
+
+    assert pipe.zcard.call_args.args == ("mcp:session-owner:anonymous",)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_refuses_new_binding_over_limit_and_cleans_up():
+    """A new binding that exceeds the limit raises -32000 after removing the session everywhere."""
+    store, redis_mock = _make_store(max_sessions_per_caller=3)
+    pipe = _pipe(redis_mock)
+    pipe.execute.side_effect = [_bind_results(1, 4), [1, 1, 1, 1]]
+    key = _owner_key("alice")
+
+    with pytest.raises(MCPError) as excinfo:
+        await store.update(_owned_session("alice", "sid-1"))
+
+    assert excinfo.value.code == -32000
+    assert "for this caller" in excinfo.value.message
+    pipe.zrem.assert_any_call(key, "sid-1")
+    pipe.zrem.assert_any_call("mcp:session-index", "sid-1")
+    pipe.delete.assert_any_call("mcp:session:sid-1", "mcp:queue:sid-1")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_binding_pipelines_are_transactional():
+    """The bind pipeline stays a MULTI/EXEC transaction so concurrent bindings cannot overshoot."""
+    store, redis_mock = _make_store(max_sessions_per_caller=3)
+    pipe = _pipe(redis_mock)
+    pipe.execute.side_effect = [_bind_results(1, 4), [1, 1, 1, 1]]
+
+    with pytest.raises(MCPError):
+        await store.update(_owned_session("alice", "sid-1"))
+
+    assert redis_mock.pipeline.call_args_list == [call(), call()]
+    names = [c[0] for c in pipe.mock_calls]
+    bind = names[: names.index("execute")]
+    assert bind == ["set", "expire", "zadd", "zremrangebyscore", "zadd", "zcard", "expire"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_accepts_new_binding_at_limit():
+    """A new binding that brings the owner's count to exactly the limit is accepted."""
+    store, redis_mock = _make_store(max_sessions_per_caller=3)
+    pipe = _pipe(redis_mock)
+    pipe.execute.return_value = _bind_results(1, 3)
+
+    await store.update(_owned_session("alice"))
+
+    assert pipe.execute.await_count == 1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_refuses_over_limit_without_max_sessions():
+    """Without the index, the shorter pipeline still refuses and cleanup skips the index."""
+    store, redis_mock = _make_store(max_sessions=None, max_sessions_per_caller=3)
+    pipe = _pipe(redis_mock)
+    pipe.execute.side_effect = [[True, True, 0, 1, 4, True], [1, 1]]
+
+    with pytest.raises(MCPError) as excinfo:
+        await store.update(_owned_session("alice", "sid-5"))
+
+    assert excinfo.value.code == -32000
+    pipe.zrem.assert_called_once_with(_owner_key("alice"), "sid-5")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_accepts_at_limit_without_max_sessions():
+    """Without the index, a binding at exactly the limit is accepted."""
+    store, redis_mock = _make_store(max_sessions=None, max_sessions_per_caller=3)
+    pipe = _pipe(redis_mock)
+    pipe.execute.return_value = [True, True, 0, 1, 3, True]
+
+    await store.update(_owned_session("alice"))
+
+    assert pipe.execute.await_count == 1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_after_get_binding_is_not_refused():
+    """A get() before the first update() binds the session, so that update() is not refused."""
+    store, redis_mock = _make_store(max_sessions_per_caller=3)
+    session = _owned_session("alice", "sid-6")
+    redis_mock.get.return_value = store._serialize(session)
+    pipe = _pipe(redis_mock)
+
+    await store.get("sid-6")
+    pipe.execute.return_value = _bind_results(0, 9)
+    await store.update(session)
+
+    assert redis_mock.delete.await_count == 0
+    pipe.zrem.assert_not_called()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_refusal_cleanup_failure_raises_internal_error():
+    """If the refusal cleanup fails, update() raises -32603 instead of -32000."""
+    store, redis_mock = _make_store(max_sessions_per_caller=3)
+    pipe = _pipe(redis_mock)
+    pipe.execute.side_effect = [_bind_results(1, 4), ConnectionError("down")]
+
+    with pytest.raises(MCPError) as excinfo:
+        await store.update(_owned_session("alice"))
+
+    assert excinfo.value.code == -32603
+    assert excinfo.value.message == "Redis error updating session"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_already_bound_session_is_never_refused():
+    """ZADD returning 0 means the session was already bound, so no refusal even over the limit."""
+    store, redis_mock = _make_store(max_sessions_per_caller=3)
+    _pipe(redis_mock).execute.return_value = _bind_results(0, 9)
+
+    await store.update(_owned_session("alice"))
+
+    assert _pipe(redis_mock).execute.await_count == 1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_adds_owner_key_with_index_score_and_expire():
+    """get() ZADDs the owner key with the same score as the index entry, plus EXPIRE."""
+    store, redis_mock = _make_store()
+    redis_mock.get.return_value = store._serialize(_owned_session("alice", "sid-2"))
+    pipe = _pipe(redis_mock)
+    key = _owner_key("alice")
+
+    await store.get("sid-2")
+
+    zadds = {c.args[0]: c.args[1] for c in pipe.zadd.call_args_list}
+    assert zadds[key] == zadds["mcp:session-index"]
+    assert call_args_has(pipe.expire.call_args_list, (key, 7200))
+    pipe.zremrangebyscore.assert_not_called()
+
+
+def call_args_has(calls: list, args: tuple) -> bool:
+    """Return True when any recorded call used exactly these positional args."""
+    return any(c.args == args for c in calls)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_delete_gets_owner_then_removes_owner_entry():
+    """delete() reads the session to find its owner, then ZREMs the owner key entry."""
+    store, redis_mock = _make_store()
+    redis_mock.get.return_value = store._serialize(_owned_session("alice", "sid-3"))
+
+    await store.delete("sid-3")
+
+    redis_mock.get.assert_awaited_once_with("mcp:session:sid-3")
+    redis_mock.zrem.assert_any_await(_owner_key("alice"), "sid-3")
+    redis_mock.zrem.assert_any_await("mcp:session-index", "sid-3")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_delete_absent_session_sends_no_owner_zrem():
+    """delete() of a missing key raises nothing and skips the owner ZREM."""
+    store, redis_mock = _make_store()
+    redis_mock.get.return_value = None
+
+    await store.delete("gone")
+
+    redis_mock.delete.assert_awaited_once()
+    assert _owner_calls(redis_mock.zrem.call_args_list) == []
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", ["not json", "[1, 2]", '{"owner": 7}', b"\xff\xfe"])
+async def test_delete_unreadable_record_still_deletes_and_skips_owner_zrem(raw: object):
+    """A record whose owner cannot be read is still deleted without an error or owner ZREM."""
+    store, redis_mock = _make_store()
+    redis_mock.get.return_value = raw
+
+    await store.delete("sid-7")
+
+    redis_mock.delete.assert_awaited_once_with("mcp:session:sid-7", "mcp:queue:sid-7")
+    assert _owner_calls(redis_mock.zrem.call_args_list) == []
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_delete_reads_owner_from_record_deserialize_rejects():
+    """delete() needs only the owner field, so a record missing other fields still cleans the owner set."""
+    store, redis_mock = _make_store()
+    redis_mock.get.return_value = '{"owner": "alice"}'
+
+    await store.delete("sid-8")
+
+    redis_mock.zrem.assert_any_await(_owner_key("alice"), "sid-8")
+    redis_mock.delete.assert_awaited_once()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_delete_owner_zrem_failure_keeps_session_key():
+    """If the owner ZREM fails, delete() raises -32603 before deleting the session key."""
+    store, redis_mock = _make_store()
+    redis_mock.get.return_value = store._serialize(_owned_session("alice", "sid-9"))
+    redis_mock.zrem = AsyncMock(side_effect=ConnectionError("down"))
+
+    with pytest.raises(MCPError) as excinfo:
+        await store.delete("sid-9")
+
+    assert excinfo.value.code == -32603
+    redis_mock.delete.assert_not_awaited()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_limit_none_sends_no_owner_commands_and_no_delete_get():
+    """With the limit disabled, write paths touch no owner key and delete() does not GET."""
+    store, redis_mock = _make_store(max_sessions_per_caller=None)
+    pipe = _pipe(redis_mock)
+    redis_mock.get.return_value = store._serialize(_owned_session("alice", "sid-4"))
+
+    await store.update(_owned_session("alice", "sid-4"))
+    await store.get("sid-4")
+    redis_mock.get.reset_mock()
+    await store.delete("sid-4")
+
+    redis_mock.get.assert_not_called()
+    assert _owner_calls(pipe.method_calls) == []
+    assert _owner_calls(redis_mock.zrem.call_args_list) == []
+
+
+@pytest.mark.unit
+def test_owner_key_prefix_never_matches_session_scan():
+    """Owner keys must not start with mcp:session: so session SCANs skip them."""
+    store, _ = _make_store()
+
+    assert not store._owner_key("alice").startswith("mcp:session:")
+    assert not store._owner_key(None).startswith("mcp:session:")

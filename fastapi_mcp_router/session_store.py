@@ -6,6 +6,7 @@ and a bounded message queue for server-to-client notifications.
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -14,6 +15,7 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from enum import Enum
 from typing import Protocol, runtime_checkable
 
 from fastapi_mcp_router.exceptions import MCPError
@@ -32,6 +34,9 @@ class _AsyncRedisPipeline(Protocol):
     def set(self, name: str, value: str) -> object: ...
     def expire(self, name: str, time: int) -> object: ...
     def zadd(self, name: str, mapping: dict[str, float]) -> object: ...
+    def zremrangebyscore(self, name: str, min: float | str, max: float | str) -> object: ...
+    def zcard(self, name: str) -> object: ...
+    def zrem(self, name: str, *values: str) -> object: ...
     async def execute(self) -> list[object]: ...
 
 
@@ -312,6 +317,71 @@ def _validate_positive_limit(class_name: str, name: str, value: object) -> None:
         raise ValueError(f"{class_name}.{name} must be a positive int or None.")
 
 
+class _Unset(Enum):
+    """Single-member sentinel meaning max_sessions_per_caller was not passed."""
+
+    UNSET = "unset"
+
+
+_UNSET = _Unset.UNSET
+
+
+def _resolve_max_sessions_per_caller(
+    class_name: str,
+    max_sessions: int | None,
+    max_sessions_per_caller: int | _Unset | None,
+) -> int | None:
+    """Validate the session limits and resolve the effective per-caller limit.
+
+    Unset resolves to max(1, max_sessions // 10) when max_sessions is an int,
+    else None. An explicit value must be a positive int or None and, when both
+    are ints, strictly below max_sessions.
+
+    Args:
+        class_name: Store class name, used in error messages.
+        max_sessions: The store-wide session cap, or None for unlimited.
+        max_sessions_per_caller: The explicit per-caller limit, or the unset sentinel.
+
+    Returns:
+        The effective per-caller limit, or None for unlimited.
+
+    Raises:
+        ValueError: If a limit is not a positive int or None, or an explicit
+            max_sessions_per_caller is not less than max_sessions.
+    """
+    _validate_positive_limit(class_name, "max_sessions", max_sessions)
+    if max_sessions_per_caller is _UNSET:
+        return None if max_sessions is None else max(1, max_sessions // 10)
+    _validate_positive_limit(class_name, "max_sessions_per_caller", max_sessions_per_caller)
+    if max_sessions is not None and max_sessions_per_caller is not None and max_sessions_per_caller >= max_sessions:
+        raise ValueError(
+            f"{class_name}.max_sessions_per_caller must be less than max_sessions (default {_DEFAULT_MAX_SESSIONS})."
+        )
+    return max_sessions_per_caller
+
+
+def _stored_owner(raw: str | bytes) -> str | _Unset | None:
+    """Return the owner in a stored session record, or _UNSET when it cannot be read.
+
+    Reads only the owner field, so a record that _deserialize would reject still
+    yields its owner when that field is a str or None.
+
+    Args:
+        raw: The serialized session record from Redis.
+
+    Returns:
+        The owner string, None for an anonymous session, or _UNSET when the record
+        is not JSON, not an object, or holds an owner that is not a str or None.
+    """
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        logger.warning("Unreadable session record; skipping owner cleanup")
+        return _UNSET
+    owner = data.get("owner") if isinstance(data, dict) else _UNSET
+    return owner if owner is None or isinstance(owner, str) else _UNSET
+
+
 class InMemorySessionStore(SessionStore):
     """In-memory SessionStore with TTL-based expiration.
 
@@ -326,17 +396,18 @@ class InMemorySessionStore(SessionStore):
     MCPError (-32000) if it is still full. Every live entry counts, including
     subscriptions/listen sessions.
 
-    When max_sessions_per_caller is set, the first update() of a session binds it.
+    The first update() of a session binds it when max_sessions_per_caller is not None.
     The binding counts the other live bound sessions with the same owner (owner
     None is one shared anonymous caller); if that count has reached the limit,
     update() removes the session and raises MCPError (-32000). Later update()
     calls of a bound session are never refused, and sessions that were created
     but never updated do not count. Deleting or expiring a session unbinds it;
     an update() that stores it again is a new binding, checked like a first update().
-    The limit must be strictly below max_sessions (default 10000) unless
-    max_sessions is None; max_sessions_per_caller >= 10000 without max_sessions
-    raises ValueError. create() does not enforce it, since the owner is bound
-    after creation.
+    max_sessions_per_caller defaults to max(1, max_sessions // 10), which is 1,000
+    at the default max_sessions, or None when max_sessions is None; pass None to
+    opt out of the limit. An explicit limit must be strictly below max_sessions
+    (default 10000) unless max_sessions is None, else ValueError. create() does
+    not enforce it, since the owner is bound after creation.
 
     The per-caller limit is a fairness control, not an abuse boundary. Without an
     auth_validator any non-empty X-API-Key or Bearer value is a new caller identity,
@@ -345,7 +416,8 @@ class InMemorySessionStore(SessionStore):
     Attributes:
         ttl_seconds: Seconds of inactivity before a session expires.
         max_sessions: Maximum number of live sessions (default 10000), or None for unlimited.
-        max_sessions_per_caller: Maximum live sessions per owner, or None for unlimited.
+        max_sessions_per_caller: Maximum live sessions per owner (derived default
+            max(1, max_sessions // 10)), or None for unlimited.
 
     Example::
 
@@ -359,7 +431,7 @@ class InMemorySessionStore(SessionStore):
         self,
         ttl_seconds: int = 3600,
         max_sessions: int | None = _DEFAULT_MAX_SESSIONS,
-        max_sessions_per_caller: int | None = None,
+        max_sessions_per_caller: int | _Unset | None = _UNSET,
     ) -> None:
         """Initialize the store with a configurable TTL and optional capacity limits.
 
@@ -367,22 +439,18 @@ class InMemorySessionStore(SessionStore):
             ttl_seconds: Inactivity TTL in seconds (default 3600).
             max_sessions: Maximum live sessions (default 10000); None is unlimited.
             max_sessions_per_caller: Maximum live sessions bound to one owner, enforced
-                when update() first binds a session; None (default) is unlimited.
+                when update() first binds a session. Defaults to max(1, max_sessions // 10)
+                (1,000 at the default max_sessions), or None when max_sessions is None;
+                pass None for unlimited.
 
         Raises:
             ValueError: If max_sessions or max_sessions_per_caller is not a positive int
                 or None, or if max_sessions_per_caller is not less than max_sessions.
         """
-        _validate_positive_limit("InMemorySessionStore", "max_sessions", max_sessions)
-        _validate_positive_limit("InMemorySessionStore", "max_sessions_per_caller", max_sessions_per_caller)
-        if max_sessions is not None and max_sessions_per_caller is not None and max_sessions_per_caller >= max_sessions:
-            raise ValueError(
-                "InMemorySessionStore.max_sessions_per_caller must be less than max_sessions "
-                f"(default {_DEFAULT_MAX_SESSIONS})."
-            )
+        resolved = _resolve_max_sessions_per_caller("InMemorySessionStore", max_sessions, max_sessions_per_caller)
         self.ttl_seconds = ttl_seconds
         self.max_sessions = max_sessions
-        self.max_sessions_per_caller = max_sessions_per_caller
+        self.max_sessions_per_caller = resolved
         self._sessions: dict[str, Session] = {}
         self._bound: dict[str, str | None] = {}
         self._bound_by_owner: dict[str | None, set[str]] = {}
@@ -496,7 +564,7 @@ class InMemorySessionStore(SessionStore):
             session: Session object with updated fields.
 
         Raises:
-            MCPError: With code -32000 when max_sessions_per_caller is set, the session
+            MCPError: With code -32000 when max_sessions_per_caller is not None, the session
                 is not bound (its first update() after create(), or one after it was deleted
                 or expired), and its owner already has that many live bound
                 sessions; the session is removed first.
@@ -646,9 +714,31 @@ class RedisSessionStore(SessionStore):
     the rest, and refuses a new session at the cap. The cap is soft: the count and
     the insert are not atomic, so concurrent creates can overshoot slightly.
 
+    max_sessions_per_caller defaults to max(1, max_sessions // 10), which is 1,000
+    at the default max_sessions, or None when max_sessions is None; pass None to
+    opt out of the limit. When max_sessions_per_caller is not None, a sorted set per owner at
+    ``mcp:session-owner:{sha256(owner)}`` (``mcp:session-owner:anonymous`` for
+    owner None) scores each bound session id by its key's expiry time. create()
+    binds nothing; the first update() of a session binds it and, if that makes
+    the owner's live count exceed the limit, removes the session and raises
+    MCPError (-32000). Later update() calls of a bound session are never refused.
+    get() re-adds the session to its owner set so sessions created before the
+    limit existed are counted on first read; a get() before the first update()
+    therefore binds the session without the limit check, and that update() is
+    not refused (the router always calls update() right after create()).
+    delete() reads the session first to
+    find its owner and removes the owner entry, two extra round trips. On standalone Redis the prune, ZADD and
+    ZCARD run in one MULTI/EXEC transaction, so concurrent bindings cannot
+    overshoot: a binding never succeeds past the limit. The refused entry counts
+    until it is removed (one more round trip), so a concurrent binding in that
+    window can be refused even though it would have fit. On Redis Cluster the
+    pipelines are not transactional, so the per-owner limit is soft there and
+    concurrent bindings can overshoot slightly.
+
     Attributes:
         ttl_seconds: Seconds until a session key expires in Redis.
         max_sessions: Maximum live sessions (default 10000), or None for unlimited.
+        max_sessions_per_caller: Maximum live sessions per owner, or None for unlimited.
 
     Example::
 
@@ -665,6 +755,7 @@ class RedisSessionStore(SessionStore):
         redis_client: object,
         ttl_seconds: int = 7200,
         max_sessions: int | None = _DEFAULT_MAX_SESSIONS,
+        max_sessions_per_caller: int | _Unset | None = _UNSET,
     ) -> None:
         """Initialize with an existing async Redis connection.
 
@@ -672,20 +763,30 @@ class RedisSessionStore(SessionStore):
             redis_client: A ``redis.asyncio.Redis`` instance (already connected).
             ttl_seconds: Session key TTL in seconds (default 7200).
             max_sessions: Maximum live sessions (default 10000); None is unlimited.
+            max_sessions_per_caller: Maximum live sessions bound to one owner. Defaults to
+                max(1, max_sessions // 10), or None when max_sessions is None; pass None
+                for unlimited.
 
         Raises:
             RuntimeError: If redis.asyncio is not installed.
-            ValueError: If max_sessions is not a positive int or None.
+            ValueError: If max_sessions or max_sessions_per_caller is not a positive int
+                or None, or if max_sessions_per_caller is not less than max_sessions.
         """
         if _aioredis_runtime is None:
             raise RuntimeError("redis-py is required for RedisSessionStore. Install it with: pip install redis")
-        _validate_positive_limit("RedisSessionStore", "max_sessions", max_sessions)
+        resolved = _resolve_max_sessions_per_caller("RedisSessionStore", max_sessions, max_sessions_per_caller)
         self._redis: _AsyncRedisClient = redis_client  # type: ignore[assignment]  # ty:ignore[invalid-assignment]
         self.ttl_seconds = ttl_seconds
         self.max_sessions = max_sessions
+        self.max_sessions_per_caller = resolved
 
     def _session_key(self, session_id: str) -> str:
         return f"mcp:session:{session_id}"
+
+    def _owner_key(self, owner: str | None) -> str:
+        if owner is None:
+            return "mcp:session-owner:anonymous"
+        return "mcp:session-owner:" + hashlib.sha256(owner.encode(errors="surrogatepass")).hexdigest()
 
     def _queue_key(self, session_id: str) -> str:
         return f"mcp:queue:{session_id}"
@@ -693,15 +794,50 @@ class RedisSessionStore(SessionStore):
     def _index_key(self) -> str:
         return "mcp:session-index"
 
-    async def _write_session(self, session: Session) -> None:
-        """Persist the session, refresh its TTL, and, with a cap, its index score in one round trip."""
+    async def _write_session(self, session: Session, *, track_owner: bool = True, enforce_limit: bool = False) -> None:
+        """Persist the session and refresh its TTL and index score in one round trip.
+
+        With a per-caller limit and track_owner, the same pipeline also adds the session to
+        its owner set. With enforce_limit it first prunes expired owner entries and counts
+        the set; a new binding past the limit is removed and refused.
+
+        Raises:
+            MCPError: -32000 when enforce_limit refuses a new binding; -32603 if cleanup fails.
+        """
         session_key = self._session_key(session.session_id)
+        expires_at = time.time() + self.ttl_seconds
+        limit = self.max_sessions_per_caller
+        owner_key = self._owner_key(session.owner)
+        track = limit is not None and track_owner
         pipe = self._redis.pipeline()
         pipe.set(session_key, self._serialize(session))
         pipe.expire(session_key, self.ttl_seconds)
         if self.max_sessions is not None:
-            pipe.zadd(self._index_key(), {session.session_id: time.time() + self.ttl_seconds})
-        await pipe.execute()
+            pipe.zadd(self._index_key(), {session.session_id: expires_at})
+        if track and enforce_limit:
+            pipe.zremrangebyscore(owner_key, "-inf", time.time())
+        if track:
+            pipe.zadd(owner_key, {session.session_id: expires_at})
+        if track and enforce_limit:
+            pipe.zcard(owner_key)
+        if track:
+            pipe.expire(owner_key, self.ttl_seconds)
+        results = await pipe.execute()
+        if track and enforce_limit and limit is not None and results[-3] == 1 and int(results[-2]) > limit:  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]
+            await self._refuse_binding(session.session_id, owner_key)
+
+    async def _refuse_binding(self, session_id: str, owner_key: str) -> None:
+        """Remove a session that exceeded the per-caller limit, then raise -32000."""
+        try:
+            pipe = self._redis.pipeline()
+            pipe.zrem(owner_key, session_id)
+            pipe.delete(self._session_key(session_id), self._queue_key(session_id))
+            if self.max_sessions is not None:
+                pipe.zrem(self._index_key(), session_id)
+            await pipe.execute()
+        except Exception as e:
+            raise _redis_error("updating session", e) from e
+        raise MCPError(code=-32000, message="Too many active sessions for this caller")
 
     async def _reserve_slot(self) -> None:
         """Prune expired index entries and refuse a new session at the cap."""
@@ -768,7 +904,7 @@ class RedisSessionStore(SessionStore):
         try:
             if self.max_sessions is not None:
                 await self._reserve_slot()
-            await self._write_session(session)
+            await self._write_session(session, track_owner=False)
         except MCPError:
             raise
         except Exception as e:
@@ -779,7 +915,8 @@ class RedisSessionStore(SessionStore):
         """Retrieve a session from Redis, returning None if absent or expired.
 
         Updates last_activity when the session is found, refreshes the key TTL,
-        and, with max_sessions set, refreshes the session's index score.
+        and, with max_sessions set, refreshes the session's index score. With a
+        per-caller limit it also adds the session to its owner set.
 
         Args:
             session_id: UUID4 string identifying the session.
@@ -828,20 +965,29 @@ class RedisSessionStore(SessionStore):
         """Persist changes to an existing session in Redis.
 
         Refreshes the key TTL and, with max_sessions set, the session's index score.
+        With a per-caller limit, a new binding past the limit removes the session.
 
         Args:
             session: Session object with updated fields to persist.
 
         Raises:
-            MCPError: -32603 if the Redis operation fails.
+            MCPError: -32000 when a new binding exceeds max_sessions_per_caller;
+                -32603 if the Redis operation (or the refusal cleanup) fails.
         """
         try:
-            await self._write_session(session)
+            await self._write_session(session, enforce_limit=True)
+        except MCPError:
+            raise
         except Exception as e:
             raise _redis_error("updating session", e) from e
 
     async def delete(self, session_id: str) -> None:
         """Remove a session and its message queue from Redis.
+
+        With a per-caller limit it first reads the session to find its owner and
+        removes it from the owner set before deleting the key, so a failure leaves
+        the session intact for a retry. An absent session, or a record whose owner
+        cannot be read, skips that step and is still deleted.
 
         Args:
             session_id: UUID4 string identifying the session to delete.
@@ -850,6 +996,11 @@ class RedisSessionStore(SessionStore):
             MCPError: -32603 if the Redis operation fails.
         """
         try:
+            if self.max_sessions_per_caller is not None:
+                raw = await self._redis.get(self._session_key(session_id))
+                owner = _UNSET if raw is None else _stored_owner(raw)
+                if owner is not _UNSET:
+                    await self._redis.zrem(self._owner_key(owner), session_id)
             await self._redis.delete(
                 self._session_key(session_id),
                 self._queue_key(session_id),
