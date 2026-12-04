@@ -34,6 +34,19 @@ _FILE_SIZE_LIMIT = 10 * 1024 * 1024  # 10 MB in bytes
 _MAX_URI_LENGTH = 2048
 
 
+def _check_uri_length(uri: str) -> None:
+    """Reject a resource URI longer than the cap, without echoing it.
+
+    Args:
+        uri: The resource URI from a request.
+
+    Raises:
+        MCPError: -32602 if the URI is longer than 2,048 characters.
+    """
+    if len(uri) > _MAX_URI_LENGTH:
+        raise MCPError(code=-32602, message=f"Resource URI exceeds {_MAX_URI_LENGTH} characters")
+
+
 def _is_type_or_contains_type(annotation: object, target_type: type, type_name: str) -> bool:
     """Check if annotation is target_type or contains it in a Union.
 
@@ -272,7 +285,8 @@ def _compile_uri_template(uri_template: str) -> tuple[list[str], re.Pattern]:
     Raises:
         ValueError: If a brace remains outside a simple {name} placeholder
             (e.g. operator expansion like {+path}, or an unbalanced brace),
-            or if two placeholders share a path segment (no "/" between them).
+            or if two placeholders share a path segment (no "/" between them),
+            a placeholder name is not a valid identifier, or a name repeats.
 
     Example:
         >>> names, pattern = _compile_uri_template("docs://{slug}")
@@ -291,8 +305,12 @@ def _compile_uri_template(uri_template: str) -> tuple[list[str], re.Pattern]:
         literals.append(literal)
         regex_parts.append(re.escape(literal))
         param_name = match.group(1)
+        if not param_name.isidentifier():
+            raise ValueError(f"Unsupported URI template {uri_template!r}: invalid placeholder name {param_name!r}")
+        if param_name in param_names:
+            raise ValueError(f"Unsupported URI template {uri_template!r}: duplicate placeholder name {param_name!r}")
         param_names.append(param_name)
-        regex_parts.append(f"(?P<{param_name}>[^/]+)")
+        regex_parts.append(f"(?P<{param_name}>[^/\\n]+)")
         last_end = match.end()
 
     # Append any remaining literal suffix
@@ -723,13 +741,13 @@ class ResourceRegistry:
                 )
             )
 
-        for _prefix, provider in self._providers:
+        for prefix, provider in self._providers:
             try:
                 result.extend(provider.list_resources())
             except MCPError:
                 raise
             except Exception as e:
-                logger.exception("Provider list_resources failed for prefix %s", _prefix)
+                logger.exception("Provider list_resources failed for prefix %s", prefix)
                 raise MCPError(code=-32603, message="Provider list_resources failed") from e
 
         return result
@@ -786,8 +804,7 @@ class ResourceRegistry:
             >>> contents = await registry.read_resource("docs://readme")
             >>> print(contents.text)
         """
-        if len(uri) > _MAX_URI_LENGTH:
-            raise MCPError(code=-32602, message=f"Resource URI exceeds {_MAX_URI_LENGTH} characters")
+        _check_uri_length(uri)
 
         # Try function-based handlers first
         for defn in self._handlers:

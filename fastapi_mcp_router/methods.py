@@ -549,7 +549,7 @@ async def _tool_result_wire(
     """
     # Stateful generator: collect all yielded items into a list for the POST response
     if use_stateful_streaming and hasattr(result, "__aiter__"):
-        collected = await registry._collect_generator(cast(AsyncGenerator[dict], result))
+        collected = await registry._collect_generator(cast(AsyncGenerator[dict], result), tool_name)
         stateful_tool = registry.get_tool(tool_name)
         if stateful_tool is not None and stateful_tool.output_schema is not None:
             return _gate_structured_content(_structured_result(collected), negotiated_version)

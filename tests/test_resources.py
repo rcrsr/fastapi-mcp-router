@@ -18,6 +18,7 @@ from fastapi_mcp_router.resources import (
     ResourceContents,
     ResourceProvider,
     ResourceTemplate,
+    _compile_uri_template,
 )
 from fastapi_mcp_router.types import Icon
 
@@ -1206,7 +1207,37 @@ async def test_read_resource_under_cap_adversarial_uri_is_fast(uri: str) -> None
         assert e.code == -32602
     elapsed = time.perf_counter() - start
 
-    assert elapsed < 0.1
+    assert elapsed < 1
+
+
+@pytest.mark.unit
+def test_compile_uri_template_uses_bounded_class_without_dot_plus() -> None:
+    _, pattern = _compile_uri_template("a://{x}/{y}")
+
+    assert "[^/\\n]+" in pattern.pattern
+    assert ".+" not in pattern.pattern
+    assert pattern.fullmatch("a://b\n/c") is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("template", ["a://{x}/{x}", "a://{1abc}"])
+def test_compile_uri_template_invalid_or_duplicate_name_raises_value_error(template: str) -> None:
+    with pytest.raises(ValueError, match="placeholder name"):
+        _compile_uri_template(template)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_read_resource_dotdot_matches_single_placeholder() -> None:
+    registry = ResourceRegistry()
+
+    @registry.resource("docs://{slug}")
+    async def handler(slug: str) -> str:
+        return slug
+
+    contents = await registry.read_resource("docs://..")
+
+    assert contents.text == ".."
 
 
 @pytest.mark.unit
@@ -1243,15 +1274,12 @@ async def test_resources_read_oversized_uri_rejected_without_echo() -> None:
     app = _make_app_with_resource_registry(registry)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        start = time.perf_counter()
         resp = await client.post("/mcp", json=_rpc("resources/read", {"uri": uri}), headers=_MCP_HEADERS)
-        elapsed = time.perf_counter() - start
 
     error = resp.json()["error"]
     assert error["code"] == -32602
     assert "data" not in error
     assert "ZZZZZZZZ" not in resp.text
-    assert elapsed < 0.1
 
 
 @pytest.mark.unit

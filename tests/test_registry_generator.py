@@ -147,6 +147,7 @@ async def test_call_generator_exception_raises_tool_error(caplog):
     assert str(exc_info.value.__cause__) == "mid-stream failure"
     logged = [r for r in caplog.records if r.name == "fastapi_mcp_router.registry" and r.exc_info]
     assert logged
+    assert "exploding_gen" in logged[0].getMessage()
 
 
 @pytest.mark.unit

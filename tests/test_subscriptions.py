@@ -336,3 +336,28 @@ async def test_subscription_limit_100_enforced() -> None:
     session = await store.get(session_id)
     assert session is not None
     assert len(session.subscriptions) == 100, f"Expected 100 subscriptions, got {len(session.subscriptions)}"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["resources/subscribe", "resources/unsubscribe"])
+async def test_subscription_methods_reject_oversized_uri_without_echo(method: str) -> None:
+    store = InMemorySessionStore()
+    app = _make_stateful_app(store)
+    uri = "file:///" + "Z" * 3000
+
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        session_id = await _initialize_session(client)
+        resp = await client.post(
+            "/mcp",
+            json=_rpc(method, {"uri": uri}),
+            headers={**_HEADERS, "Mcp-Session-Id": session_id},
+        )
+
+    error = resp.json()["error"]
+    assert error["code"] == -32602
+    assert "ZZZZZZZZ" not in resp.text
+    session = await store.get(session_id)
+    assert session is not None
+    assert session.subscriptions == set()

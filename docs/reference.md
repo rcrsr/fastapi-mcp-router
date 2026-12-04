@@ -652,7 +652,7 @@ Returns provider resources and function-based resources with static URIs. Handle
 async ResourceRegistry.read_resource(uri: str) -> ResourceContents
 ```
 
-Dispatches to the matching handler or provider. Returns `ResourceContents`. Raises `MCPError(-32602)` when the URI is longer than 2,048 characters.
+Dispatches to the matching handler or provider. Returns `ResourceContents`. Raises `MCPError(-32602)` when the URI is longer than 2,048 characters; `resources/subscribe`, `resources/unsubscribe`, and `subscriptions/listen` `resourceSubscriptions` apply the same cap.
 
 #### subscribe() / unsubscribe()
 

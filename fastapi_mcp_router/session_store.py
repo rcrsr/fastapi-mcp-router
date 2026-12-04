@@ -51,6 +51,11 @@ class _AsyncRedisClient(Protocol):
 logger = logging.getLogger("fastapi_mcp_router.session")
 
 
+_QUEUE_MAX = 1000
+_SUBSCRIPTIONS_MAX = 100
+_SCAN_MGET_CHUNK_SIZE = 500
+
+
 def _redis_error(operation: str, exc: BaseException) -> MCPError:
     """Log a Redis failure with its traceback and build a sanitized protocol error.
 
@@ -66,11 +71,6 @@ def _redis_error(operation: str, exc: BaseException) -> MCPError:
     """
     logger.error("Redis error %s", operation, exc_info=exc)
     return MCPError(code=-32603, message=f"Redis error {operation}")
-
-
-_QUEUE_MAX = 1000
-_SUBSCRIPTIONS_MAX = 100
-_SCAN_MGET_CHUNK_SIZE = 500
 
 
 @dataclass

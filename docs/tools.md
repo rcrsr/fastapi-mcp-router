@@ -83,7 +83,7 @@ When `output_schema` is set, `tools/call` returns both `structuredContent` and b
 - **`2025-11-25` and `2025-06-18`:** structured content must be an object. An `outputSchema` whose top-level `type` is not `object` is omitted from `tools/list`, and a non-object result is text only. A schema without `type` (`$ref`, `oneOf`) is kept.
 - **`2025-03-26`:** `outputSchema` and `structuredContent` are omitted, including on requests with no session and no version header.
 - **Generation:** The schema is never generated from the return annotation. A supplied `output_schema`, including `$defs` and `$ref`, is emitted unchanged.
-- **Strict JSON:** A result that is not strict JSON (NaN included) becomes an `isError: true` result.
+- **Strict JSON:** A result that is not strict JSON (NaN included) becomes an `isError: true` result. The message is the fixed `Tool result is not JSON-serializable`; the detail goes to the server log.
 
 ## Dependency Injection
 

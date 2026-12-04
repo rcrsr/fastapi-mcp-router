@@ -22,6 +22,7 @@ from fastapi_mcp_router.protocol import (
     json_rpc_error,
     json_rpc_response,
 )
+from fastapi_mcp_router.resources import _check_uri_length
 from fastapi_mcp_router.runtime_methods import _MethodsRuntime
 from fastapi_mcp_router.runtime_tasks import _TASKS_NOTIFICATION_METHOD
 from fastapi_mcp_router.session_store import SessionStore, _session_refresh_seconds
@@ -142,6 +143,11 @@ def _listen_notifications_rejection(request_id: object, notifications: dict) -> 
         return json_rpc_error(
             request_id, -32602, f"Subscription limit exceeded (max {session_store_module._SUBSCRIPTIONS_MAX})"
         )
+    try:
+        for uri in uris:
+            _check_uri_length(uri)
+    except MCPError as e:
+        return json_rpc_error(request_id, e.code, e.message)
     return None
 
 

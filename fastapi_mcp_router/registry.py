@@ -73,7 +73,8 @@ def _json_text(value: object) -> str:
     try:
         return json.dumps(value, allow_nan=False)
     except (TypeError, ValueError) as e:
-        raise ToolError(f"Tool result is not JSON-serializable: {e}") from e
+        logger.error("Tool result is not JSON-serializable: %s", e)
+        raise ToolError("Tool result is not JSON-serializable") from e
 
 
 def _structured_result(value: object) -> dict[str, object]:
@@ -1265,7 +1266,7 @@ class MCPToolRegistry:
             if tool.is_generator:
                 if stateful:
                     return tool.handler(**call_kwargs)
-                collected = await self._collect_generator(tool.handler(**call_kwargs))
+                collected = await self._collect_generator(tool.handler(**call_kwargs), name)
                 if tool.output_schema is not None:
                     return _structured_result(collected)
                 return collected
@@ -1406,6 +1407,7 @@ class MCPToolRegistry:
     async def _collect_generator(
         self,
         gen: AsyncGenerator[dict],
+        tool_name: str,
     ) -> list[dict]:
         """Iterate an AsyncGenerator tool, collecting yielded dicts into a list.
 
@@ -1414,6 +1416,7 @@ class MCPToolRegistry:
 
         Args:
             gen: AsyncGenerator produced by the tool handler call
+            tool_name: Name of the tool, used in the failure log
 
         Returns:
             List of dicts yielded by the generator (empty list if no yields)
@@ -1433,6 +1436,6 @@ class MCPToolRegistry:
         except ToolError:
             raise
         except Exception as e:
-            logger.error("Generator tool execution failed: %s", type(e).__name__, exc_info=True)
+            logger.error("Generator tool %s execution failed: %s", tool_name, type(e).__name__, exc_info=True)
             raise ToolError(message="Generator raised an exception") from e
         return results
