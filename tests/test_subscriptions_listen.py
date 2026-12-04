@@ -672,6 +672,20 @@ async def test_listen_stream_over_the_per_caller_limit_returns_429() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_listen_rejects_caller_past_per_caller_session_limit() -> None:
+    store = InMemorySessionStore(max_sessions_per_caller=1)
+    mcp, app, _ = _build(custom_store=store, max_streams=None)
+    async with _listening(mcp, app, {"toolsListChanged": True}):
+        response = await _post_listen(app, {"toolsListChanged": True})
+
+        assert response.status_code == 200
+        assert response.json()["error"]["code"] == -32000
+        assert "for this caller" in response.json()["error"]["message"]
+        assert len(await store.list_sessions()) == 1
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_listen_on_a_full_store_returns_32000_and_releases_the_slot() -> None:
     store = InMemorySessionStore(max_sessions=1)
     occupant = await store.create("2026-07-28", {}, {})

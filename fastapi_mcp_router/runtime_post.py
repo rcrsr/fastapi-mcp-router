@@ -394,7 +394,10 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             The new session id.
 
         Raises:
-            MCPError: When the store did not persist the owner.
+            MCPError: When the store did not persist the owner, or when update() refuses the
+                session (for example a per-caller session limit, code -32000). The created
+                session is deleted before the error propagates. Anonymous callers also go
+                through update() so a per-caller limit applies, but skip the owner check.
         """
         init_params = body.get("params", {})
         store_new = await store.create(
@@ -409,18 +412,18 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             )
         else:
             store_new.owner = caller
-            try:
-                await store.update(store_new)
-                persisted = await store.get(store_new.session_id)
-            except Exception:
-                await _delete_session_quietly(store, store_new.session_id)
-                raise
-            if persisted is None or persisted.owner != caller:
-                await _delete_session_quietly(store, store_new.session_id)
-                raise MCPError(
-                    code=-32603,
-                    message="Session store did not persist the session owner",
-                )
+        try:
+            await store.update(store_new)
+            persisted = await store.get(store_new.session_id) if caller is not None else None
+        except BaseException:
+            await _delete_session_quietly(store, store_new.session_id)
+            raise
+        if caller is not None and (persisted is None or persisted.owner != caller):
+            await _delete_session_quietly(store, store_new.session_id)
+            raise MCPError(
+                code=-32603,
+                message="Session store did not persist the session owner",
+            )
         logger.info("session_store: new session created via initialize: %s", store_new.session_id)
         return store_new.session_id
 

@@ -161,6 +161,9 @@ class SessionStore(ABC):
 
         Args:
             session: Session object with updated fields to persist.
+
+        Raises:
+            MCPError: When the update is refused (for example a per-caller session limit).
         """
         ...
 
@@ -241,6 +244,20 @@ def _session_refresh_seconds(store: SessionStore, ceiling: float) -> float:
 _FULL_STORE_SWEEP_SECONDS = 1.0
 
 
+def _validate_positive_limit(name: str, value: object) -> None:
+    """Raise ValueError unless ``value`` is None or a positive int (bool rejected).
+
+    Args:
+        name: InMemorySessionStore argument name, used in the error message.
+        value: The candidate limit.
+
+    Raises:
+        ValueError: If value is not a positive int or None.
+    """
+    if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value <= 0):
+        raise ValueError(f"InMemorySessionStore.{name} must be a positive int or None.")
+
+
 class InMemorySessionStore(SessionStore):
     """In-memory SessionStore with TTL-based expiration.
 
@@ -255,9 +272,24 @@ class InMemorySessionStore(SessionStore):
     MCPError (-32000) if it is still full. Every live entry counts, including
     subscriptions/listen sessions.
 
+    When max_sessions_per_caller is set, the first update() of a session binds it.
+    The binding counts the other live bound sessions with the same owner (owner
+    None is one shared anonymous caller); if that count has reached the limit,
+    update() removes the session and raises MCPError (-32000). Later update()
+    calls of a bound session are never refused, and sessions that were created
+    but never updated do not count. Deleting or expiring a session unbinds it;
+    an update() that stores it again is a new binding, checked like a first update().
+    The limit must be strictly below max_sessions when both are set. create()
+    does not enforce it, since the owner is bound after creation.
+
+    The per-caller limit is a fairness control, not an abuse boundary. Without an
+    auth_validator any non-empty X-API-Key or Bearer value is a new caller identity,
+    and callers with no identity share one anonymous bucket.
+
     Attributes:
         ttl_seconds: Seconds of inactivity before a session expires.
         max_sessions: Maximum number of live sessions, or None for unlimited.
+        max_sessions_per_caller: Maximum live sessions per owner, or None for unlimited.
 
     Example::
 
@@ -267,23 +299,34 @@ class InMemorySessionStore(SessionStore):
         assert found is not None
     """
 
-    def __init__(self, ttl_seconds: int = 3600, max_sessions: int | None = None) -> None:
-        """Initialize the store with a configurable TTL and optional capacity.
+    def __init__(
+        self,
+        ttl_seconds: int = 3600,
+        max_sessions: int | None = None,
+        max_sessions_per_caller: int | None = None,
+    ) -> None:
+        """Initialize the store with a configurable TTL and optional capacity limits.
 
         Args:
             ttl_seconds: Inactivity TTL in seconds (default 3600).
             max_sessions: Maximum live sessions; None (default) is unlimited.
+            max_sessions_per_caller: Maximum live sessions bound to one owner, enforced
+                when update() first binds a session; None (default) is unlimited.
 
         Raises:
-            ValueError: If max_sessions is not a positive int or None.
+            ValueError: If max_sessions or max_sessions_per_caller is not a positive int
+                or None, or if max_sessions_per_caller is not less than max_sessions.
         """
-        if max_sessions is not None and (
-            isinstance(max_sessions, bool) or not isinstance(max_sessions, int) or max_sessions <= 0
-        ):
-            raise ValueError("InMemorySessionStore.max_sessions must be a positive int or None.")
+        _validate_positive_limit("max_sessions", max_sessions)
+        _validate_positive_limit("max_sessions_per_caller", max_sessions_per_caller)
+        if max_sessions is not None and max_sessions_per_caller is not None and max_sessions_per_caller >= max_sessions:
+            raise ValueError("InMemorySessionStore.max_sessions_per_caller must be less than max_sessions.")
         self.ttl_seconds = ttl_seconds
         self.max_sessions = max_sessions
+        self.max_sessions_per_caller = max_sessions_per_caller
         self._sessions: dict[str, Session] = {}
+        self._bound: dict[str, str | None] = {}
+        self._bound_by_owner: dict[str | None, set[str]] = {}
         self._lock = asyncio.Lock()
         self._last_sweep = datetime.now(UTC)
 
@@ -339,6 +382,7 @@ class InMemorySessionStore(SessionStore):
         expired = [sid for sid, s in self._sessions.items() if now - s.last_activity > ttl]
         for sid in expired:
             del self._sessions[sid]
+            self._unbind(sid)
         self._last_sweep = now
         logger.debug("Session sweep removed %d expired sessions", len(expired))
 
@@ -360,6 +404,7 @@ class InMemorySessionStore(SessionStore):
             now = datetime.now(UTC)
             if now - session.last_activity > timedelta(seconds=self.ttl_seconds):
                 del self._sessions[session_id]
+                self._unbind(session_id)
                 logger.debug("Session expired and removed: %s", session_id)
                 return None
             session.last_activity = now
@@ -380,6 +425,7 @@ class InMemorySessionStore(SessionStore):
                 return None
             if datetime.now(UTC) - session.last_activity > timedelta(seconds=self.ttl_seconds):
                 del self._sessions[session_id]
+                self._unbind(session_id)
                 logger.debug("Session expired and removed: %s", session_id)
                 return None
             return session
@@ -389,9 +435,59 @@ class InMemorySessionStore(SessionStore):
 
         Args:
             session: Session object with updated fields.
+
+        Raises:
+            MCPError: With code -32000 when max_sessions_per_caller is set, the session
+                is not bound (its first update() after create(), or one after it was deleted
+                or expired), and its owner already has that many live bound
+                sessions; the session is removed first.
         """
         async with self._lock:
             self._sessions[session.session_id] = session
+            if session.session_id in self._bound:
+                return
+            limit = self.max_sessions_per_caller
+            if limit is not None and self._bound_count(session, datetime.now(UTC)) >= limit:
+                del self._sessions[session.session_id]
+                raise MCPError(code=-32000, message="Too many active sessions for this caller")
+            self._bound[session.session_id] = session.owner
+            self._bound_by_owner.setdefault(session.owner, set()).add(session.session_id)
+
+    def _bound_count(self, session: Session, now: datetime) -> int:
+        """Count the live bound sessions, other than ``session``, with its owner.
+
+        Caller must hold the lock.
+
+        Args:
+            session: Session whose owner bucket is counted.
+            now: Current time used to judge expiry.
+
+        Returns:
+            Number of matching live sessions.
+        """
+        ttl = timedelta(seconds=self.ttl_seconds)
+        others = (
+            other
+            for sid in self._bound_by_owner.get(session.owner, ())
+            if sid != session.session_id and (other := self._sessions.get(sid)) is not None
+        )
+        return sum(1 for other in others if now - other.last_activity <= ttl)
+
+    def _unbind(self, session_id: str) -> None:
+        """Drop a session from the per-caller binding index.
+
+        Caller must hold the lock.
+
+        Args:
+            session_id: UUID4 string identifying the session to unbind.
+        """
+        if session_id not in self._bound:
+            return
+        owner = self._bound.pop(session_id)
+        bucket = self._bound_by_owner[owner]
+        bucket.discard(session_id)
+        if not bucket:
+            del self._bound_by_owner[owner]
 
     async def delete(self, session_id: str) -> None:
         """Remove a session from the store.
@@ -401,6 +497,7 @@ class InMemorySessionStore(SessionStore):
         """
         async with self._lock:
             self._sessions.pop(session_id, None)
+            self._unbind(session_id)
 
     async def enqueue_message(self, session_id: str, message: dict) -> None:
         """Append a message to the session's queue, dropping if full.

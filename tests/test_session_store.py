@@ -671,6 +671,45 @@ async def test_delete_by_other_caller_returns_unknown_body_and_keeps_session() -
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_initialize_rejects_caller_past_per_caller_limit_while_other_caller_succeeds() -> None:
+    """A caller past its limit gets -32000 without a session; another caller still initializes."""
+    store = InMemorySessionStore(max_sessions=3, max_sessions_per_caller=2)
+    async with _client(_build_owner_app(store)) as client:
+        headers_a = {"X-API-Key": "key-a"}
+        await _init(client, headers_a)
+        await _init(client, headers_a)
+
+        rejected = await client.post("/mcp", json=_INIT_BODY, headers=headers_a)
+
+        assert rejected.status_code == 200
+        assert rejected.json()["error"]["code"] == -32000
+        assert "for this caller" in rejected.json()["error"]["message"]
+        assert "Mcp-Session-Id" not in rejected.headers
+        assert len(await store.list_sessions()) == 2
+
+        await _init(client, {"X-API-Key": "key-b"})
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_initialize_anonymous_callers_share_one_count_without_blocking_authenticated() -> None:
+    """Anonymous initializes share one bucket; an authenticated caller is unaffected."""
+    store = InMemorySessionStore(max_sessions_per_caller=1)
+    async with _client(_build_owner_app(store, allow_anonymous=True)) as client:
+        await _init(client, {})
+
+        rejected = await client.post("/mcp", json=_INIT_BODY)
+
+        assert rejected.status_code == 200
+        assert rejected.json()["error"]["code"] == -32000
+        assert "Mcp-Session-Id" not in rejected.headers
+        assert len(await store.list_sessions()) == 1
+
+        await _init(client, {"X-API-Key": "key-a"})
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_delete_by_owner_returns_204() -> None:
     """The owner can delete its own session."""
     async with _client(_build_owner_app(InMemorySessionStore())) as client:
@@ -1129,6 +1168,222 @@ def test_init_rejects_invalid_max_sessions(bad: object) -> None:
     """A bool, non-int, or non-positive max_sessions fails loudly at construction."""
     with pytest.raises(ValueError, match="max_sessions"):
         InMemorySessionStore(max_sessions=bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bad", [0, -1, True, 1.5, "2"])
+def test_init_rejects_invalid_max_sessions_per_caller(bad: object) -> None:
+    """A bool, non-int, or non-positive max_sessions_per_caller fails loudly at construction."""
+    with pytest.raises(ValueError, match="max_sessions_per_caller"):
+        InMemorySessionStore(max_sessions_per_caller=bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("per_caller", "total"), [(2, 2), (3, 2)])
+def test_init_rejects_max_sessions_per_caller_not_below_max_sessions(per_caller: int, total: int) -> None:
+    """A per-caller limit at or above the global cap fails loudly at construction."""
+    with pytest.raises(ValueError, match="must be less than max_sessions"):
+        InMemorySessionStore(max_sessions=total, max_sessions_per_caller=per_caller)
+
+
+@pytest.mark.unit
+def test_init_accepts_max_sessions_per_caller_without_max_sessions() -> None:
+    """A per-caller limit alone is valid."""
+    store = InMemorySessionStore(max_sessions_per_caller=2)
+
+    assert store.max_sessions_per_caller == 2
+    assert store.max_sessions is None
+
+
+async def _create_owned(store: InMemorySessionStore, owner: str | None) -> Session:
+    """Create a session and bind it to ``owner`` without calling update()."""
+    session = await store.create("2025-06-18", {}, {})
+    session.owner = owner
+    return session
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_rejects_binding_past_per_caller_limit() -> None:
+    """Binding a second session to a caller at limit 1 removes it and raises -32000."""
+    store = InMemorySessionStore(max_sessions_per_caller=1)
+    first = await _create_owned(store, "a")
+    await store.update(first)
+    second = await _create_owned(store, "a")
+
+    with pytest.raises(MCPError) as excinfo:
+        await store.update(second)
+
+    assert excinfo.value.code == -32000
+    assert excinfo.value.message == "Too many active sessions for this caller"
+    assert second.session_id not in store._sessions
+    assert first.session_id in store._sessions
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_allows_other_caller_when_one_caller_is_at_limit() -> None:
+    """A different owner is not affected by another caller's limit."""
+    store = InMemorySessionStore(max_sessions_per_caller=1)
+    await store.update(await _create_owned(store, "a"))
+    other = await _create_owned(store, "b")
+
+    await store.update(other)
+
+    assert other.session_id in store._sessions
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_counts_anonymous_sessions_as_one_caller() -> None:
+    """Sessions with owner None share one bucket."""
+    store = InMemorySessionStore(max_sessions_per_caller=1)
+    await store.update(await _create_owned(store, None))
+    second = await _create_owned(store, None)
+
+    with pytest.raises(MCPError) as excinfo:
+        await store.update(second)
+
+    assert excinfo.value.code == -32000
+    assert second.session_id not in store._sessions
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_excludes_expired_sessions_from_per_caller_count() -> None:
+    """An expired bound session of the same owner does not count toward the limit."""
+    store = InMemorySessionStore(ttl_seconds=60, max_sessions_per_caller=1)
+    stale = await _create_owned(store, "a")
+    await store.update(stale)
+    stale.last_activity -= timedelta(seconds=120)
+    fresh = await _create_owned(store, "a")
+
+    await store.update(fresh)
+
+    assert fresh.session_id in store._sessions
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_of_bound_session_succeeds_when_bucket_is_over_limit() -> None:
+    """Re-updating a bound session is never refused, even when its owner is over the limit."""
+    store = InMemorySessionStore(max_sessions_per_caller=2)
+    bound = await _create_owned(store, "a")
+    await store.update(bound)
+    await store.update(await _create_owned(store, "a"))
+    store.max_sessions_per_caller = 1
+
+    await store.update(bound)
+
+    assert store._sessions[bound.session_id] is bound
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_excludes_unbound_sessions_from_per_caller_count() -> None:
+    """A created but never-updated session does not count toward the per-caller limit."""
+    store = InMemorySessionStore(max_sessions_per_caller=1)
+    await _create_owned(store, None)
+    anonymous = await _create_owned(store, None)
+
+    await store.update(anonymous)
+
+    assert anonymous.session_id in store._sessions
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_rebinds_session_after_delete() -> None:
+    """A deleted then re-updated session is a new binding and is re-checked."""
+    store = InMemorySessionStore(max_sessions_per_caller=1)
+    first = await _create_owned(store, "a")
+    await store.update(first)
+    await store.delete(first.session_id)
+    second = await _create_owned(store, "a")
+    await store.update(second)
+
+    with pytest.raises(MCPError) as excinfo:
+        await store.update(first)
+
+    assert excinfo.value.code == -32000
+    assert first.session_id not in store._sessions
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_resources_subscribe_succeeds_when_caller_bucket_is_over_limit() -> None:
+    """subscribe and unsubscribe on a bound session are not refused by the per-caller limit."""
+    store = InMemorySessionStore(max_sessions_per_caller=2)
+    async with _client(_build_owner_app(store, allow_anonymous=True)) as client:
+        sid = await _init(client, {})
+        await _init(client, {})
+        store.max_sessions_per_caller = 1
+        headers = {"Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-06-18"}
+
+        sub = await client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 3, "method": "resources/subscribe", "params": {"uri": "file:///a"}},
+            headers=headers,
+        )
+        assert sub.json().get("result") == {}
+        assert store._sessions[sid].subscriptions == {"file:///a"}
+
+        unsub = await client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 4, "method": "resources/unsubscribe", "params": {"uri": "file:///a"}},
+            headers=headers,
+        )
+        assert unsub.json().get("result") == {}
+
+    assert sid in store._sessions
+    assert store._sessions[sid].subscriptions == set()
+
+
+async def _remove_by_get(store: InMemorySessionStore, session: Session) -> None:
+    await store.get(session.session_id)
+
+
+async def _remove_by_peek(store: InMemorySessionStore, session: Session) -> None:
+    await store.peek(session.session_id)
+
+
+async def _remove_by_create_sweep(store: InMemorySessionStore, session: Session) -> None:
+    store._last_sweep -= timedelta(seconds=store.ttl_seconds + 1)
+    await store.create("2025-06-18", {}, {})
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remove", [_remove_by_get, _remove_by_peek, _remove_by_create_sweep])
+async def test_expiry_removal_unbinds_session(
+    remove: Callable[[InMemorySessionStore, Session], Awaitable[None]],
+) -> None:
+    """Removing an expired bound session unbinds it, so a later update() is a new, checked binding."""
+    store = InMemorySessionStore(ttl_seconds=60, max_sessions_per_caller=1)
+    first = await _create_owned(store, "a")
+    await store.update(first)
+    first.last_activity -= timedelta(seconds=120)
+    await remove(store, first)
+    assert first.session_id not in store._sessions
+    await store.update(await _create_owned(store, "a"))
+
+    with pytest.raises(MCPError) as excinfo:
+        await store.update(first)
+
+    assert excinfo.value.code == -32000
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_refusal_leaves_session_unbound() -> None:
+    """A refused binding is not tracked, so it does not count toward the owner's limit."""
+    store = InMemorySessionStore(max_sessions_per_caller=1)
+    await store.update(await _create_owned(store, "a"))
+    refused = await _create_owned(store, "a")
+    with pytest.raises(MCPError):
+        await store.update(refused)
+
+    assert refused.session_id not in store._bound
 
 
 @pytest.mark.unit

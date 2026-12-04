@@ -1059,7 +1059,7 @@ async SessionStore.find_subscribers(uri: str) -> list[str]
 | `create` | Creates session with UUID4 id and UTC timestamps. Raises `MCPError` when the session cannot be created: `-32000` from a full `InMemorySessionStore(max_sessions=...)`, `-32603` from a `RedisSessionStore` failure |
 | `get` | Returns session or `None` if expired/absent; updates `last_activity` |
 | `peek` | Returns session or `None` like `get` without updating `last_activity` or the TTL. Abstract: implement it as a read-only lookup. The router uses it before the owner check so a non-owner cannot keep another caller's session alive |
-| `update` | Persists changes to an existing session |
+| `update` | Persists changes to an existing session. `InMemorySessionStore(max_sessions_per_caller=...)` raises `MCPError` `-32000` here when the owner is at the limit; this can occur only when `update()` stores an unbound session: its first `update()` after `create()`, or one that was deleted or expired after the request read it (for example `resources/subscribe` racing a `DELETE`) |
 | `delete` | Removes a session |
 | `enqueue_message` | Appends to queue (max 1000; silently drops if full) |
 | `dequeue_messages` | Returns all messages and clears queue atomically |
@@ -1077,15 +1077,22 @@ TTL-based in-memory `SessionStore` implementation.
 ### Constructor
 
 ```python
-InMemorySessionStore(ttl_seconds: int = 3600, max_sessions: int | None = None)
+InMemorySessionStore(
+    ttl_seconds: int = 3600,
+    max_sessions: int | None = None,
+    max_sessions_per_caller: int | None = None,
+)
 ```
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `ttl_seconds` | `3600` | Seconds of inactivity before session expires |
 | `max_sessions` | `None` | Maximum live sessions; `None` is unlimited. Raises `ValueError` unless a positive `int` or `None` (a `bool` is rejected) |
+| `max_sessions_per_caller` | `None` | Maximum live sessions per caller; `None` is unlimited. Raises `ValueError` unless a positive `int` or `None` (a `bool` is rejected), or if it is not strictly less than `max_sessions` when both are set |
 
 Uses `asyncio.Lock` for concurrent safety. Single-process only: state is not shared between workers and is lost on restart; use `RedisSessionStore` for production. `get()` removes an expired session when it is read, and `create()` also sweeps every expired session, at most once per `ttl_seconds`, so sessions that are never read again do not accumulate. With `max_sessions` set, a full store sweeps expired sessions at most once per `min(1 s, ttl_seconds)`; if it is still full, `create()` raises `MCPError(-32000, "Too many active sessions")` and stores nothing. Every live entry counts, including `subscriptions/listen` sessions.
+
+`max_sessions_per_caller` limits one caller's live sessions. The two limits differ: `max_sessions` counts every live entry from all callers and is checked in `create()`; `max_sessions_per_caller` counts one caller's live sessions and is checked when the router binds the owner during `initialize` and `subscriptions/listen`. Both apply, and the first one reached rejects. Without `max_sessions_per_caller`, the global cap is shared first-come, so one caller can fill it. Each caller identity has its own count (see [Session Ownership](sessions.md#session-ownership)). Without an `auth_validator`, each distinct `X-API-Key` or Bearer token is a separate caller. Only requests with no derivable identity (no `oauth_client_id`, `connection_id`, Bearer token, or API key, which happens when an `auth_validator` accepts a request without credentials) share one anonymous count. `subscriptions/listen` sessions count toward both. Both limits are per process and in-memory only; `RedisSessionStore` has neither. A rejection is `-32000` ("Too many active sessions for this caller") at HTTP 200, not the HTTP 429 of the listen-stream cap. `max_sessions_per_caller` must be a positive `int` or `None` (a `bool` is rejected) and, when `max_sessions` is also set, strictly less than it; otherwise the constructor raises `ValueError`. The store checks the limit once per session, on the first `update()` that stores it with its owner, which the router makes right after `create()` during `initialize` and `subscriptions/listen`. Created-but-unbound sessions do not count. Later `update()` calls on a bound session (`resources/subscribe`, `resources/unsubscribe`) never check the limit or remove the session. Deleting or expiring a session unbinds it, so an `update()` that stores it again (a `resources/subscribe` or `resources/unsubscribe` that read the session just before a concurrent `DELETE` or expiry) is a new binding: it is checked like a first `update()`, and at the limit the session stays removed and the request gets `-32000`. At the limit, the first `update()` removes the session and raises `MCPError(-32000, "Too many active sessions for this caller")`; `create()` does not enforce it. The per-caller limit is a fairness control, not an abuse boundary: without an `auth_validator` any non-empty `X-API-Key` or Bearer value is a new caller identity, and callers with no identity share one anonymous bucket.
 
 ### list_sessions() / find_subscribers()
 
