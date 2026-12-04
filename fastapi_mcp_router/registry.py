@@ -1433,5 +1433,6 @@ class MCPToolRegistry:
         except ToolError:
             raise
         except Exception as e:
-            raise ToolError(message=f"Generator raised an exception: {e}") from e
+            logger.error("Generator tool execution failed: %s", type(e).__name__, exc_info=True)
+            raise ToolError(message="Generator raised an exception") from e
         return results

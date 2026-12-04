@@ -125,7 +125,7 @@ MCPRouter.resource(
 ) -> Callable
 ```
 
-Decorator. Registers an async function as an MCP resource handler. URI supports simple `{name}` placeholders only; other RFC 6570 expressions (e.g. `{+path}`, `{?q}`, `{a,b}`) raise `ValueError` at registration.
+Decorator. Registers an async function as an MCP resource handler. URI supports simple `{name}` placeholders only; other RFC 6570 expressions (e.g. `{+path}`, `{?q}`, `{a,b}`) raise `ValueError` at registration. So does a path segment with more than one placeholder (e.g. `{a}-{b}`): at most one placeholder per path segment.
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
@@ -135,7 +135,7 @@ Decorator. Registers an async function as an MCP resource handler. URI supports 
 | `mime_type` | `None` | MIME type for the content |
 | `icons` | `None` | List of icon descriptor dicts, forwarded to `ResourceRegistry.resource()` (see [ResourceRegistry](#resourceregistry) below) |
 
-**Raises:** `TypeError` if the function is not async; `ValueError` if the URI contains anything other than simple `{name}` placeholders.
+**Raises:** `TypeError` if the function is not async; `ValueError` if the URI contains anything other than simple `{name}` placeholders, or has more than one placeholder in a path segment.
 
 #### prompt()
 
@@ -618,7 +618,7 @@ ResourceRegistry.resource(
 ) -> Callable
 ```
 
-Decorator. Registers an async function as a resource handler. The `uri_template` supports simple `{name}` placeholders only; other RFC 6570 expressions (e.g. `{+path}`, `{?q}`, `{a,b}`) raise `ValueError` at registration.
+Decorator. Registers an async function as a resource handler. The `uri_template` supports simple `{name}` placeholders only; other RFC 6570 expressions (e.g. `{+path}`, `{?q}`, `{a,b}`) raise `ValueError` at registration. So does a path segment with more than one placeholder (e.g. `{a}-{b}`): at most one placeholder per path segment.
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
@@ -628,7 +628,7 @@ Decorator. Registers an async function as a resource handler. The `uri_template`
 | `mime_type` | `None` | Optional MIME type override |
 | `icons` | `None` | List of icon descriptor dicts. Each entry is validated via `Icon.model_validate()` at registration time. Only emitted in `resources/list` and `resources/templates/list` for clients negotiating a protocol version of `2025-11-25` or later |
 
-**Raises:** `TypeError` if the function is not async; `ValueError` if the URI template contains anything other than simple `{name}` placeholders.
+**Raises:** `TypeError` if the function is not async; `ValueError` if the URI template contains anything other than simple `{name}` placeholders, or has more than one placeholder in a path segment.
 
 #### register_provider()
 
@@ -652,7 +652,7 @@ Returns provider resources and function-based resources with static URIs. Handle
 async ResourceRegistry.read_resource(uri: str) -> ResourceContents
 ```
 
-Dispatches to the matching handler or provider. Returns `ResourceContents`.
+Dispatches to the matching handler or provider. Returns `ResourceContents`. Raises `MCPError(-32602)` when the URI is longer than 2,048 characters.
 
 #### subscribe() / unsubscribe()
 
@@ -744,7 +744,7 @@ Validates required arguments, calls handler, returns message list. A handler par
 
 **Raises:**
 - `MCPError(-32602)` — prompt not found or missing required argument
-- `MCPError(-32603)` — handler failure
+- `MCPError(-32603)` — handler raised an exception; the message is the fixed `Prompt handler failed` and the details go to the server log
 
 #### has_prompts()
 

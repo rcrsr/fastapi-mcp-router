@@ -887,7 +887,8 @@ class MCPRouter(APIRouter):
         Raises:
             TypeError: If the decorated function is not async
             ValueError: If uri uses anything other than simple {name}
-                placeholders (e.g. {+path} or an unbalanced brace)
+                placeholders (e.g. {+path} or an unbalanced brace), or has
+                two placeholders in one path segment
 
         Example:
             >>> @mcp.resource(uri="docs://{slug}", name="Document")

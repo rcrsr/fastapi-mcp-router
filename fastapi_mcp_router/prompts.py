@@ -374,7 +374,8 @@ class PromptRegistry:
         except MCPError:
             raise
         except Exception as e:
-            raise MCPError(code=-32603, message=f"Prompt handler failed: {e}") from e
+            logger.exception("Prompt handler failed: %s", name)
+            raise MCPError(code=-32603, message="Prompt handler failed") from e
 
     def has_prompts(self) -> bool:
         """Check if any prompts are registered.

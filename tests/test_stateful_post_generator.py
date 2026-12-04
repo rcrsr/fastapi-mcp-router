@@ -218,4 +218,5 @@ async def test_stateful_post_generator_raises_mid_iteration_returns_is_error() -
     result = body["result"]
     assert result.get("isError") is True, f"Expected isError: true, got: {result}"
     error_text = result["content"][0]["text"]
-    assert "mid-iteration crash" in error_text
+    assert error_text == "Generator raised an exception"
+    assert "mid-iteration crash" not in error_text

@@ -149,7 +149,7 @@ async def process_batch(items: list[str]) -> AsyncGenerator[dict, None]:
 
 In every mode the router collects all yields into a single JSON-RPC response; yields are not streamed as individual SSE events. With `output_schema` set, `structuredContent` is the array of yielded items.
 
-Non-dict yields and generator exceptions produce a `ToolError` with `isError: true`.
+Non-dict yields produce a `ToolError` with `isError: true`. A generator that raises produces an `isError: true` result with the fixed message `Generator raised an exception`; the details go to the server log. Raise `ToolError` to show text to the client.
 
 ## Explicit Schemas
 

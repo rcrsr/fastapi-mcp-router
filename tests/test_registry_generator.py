@@ -3,12 +3,15 @@
 Covers AC-11, AC-91, EC-9, EC-10 from the Phase 2 specification.
 """
 
+import logging
 import typing
 from collections.abc import AsyncGenerator
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
-from fastapi_mcp_router import MCPToolRegistry, ToolError
+from fastapi_mcp_router import MCPToolRegistry, ToolError, create_mcp_router
 
 # AC-11: AsyncGenerator[dict] accepted as tool return type
 
@@ -122,7 +125,7 @@ async def test_call_generator_non_dict_yield_raises_tool_error():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_call_generator_exception_raises_tool_error():
+async def test_call_generator_exception_raises_tool_error(caplog):
     """Generator that raises mid-iteration produces ToolError (EC-10)."""
     registry = MCPToolRegistry()
 
@@ -132,15 +135,23 @@ async def test_call_generator_exception_raises_tool_error():
         yield {"first": True}
         raise ValueError("mid-stream failure")
 
-    with pytest.raises(ToolError) as exc_info:
+    with (
+        caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.registry"),
+        pytest.raises(ToolError) as exc_info,
+    ):
         await registry.call_tool("exploding_gen", {})
 
-    assert "mid-stream failure" in exc_info.value.message
+    assert exc_info.value.message == "Generator raised an exception"
+    assert "mid-stream failure" not in exc_info.value.message
+    assert isinstance(exc_info.value.__cause__, ValueError)
+    assert str(exc_info.value.__cause__) == "mid-stream failure"
+    logged = [r for r in caplog.records if r.name == "fastapi_mcp_router.registry" and r.exc_info]
+    assert logged
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_call_generator_immediate_exception_raises_tool_error():
+async def test_call_generator_immediate_exception_raises_tool_error(caplog):
     """Generator that raises before any yield produces ToolError (EC-10)."""
     registry = MCPToolRegistry()
 
@@ -150,7 +161,48 @@ async def test_call_generator_immediate_exception_raises_tool_error():
         raise RuntimeError("startup error")
         yield  # pragma: no cover
 
-    with pytest.raises(ToolError) as exc_info:
+    with (
+        caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.registry"),
+        pytest.raises(ToolError) as exc_info,
+    ):
         await registry.call_tool("fail_immediately", {})
 
-    assert "startup error" in exc_info.value.message
+    assert exc_info.value.message == "Generator raised an exception"
+    assert "startup error" not in exc_info.value.message
+    assert isinstance(exc_info.value.__cause__, RuntimeError)
+    assert str(exc_info.value.__cause__) == "startup error"
+    logged = [r for r in caplog.records if r.name == "fastapi_mcp_router.registry" and r.exc_info]
+    assert logged
+
+
+@pytest.mark.integration
+def test_tools_call_generator_exception_hides_secret_from_response():
+    """A generator exception message never reaches the tools/call response."""
+    registry = MCPToolRegistry()
+    secret = "s3cr3t-db-password"
+
+    @registry.tool()
+    async def leaky_gen() -> AsyncGenerator[dict]:
+        """Raises with a secret in the message."""
+        yield {"first": True}
+        raise RuntimeError(secret)
+
+    app = FastAPI()
+    app.include_router(create_mcp_router(registry), prefix="/mcp")
+    client = TestClient(app)
+
+    resp = client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {"name": "leaky_gen", "arguments": {}},
+            "id": 1,
+        },
+        headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"},
+    )
+
+    result = resp.json()["result"]
+    assert result["isError"] is True
+    assert result["content"][0]["text"] == "Generator raised an exception"
+    assert secret not in resp.text

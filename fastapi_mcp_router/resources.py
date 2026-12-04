@@ -31,6 +31,7 @@ from fastapi_mcp_router.types import Icon
 logger = logging.getLogger(__name__)
 
 _FILE_SIZE_LIMIT = 10 * 1024 * 1024  # 10 MB in bytes
+_MAX_URI_LENGTH = 2048
 
 
 def _is_type_or_contains_type(annotation: object, target_type: type, type_name: str) -> bool:
@@ -262,7 +263,7 @@ def _compile_uri_template(uri_template: str) -> tuple[list[str], re.Pattern]:
     literals and regex-escaped.
 
     Args:
-        uri_template: URI template string, e.g. "file://{path}"
+        uri_template: URI template string, e.g. "docs://{slug}"
 
     Returns:
         Tuple of (param_names, compiled_pattern) where param_names is an
@@ -270,13 +271,14 @@ def _compile_uri_template(uri_template: str) -> tuple[list[str], re.Pattern]:
 
     Raises:
         ValueError: If a brace remains outside a simple {name} placeholder
-            (e.g. operator expansion like {+path}, or an unbalanced brace).
+            (e.g. operator expansion like {+path}, or an unbalanced brace),
+            or if two placeholders share a path segment (no "/" between them).
 
     Example:
-        >>> names, pattern = _compile_uri_template("file://{path}")
-        >>> m = pattern.fullmatch("file:///home/user/readme.md")
-        >>> m.group("path")
-        '/home/user/readme.md'
+        >>> names, pattern = _compile_uri_template("docs://{slug}")
+        >>> m = pattern.fullmatch("docs://readme")
+        >>> m.group("slug")
+        'readme'
     """
     param_names: list[str] = []
     regex_parts: list[str] = []
@@ -290,7 +292,7 @@ def _compile_uri_template(uri_template: str) -> tuple[list[str], re.Pattern]:
         regex_parts.append(re.escape(literal))
         param_name = match.group(1)
         param_names.append(param_name)
-        regex_parts.append(f"(?P<{param_name}>.+)")
+        regex_parts.append(f"(?P<{param_name}>[^/]+)")
         last_end = match.end()
 
     # Append any remaining literal suffix
@@ -302,6 +304,12 @@ def _compile_uri_template(uri_template: str) -> tuple[list[str], re.Pattern]:
     # Any brace left in a literal segment is an unsupported expression or a typo.
     if any("{" in segment or "}" in segment for segment in literals):
         raise ValueError(f"Unsupported URI template {uri_template!r}: only simple {{name}} placeholders are supported")
+
+    # A placeholder matches one segment; two in one segment would match quadratically.
+    if any("/" not in between for between in literals[1:-1]):
+        raise ValueError(
+            f"Unsupported URI template {uri_template!r}: at most one placeholder per path segment is supported"
+        )
 
     pattern = re.compile("".join(regex_parts))
     return param_names, pattern
@@ -612,7 +620,8 @@ class ResourceRegistry:
         Raises:
             TypeError: If the decorated function is not async
             ValueError: If uri_template uses anything other than simple
-                {name} placeholders (e.g. {+path} or an unbalanced brace)
+                {name} placeholders (e.g. {+path} or an unbalanced brace),
+                or has two placeholders in one path segment
             pydantic.ValidationError: If an icon dict fails Icon validation
                 (e.g. src uses a disallowed scheme)
 
@@ -720,7 +729,8 @@ class ResourceRegistry:
             except MCPError:
                 raise
             except Exception as e:
-                raise MCPError(code=-32603, message=f"Provider list_resources failed: {e}") from e
+                logger.exception("Provider list_resources failed for prefix %s", _prefix)
+                raise MCPError(code=-32603, message="Provider list_resources failed") from e
 
         return result
 
@@ -767,6 +777,7 @@ class ResourceRegistry:
             ResourceContents with text or blob content
 
         Raises:
+            MCPError: -32602 if the URI is longer than 2,048 characters
             MCPError: -32602 if no handler or provider matches the URI
             MCPError: -32603 if the handler raises an unexpected exception
             MCPError: -32603 if the handler returns an unsupported type
@@ -775,6 +786,9 @@ class ResourceRegistry:
             >>> contents = await registry.read_resource("docs://readme")
             >>> print(contents.text)
         """
+        if len(uri) > _MAX_URI_LENGTH:
+            raise MCPError(code=-32602, message=f"Resource URI exceeds {_MAX_URI_LENGTH} characters")
+
         # Try function-based handlers first
         for defn in self._handlers:
             match = defn.pattern.fullmatch(uri)
@@ -791,7 +805,8 @@ class ResourceRegistry:
                 except MCPError:
                     raise
                 except Exception as e:
-                    raise MCPError(code=-32603, message=f"Resource read failed: {e}") from e
+                    logger.exception("Resource read failed for provider prefix %s", prefix)
+                    raise MCPError(code=-32603, message="Resource read failed") from e
 
         raise MCPError(code=-32602, message=f"Unknown resource URI: {uri}", data={"uri": uri})
 
@@ -830,7 +845,8 @@ async def _invoke_handler(
     except MCPError:
         raise
     except Exception as e:
-        raise MCPError(code=-32603, message=f"Resource handler failed: {e}") from e
+        logger.exception("Resource handler failed for template %s", defn.uri_template)
+        raise MCPError(code=-32603, message="Resource handler failed") from e
 
     return _normalize_handler_result(result, uri, defn.mime_type)
 

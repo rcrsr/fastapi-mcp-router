@@ -7,10 +7,15 @@ Tests cover:
 """
 
 import json
+import logging
+from collections.abc import Awaitable, Callable
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx2
 import pytest
+from fastapi import FastAPI
 
+from fastapi_mcp_router import MCPRouter
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.session_store import RedisSessionStore, Session
 
@@ -354,59 +359,6 @@ async def test_dequeue_messages_deserializes_messages():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_create_redis_failure_raises_mcp_error():
-    """create() raises MCPError -32603 when redis.set raises an exception (AC-84/EC-27)."""
-    store, redis_mock = _make_store()
-    redis_mock.set = AsyncMock(side_effect=ConnectionError("Redis unavailable"))
-
-    with pytest.raises(MCPError) as exc_info:
-        await store.create("2025-06-18", {}, {})
-
-    assert exc_info.value.code == -32603
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_get_redis_failure_raises_mcp_error():
-    """get() raises MCPError -32603 when redis.get raises an exception (AC-84/EC-27)."""
-    store, redis_mock = _make_store()
-    redis_mock.get = AsyncMock(side_effect=ConnectionError("Redis unavailable"))
-
-    with pytest.raises(MCPError) as exc_info:
-        await store.get("sess-1")
-
-    assert exc_info.value.code == -32603
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_update_redis_failure_raises_mcp_error():
-    """update() raises MCPError -32603 when redis.set raises an exception (AC-84/EC-27)."""
-    store, redis_mock = _make_store()
-    redis_mock.set = AsyncMock(side_effect=ConnectionError("Redis unavailable"))
-    session = _make_session()
-
-    with pytest.raises(MCPError) as exc_info:
-        await store.update(session)
-
-    assert exc_info.value.code == -32603
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_delete_redis_failure_raises_mcp_error():
-    """delete() raises MCPError -32603 when redis.delete raises an exception (AC-84/EC-27)."""
-    store, redis_mock = _make_store()
-    redis_mock.delete = AsyncMock(side_effect=ConnectionError("Redis unavailable"))
-
-    with pytest.raises(MCPError) as exc_info:
-        await store.delete("sess-1")
-
-    assert exc_info.value.code == -32603
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_dequeue_messages_retries_on_transient_failure():
     """dequeue_messages() retries once on transient error and returns messages on success."""
     store, redis_mock = _make_store()
@@ -427,19 +379,6 @@ async def test_dequeue_messages_retries_on_transient_failure():
     assert result == [{"method": "ping"}]
     assert pipe.execute.call_count == 2
     mock_sleep.assert_awaited_once_with(0.5)
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_enqueue_message_redis_failure_raises_mcp_error():
-    """enqueue_message() raises MCPError -32603 when llen raises (AC-84/EC-27)."""
-    store, redis_mock = _make_store()
-    redis_mock.llen = AsyncMock(side_effect=ConnectionError("Redis unavailable"))
-
-    with pytest.raises(MCPError) as exc_info:
-        await store.enqueue_message("sess-1", {"method": "ping"})
-
-    assert exc_info.value.code == -32603
 
 
 @pytest.mark.unit
@@ -486,24 +425,6 @@ async def test_list_sessions_returns_ids_from_scan():
     ids = await store.list_sessions()
 
     assert set(ids) == {"aaa", "bbb"}
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_list_sessions_redis_failure_raises_mcp_error():
-    """list_sessions() raises MCPError -32603 when SCAN fails."""
-    store, redis_mock = _make_store()
-
-    async def failing_scan_iter(match: str | None = None):
-        raise ConnectionError("Redis unavailable")
-        yield  # pragma: no cover - unreachable, satisfies generator syntax
-
-    redis_mock.scan_iter = failing_scan_iter
-
-    with pytest.raises(MCPError) as exc_info:
-        await store.list_sessions()
-
-    assert exc_info.value.code == -32603
 
 
 @pytest.mark.unit
@@ -626,18 +547,134 @@ async def test_find_subscribers_batches_mget_when_key_count_exceeds_chunk_size()
     assert len(second_call_keys) == 1
 
 
+_REDIS_HOST_ERROR = "Error 111 connecting to redis-prod.internal:6379."
+_FAILURE_OPERATIONS = [
+    "create",
+    "get_fetch",
+    "get_activity_update",
+    "peek",
+    "update",
+    "delete",
+    "enqueue",
+    "dequeue_exhausted",
+    "dequeue_non_transient",
+    "list_sessions",
+    "find_subscribers",
+]
+
+
+def _arrange_failure(
+    operation: str, store: RedisSessionStore, redis_mock: MagicMock
+) -> tuple[Callable[[], Awaitable[object]], Exception]:
+    """Make the Redis mock fail for one store operation.
+
+    Returns the call under test and the exception instance the mock raises.
+    """
+    failure = ConnectionError(_REDIS_HOST_ERROR)
+    session = _make_session()
+    serialized = store._serialize(session)
+
+    async def failing_scan_iter(match: str | None = None):
+        raise failure
+        yield  # pragma: no cover - unreachable, satisfies generator syntax
+
+    match operation:
+        case "create":
+            redis_mock.set = AsyncMock(side_effect=failure)
+            return (lambda: store.create("2025-06-18", {}, {})), failure
+        case "get_fetch":
+            redis_mock.get = AsyncMock(side_effect=failure)
+            return (lambda: store.get("sess-1")), failure
+        case "get_activity_update":
+            redis_mock.get = AsyncMock(return_value=serialized)
+            redis_mock.set = AsyncMock(side_effect=failure)
+            return (lambda: store.get(session.session_id)), failure
+        case "peek":
+            redis_mock.get = AsyncMock(side_effect=failure)
+            return (lambda: store.peek("sess-1")), failure
+        case "update":
+            redis_mock.set = AsyncMock(side_effect=failure)
+            return (lambda: store.update(session)), failure
+        case "delete":
+            redis_mock.delete = AsyncMock(side_effect=failure)
+            return (lambda: store.delete("sess-1")), failure
+        case "enqueue":
+            redis_mock.llen = AsyncMock(side_effect=failure)
+            return (lambda: store.enqueue_message("sess-1", {"method": "ping"})), failure
+        case "dequeue_exhausted":
+            redis_mock.pipeline.return_value.execute = AsyncMock(side_effect=failure)
+            return (lambda: store.dequeue_messages("sess-1")), failure
+        case "dequeue_non_transient":
+            failure = ValueError(_REDIS_HOST_ERROR)
+            redis_mock.pipeline.return_value.execute = AsyncMock(side_effect=failure)
+            return (lambda: store.dequeue_messages("sess-1")), failure
+        case "list_sessions":
+            redis_mock.scan_iter = failing_scan_iter
+            return (lambda: store.list_sessions()), failure
+        case "find_subscribers":
+            redis_mock.scan_iter = _make_scan_iter(["mcp:session:sess-1"])
+            redis_mock.mget = AsyncMock(side_effect=failure)
+            return (lambda: store.find_subscribers("file:///a.txt")), failure
+    raise AssertionError(operation)
+
+
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_find_subscribers_redis_failure_raises_mcp_error():
-    """find_subscribers(uri) raises MCPError -32603 when MGET fails."""
+@pytest.mark.parametrize("operation", _FAILURE_OPERATIONS)
+async def test_redis_failure_raises_sanitized_mcp_error_and_logs(operation: str, caplog: pytest.LogCaptureFixture):
+    """Each store operation maps a Redis failure to a host-free MCPError -32603 and logs the cause."""
     store, redis_mock = _make_store()
-    redis_mock.scan_iter = _make_scan_iter(["mcp:session:sess-1"])
-    redis_mock.mget = AsyncMock(side_effect=ConnectionError("Redis unavailable"))
+    call, failure = _arrange_failure(operation, store, redis_mock)
 
-    with pytest.raises(MCPError) as exc_info:
-        await store.find_subscribers("file:///a.txt")
+    with (
+        caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.session"),
+        patch("fastapi_mcp_router.session_store.asyncio.sleep", new_callable=AsyncMock),
+        pytest.raises(MCPError) as exc_info,
+    ):
+        await call()
 
-    assert exc_info.value.code == -32603
+    error = exc_info.value
+    assert error.code == -32603
+    assert error.message.startswith("Redis error ")
+    assert "redis-prod.internal" not in error.message
+    assert error.__cause__ is failure
+    assert any(
+        record.name == "fastapi_mcp_router.session" and record.levelno == logging.ERROR and record.exc_info
+        for record in caplog.records
+    )
+    assert all("sess-1" not in record.getMessage() for record in caplog.records if record.levelno == logging.ERROR)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_initialize_redis_failure_response_hides_redis_host():
+    """A failing Redis store surfaces a JSON-RPC error without the Redis host."""
+    redis_mock = _make_redis_mock()
+    redis_mock.set = AsyncMock(side_effect=ConnectionError(_REDIS_HOST_ERROR))
+    with patch("fastapi_mcp_router.session_store._aioredis_runtime", new=object()):
+        store = RedisSessionStore(redis_client=redis_mock)
+    app = FastAPI()
+    app.include_router(MCPRouter(session_store=store), prefix="/mcp")
+
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "c", "version": "1"},
+                },
+            },
+            headers={"Accept": "application/json, text/event-stream", "X-API-Key": "test-key"},
+        )
+
+    error = response.json()["error"]
+    assert error["code"] == -32603
+    assert "redis-prod.internal" not in error["message"]
 
 
 # ---------------------------------------------------------------------------
