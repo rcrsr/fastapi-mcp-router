@@ -1454,3 +1454,18 @@ async def test_notify_on_one_router_reaches_listen_stream_on_another_sharing_the
         await stream.wait_frames(2)
 
     assert stream.frames[1]["method"] == "notifications/tools/list_changed"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_listen_oversized_resource_uri_is_rejected_without_echo() -> None:
+    _, app, store = _build()
+    assert store is not None
+
+    response = await _post_listen(app, {"resourceSubscriptions": ["file:///" + "Z" * 3000]})
+
+    assert response.status_code == 200
+    error = response.json()["error"]
+    assert error["code"] == -32602
+    assert "ZZZZZZZZ" not in response.text
+    assert await store.list_sessions() == []

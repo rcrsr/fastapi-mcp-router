@@ -7,6 +7,7 @@ Covers AC-68 through AC-70:
 """
 
 import json
+import logging
 from collections.abc import AsyncGenerator, Awaitable
 from datetime import datetime
 from typing import Any, cast
@@ -16,7 +17,14 @@ import pytest
 import pytest_asyncio
 from fastapi import BackgroundTasks, FastAPI, Request
 
-from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, StatelessConfig, ToolContext, create_mcp_router
+from fastapi_mcp_router import (
+    InMemorySessionStore,
+    MCPToolRegistry,
+    StatelessConfig,
+    ToolContext,
+    ToolError,
+    create_mcp_router,
+)
 from fastapi_mcp_router.methods import handle_tools_call
 from tests.test_streamable_http import _call_body, _initialize, _start_call, _stream_app
 
@@ -772,3 +780,20 @@ async def test_handle_tools_call_structured_version_keeps_structured_content() -
 
     assert result["structuredContent"] == {"score": 0.95}
     assert result["content"] == [{"type": "text", "text": '{"score": 0.95}'}]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_non_serializable_result_message_omits_exception_text_and_logs_detail(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    registry = _build_serialization_registry()
+
+    with (
+        caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.registry"),
+        pytest.raises(ToolError) as exc_info,
+    ):
+        await registry.call_tool("returns_datetime", {})
+
+    assert exc_info.value.message == _NOT_SERIALIZABLE_PREFIX
+    assert "datetime" in caplog.text

@@ -553,34 +553,41 @@ async def test_get_prompt_handler_raises_wraps_as_mcp_error_32603() -> None:
         await registry.get_prompt("error_prompt", {"arg": "val"})
 
     assert exc_info.value.code == -32603
+    assert isinstance(exc_info.value.__cause__, ValueError)
+    assert str(exc_info.value.__cause__) == "internal failure"
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_prompts_get_handler_exception_returns_32603() -> None:
-    """EC-7: prompts/get returns -32603 when the handler raises an exception."""
+async def test_prompts_get_handler_exception_returns_32603(caplog: pytest.LogCaptureFixture) -> None:
+    """prompts/get returns a generic -32603 and logs the traceback server-side."""
     prompt_registry = PromptRegistry()
 
     @prompt_registry.prompt()
     async def error_prompt(arg: str) -> list[dict]:
         """A prompt that always fails."""
-        raise ValueError("internal failure")
+        raise RuntimeError("secret path /srv/app/keys/prod.pem")
 
     app = build_app_with_prompts(prompt_registry)
     transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.post(
-            "/mcp",
-            json=make_jsonrpc(
-                "prompts/get",
-                params={"name": "error_prompt", "arguments": {"arg": "val"}},
-            ),
-            headers=MCP_HEADERS,
-        )
+    with caplog.at_level("ERROR", logger="fastapi_mcp_router.prompts"):
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.post(
+                "/mcp",
+                json=make_jsonrpc(
+                    "prompts/get",
+                    params={"name": "error_prompt", "arguments": {"arg": "val"}},
+                ),
+                headers=MCP_HEADERS,
+            )
 
     assert resp.status_code == 200
     body = resp.json()
     assert body["error"]["code"] == -32603
+    assert body["error"]["message"] == "Prompt handler failed"
+    assert "prod.pem" not in resp.text
+    records = [r for r in caplog.records if r.name == "fastapi_mcp_router.prompts"]
+    assert any(r.exc_info for r in records)
 
 
 # ---------------------------------------------------------------------------

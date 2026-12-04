@@ -1,6 +1,9 @@
 """Tests for ResourceRegistry, FileResourceProvider, and resource HTTP endpoints."""
 
 import inspect
+import logging
+import time
+from collections.abc import Callable
 
 import httpx2
 import pytest
@@ -15,6 +18,7 @@ from fastapi_mcp_router.resources import (
     ResourceContents,
     ResourceProvider,
     ResourceTemplate,
+    _compile_uri_template,
 )
 from fastapi_mcp_router.types import Icon
 
@@ -1152,3 +1156,227 @@ async def test_resources_read_unknown_uri_includes_uri_in_error_data() -> None:
     error = resp.json()["error"]
     assert error["code"] == -32602
     assert error["data"] == {"uri": "unknown://missing"}
+
+
+# ---------------------------------------------------------------------------
+# URI template segment rule, URI length cap, and sanitized failures
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("template", ["x://{a}-{b}", "x://{a}{b}", "db://{host}:{port}/x", "d://{y}-{m}-{d}"])
+def test_register_resource_rejects_two_placeholders_in_one_segment(template: str) -> None:
+    registry = ResourceRegistry()
+
+    async def handler(**kwargs: str) -> str:
+        return "x"
+
+    with pytest.raises(ValueError, match="at most one placeholder per path segment") as exc_info:
+        registry.resource(template)(handler)
+
+    assert repr(template) in str(exc_info.value)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("template", ["x://{a}/{b}/{c}", "x://pre{a}suf/{b}"])
+def test_register_resource_accepts_one_placeholder_per_segment(template: str) -> None:
+    registry = ResourceRegistry()
+
+    async def handler(**kwargs: str) -> str:
+        return "x"
+
+    registry.resource(template)(handler)
+
+    assert registry.has_resources()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("uri", ["a://" + "/" * 2040 + "\n", "a://" + "b/" * 1020 + "\n"])
+async def test_read_resource_under_cap_adversarial_uri_is_fast(uri: str) -> None:
+    registry = ResourceRegistry()
+
+    @registry.resource("a://{x}/{y}/{z}")
+    async def handler(x: str, y: str, z: str) -> str:
+        return "ok"
+
+    start = time.perf_counter()
+    try:
+        await registry.read_resource(uri)
+    except MCPError as e:
+        assert e.code == -32602
+    elapsed = time.perf_counter() - start
+
+    assert elapsed < 1
+
+
+@pytest.mark.unit
+def test_compile_uri_template_uses_bounded_class_without_dot_plus() -> None:
+    _, pattern = _compile_uri_template("a://{x}/{y}")
+
+    assert "[^/\\n]+" in pattern.pattern
+    assert ".+" not in pattern.pattern
+    assert pattern.fullmatch("a://b\n/c") is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("template", ["a://{x}/{x}", "a://{1abc}"])
+def test_compile_uri_template_invalid_or_duplicate_name_raises_value_error(template: str) -> None:
+    with pytest.raises(ValueError, match="placeholder name"):
+        _compile_uri_template(template)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_read_resource_dotdot_matches_single_placeholder() -> None:
+    registry = ResourceRegistry()
+
+    @registry.resource("docs://{slug}")
+    async def handler(slug: str) -> str:
+        return slug
+
+    contents = await registry.read_resource("docs://..")
+
+    assert contents.text == ".."
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_read_resource_accepts_uri_at_cap_and_rejects_above() -> None:
+    registry = ResourceRegistry()
+    calls: list[str] = []
+
+    @registry.resource("a://{x}")
+    async def handler(x: str) -> str:
+        calls.append(x)
+        return "ok"
+
+    await registry.read_resource("a://" + "b" * (2048 - 4))
+    assert len(calls) == 1
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.read_resource("a://" + "b" * (2049 - 4))
+
+    assert exc_info.value.code == -32602
+    assert len(calls) == 1
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_resources_read_oversized_uri_rejected_without_echo() -> None:
+    registry = ResourceRegistry()
+
+    @registry.resource("a://{x}")
+    async def handler(x: str) -> str:
+        return "ok"
+
+    uri = "a://" + "Z" * 20000
+    app = _make_app_with_resource_registry(registry)
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post("/mcp", json=_rpc("resources/read", {"uri": uri}), headers=_MCP_HEADERS)
+
+    error = resp.json()["error"]
+    assert error["code"] == -32602
+    assert "data" not in error
+    assert "ZZZZZZZZ" not in resp.text
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_read_resource_traversal_value_does_not_match_single_placeholder() -> None:
+    registry = ResourceRegistry()
+    calls: list[str] = []
+
+    @registry.resource("docs://{slug}")
+    async def handler(slug: str) -> str:
+        calls.append(slug)
+        return "ok"
+
+    @registry.resource("x://{a}/{b}")
+    async def pair(a: str, b: str) -> str:
+        return f"{a}|{b}"
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.read_resource("docs://../../etc/passwd")
+    contents = await registry.read_resource("x://foo/bar")
+
+    assert exc_info.value.code == -32602
+    assert calls == []
+    assert contents.text == "foo|bar"
+
+
+_SECRET_ERROR = "connect to postgres://admin:hunter2@10.0.0.5/db failed"
+
+
+class _FailingProvider(ResourceProvider):
+    def list_resources(self) -> list[Resource]:
+        raise RuntimeError(_SECRET_ERROR)
+
+    async def read_resource(self, uri: str) -> ResourceContents:
+        raise RuntimeError(_SECRET_ERROR)
+
+    def subscribe(self, uri: str) -> bool:
+        return False
+
+    def unsubscribe(self, uri: str) -> bool:
+        return False
+
+
+def _handler_failing_registry() -> ResourceRegistry:
+    registry = ResourceRegistry()
+
+    @registry.resource("fail://{id}")
+    async def handler(id: str) -> str:
+        raise RuntimeError(_SECRET_ERROR)
+
+    return registry
+
+
+def _provider_failing_registry() -> ResourceRegistry:
+    registry = ResourceRegistry()
+    registry.register_provider("prov://", _FailingProvider())
+    return registry
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("factory", "method", "params", "message"),
+    [
+        (_handler_failing_registry, "resources/read", {"uri": "fail://1"}, "Resource handler failed"),
+        (_provider_failing_registry, "resources/read", {"uri": "prov://1"}, "Resource read failed"),
+        (_provider_failing_registry, "resources/list", None, "Provider list_resources failed"),
+    ],
+)
+async def test_resource_failure_hides_exception_text_and_logs_traceback(
+    factory: Callable[[], ResourceRegistry],
+    method: str,
+    params: dict | None,
+    message: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app = _make_app_with_resource_registry(factory())
+    transport = httpx2.ASGITransport(app=app)
+    with caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.resources"):
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.post("/mcp", json=_rpc(method, params), headers=_MCP_HEADERS)
+
+    assert resp.json()["error"]["message"] == message
+    assert "hunter2" not in resp.text
+    records = [r for r in caplog.records if r.name == "fastapi_mcp_router.resources" and r.exc_info]
+    assert records
+    assert "fail://1" not in caplog.text
+    assert "prov://1" not in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_resource_failure_chains_original_exception() -> None:
+    registry = _handler_failing_registry()
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.read_resource("fail://1")
+
+    assert isinstance(exc_info.value.__cause__, RuntimeError)
+    assert str(exc_info.value.__cause__) == _SECRET_ERROR

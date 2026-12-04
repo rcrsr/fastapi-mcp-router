@@ -50,9 +50,27 @@ class _AsyncRedisClient(Protocol):
 # Keep the logger name stable across the module split; operators and caplog tests rely on it.
 logger = logging.getLogger("fastapi_mcp_router.session")
 
+
 _QUEUE_MAX = 1000
 _SUBSCRIPTIONS_MAX = 100
 _SCAN_MGET_CHUNK_SIZE = 500
+
+
+def _redis_error(operation: str, exc: BaseException) -> MCPError:
+    """Log a Redis failure with its traceback and build a sanitized protocol error.
+
+    The exception text can carry the Redis host and port, so it goes to the log
+    only; the returned error names just the failed operation.
+
+    Args:
+        operation: Short description of the failed operation, such as ``"creating session"``.
+        exc: The underlying Redis (or serialization) exception.
+
+    Returns:
+        MCPError with code -32603 and a message free of Redis connection details.
+    """
+    logger.error("Redis error %s", operation, exc_info=exc)
+    return MCPError(code=-32603, message=f"Redis error {operation}")
 
 
 @dataclass
@@ -675,7 +693,7 @@ class RedisSessionStore(SessionStore):
             await self._redis.set(session_key, self._serialize(session))
             await self._redis.expire(session_key, self.ttl_seconds)
         except Exception as e:
-            raise MCPError(code=-32603, message=f"Redis error creating session: {e}") from e
+            raise _redis_error("creating session", e) from e
         return session
 
     async def get(self, session_id: str) -> Session | None:
@@ -695,7 +713,7 @@ class RedisSessionStore(SessionStore):
         try:
             raw = await self._redis.get(self._session_key(session_id))
         except Exception as e:
-            raise MCPError(code=-32603, message=f"Redis error fetching session: {e}") from e
+            raise _redis_error("fetching session", e) from e
         if raw is None:
             return None
         session = self._deserialize(raw if isinstance(raw, str) else raw.decode())
@@ -705,7 +723,7 @@ class RedisSessionStore(SessionStore):
             await self._redis.set(session_key, self._serialize(session))
             await self._redis.expire(session_key, self.ttl_seconds)
         except Exception as e:
-            raise MCPError(code=-32603, message=f"Redis error updating session activity: {e}") from e
+            raise _redis_error("updating session activity", e) from e
         return session
 
     async def peek(self, session_id: str) -> Session | None:
@@ -723,7 +741,7 @@ class RedisSessionStore(SessionStore):
         try:
             raw = await self._redis.get(self._session_key(session_id))
         except Exception as e:
-            raise MCPError(code=-32603, message=f"Redis error fetching session: {e}") from e
+            raise _redis_error("fetching session", e) from e
         if raw is None:
             return None
         return self._deserialize(raw if isinstance(raw, str) else raw.decode())
@@ -742,7 +760,7 @@ class RedisSessionStore(SessionStore):
             await self._redis.set(session_key, self._serialize(session))
             await self._redis.expire(session_key, self.ttl_seconds)
         except Exception as e:
-            raise MCPError(code=-32603, message=f"Redis error updating session: {e}") from e
+            raise _redis_error("updating session", e) from e
 
     async def delete(self, session_id: str) -> None:
         """Remove a session and its message queue from Redis.
@@ -759,7 +777,7 @@ class RedisSessionStore(SessionStore):
                 self._queue_key(session_id),
             )
         except Exception as e:
-            raise MCPError(code=-32603, message=f"Redis error deleting session: {e}") from e
+            raise _redis_error("deleting session", e) from e
 
     async def enqueue_message(self, session_id: str, message: dict) -> None:
         """Append a message to the session's Redis list queue, dropping if full.
@@ -782,7 +800,7 @@ class RedisSessionStore(SessionStore):
             await self._redis.lpush(queue_key, json.dumps(message))
             await self._redis.expire(queue_key, self.ttl_seconds)
         except Exception as e:
-            raise MCPError(code=-32603, message=f"Redis error enqueuing message: {e}") from e
+            raise _redis_error("enqueuing message", e) from e
 
     async def dequeue_messages(self, session_id: str) -> list[dict]:
         """Return all queued messages and clear the queue atomically.
@@ -819,9 +837,9 @@ class RedisSessionStore(SessionStore):
                     logger.warning("dequeue_messages transient failure for %s, retrying: %s", session_id, e)
                     await asyncio.sleep(0.5)
                     continue
-                raise MCPError(code=-32603, message=f"Redis error dequeuing messages: {e}") from e
+                raise _redis_error("dequeuing messages", e) from e
             except Exception as e:
-                raise MCPError(code=-32603, message=f"Redis error dequeuing messages: {e}") from e
+                raise _redis_error("dequeuing messages", e) from e
         return []  # unreachable but satisfies type checker
 
     async def _scan_key_chunks(self, prefix: str) -> AsyncIterator[list[str]]:
@@ -872,7 +890,7 @@ class RedisSessionStore(SessionStore):
                 session_ids.extend(key[len(prefix) :] for key in chunk)
             return session_ids
         except Exception as e:
-            raise MCPError(code=-32603, message=f"Redis error listing sessions: {e}") from e
+            raise _redis_error("listing sessions", e) from e
 
     async def find_subscribers(self, uri: str) -> list[str]:
         """Return the ids of live sessions subscribed to the given resource URI.
@@ -906,4 +924,4 @@ class RedisSessionStore(SessionStore):
                         subscriber_ids.append(session.session_id)
             return subscriber_ids
         except Exception as e:
-            raise MCPError(code=-32603, message=f"Redis error finding subscribers: {e}") from e
+            raise _redis_error("finding subscribers", e) from e

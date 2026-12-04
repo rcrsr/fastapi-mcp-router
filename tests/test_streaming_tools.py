@@ -153,7 +153,8 @@ async def test_generator_exception_produces_tool_error(yield_first: bool) -> Non
     assert "result" in body
     assert body["result"].get("isError") is True
     error_text = body["result"]["content"][0]["text"]
-    assert "mid-stream failure" in error_text
+    assert error_text == "Generator raised an exception"
+    assert "mid-stream failure" not in error_text
 
 
 # ---------------------------------------------------------------------------

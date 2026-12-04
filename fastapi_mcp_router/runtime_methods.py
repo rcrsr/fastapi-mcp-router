@@ -32,7 +32,7 @@ from fastapi_mcp_router.protocol import (
 from fastapi_mcp_router.registry import (
     ToolDefinition,
 )
-from fastapi_mcp_router.resources import ResourceRegistry
+from fastapi_mcp_router.resources import ResourceRegistry, _check_uri_length
 from fastapi_mcp_router.runtime_base import (
     _MethodCall,
     _MethodHandler,
@@ -550,13 +550,14 @@ class _MethodsRuntime(_TasksRuntime):
             The session store, the caller's session, and the uri.
 
         Raises:
-            MCPError: -32601 without a session store; -32602 for a missing uri or unknown session.
+            MCPError: -32601 without a session store; -32602 for a missing, over-long, or unknown-session uri.
         """
         if self.session_store is None:
             raise MCPError(-32601, f"{call.method} requires stateful mode")
         uri = call.params.get("uri") if call.params else None
         if not uri:
             raise MCPError(-32602, "Missing uri parameter")
+        _check_uri_length(str(uri))
         session = await self.session_store.get(call.active_session_id or "")
         if session is None:
             raise MCPError(-32602, "Session not found")
