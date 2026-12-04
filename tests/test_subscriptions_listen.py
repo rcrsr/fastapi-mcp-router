@@ -611,6 +611,47 @@ async def test_101_resource_subscriptions_are_rejected() -> None:
     assert await store.list_sessions() == []
 
 
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_oversized_listen_client_info_is_rejected_and_releases_the_slot() -> None:
+    mcp, app, store = _build(max_streams=1)
+    assert store is not None
+    oversized = {**_meta(), "io.modelcontextprotocol/clientInfo": {"x": "A" * 16_385}}
+    body = _listen_body({"toolsListChanged": True})
+    cast(dict[str, object], body["params"])["_meta"] = oversized
+
+    async with _client(app) as client:
+        rejected = await client.post("/mcp", json=body, headers=_headers("subscriptions/listen", Accept=SSE_ACCEPT))
+    assert rejected.status_code == 200
+    assert rejected.json()["error"]["code"] == -32602
+    assert await store.list_sessions() == []
+
+    async with _listening(mcp, app, {"toolsListChanged": True}) as stream:
+        assert stream.frames[0]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_listen_accepts_client_info_with_lone_surrogate() -> None:
+    mcp, app, store = _build()
+    assert store is not None
+    body = _listen_body({"toolsListChanged": True})
+    cast(dict[str, object], body["params"])["_meta"] = {
+        **_meta(),
+        "io.modelcontextprotocol/clientInfo": {"name": "\ud800"},
+    }
+
+    stream = _start_stream(app, body)
+    try:
+        await asyncio.wait_for(stream.wait_frames(1), timeout=5)
+        assert stream.frames[0]["method"] == "notifications/subscriptions/acknowledged"
+        assert "error" not in stream.frames[0]
+        assert len(await store.list_sessions()) == 1
+    finally:
+        await mcp.shutdown()
+        await asyncio.wait_for(stream.wait_done(), timeout=5)
+
+
 # --- store failures ------------------------------------------------------------
 
 

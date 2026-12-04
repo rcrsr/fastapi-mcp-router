@@ -41,6 +41,10 @@ def _make_redis_mock() -> MagicMock:
     redis.lpush = AsyncMock(return_value=1)
     redis.lrange = AsyncMock(return_value=[])
     redis.mget = AsyncMock(return_value=[])
+    redis.zadd = AsyncMock(return_value=1)
+    redis.zcard = AsyncMock(return_value=0)
+    redis.zremrangebyscore = AsyncMock(return_value=0)
+    redis.zrem = AsyncMock(return_value=1)
 
     pipe = MagicMock()
     pipe.lrange = MagicMock()
@@ -51,11 +55,11 @@ def _make_redis_mock() -> MagicMock:
     return redis
 
 
-def _make_store(ttl_seconds: int = 7200) -> tuple[RedisSessionStore, MagicMock]:
+def _make_store(ttl_seconds: int = 7200, max_sessions: int | None = 10_000) -> tuple[RedisSessionStore, MagicMock]:
     """Return a (store, redis_mock) pair with redis availability patched in."""
     redis_mock = _make_redis_mock()
     with patch("fastapi_mcp_router.session_store._aioredis_runtime", new=object()):
-        store = RedisSessionStore(redis_client=redis_mock, ttl_seconds=ttl_seconds)
+        store = RedisSessionStore(redis_client=redis_mock, ttl_seconds=ttl_seconds, max_sessions=max_sessions)
     return store, redis_mock
 
 
@@ -552,8 +556,10 @@ _FAILURE_OPERATIONS = [
     "create",
     "get_fetch",
     "get_activity_update",
+    "get_index_refresh",
     "peek",
     "update",
+    "update_index_refresh",
     "delete",
     "enqueue",
     "dequeue_exhausted",
@@ -589,9 +595,16 @@ def _arrange_failure(
             redis_mock.get = AsyncMock(return_value=serialized)
             redis_mock.set = AsyncMock(side_effect=failure)
             return (lambda: store.get(session.session_id)), failure
+        case "get_index_refresh":
+            redis_mock.get = AsyncMock(return_value=serialized)
+            redis_mock.zadd = AsyncMock(side_effect=failure)
+            return (lambda: store.get(session.session_id)), failure
         case "peek":
             redis_mock.get = AsyncMock(side_effect=failure)
             return (lambda: store.peek("sess-1")), failure
+        case "update_index_refresh":
+            redis_mock.zadd = AsyncMock(side_effect=failure)
+            return (lambda: store.update(session)), failure
         case "update":
             redis_mock.set = AsyncMock(side_effect=failure)
             return (lambda: store.update(session)), failure
@@ -721,3 +734,181 @@ async def test_update_saves_owner():
     await store.update(session)
 
     assert json.loads(redis_mock.set.call_args[0][1])["owner"] == "x"
+
+
+# ---------------------------------------------------------------------------
+# max_sessions cap via sorted-set index
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_at_cap_raises_too_many_sessions_without_set():
+    store, redis_mock = _make_store(max_sessions=2)
+    redis_mock.zcard.return_value = 2
+
+    with pytest.raises(MCPError) as exc_info:
+        await store.create("2025-06-18", {}, {})
+
+    assert exc_info.value.code == -32000
+    assert exc_info.value.message == "Too many active sessions"
+    redis_mock.set.assert_not_awaited()
+    redis_mock.zadd.assert_not_awaited()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_below_cap_prunes_counts_sets_then_indexes_with_ttl_score():
+    store, redis_mock = _make_store(ttl_seconds=100, max_sessions=2)
+    order: list[str] = []
+    for name in ("zremrangebyscore", "set", "expire", "zadd"):
+        getattr(redis_mock, name).side_effect = lambda *a, _n=name, **k: order.append(_n)
+
+    async def _zcard(*args: object) -> int:
+        order.append("zcard")
+        return 1
+
+    redis_mock.zcard.side_effect = _zcard
+
+    with patch("fastapi_mcp_router.session_store.time.time", return_value=1000.0):
+        session = await store.create("2025-06-18", {}, {})
+
+    assert order == ["zremrangebyscore", "zcard", "set", "expire", "zadd"]
+    index_key = redis_mock.zadd.await_args.args[0]
+    assert redis_mock.zremrangebyscore.await_args.args == (index_key, "-inf", 1000.0)
+    assert redis_mock.zadd.await_args.args == (index_key, {session.session_id: 1100.0})
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_without_cap_makes_no_index_calls():
+    store, redis_mock = _make_store(max_sessions=None)
+
+    await store.create("2025-06-18", {}, {})
+
+    redis_mock.zadd.assert_not_awaited()
+    redis_mock.zcard.assert_not_awaited()
+    redis_mock.zremrangebyscore.assert_not_awaited()
+    redis_mock.zrem.assert_not_awaited()
+
+
+def _make_old_serialized_session(store: RedisSessionStore) -> tuple[Session, str]:
+    """Return a session created long ago and its serialized form."""
+    session = _make_session()
+    session.created_at = session.created_at.replace(year=2020)
+    return session, store._serialize(session)
+
+
+def _record_call_order(redis_mock: MagicMock, names: tuple[str, ...]) -> list[str]:
+    order: list[str] = []
+    for name in names:
+        getattr(redis_mock, name).side_effect = lambda *a, _n=name, **k: order.append(_n)
+    return order
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_rescores_index_after_expire_at_patched_time():
+    store, redis_mock = _make_store(ttl_seconds=100, max_sessions=2)
+    session, serialized = _make_old_serialized_session(store)
+    redis_mock.get.return_value = serialized
+    order = _record_call_order(redis_mock, ("set", "expire", "zadd"))
+
+    with patch("fastapi_mcp_router.session_store.time.time", return_value=2000.0):
+        await store.get(session.session_id)
+
+    index_key = store._index_key()
+    redis_mock.zadd.assert_awaited_once_with(index_key, {session.session_id: 2100.0})
+    assert order.index("expire") < order.index("zadd")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_rescores_index_after_expire_at_patched_time():
+    store, redis_mock = _make_store(ttl_seconds=100, max_sessions=2)
+    session, _ = _make_old_serialized_session(store)
+    order = _record_call_order(redis_mock, ("set", "expire", "zadd"))
+
+    with patch("fastapi_mcp_router.session_store.time.time", return_value=2000.0):
+        await store.update(session)
+
+    redis_mock.zadd.assert_awaited_once_with(store._index_key(), {session.session_id: 2100.0})
+    assert order.index("expire") < order.index("zadd")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_and_update_without_cap_make_no_index_calls():
+    store, redis_mock = _make_store(max_sessions=None)
+    session, serialized = _make_old_serialized_session(store)
+    redis_mock.get.return_value = serialized
+
+    await store.get(session.session_id)
+    await store.update(session)
+
+    redis_mock.zadd.assert_not_awaited()
+    redis_mock.zcard.assert_not_awaited()
+    redis_mock.zremrangebyscore.assert_not_awaited()
+    redis_mock.zrem.assert_not_awaited()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_absent_session_never_rescores_index():
+    store, redis_mock = _make_store(max_sessions=2)
+    redis_mock.get.return_value = None
+
+    assert await store.get("missing") is None
+
+    redis_mock.zadd.assert_not_awaited()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_delete_removes_session_from_index():
+    store, redis_mock = _make_store()
+
+    await store.delete("abc")
+
+    assert redis_mock.zrem.await_args.args[1] == "abc"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_delete_without_cap_makes_no_index_calls():
+    store, redis_mock = _make_store(max_sessions=None)
+
+    await store.delete("abc")
+
+    redis_mock.zrem.assert_not_awaited()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_wraps_index_failure_as_sanitized_redis_error():
+    store, redis_mock = _make_store()
+    redis_mock.zcard.side_effect = ConnectionError("redis://10.0.0.5:6379 down")
+
+    with pytest.raises(MCPError) as exc_info:
+        await store.create("2025-06-18", {}, {})
+
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == "Redis error creating session"
+    redis_mock.set.assert_not_awaited()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bad", [0, -1, True, "5", 1.5])
+def test_init_rejects_invalid_max_sessions(bad: object):
+    with (
+        patch("fastapi_mcp_router.session_store._aioredis_runtime", new=object()),
+        pytest.raises(ValueError, match=r"RedisSessionStore\.max_sessions must be a positive int or None\."),
+    ):
+        RedisSessionStore(redis_client=_make_redis_mock(), max_sessions=bad)  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+def test_session_index_key_is_outside_scan_namespace():
+    store, _ = _make_store()
+
+    assert not store._index_key().startswith("mcp:session:")

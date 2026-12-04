@@ -64,11 +64,13 @@ Imports flow downward from `router.py` to the leaf modules. `tach.toml` is the s
 - Tool handlers must be `async def`; sync handlers raise `TypeError` at registration.
 - New opt-in features take one argument, derive other settings, raise `ValueError` on bad config, export typed identifier strings as constants, and leave the quickstart unchanged.
 - Exception: spec-mandated security checks default on: Origin validation (MCP Streamable HTTP transport: servers MUST validate Origin, 403 if invalid; see docs/auth.md#origin-validation).
-- Origin check first in the handler: 403 before the handler's 405 and 401; route dependencies and Starlette's 405 for unregistered methods run earlier.
-- JSON-RPC errors return HTTP 200 (except the Origin 403 above); client responses and notifications return 202. Stateless 2026-07-28 requests use 400 for validation errors, 404 `-32601` for unroutable methods, and 405 for GET and DELETE instead.
+- Origin check first in the handler: 403 before the handler's 405 and 401, then the body limit's 413 after 401; route dependencies and Starlette's 405 for unregistered methods run earlier.
+- JSON-RPC errors return HTTP 200 (except the Origin 403 above and the body 413); client responses and notifications return 202. Stateless 2026-07-28 requests use 400 for validation errors, 404 `-32601` for unroutable methods, and 405 for GET and DELETE instead.
 - Invalid tool arguments are `-32602`: an `isError` result on 2025-11-25+, a JSON-RPC error earlier. An unknown or `tool_filter`-excluded tool is a `-32602` protocol error. A non-strict-JSON tool result (NaN, non-serializable) becomes an `isError` result.
 - Versions: `2026-07-28` (stateless), `2025-11-25`, `2025-06-18`, `2025-03-26`. Legacy requests clamp down to the highest legacy version <= the request; stateless versions never clamp (unsupported is `-32022`).
-- Sessions and tasks are bound to the creating caller; another caller gets 404, and legacy DELETE without auth gets 401.
+- Sessions and tasks are bound to the creating caller; another caller gets 404, and legacy DELETE without auth gets 401. An unbound session serves only anonymous callers.
+- Without `auth_validator`, only direct loopback peers (no `Forwarded`, `X-Forwarded-For`, or `X-Real-IP` header) with a credential header are accepted; everything else gets 401.
+- Resource limits default on (POST body `max_body_bytes` 4 MiB, `max_sessions` 10,000 for both stores); `None` opts out.
 - A shared `TaskStore` shares task records; any worker serves `tasks/*`, and the handler's worker picks up cancels and answers by polling `get` (about 1 s). The handler and `notifications/tasks` stay in that worker.
 - `outputSchema`/`structuredContent` are omitted below 2025-06-18; non-object ones only on 2026-07-28+.
 - A setting of a multi-setting feature goes in its config object; top-level kwargs appear in both create_mcp_router and MCPRouter, enforced by the parity test.

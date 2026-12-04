@@ -8,6 +8,7 @@ and a bounded message queue for server-to-client notifications.
 import asyncio
 import json
 import logging
+import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable
@@ -45,6 +46,10 @@ class _AsyncRedisClient(Protocol):
     def pipeline(self) -> _AsyncRedisPipeline: ...
     def scan_iter(self, match: str | None = None) -> AsyncIterator[str | bytes]: ...
     def mget(self, keys: list[str]) -> Awaitable[list[str | bytes | None]]: ...
+    def zadd(self, name: str, mapping: dict[str, float]) -> Awaitable[object]: ...
+    def zcard(self, name: str) -> Awaitable[int]: ...
+    def zremrangebyscore(self, name: str, min: float | str, max: float | str) -> Awaitable[object]: ...
+    def zrem(self, name: str, *values: str) -> Awaitable[object]: ...
 
 
 # Keep the logger name stable across the module split; operators and caplog tests rely on it.
@@ -262,18 +267,46 @@ def _session_refresh_seconds(store: SessionStore, ceiling: float) -> float:
 _FULL_STORE_SWEEP_SECONDS = 1.0
 
 
-def _validate_positive_limit(name: str, value: object) -> None:
+# Most compact-JSON UTF-8 bytes clientInfo and capabilities may add up to at session creation.
+_MAX_CLIENT_PARAMS_BYTES = 16_384
+_DEFAULT_MAX_SESSIONS = 10_000
+
+
+def _check_client_params_size(client_info: object, capabilities: object) -> None:
+    """Raise MCPError when clientInfo and capabilities are too large to store.
+
+    Call before ``SessionStore.create`` so every store, custom ones included, is covered.
+    A lone surrogate counts as 3 bytes (``surrogatepass`` encoding); all other text counts as UTF-8.
+
+    Args:
+        client_info: Raw clientInfo value from the request (any JSON type).
+        capabilities: Raw capabilities value from the request (any JSON type).
+
+    Raises:
+        MCPError: Code -32602 when the combined compact JSON exceeds 16384 UTF-8 bytes.
+    """
+    compact = (json.dumps(v, separators=(",", ":"), ensure_ascii=False) for v in (client_info, capabilities))
+    size = sum(len(text.encode(errors="surrogatepass")) for text in compact)
+    if size > _MAX_CLIENT_PARAMS_BYTES:
+        raise MCPError(
+            code=-32602,
+            message=f"Invalid params: clientInfo and capabilities exceed {_MAX_CLIENT_PARAMS_BYTES} bytes",
+        )
+
+
+def _validate_positive_limit(class_name: str, name: str, value: object) -> None:
     """Raise ValueError unless ``value`` is None or a positive int (bool rejected).
 
     Args:
-        name: InMemorySessionStore argument name, used in the error message.
+        class_name: Class whose argument is validated, used in the error message.
+        name: Argument name, used in the error message.
         value: The candidate limit.
 
     Raises:
         ValueError: If value is not a positive int or None.
     """
     if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value <= 0):
-        raise ValueError(f"InMemorySessionStore.{name} must be a positive int or None.")
+        raise ValueError(f"{class_name}.{name} must be a positive int or None.")
 
 
 class InMemorySessionStore(SessionStore):
@@ -285,8 +318,8 @@ class InMemorySessionStore(SessionStore):
 
     Expired sessions are removed lazily by get(). create() also sweeps every
     expired session, at most once per ttl_seconds, so sessions that are never
-    read again do not accumulate. When max_sessions is set and the store is
-    full, create() sweeps immediately regardless of the interval, then raises
+    read again do not accumulate. When the store is full (max_sessions,
+    default 10000; None disables the cap), create() sweeps immediately regardless of the interval, then raises
     MCPError (-32000) if it is still full. Every live entry counts, including
     subscriptions/listen sessions.
 
@@ -297,8 +330,10 @@ class InMemorySessionStore(SessionStore):
     calls of a bound session are never refused, and sessions that were created
     but never updated do not count. Deleting or expiring a session unbinds it;
     an update() that stores it again is a new binding, checked like a first update().
-    The limit must be strictly below max_sessions when both are set. create()
-    does not enforce it, since the owner is bound after creation.
+    The limit must be strictly below max_sessions (default 10000) unless
+    max_sessions is None; max_sessions_per_caller >= 10000 without max_sessions
+    raises ValueError. create() does not enforce it, since the owner is bound
+    after creation.
 
     The per-caller limit is a fairness control, not an abuse boundary. Without an
     auth_validator any non-empty X-API-Key or Bearer value is a new caller identity,
@@ -306,7 +341,7 @@ class InMemorySessionStore(SessionStore):
 
     Attributes:
         ttl_seconds: Seconds of inactivity before a session expires.
-        max_sessions: Maximum number of live sessions, or None for unlimited.
+        max_sessions: Maximum number of live sessions (default 10000), or None for unlimited.
         max_sessions_per_caller: Maximum live sessions per owner, or None for unlimited.
 
     Example::
@@ -320,14 +355,14 @@ class InMemorySessionStore(SessionStore):
     def __init__(
         self,
         ttl_seconds: int = 3600,
-        max_sessions: int | None = None,
+        max_sessions: int | None = _DEFAULT_MAX_SESSIONS,
         max_sessions_per_caller: int | None = None,
     ) -> None:
         """Initialize the store with a configurable TTL and optional capacity limits.
 
         Args:
             ttl_seconds: Inactivity TTL in seconds (default 3600).
-            max_sessions: Maximum live sessions; None (default) is unlimited.
+            max_sessions: Maximum live sessions (default 10000); None is unlimited.
             max_sessions_per_caller: Maximum live sessions bound to one owner, enforced
                 when update() first binds a session; None (default) is unlimited.
 
@@ -335,10 +370,13 @@ class InMemorySessionStore(SessionStore):
             ValueError: If max_sessions or max_sessions_per_caller is not a positive int
                 or None, or if max_sessions_per_caller is not less than max_sessions.
         """
-        _validate_positive_limit("max_sessions", max_sessions)
-        _validate_positive_limit("max_sessions_per_caller", max_sessions_per_caller)
+        _validate_positive_limit("InMemorySessionStore", "max_sessions", max_sessions)
+        _validate_positive_limit("InMemorySessionStore", "max_sessions_per_caller", max_sessions_per_caller)
         if max_sessions is not None and max_sessions_per_caller is not None and max_sessions_per_caller >= max_sessions:
-            raise ValueError("InMemorySessionStore.max_sessions_per_caller must be less than max_sessions.")
+            raise ValueError(
+                "InMemorySessionStore.max_sessions_per_caller must be less than max_sessions "
+                f"(default {_DEFAULT_MAX_SESSIONS})."
+            )
         self.ttl_seconds = ttl_seconds
         self.max_sessions = max_sessions
         self.max_sessions_per_caller = max_sessions_per_caller
@@ -599,8 +637,15 @@ class RedisSessionStore(SessionStore):
     redis-py is installed; constructing it without redis installed raises
     ``RuntimeError``.
 
+    When max_sessions is set, a sorted set at ``mcp:session-index`` scores each
+    session id by its key's expiry time; get() and update() refresh the score
+    whenever they refresh the key TTL. create() prunes expired entries, counts
+    the rest, and refuses a new session at the cap. The cap is soft: the count and
+    the insert are not atomic, so concurrent creates can overshoot slightly.
+
     Attributes:
         ttl_seconds: Seconds until a session key expires in Redis.
+        max_sessions: Maximum live sessions (default 10000), or None for unlimited.
 
     Example::
 
@@ -612,26 +657,51 @@ class RedisSessionStore(SessionStore):
         assert found is not None
     """
 
-    def __init__(self, redis_client: object, ttl_seconds: int = 7200) -> None:
+    def __init__(
+        self,
+        redis_client: object,
+        ttl_seconds: int = 7200,
+        max_sessions: int | None = _DEFAULT_MAX_SESSIONS,
+    ) -> None:
         """Initialize with an existing async Redis connection.
 
         Args:
             redis_client: A ``redis.asyncio.Redis`` instance (already connected).
             ttl_seconds: Session key TTL in seconds (default 7200).
+            max_sessions: Maximum live sessions (default 10000); None is unlimited.
 
         Raises:
             RuntimeError: If redis.asyncio is not installed.
+            ValueError: If max_sessions is not a positive int or None.
         """
         if _aioredis_runtime is None:
             raise RuntimeError("redis-py is required for RedisSessionStore. Install it with: pip install redis")
+        _validate_positive_limit("RedisSessionStore", "max_sessions", max_sessions)
         self._redis: _AsyncRedisClient = redis_client  # type: ignore[assignment]  # ty:ignore[invalid-assignment]
         self.ttl_seconds = ttl_seconds
+        self.max_sessions = max_sessions
 
     def _session_key(self, session_id: str) -> str:
         return f"mcp:session:{session_id}"
 
     def _queue_key(self, session_id: str) -> str:
         return f"mcp:queue:{session_id}"
+
+    def _index_key(self) -> str:
+        return "mcp:session-index"
+
+    async def _refresh_index_score(self, session_id: str) -> None:
+        """Score the session id by its key's new expiry time; no-op without a cap."""
+        if self.max_sessions is None:
+            return
+        await self._redis.zadd(self._index_key(), {session_id: time.time() + self.ttl_seconds})
+
+    async def _reserve_slot(self) -> None:
+        """Prune expired index entries and refuse a new session at the cap."""
+        index_key = self._index_key()
+        await self._redis.zremrangebyscore(index_key, "-inf", time.time())
+        if await self._redis.zcard(index_key) >= (self.max_sessions or 0):
+            raise MCPError(code=-32000, message="Too many active sessions")
 
     def _serialize(self, session: Session) -> str:
         return json.dumps(
@@ -677,7 +747,7 @@ class RedisSessionStore(SessionStore):
             Newly created Session stored in Redis.
 
         Raises:
-            MCPError: -32603 if the Redis operation fails.
+            MCPError: -32000 at the max_sessions cap; -32603 if the Redis operation fails.
         """
         now = datetime.now(UTC)
         session = Session(
@@ -689,9 +759,14 @@ class RedisSessionStore(SessionStore):
             capabilities=capabilities,
         )
         try:
+            if self.max_sessions is not None:
+                await self._reserve_slot()
             session_key = self._session_key(session.session_id)
             await self._redis.set(session_key, self._serialize(session))
             await self._redis.expire(session_key, self.ttl_seconds)
+            await self._refresh_index_score(session.session_id)
+        except MCPError:
+            raise
         except Exception as e:
             raise _redis_error("creating session", e) from e
         return session
@@ -699,7 +774,8 @@ class RedisSessionStore(SessionStore):
     async def get(self, session_id: str) -> Session | None:
         """Retrieve a session from Redis, returning None if absent or expired.
 
-        Updates last_activity when the session is found.
+        Updates last_activity when the session is found, refreshes the key TTL,
+        and, with max_sessions set, refreshes the session's index score.
 
         Args:
             session_id: UUID4 string identifying the session.
@@ -722,6 +798,7 @@ class RedisSessionStore(SessionStore):
             session_key = self._session_key(session_id)
             await self._redis.set(session_key, self._serialize(session))
             await self._redis.expire(session_key, self.ttl_seconds)
+            await self._refresh_index_score(session_id)
         except Exception as e:
             raise _redis_error("updating session activity", e) from e
         return session
@@ -749,6 +826,8 @@ class RedisSessionStore(SessionStore):
     async def update(self, session: Session) -> None:
         """Persist changes to an existing session in Redis.
 
+        Refreshes the key TTL and, with max_sessions set, the session's index score.
+
         Args:
             session: Session object with updated fields to persist.
 
@@ -759,6 +838,7 @@ class RedisSessionStore(SessionStore):
             session_key = self._session_key(session.session_id)
             await self._redis.set(session_key, self._serialize(session))
             await self._redis.expire(session_key, self.ttl_seconds)
+            await self._refresh_index_score(session.session_id)
         except Exception as e:
             raise _redis_error("updating session", e) from e
 
@@ -776,6 +856,8 @@ class RedisSessionStore(SessionStore):
                 self._session_key(session_id),
                 self._queue_key(session_id),
             )
+            if self.max_sessions is not None:
+                await self._redis.zrem(self._index_key(), session_id)
         except Exception as e:
             raise _redis_error("deleting session", e) from e
 

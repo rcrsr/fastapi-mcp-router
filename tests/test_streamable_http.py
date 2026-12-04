@@ -20,6 +20,7 @@ SSE response reading strategy:
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 import httpx2
 import pytest
@@ -234,7 +235,7 @@ def _build_legacy_sse_app() -> FastAPI:
         """
         return session_store_dict.get(session_id)
 
-    async def session_creator(oauth_client_id: object, connection_id: object) -> str:
+    async def session_creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
         """Generate a session ID and store McpSessionData.
 
         Args:
@@ -247,8 +248,8 @@ def _build_legacy_sse_app() -> FastAPI:
         session_id = str(uuid4())
         session_store_dict[session_id] = McpSessionData(
             session_id=session_id,
-            oauth_client_id=None,
-            connection_id=None,
+            oauth_client_id=oauth_client_id,
+            connection_id=connection_id,
             last_event_id=0,
             created_at=datetime.now(UTC),
         )
@@ -261,12 +262,12 @@ def _build_legacy_sse_app() -> FastAPI:
     @fastapi_app.middleware("http")
     async def set_bearer_state(request: Request, call_next):  # type: ignore[no-untyped-def]
         """Set request.state fields so session_creator can run for Bearer tokens."""
-        from uuid import uuid4 as _uuid4
+        from uuid import UUID
 
         auth_header = request.headers.get("authorization", "")
         if auth_header.lower().startswith("bearer "):
-            request.state.oauth_client_id = _uuid4()
-            request.state.connection_id = _uuid4()
+            request.state.oauth_client_id = UUID(int=1)
+            request.state.connection_id = UUID(int=2)
         return await call_next(request)
 
     mcp_router = create_mcp_router(
@@ -714,7 +715,7 @@ def _start_call(
 
     async def _run() -> None:
         try:
-            await app(scope, receive, send)  # type: ignore[arg-type]
+            await app(scope, receive, send)
         except (OSError, ClientDisconnect):
             pass  # servers swallow a failed send after the client went away
         finally:

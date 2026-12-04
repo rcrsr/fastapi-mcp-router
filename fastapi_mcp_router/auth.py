@@ -2,13 +2,14 @@
 
 import hashlib
 import hmac
+import ipaddress
 import logging
 
 from fastapi import Request
 
 from fastapi_mcp_router.types import (
     AuthValidator,
-    McpSessionData,
+    _format_owner,
 )
 
 # Keep the router logger name: caplog tests and operators filter on it.
@@ -33,10 +34,10 @@ def _caller_identity(request: Request, api_key: str | None, bearer_token: str | 
     Returns:
         Identity string, or None for an anonymous caller. Never a raw credential.
     """
-    for attr, prefix in (("oauth_client_id", "oauth"), ("connection_id", "conn")):
-        value = getattr(request.state, attr, None)
-        if value:
-            return f"{prefix}:{value}"
+    state = request.state
+    owner = _format_owner(getattr(state, "oauth_client_id", None), getattr(state, "connection_id", None))
+    if owner is not None:
+        return owner
     if bearer_token:
         return "sha256:" + hashlib.sha256(f"bearer:{bearer_token}".encode()).hexdigest()
     if api_key:
@@ -48,15 +49,16 @@ def _session_owner_mismatch(session: object, caller: str | None) -> bool:
     """Report whether a session is bound to a different caller.
 
     Args:
-        session: Stored session object; an absent or None ``owner`` means unbound.
+        session: Stored session object; an absent or None ``owner`` means anonymous.
         caller: Identity from ``_caller_identity``, or None for anonymous.
 
     Returns:
-        True when the session has an owner and the caller is not that owner.
+        True when the owners differ: an anonymous session matches only an anonymous caller,
+        and an owned session matches only its owner.
     """
     stored = getattr(session, "owner", None)
     if stored is None:
-        return False
+        return caller is not None
     if caller is None:
         return True
     return not hmac.compare_digest(str(stored).encode(), caller.encode())
@@ -96,27 +98,63 @@ def _warn_if_no_auth_validator(auth_validator: AuthValidator | None) -> None:
     if auth_validator is None and not _no_auth_validator_warned:
         _no_auth_validator_warned = True
         logger.warning(
-            "No auth_validator configured: any non-empty X-API-Key or Authorization: Bearer "
-            "header is accepted without validation. Pass auth_validator to verify credentials"
+            "No auth_validator configured: only direct loopback clients that send a non-empty "
+            "X-API-Key or Authorization: Bearer header are accepted, without validation; all other "
+            "requests get 401. Pass auth_validator to verify credentials and serve remote clients"
         )
 
 
-def _warn_if_owner_unset(session: McpSessionData, caller: str | None) -> None:
-    """Warn when a freshly created callback session is not bound to the caller.
+_non_loopback_rejection_warned = False
+_FORWARDING_HEADERS = ("forwarded", "x-forwarded-for", "x-real-ip")
 
-    The router never builds McpSessionData for callback sessions, so the
-    user's ``session_creator`` and ``session_getter`` must persist the owner.
+
+def _is_loopback_peer(request: Request) -> bool:
+    """Report whether the ASGI peer is a local client.
+
+    A scope without a client (for example a Unix socket) is not local.
 
     Args:
-        session: Session data returned by ``session_getter`` after creation.
-        caller: Identity from ``_caller_identity``.
+        request: FastAPI Request object.
+
+    Returns:
+        True for a loopback IP (including IPv4-mapped IPv6), ``localhost``, or ``testclient``.
     """
-    if session.owner != caller:
+    if request.client is None:
+        return False
+    host = request.client.host
+    if host in ("localhost", "testclient"):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_loopback
+
+
+def _accepts_header_presence_auth(request: Request) -> bool:
+    """Decide whether header-presence auth may succeed without a validator.
+
+    Requires a loopback peer and no proxy forwarding headers. Warns once per
+    process on the first rejection.
+
+    Args:
+        request: FastAPI Request object.
+
+    Returns:
+        True when the request is a direct loopback request.
+    """
+    global _non_loopback_rejection_warned
+    if _is_loopback_peer(request) and not any(name in request.headers for name in _FORWARDING_HEADERS):
+        return True
+    if not _non_loopback_rejection_warned:
+        _non_loopback_rejection_warned = True
         logger.warning(
-            "Callback session %s is not bound to its creator; "
-            "session_creator must store McpSessionData.owner and session_getter must return it",
-            session.session_id,
+            "Rejected a non-loopback or proxied request: no auth_validator is configured, so only "
+            "direct loopback clients are accepted. Pass auth_validator to serve remote clients"
         )
+    return False
 
 
 async def _check_authentication(
@@ -140,7 +178,8 @@ async def _check_authentication(
         - auth_result: The raw validator return value when a validator is
           configured (truthy → authenticated; stored at
           request.state.auth_context), or a bool when no validator is
-          configured (True if credentials are present, False otherwise)
+          configured (True if credentials are present on a direct loopback
+          request, False otherwise)
 
     Note:
         Non-constant-time string comparison for "bearer " prefix is acceptable.
@@ -163,7 +202,7 @@ async def _check_authentication(
         if auth_result:
             request.state.auth_context = auth_result
     else:
-        # Default behavior: just check presence (no actual validation)
-        auth_result = bool(api_key or has_bearer)
+        # Default behavior: presence only (no validation), and only for direct loopback clients
+        auth_result = bool(api_key or has_bearer) and _accepts_header_presence_auth(request)
 
     return api_key, bearer_token, auth_result

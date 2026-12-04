@@ -14,7 +14,7 @@ Add MCP to the FastAPI app you already run. The MCP endpoint is an `APIRouter`: 
 - **Nothing new to install.** The only requirements are FastAPI and Pydantic, which your app already has. Redis and OpenTelemetry are opt-in extras.
 - **Current spec, verified.** Serves `2026-07-28` (stateless) down to `2025-03-26` from one endpoint. Passes every server scenario of the [official MCP conformance suite](https://github.com/modelcontextprotocol/conformance) for `2025-06-18`, `2025-11-25`, and `2026-07-28` with zero expected failures. Reproduce it with `bash conformance/run.sh`.
 - **Runs on AWS Lambda.** Stateless requests need no session and no sticky routing; wrap the app with Mangum. See [AWS Lambda](docs/operations.md#aws-lambda).
-- **Safe defaults.** `Origin` validation is on by default, sessions and tasks are bound to the caller that created them, and unhandled exception text is logged instead of returned to clients.
+- **Safe defaults.** `Origin` validation is on by default, sessions and tasks are bound to the caller that created them, only loopback clients connect without an `auth_validator`, POST bodies are capped at 4 MiB and sessions at 10,000, and unhandled exception text is logged instead of returned to clients.
 - **No lock-in.** Tools are regular async functions. Call them from tests, scripts, or other endpoints without MCP.
 
 ## Install

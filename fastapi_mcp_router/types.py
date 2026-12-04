@@ -627,6 +627,23 @@ Returns:
 """
 
 
+def _format_owner(oauth_client_id: object, connection_id: object) -> str | None:
+    """Build the owner string from the identity ids, preferring the OAuth client.
+
+    Args:
+        oauth_client_id: OAuth client id, or None; a falsy value counts as unset.
+        connection_id: Connection id, or None; a falsy value counts as unset.
+
+    Returns:
+        ``oauth:{id}``, else ``conn:{id}``, else None.
+    """
+    if oauth_client_id:
+        return f"oauth:{oauth_client_id}"
+    if connection_id:
+        return f"conn:{connection_id}"
+    return None
+
+
 @dataclass
 class McpSessionData:
     """
@@ -648,9 +665,9 @@ class McpSessionData:
         connection_id: UUID of associated connection (for API key auth), None for OAuth auth
         last_event_id: Last event sequence number delivered to this session
         created_at: Timestamp when the session was created
-        owner: Identity of the caller that created the session, or None for an
-            unbound session. Callback stores must persist it and return it from
-            ``session_getter``; the router rejects other callers' requests.
+
+    The caller that owns the session is derived from the two ids (see ``owner``), so a
+    callback store only has to persist them; the router rejects other callers' requests.
     """
 
     session_id: str
@@ -658,7 +675,11 @@ class McpSessionData:
     connection_id: UUID | None
     last_event_id: int
     created_at: datetime
-    owner: str | None = None
+
+    @property
+    def owner(self) -> str | None:
+        """Identity of the caller that created the session, or None for an anonymous one."""
+        return _format_owner(self.oauth_client_id, self.connection_id)
 
 
 _MIN_REQUEST_STATE_SECRET_BYTES = 32

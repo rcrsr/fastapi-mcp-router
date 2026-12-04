@@ -8,7 +8,7 @@ header validation, and JSON-RPC error handling.
 import asyncio
 from collections.abc import Mapping
 from unittest.mock import patch
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import httpx2
 import pytest
@@ -842,16 +842,17 @@ def test_get_endpoint_sse_with_auth_returns_server_info(client: TestClient):
 async def test_client_disconnect_during_body_read_returns_gracefully(
     auth_client: httpx2.AsyncClient,
 ) -> None:
-    """Test ClientDisconnect during request.body() read returns HTTP 499 with empty body."""
-    from unittest.mock import AsyncMock, patch
+    """Test ClientDisconnect during the request body read returns HTTP 499 with empty body."""
+    from collections.abc import AsyncIterator
+    from unittest.mock import patch
 
     from starlette.requests import ClientDisconnect
 
-    with patch(
-        "starlette.requests.Request.body",
-        new_callable=AsyncMock,
-        side_effect=ClientDisconnect(),
-    ):
+    async def disconnecting_stream(self: object) -> AsyncIterator[bytes]:
+        raise ClientDisconnect()
+        yield b""
+
+    with patch("starlette.requests.Request.stream", disconnecting_stream):
         response = await auth_client.post(
             "/mcp",
             json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
@@ -917,8 +918,8 @@ async def test_session_creation_failure_returns_500() -> None:
     async def set_bearer_state(request: Request, call_next):
         auth_header = request.headers.get("authorization", "")
         if auth_header.lower().startswith("bearer "):
-            request.state.oauth_client_id = uuid4()
-            request.state.connection_id = uuid4()
+            request.state.oauth_client_id = UUID(int=1)
+            request.state.connection_id = UUID(int=2)
         response = await call_next(request)
         return response
 

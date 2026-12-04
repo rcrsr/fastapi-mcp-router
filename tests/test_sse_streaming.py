@@ -110,8 +110,8 @@ async def session_client_fixture() -> AsyncGenerator[StatefulSession]:
         """Set oauth_client_id and connection_id on request.state for Bearer tokens."""
         auth_header = request.headers.get("authorization", "")
         if auth_header.lower().startswith("bearer "):
-            request.state.oauth_client_id = uuid4()
-            request.state.connection_id = uuid4()
+            request.state.oauth_client_id = UUID(int=1)
+            request.state.connection_id = UUID(int=2)
         response = await call_next(request)
         return response
 
@@ -450,8 +450,8 @@ async def test_sse_session_getter_returns_none_after_create_returns_500() -> Non
         """Set oauth_client_id and connection_id on request.state for Bearer tokens."""
         auth_header = request.headers.get("authorization", "")
         if auth_header.lower().startswith("bearer "):
-            request.state.oauth_client_id = uuid4()
-            request.state.connection_id = uuid4()
+            request.state.oauth_client_id = UUID(int=1)
+            request.state.connection_id = UUID(int=2)
         response = await call_next(request)
         return response
 

@@ -678,3 +678,118 @@ def test_create_router_failing_after_validation_does_not_consume_warning(
         create_mcp_router(registry)
 
     assert len(_no_auth_warnings(caplog)) == 1
+
+
+# Header-presence auth without a validator is loopback-only
+
+
+def _build_no_validator_app(registry: MCPToolRegistry) -> FastAPI:
+    app = FastAPI()
+    app.include_router(create_mcp_router(registry, legacy_sse=True), prefix="/mcp")
+    return app
+
+
+_REMOTE_PEER = ("203.0.113.7", 50000)
+
+
+@pytest.mark.integration
+def test_remote_peer_with_api_key_and_no_validator_gets_401_on_post_get_and_delete(registry: MCPToolRegistry):
+    client = TestClient(_build_no_validator_app(registry), client=_REMOTE_PEER)
+    headers = {"X-API-Key": "anything"}
+
+    post_response = client.post("/mcp", json=make_jsonrpc_request("ping"), headers=headers)
+    get_response = client.get("/mcp", headers=headers)
+    delete_response = client.delete("/mcp", headers=headers)
+
+    assert post_response.status_code == 401
+    assert get_response.status_code == 401
+    assert delete_response.status_code == 401
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("host", ["127.0.0.1", "127.5.5.5", "::1", "::ffff:127.0.0.1", "localhost", "testclient"])
+def test_loopback_peer_with_api_key_and_no_validator_is_accepted(registry: MCPToolRegistry, host: str):
+    client = TestClient(_build_no_validator_app(registry), client=(host, 50000))
+
+    response = client.post("/mcp", json=make_jsonrpc_request("ping"), headers={"X-API-Key": "anything"})
+
+    assert response.status_code == 200
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "forwarding_header",
+    [("X-Forwarded-For", "203.0.113.7"), ("Forwarded", "for=203.0.113.7"), ("X-Real-IP", "203.0.113.7")],
+)
+def test_loopback_peer_with_forwarding_header_and_no_validator_gets_401(
+    registry: MCPToolRegistry, forwarding_header: tuple[str, str]
+):
+    client = TestClient(_build_no_validator_app(registry), client=("127.0.0.1", 50000))
+    headers = {"X-API-Key": "anything", forwarding_header[0]: forwarding_header[1]}
+
+    response = client.post("/mcp", json=make_jsonrpc_request("ping"), headers=headers)
+
+    assert response.status_code == 401
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_scope_without_client_and_no_validator_gets_401(registry: MCPToolRegistry):
+    app = _build_no_validator_app(registry)
+    body = b'{"jsonrpc": "2.0", "method": "ping", "id": 1}'
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/mcp",
+        "raw_path": b"/mcp",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [
+            (b"host", b"localhost"),
+            (b"x-api-key", b"anything"),
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode()),
+        ],
+        "client": None,
+        "server": None,
+    }
+    sent: list[dict[str, object]] = []
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(message: dict[str, object]) -> None:
+        sent.append(message)
+
+    await app(scope, receive, send)  # type: ignore[arg-type]
+
+    assert sent[0]["status"] == 401
+
+
+@pytest.mark.integration
+def test_remote_peer_with_truthy_validator_is_accepted(registry: MCPToolRegistry):
+    app = FastAPI()
+    app.include_router(create_mcp_router(registry, auth_validator=_accept_any_credentials), prefix="/mcp")
+    client = TestClient(app, client=_REMOTE_PEER)
+
+    response = client.post("/mcp", json=make_jsonrpc_request("ping"), headers={"X-API-Key": "anything"})
+
+    assert response.status_code == 200
+
+
+@pytest.mark.integration
+def test_rejection_warning_is_logged_once_across_two_rejections(
+    registry: MCPToolRegistry, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("fastapi_mcp_router.auth._non_loopback_rejection_warned", False)
+    client = TestClient(_build_no_validator_app(registry), client=_REMOTE_PEER)
+
+    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
+        client.post("/mcp", json=make_jsonrpc_request("ping"), headers={"X-API-Key": "anything"})
+        client.post("/mcp", json=make_jsonrpc_request("ping"), headers={"X-API-Key": "anything"})
+
+    rejections = [r for r in caplog.records if "Rejected a non-loopback or proxied request" in r.getMessage()]
+    assert len(rejections) == 1

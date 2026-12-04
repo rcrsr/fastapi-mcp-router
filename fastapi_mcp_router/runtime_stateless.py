@@ -25,7 +25,7 @@ from fastapi_mcp_router.protocol import (
 from fastapi_mcp_router.resources import _check_uri_length
 from fastapi_mcp_router.runtime_methods import _MethodsRuntime
 from fastapi_mcp_router.runtime_tasks import _TASKS_NOTIFICATION_METHOD
-from fastapi_mcp_router.session_store import SessionStore, _session_refresh_seconds
+from fastapi_mcp_router.session_store import SessionStore, _check_client_params_size, _session_refresh_seconds
 from fastapi_mcp_router.stateless import (
     _META_CLIENT_CAPABILITIES,
     _META_PREFIX,
@@ -485,6 +485,7 @@ class _StatelessRuntime(_MethodsRuntime):
         """
         meta = params["_meta"]
         client_info = meta.get(f"{_META_PREFIX}clientInfo")
+        _check_client_params_size(client_info, meta[_META_CLIENT_CAPABILITIES])
         listen_session = await state.store.create(
             protocol_version=request.headers["MCP-Protocol-Version"].strip(),
             client_info=client_info if isinstance(client_info, dict) else {},

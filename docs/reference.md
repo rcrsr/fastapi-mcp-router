@@ -53,7 +53,7 @@ All parameters are keyword-only.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `auth_validator` | `AuthValidator \| None` | `None` | Callback `(api_key, bearer_token) -> Any`. Falsy return (e.g. `None`, `False`) → 401 with `WWW-Authenticate: Bearer` header. Truthy return → stored at `request.state.auth_context`. `None` accepts any request carrying `X-API-Key` or a Bearer token, and returns 401 otherwise. |
+| `auth_validator` | `AuthValidator \| None` | `None` | Callback `(api_key, bearer_token) -> Any`. Falsy return (e.g. `None`, `False`) → 401 with `WWW-Authenticate: Bearer` header. Truthy return → stored at `request.state.auth_context`. `None` accepts only direct loopback requests (no `Forwarded`, `X-Forwarded-For`, or `X-Real-IP` header) that carry `X-API-Key` or a Bearer token, and returns 401 otherwise; see [Authentication](auth.md#auth-validator). |
 | `session_store` | `SessionStore \| None` | `None` | Session persistence backend |
 | `session_getter` | `SessionGetter \| None` | `None` | Legacy session retrieval callback |
 | `session_creator` | `SessionCreator \| None` | `None` | Legacy session creation callback |
@@ -71,9 +71,11 @@ All parameters are keyword-only.
 | `telemetry` | `TelemetryConfig \| None` | `None` | OpenTelemetry settings; see [TelemetryConfig](#telemetryconfig). `None` uses the defaults |
 | `extensions` | `dict[str, dict[str, object]] \| None` | `None` | Extension settings keyed by extension identifier, advertised as `capabilities.extensions` in `server/discover` and in `initialize` (except the tasks key, which `initialize` omits). Deep-copied at construction. `None` or `{}` omits `capabilities.extensions` entirely |
 | `allowed_origins` | `Sequence[str] \| None` | `None` | Origins allowed besides loopback (`localhost`, `127.0.0.1`, `[::1]`), as exact `scheme://host[:port]` strings. A request whose `Origin` header is neither loopback nor listed gets 403 before authentication; requests without `Origin` pass. `None` or `[]` allows loopback only; `"*"` or `["*"]` disables the check. See [Origin Validation](auth.md#origin-validation) |
+| `max_body_bytes` | `int \| None` | `4194304` | Largest POST body in bytes (4 MiB). A larger body gets HTTP 413 with `-32600` and `id` null, after the Origin and authentication checks. `None` disables the limit |
 
 **Raises:**
 - `ValueError` if `allowed_origins` is a bare string other than `"*"`, not a sequence, or holds an empty or non-string entry, `"null"`, an entry that is not exactly `scheme://host[:port]`, a `"*"` inside a host, or `"*"` combined with other entries
+- `ValueError` if `max_body_bytes` is a `bool`, not an `int`, or not positive
 - `ValueError` if both `session_store` and `session_getter` are provided
 - `ValueError` if `sampling_enabled=True` and `session_store` is `None`
 - `ValueError` if `oauth_resource_metadata` is missing `resource` or `authorization_servers`
@@ -275,6 +277,7 @@ Parameters after `registry` are keyword-only.
 | `prompt_registry` | `PromptRegistry \| None` | `None` | Prompt registry |
 | `shutdown_event` | `asyncio.Event \| None` | `None` | Signaled to gracefully close active SSE streams (set via `MCPRouter.shutdown()`). Setting it also cancels running task handlers, on any event loop, within the poll interval |
 | `allowed_origins` | `Sequence[str] \| None` | `None` | Origins allowed besides loopback (`localhost`, `127.0.0.1`, `[::1]`), as exact `scheme://host[:port]` strings. A request whose `Origin` header is neither loopback nor listed gets 403 before authentication; requests without `Origin` pass. `None` or `[]` allows loopback only; `"*"` or `["*"]` disables the check. See [Origin Validation](auth.md#origin-validation) |
+| `max_body_bytes` | `int \| None` | `4194304` | Largest POST body in bytes (4 MiB). A larger body gets HTTP 413 with `-32600` and `id` null, after the Origin and authentication checks. `None` disables the limit |
 
 All other keyword arguments: see [MCPRouter](#mcprouter).
 
@@ -1056,7 +1059,7 @@ async SessionStore.find_subscribers(uri: str) -> list[str]
 
 | Method | Description |
 |--------|-------------|
-| `create` | Creates session with UUID4 id and UTC timestamps. Raises `MCPError` when the session cannot be created: `-32000` from a full `InMemorySessionStore(max_sessions=...)`, `-32603` from a `RedisSessionStore` failure |
+| `create` | Creates session with UUID4 id and UTC timestamps. Raises `MCPError` when the session cannot be created: `-32000` ("Too many active sessions") from either built-in store at its `max_sessions` cap, `-32603` from a `RedisSessionStore` failure, including a Redis client or ACL user that rejects the sorted-set commands the cap uses |
 | `get` | Returns session or `None` if expired/absent; updates `last_activity` |
 | `peek` | Returns session or `None` like `get` without updating `last_activity` or the TTL. Abstract: implement it as a read-only lookup. The router uses it before the owner check so a non-owner cannot keep another caller's session alive |
 | `update` | Persists changes to an existing session. `InMemorySessionStore(max_sessions_per_caller=...)` raises `MCPError` `-32000` here when the owner is at the limit; this can occur only when `update()` stores an unbound session: its first `update()` after `create()`, or one that was deleted or expired after the request read it (for example `resources/subscribe` racing a `DELETE`) |
@@ -1079,7 +1082,7 @@ TTL-based in-memory `SessionStore` implementation.
 ```python
 InMemorySessionStore(
     ttl_seconds: int = 3600,
-    max_sessions: int | None = None,
+    max_sessions: int | None = 10_000,
     max_sessions_per_caller: int | None = None,
 )
 ```
@@ -1087,12 +1090,12 @@ InMemorySessionStore(
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `ttl_seconds` | `3600` | Seconds of inactivity before session expires |
-| `max_sessions` | `None` | Maximum live sessions; `None` is unlimited. Raises `ValueError` unless a positive `int` or `None` (a `bool` is rejected) |
-| `max_sessions_per_caller` | `None` | Maximum live sessions per caller; `None` is unlimited. Raises `ValueError` unless a positive `int` or `None` (a `bool` is rejected), or if it is not strictly less than `max_sessions` when both are set |
+| `max_sessions` | `10000` | Maximum live sessions; `None` is unlimited. Raises `ValueError` unless a positive `int` or `None` (a `bool` is rejected) |
+| `max_sessions_per_caller` | `None` | Maximum live sessions per caller; `None` is unlimited. Raises `ValueError` unless a positive `int` or `None` (a `bool` is rejected), or if it is not strictly less than `max_sessions` (default 10,000) unless `max_sessions` is `None` |
 
-Uses `asyncio.Lock` for concurrent safety. Single-process only: state is not shared between workers and is lost on restart; use `RedisSessionStore` for production. `get()` removes an expired session when it is read, and `create()` also sweeps every expired session, at most once per `ttl_seconds`, so sessions that are never read again do not accumulate. With `max_sessions` set, a full store sweeps expired sessions at most once per `min(1 s, ttl_seconds)`; if it is still full, `create()` raises `MCPError(-32000, "Too many active sessions")` and stores nothing. Every live entry counts, including `subscriptions/listen` sessions.
+Uses `asyncio.Lock` for concurrent safety. Single-process only: state is not shared between workers and is lost on restart; use `RedisSessionStore` for production. `get()` removes an expired session when it is read, and `create()` also sweeps every expired session, at most once per `ttl_seconds`, so sessions that are never read again do not accumulate. Unless `max_sessions` is `None`, a full store sweeps expired sessions at most once per `min(1 s, ttl_seconds)`; if it is still full, `create()` raises `MCPError(-32000, "Too many active sessions")` and stores nothing. Every live entry counts, including `subscriptions/listen` sessions.
 
-`max_sessions_per_caller` limits one caller's live sessions. The two limits differ: `max_sessions` counts every live entry from all callers and is checked in `create()`; `max_sessions_per_caller` counts one caller's live sessions and is checked when the router binds the owner during `initialize` and `subscriptions/listen`. Both apply, and the first one reached rejects. Without `max_sessions_per_caller`, the global cap is shared first-come, so one caller can fill it. Each caller identity has its own count (see [Session Ownership](sessions.md#session-ownership)). Without an `auth_validator`, each distinct `X-API-Key` or Bearer token is a separate caller. Only requests with no derivable identity (no `oauth_client_id`, `connection_id`, Bearer token, or API key, which happens when an `auth_validator` accepts a request without credentials) share one anonymous count. `subscriptions/listen` sessions count toward both. Both limits are per process and in-memory only; `RedisSessionStore` has neither. A rejection is `-32000` ("Too many active sessions for this caller") at HTTP 200, not the HTTP 429 of the listen-stream cap. `max_sessions_per_caller` must be a positive `int` or `None` (a `bool` is rejected) and, when `max_sessions` is also set, strictly less than it; otherwise the constructor raises `ValueError`. The store checks the limit once per session, on the first `update()` that stores it with its owner, which the router makes right after `create()` during `initialize` and `subscriptions/listen`. Created-but-unbound sessions do not count. Later `update()` calls on a bound session (`resources/subscribe`, `resources/unsubscribe`) never check the limit or remove the session. Deleting or expiring a session unbinds it, so an `update()` that stores it again (a `resources/subscribe` or `resources/unsubscribe` that read the session just before a concurrent `DELETE` or expiry) is a new binding: it is checked like a first `update()`, and at the limit the session stays removed and the request gets `-32000`. At the limit, the first `update()` removes the session and raises `MCPError(-32000, "Too many active sessions for this caller")`; `create()` does not enforce it. The per-caller limit is a fairness control, not an abuse boundary: without an `auth_validator` any non-empty `X-API-Key` or Bearer value is a new caller identity, and callers with no identity share one anonymous bucket.
+`max_sessions_per_caller` limits one caller's live sessions. The two limits differ: `max_sessions` counts every live entry from all callers and is checked in `create()`; `max_sessions_per_caller` counts one caller's live sessions and is checked when the router binds the owner during `initialize` and `subscriptions/listen`. Both apply, and the first one reached rejects. Without `max_sessions_per_caller`, the global cap is shared first-come, so one caller can fill it. Each caller identity has its own count (see [Session Ownership](sessions.md#session-ownership)). Without an `auth_validator`, each distinct `X-API-Key` or Bearer token is a separate caller. Only requests with no derivable identity (no `oauth_client_id`, `connection_id`, Bearer token, or API key, which happens when an `auth_validator` accepts a request without credentials) share one anonymous count. `subscriptions/listen` sessions count toward both. Both limits are per process and in-memory only; `RedisSessionStore` has only a `max_sessions` cap, with no per-caller limit. A rejection is `-32000` ("Too many active sessions for this caller") at HTTP 200, not the HTTP 429 of the listen-stream cap. `max_sessions_per_caller` must be a positive `int` or `None` (a `bool` is rejected) and, unless `max_sessions` is `None`, strictly less than it; otherwise the constructor raises `ValueError`. The store checks the limit once per session, on the first `update()` that stores it with its owner, which the router makes right after `create()` during `initialize` and `subscriptions/listen`. Created-but-unbound sessions do not count. Later `update()` calls on a bound session (`resources/subscribe`, `resources/unsubscribe`) never check the limit or remove the session. Deleting or expiring a session unbinds it, so an `update()` that stores it again (a `resources/subscribe` or `resources/unsubscribe` that read the session just before a concurrent `DELETE` or expiry) is a new binding: it is checked like a first `update()`, and at the limit the session stays removed and the request gets `-32000`. At the limit, the first `update()` removes the session and raises `MCPError(-32000, "Too many active sessions for this caller")`; `create()` does not enforce it. The per-caller limit is a fairness control, not an abuse boundary: without an `auth_validator` each non-empty `X-API-Key` or Bearer value from a loopback client is a new caller identity, and callers with no identity share one anonymous bucket.
 
 ### list_sessions() / find_subscribers()
 
@@ -1289,7 +1292,7 @@ Dataclass tracking a single MCP session.
 | `capabilities` | `dict` | Client capabilities |
 | `message_queue` | `list[dict]` | Queued messages (max 1000) |
 | `subscriptions` | `set[str]` | Resource URIs (max 100) |
-| `owner` | `str \| None` | Opaque identity of the caller that initialized the session; `None` means unbound. Custom stores must persist it in `update()` |
+| `owner` | `str \| None` | Opaque identity of the caller that initialized the session; `None` means anonymous, and only an anonymous caller can use that session. Custom stores must persist it in `update()` |
 
 ### RedisSessionStore
 
@@ -1300,10 +1303,15 @@ from fastapi_mcp_router.session import RedisSessionStore
 Redis-backed session store for multi-instance deployments.
 
 ```python
-RedisSessionStore(redis_client, ttl_seconds: int = 7200)
+RedisSessionStore(redis_client, ttl_seconds: int = 7200, max_sessions: int | None = 10_000)
 ```
 
-Requires `redis.asyncio` (install `redis` package). Keys: `mcp:session:{id}`, `mcp:queue:{id}`.
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `ttl_seconds` | `7200` | Seconds of inactivity before the session key expires |
+| `max_sessions` | `10000` | Maximum live sessions; `None` is unlimited. Raises `ValueError` unless a positive `int` or `None` (a `bool` is rejected) |
+
+Requires `redis.asyncio` (install `redis` package). Keys: `mcp:session:{id}`, `mcp:queue:{id}`, and, when `max_sessions` is set, the sorted set `mcp:session-index` that scores each session id by its key's expiry time. `get()` and `update()` refresh the score whenever they refresh the key TTL; with `max_sessions` set, `get()` and `update()` make one more Redis call; `None` skips the index. `create()` prunes expired index entries, counts the rest, and raises `MCPError(-32000, "Too many active sessions")` at the cap. The cap is soft: the count and the insert are not atomic, so concurrent creates can overshoot slightly. With `max_sessions` set (the default), the Redis client and ACL user must also allow the sorted-set commands `ZADD`, `ZCARD`, `ZREMRANGEBYSCORE`, and `ZREM`; otherwise `create()`, `get()`, `update()`, and `delete()` raise `MCPError(-32603)`, so every `initialize` fails. `max_sessions=None` sends none of these commands.
 
 #### RedisSessionStore.list_sessions() / find_subscribers()
 
@@ -1369,4 +1377,4 @@ Dataclasses for resource metadata and content. `ResourceContents` uses mutually 
 from fastapi_mcp_router.types import McpSessionData
 ```
 
-Dataclass for session metadata (session_id, oauth_client_id, connection_id, last_event_id, created_at).
+Dataclass for session metadata (session_id, oauth_client_id, connection_id, last_event_id, created_at). `owner` is a read-only property derived from the ids (`oauth:{id}`, else `conn:{id}`, else `None`); the `owner=` constructor argument is removed.

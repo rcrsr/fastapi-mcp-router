@@ -47,7 +47,27 @@ async def my_tool(request: Request) -> str:
     return f"Hello {user_id}"
 ```
 
-When no `auth_validator` is configured, the router only checks that an `X-API-Key` or `Authorization: Bearer` header is present; a request with neither gets HTTP 401. `request.state.auth_context` is not set. The router logs a warning once per process when it is built without an `auth_validator`.
+When no `auth_validator` is configured, the router accepts a request only when three conditions hold; any other request gets HTTP 401. `request.state.auth_context` is not set.
+
+- **Loopback peer:** The ASGI peer address is a loopback IP (`127.0.0.0/8`, `::1`, or an IPv4-mapped loopback address) or the host `localhost` or `testclient`. A scope with no client address, such as a Unix socket, is not loopback.
+- **Credential header present:** The request carries a non-empty `X-API-Key` or `Authorization: Bearer` header. The value is not validated.
+- **No forwarded headers:** The request has none of `Forwarded`, `X-Forwarded-For`, or `X-Real-IP`. A proxy that sets one makes the request count as remote.
+
+The router logs a warning once per process when it is built without an `auth_validator`, and a second warning once per process on the first rejected remote or proxied request.
+
+**Same-host proxy caveat:** A reverse proxy on the same host connects from loopback. The router can reject it only when the proxy adds one of the three forwarded headers, so a proxy that strips them or never sets them makes every remote request look local. Do not rely on the loopback rule behind a proxy; pass an `auth_validator`.
+
+**Gateway-authenticated deployments:** When a gateway or sidecar already authenticates callers, pass a validator that accepts every request the gateway lets through:
+
+```python
+async def accept_all(api_key: str | None, bearer_token: str | None) -> bool:
+    return True  # the gateway authenticated the caller
+
+
+mcp = MCPRouter(auth_validator=accept_all)
+```
+
+Only do this when nothing but the gateway can reach the endpoint. Caller identity still comes from the credential digest, `oauth_client_id`, or `connection_id`, so set `connection_id` in a real validator when callers need separate sessions.
 
 Authentication applies to POST, GET, and DELETE on the MCP endpoint.
 

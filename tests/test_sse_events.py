@@ -81,8 +81,8 @@ def _build_stateful_app(
         """Set oauth_client_id and connection_id on request.state for Bearer tokens."""
         auth_header = request.headers.get("authorization", "")
         if auth_header.lower().startswith("bearer "):
-            request.state.oauth_client_id = uuid4()
-            request.state.connection_id = uuid4()
+            request.state.oauth_client_id = UUID(int=1)
+            request.state.connection_id = UUID(int=2)
         return await call_next(request)
 
     mcp_router = create_mcp_router(

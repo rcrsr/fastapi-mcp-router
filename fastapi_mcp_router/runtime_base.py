@@ -255,6 +255,7 @@ class _RuntimeBase:
     router: APIRouter
     extensions_snapshot: dict[str, dict[str, object]]
     _allowed_origins: frozenset[str] | None
+    _max_body_bytes: int | None
     state_secret: bytes
     _secret_warning_pending: bool
     _task_support_warned: set[str]
@@ -328,6 +329,21 @@ class _RuntimeBase:
         """
         self._allowed_origins = _snapshot_origins(allowed_origins)
 
+    def _check_body_limit(self, max_body_bytes: int | None) -> None:
+        """Validate ``max_body_bytes`` and store it as the POST body size limit.
+
+        Args:
+            max_body_bytes: Limit as given to `create_mcp_router`; None means unlimited.
+
+        Raises:
+            ValueError: If it is a bool, not an int, or not positive.
+        """
+        if max_body_bytes is not None and (
+            isinstance(max_body_bytes, bool) or not isinstance(max_body_bytes, int) or max_body_bytes <= 0
+        ):
+            raise ValueError("max_body_bytes must be a positive int or None.")
+        self._max_body_bytes = max_body_bytes
+
     def _init_request_state(self) -> None:
         """Pick the requestState signing secret and create the per-router bookkeeping."""
         configured_secret = self.stateless.request_state_secret
@@ -398,6 +414,16 @@ class _RuntimeBase:
         logger.info("Rejected request with Origin %.80r not in allowed_origins", origin)
         return json_rpc_error(
             None, -32000, "Origin not allowed; configure allowed_origins to permit it.", status_code=403
+        )
+
+    def _body_too_large_response(self) -> JSONResponse:
+        """Build the 413 response for a POST body over ``max_body_bytes``.
+
+        Returns:
+            A 413 JSON-RPC error response.
+        """
+        return json_rpc_error(
+            None, -32600, f"Request body exceeds the {self._max_body_bytes}-byte limit", status_code=413
         )
 
     def _accepted_response(self) -> Response:

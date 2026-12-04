@@ -126,6 +126,7 @@ class _McpRuntime(_PostRuntime):
         tasks: TaskConfig | None,
         telemetry: TelemetryConfig | None,
         allowed_origins: Sequence[str] | None,
+        max_body_bytes: int | None,
     ) -> None:
         """Validate the options, build the per-router state, and register the routes.
 
@@ -152,6 +153,7 @@ class _McpRuntime(_PostRuntime):
             tasks: Tasks extension settings; None uses the defaults.
             telemetry: OpenTelemetry settings; None uses the defaults.
             allowed_origins: Origins allowed besides loopback; see `create_mcp_router`.
+            max_body_bytes: POST body size limit in bytes, or None; see `create_mcp_router`.
 
         Raises:
             ValueError: As `create_mcp_router`.
@@ -175,6 +177,7 @@ class _McpRuntime(_PostRuntime):
         self._check_session_options(sampling_enabled)
         self._check_metadata_options(extensions, tasks)
         self._check_origin_options(allowed_origins)
+        self._check_body_limit(max_body_bytes)
         self._init_request_state()
         self._init_tasks(tasks)
         self._init_telemetry()
@@ -277,6 +280,7 @@ def create_mcp_router(
     tasks: TaskConfig | None = None,
     telemetry: TelemetryConfig | None = None,
     allowed_origins: Sequence[str] | None = None,
+    max_body_bytes: int | None = 4_194_304,
 ) -> APIRouter:
     """
     Create FastAPI router for MCP protocol.
@@ -300,7 +304,8 @@ def create_mcp_router(
             when rate limit is exceeded. If None, no rate limiting is applied.
         auth_validator: Optional callback to validate authentication credentials.
             Takes (api_key, bearer_token) and returns a truthy value if valid. If None,
-            only checks credential presence without validation. Should use
+            only checks credential presence without validation, and only for direct
+            loopback clients: remote or proxied requests get 401. Should use
             constant-time comparison for tokens to prevent timing attacks.
         base_url: Optional base URL for OAuth discovery metadata. If provided,
             will be used in WWW-Authenticate header for resource_metadata URL.
@@ -375,6 +380,9 @@ def create_mcp_router(
             neither loopback (localhost, 127.0.0.1, [::1]) nor listed gets 403,
             before authentication. Requests without an Origin header pass. None
             or [] allows loopback only; "*" or ["*"] disables the check.
+        max_body_bytes: Largest POST body accepted, in bytes (default 4 MiB).
+            A larger body gets 413 with JSON-RPC code -32600, after the Origin
+            and authentication checks. None disables the limit.
 
     Returns:
         Configured APIRouter with POST and DELETE endpoints at route "", plus
@@ -382,6 +390,7 @@ def create_mcp_router(
         prefix="/mcp", creates /mcp endpoint.
 
     Raises:
+        ValueError: If max_body_bytes is a bool, not an int, or not positive.
         ValueError: If allowed_origins is a bare string other than "*", not a
             sequence, or holds an empty or non-string entry, "null", an entry
             that is not exactly scheme://host[:port], a "*" inside a host, or
@@ -454,6 +463,7 @@ def create_mcp_router(
         tasks=tasks,
         telemetry=telemetry,
         allowed_origins=allowed_origins,
+        max_body_bytes=max_body_bytes,
     ).router
 
 
@@ -509,6 +519,7 @@ class MCPRouter(APIRouter):
         tasks: TaskConfig | None = None,
         telemetry: TelemetryConfig | None = None,
         allowed_origins: Sequence[str] | None = None,
+        max_body_bytes: int | None = 4_194_304,
     ) -> None:
         """Initialize MCPRouter with MCP configuration.
 
@@ -518,6 +529,8 @@ class MCPRouter(APIRouter):
 
         Args:
             auth_validator: Optional callback to validate authentication credentials.
+                Without one, only direct loopback clients with a credential header
+                are accepted; remote or proxied requests get 401.
             session_store: Optional SessionStore. Selects stateful mode for
                 legacy requests and enables subscriptions/listen on 2026-07-28.
             session_getter: Optional legacy callback to retrieve session data.
@@ -542,6 +555,8 @@ class MCPRouter(APIRouter):
                 see TelemetryConfig.
             allowed_origins: Origins allowed besides loopback; passed through to
                 create_mcp_router.
+            max_body_bytes: POST body size limit in bytes, or None; passed through
+                to create_mcp_router.
 
         Raises:
             ValueError: As create_mcp_router; see its Raises section.
@@ -579,6 +594,7 @@ class MCPRouter(APIRouter):
             tasks=tasks,
             telemetry=telemetry,
             allowed_origins=allowed_origins,
+            max_body_bytes=max_body_bytes,
         )
         # FastAPI blocks include_router when both prefix and route path are
         # empty strings. Since create_mcp_router() registers routes at ""

@@ -14,7 +14,6 @@ from fastapi_mcp_router.auth import (
     _caller_identity,
     _check_authentication,
     _session_owner_mismatch,
-    _warn_if_owner_unset,
 )
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.runtime_base import _RuntimeBase
@@ -550,12 +549,12 @@ class _SseRuntime(_RuntimeBase):
             session_getter: Callback returning session data by id.
             session_creator: Callback creating a session for an identity.
             request: FastAPI Request object.
-            caller: Caller identity recorded as the owner check.
+            caller: Caller identity the created session must be bound to.
             via_initialize: Whether an initialize request (not a GET) triggers the creation; only changes log text.
 
         Returns:
             The id the creator returned with the new session data, or a 401 JSONResponse when no identity was set,
-            or 500 when it cannot be read back.
+            or 500 when it cannot be read back or is not bound to the caller.
         """
         suffix = " via initialize" if via_initialize else ""
         # Auth validator sets either oauth_client_id (OAuth) or connection_id (API key)
@@ -580,7 +579,15 @@ class _SseRuntime(_RuntimeBase):
                     "error_description": "Failed to create session",
                 },
             )
-        _warn_if_owner_unset(session_data, caller)
+        if _session_owner_mismatch(session_data, caller):
+            logger.error("Created session %s is not bound to its creator; refusing to serve it", session_id)
+            return JSONResponse(
+                status_code=500,
+                content={
+                    "error": "internal_error",
+                    "error_description": "Failed to create session",
+                },
+            )
         logger.info("New session created%s: %s", suffix, session_id)
         return session_id, session_data
 

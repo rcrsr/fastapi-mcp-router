@@ -30,6 +30,14 @@ Each feature below keeps some state in one process by default. Configure it befo
 
 The router checks the `Origin` header and returns 403 for origins other than loopback and `allowed_origins` (see [Origin Validation](auth.md#origin-validation)). Set `allowed_origins` to the origins your browser clients use, or `"*"` when a proxy or gateway already validates `Origin`. The router does not validate the `Host` header; add Starlette's `TrustedHostMiddleware` to the app for that.
 
+## Reverse Proxies and Body Limits
+
+The router rejects a POST body over `max_body_bytes` (default 4 MiB) with HTTP 413 and `-32600`, after the Origin and authentication checks. It checks `Content-Length` first, then counts bytes while streaming. Keep any proxy limit (for example nginx `client_max_body_size`) at or above `max_body_bytes` so the client gets the JSON-RPC error. Set `max_body_bytes=None` only when the proxy enforces a limit.
+
+Without an `auth_validator`, the router accepts only direct loopback peers, and any request with a `Forwarded`, `X-Forwarded-For`, or `X-Real-IP` header counts as remote and gets 401. A proxy on the same host connects from loopback and a proxy that sends none of those headers looks local, so behind any proxy pass an `auth_validator` (see [Authentication](auth.md#auth-validator)).
+
+Both session stores also cap live sessions at 10,000 by default (`max_sessions`); size it for your traffic. `RedisSessionStore` enforces it with sorted-set commands (`ZADD`, `ZCARD`, `ZREMRANGEBYSCORE`, `ZREM`): allow them for the Redis ACL user, or pass `max_sessions=None`; otherwise every `initialize` returns `-32603`. `InMemorySessionStore(max_sessions_per_caller=N)` with N >= 10,000 and no `max_sessions` raises `ValueError` at construction.
+
 ## Graceful Shutdown
 
 Call `MCPRouter.shutdown()` from the FastAPI lifespan handler:
