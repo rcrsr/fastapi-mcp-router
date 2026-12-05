@@ -9,15 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **BREAKING: session IDs in logs are tags:** Log messages no longer carry a session ID; they carry an 8-character tag, the first 8 hex characters of `sha256(session_id)`. Migration: to find the lines of one session, compute `hashlib.sha256(session_id.encode()).hexdigest()[:8]` and search for it. A low-entropy ID from `session_creator` can still be guessed from its tag. The DEBUG request-header log shows the `Mcp-Session-Id` header as its tag too. See [Logging](docs/operations.md#logging). ([#NN](https://github.com/rcrsr/fastapi-mcp-router/pull/NN))
+- **BREAKING: session IDs in logs are tags:** Log messages no longer carry a session ID; they carry an 8-character tag, the first 8 hex characters of `sha256(session_id)`. Migration: to find the lines of one session, compute `hashlib.sha256(session_id.encode()).hexdigest()[:8]` and search for it. A low-entropy ID from `session_creator` can still be guessed from its tag. The DEBUG request-header log shows the `Mcp-Session-Id` header as its tag too. See [Logging](docs/operations.md#logging). ([#77](https://github.com/rcrsr/fastapi-mcp-router/pull/77))
 
 ### Fixed
 
-- **Non-object request body:** A POST body that is valid JSON but not an object (a string, number, array or `null`) now gets `-32600` "Invalid Request: body must be a JSON object" with a null `id` at HTTP 200, instead of `-32603` "Internal error". JSON-RPC batches (arrays) stay unsupported. ([#NN](https://github.com/rcrsr/fastapi-mcp-router/pull/NN))
+- **Non-object request body:** A POST body that is valid JSON but not an object (a string, number, array or `null`) now gets `-32600` "Invalid Request: body must be a JSON object" with a null `id` at HTTP 200, instead of `-32603` "Internal error". JSON-RPC batches (arrays) stay unsupported. ([#77](https://github.com/rcrsr/fastapi-mcp-router/pull/77))
 
 ### Security
 
-- **Log forging:** Client-controlled values (the JSON-RPC `method`, the tool name, `MCPError` messages, the `jsonrpc` version, protocol-version and `Last-Event-ID` headers, and other client values) are now logged as quoted reprs cut to 80 characters (the DEBUG request-body log formats the whole body as a repr, uncut, so a top-level JSON string body cannot forge a line either), so a newline in them can no longer write a forged log line. Exceptions logged without a traceback are formatted the same way; exceptions logged with a traceback (message and traceback) are not escaped; see [Logging](docs/operations.md#logging). ([#NN](https://github.com/rcrsr/fastapi-mcp-router/pull/NN))
+- **Log forging:** Client-controlled values (the JSON-RPC `method`, the tool name, `MCPError` messages, the `jsonrpc` version, protocol-version and `Last-Event-ID` headers, and other client values) are now logged as quoted reprs cut to 80 characters (the DEBUG request-body log formats the whole body as a repr, uncut, so a top-level JSON string body cannot forge a line either), so a newline in them can no longer write a forged log line. Exceptions logged without a traceback are formatted the same way; exceptions logged with a traceback (message and traceback) are not escaped; see [Logging](docs/operations.md#logging). ([#77](https://github.com/rcrsr/fastapi-mcp-router/pull/77))
 
 ## [0.6.0] - 2026-12-04
 
