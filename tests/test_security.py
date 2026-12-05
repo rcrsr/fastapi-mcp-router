@@ -563,6 +563,9 @@ def test_sensitive_headers_redacted_in_logs(registry: MCPToolRegistry, caplog: p
                 "Authorization": "Bearer secret-token-67890",
                 "Cookie": "session=secret-cookie",
                 "X-CSRF-Token": "csrf-secret",
+                "Proxy-Authorization": "proxy-secret",
+                "X-Auth-Token": "auth-token-secret",
+                "X-Access-Token": "access-token-secret",
                 "User-Agent": "TestClient",
             },
         )
@@ -580,6 +583,9 @@ def test_sensitive_headers_redacted_in_logs(registry: MCPToolRegistry, caplog: p
     assert "secret-token" not in header_log
     assert "secret-cookie" not in header_log
     assert "csrf-secret" not in header_log
+    assert "proxy-secret" not in header_log
+    assert "auth-token-secret" not in header_log
+    assert "access-token-secret" not in header_log
     assert "[REDACTED]" in header_log
 
     # Non-sensitive headers should not be redacted
@@ -919,7 +925,9 @@ def _build_callback_app(
 @pytest.mark.integration
 @pytest.mark.parametrize("field", ["oauth_client_id", "connection_id"])
 async def test_session_creation_log_escapes_forged_identity(caplog: pytest.LogCaptureFixture, field: str) -> None:
-    """The callback session-creation log escapes a newline payload in the caller identity."""
+    """The callback session-creation log carries only a tag of a newline-bearing caller identity."""
+
+    prefix = "oauth" if field == "oauth_client_id" else "conn"
 
     def forged_identity(header: str) -> tuple[object, object]:
         return (_FORGED, None) if field == "oauth_client_id" else (None, _FORGED)
@@ -939,7 +947,8 @@ async def test_session_creation_log_escapes_forged_identity(caplog: pytest.LogCa
 
     assert _FORGED_LINE not in caplog.text
     assert any(
-        record.getMessage().startswith("Creating new session for") and _ESCAPED_FORGED_LINE in record.getMessage()
+        record.getMessage().startswith("Creating new session for")
+        and log_tag(f"{prefix}:{_FORGED}") in record.getMessage()
         for record in caplog.records
     )
 
@@ -992,7 +1001,9 @@ async def test_logs_omit_raw_session_id(
         await client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, headers=session_headers)
 
         async def end_session_soon() -> None:
-            await asyncio.sleep(0.1)
+            async with asyncio.timeout(5.0):
+                while not any("SSE stream established" in r.getMessage() for r in caplog.records):
+                    await asyncio.sleep(0.01)
             if store is not None:
                 await store.delete(session_id)
 
@@ -1038,13 +1049,17 @@ _LOG_LEVELS = {"debug", "info", "warning", "error", "exception", "critical", "lo
 
 
 def _is_logger_call(call: ast.Call) -> bool:
-    """Return True for logger.<level>(...) and logging.getLogger(...).<level>(...) calls."""
+    """Return True for <name>.<level>(...) and logging.getLogger(...).<level>(...) calls.
+
+    Limit: a receiver is recognized only as a Name ending in ``logger`` or ``log`` (case-insensitive);
+    an attribute receiver such as ``self.logger`` or an alias with another name is not checked.
+    """
     func = call.func
     if not isinstance(func, ast.Attribute) or func.attr not in _LOG_LEVELS:
         return False
     target = func.value
     if isinstance(target, ast.Name):
-        return target.id in {"logger", "log", "_logger"}
+        return target.id.lower().endswith(("logger", "log"))
     return isinstance(target, ast.Call) and isinstance(target.func, ast.Attribute) and target.func.attr == "getLogger"
 
 
@@ -1071,7 +1086,7 @@ def _raw_session_id_arguments(tree: ast.AST) -> list[int]:
 def test_package_logger_calls_never_pass_raw_session_ids() -> None:
     """Every logger call in the package hashes session ids through log_tag.
 
-    Limit: only ``logger``/``log``/``_logger`` and ``getLogger(...)`` calls with Name or Attribute
+    Limit: only receivers named ``*logger``/``*log`` and ``getLogger(...)`` calls with Name or Attribute
     arguments are checked. ruff G001-G004 reject f-string, ``%``, ``.format`` and ``+`` messages in
     the call itself; a message string built earlier in a variable is not checked.
     """

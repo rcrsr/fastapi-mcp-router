@@ -1287,7 +1287,7 @@ class MCPToolRegistry:
             # Re-raise MCPError without wrapping
             raise
         except Exception as e:
-            logger.error("Tool %.80r execution failed: %s", name, e, exc_info=True)
+            logger.error("Tool %.80r execution failed: %s", name, type(e).__name__, exc_info=True)
             raise MCPError(code=-32603, message="Tool execution failed") from e
 
     def _validate_arguments(

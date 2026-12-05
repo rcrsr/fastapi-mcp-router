@@ -246,6 +246,33 @@ async def test_tools_call_span_has_correct_attributes(
     mock_span.set_attribute.assert_any_call("mcp.tool.name", "echo")
 
 
+@pytest.mark.asyncio
+@pytest.mark.integration
+@pytest.mark.parametrize("tool_name", ["no_such_tool\nforged", "x" * 500])
+async def test_tools_call_span_name_omits_unknown_tool_name(
+    telemetry_registry: MCPToolRegistry, tool_name: str
+) -> None:
+    """An unregistered or oversized tool name never reaches the span name or attribute."""
+    mock_tracer = _make_mock_tracer()
+    mock_span = mock_tracer.start_as_current_span.return_value.__enter__.return_value
+
+    with patch("fastapi_mcp_router.router.get_tracer", return_value=mock_tracer):
+        fastapi_app = FastAPI()
+        mcp_router = create_mcp_router(telemetry_registry, telemetry=TelemetryConfig(enabled=True))
+        fastapi_app.include_router(mcp_router, prefix="/mcp")
+
+        transport = httpx2.ASGITransport(app=fastapi_app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+            await client.post(
+                "/mcp",
+                json=_tools_call_body(tool_name, {}),
+                headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"},
+            )
+
+    mock_tracer.start_as_current_span.assert_called_once_with("mcp tools/call unknown")
+    mock_span.set_attribute.assert_any_call("mcp.tool.name", "unknown")
+
+
 # ---------------------------------------------------------------------------
 # Integration test: TelemetryConfig(enabled=False) suppresses spans
 # ---------------------------------------------------------------------------
@@ -802,7 +829,13 @@ def test_log_tag_accepts_lone_surrogate() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("value", ["session-abc", str(uuid4())])
+def test_log_tag_accepts_none() -> None:
+    """A non-str identifier such as None is hashed as its text form instead of raising."""
+    assert log_tag(None) == log_tag("None")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("value", ["session-abc", str(uuid4()), "\ud800"])
 def test_log_tag_matches_documented_formula(value: str) -> None:
-    """The tag is the first 8 hex characters of the SHA-256 of the UTF-8 identifier."""
-    assert log_tag(value) == hashlib.sha256(value.encode()).hexdigest()[:8]
+    """The tag is the first 8 hex characters of the SHA-256 of the identifier encoded with surrogatepass."""
+    assert log_tag(value) == hashlib.sha256(value.encode(errors="surrogatepass")).hexdigest()[:8]

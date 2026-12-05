@@ -34,17 +34,17 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
-def log_tag(identifier: str) -> str:
+def log_tag(identifier: object) -> str:
     """Return a short, non-reversible tag for logging an identifier without exposing it.
 
     Args:
         identifier: A session or task identifier, possibly client-controlled; lone
-            surrogates are accepted.
+            surrogates are accepted and a non-str value is hashed as its `str()`.
 
     Returns:
         The first 8 lowercase hex characters of the SHA-256 of the identifier.
     """
-    return hashlib.sha256(identifier.encode(errors="surrogatepass")).hexdigest()[:8]
+    return hashlib.sha256(str(identifier).encode(errors="surrogatepass")).hexdigest()[:8]
 
 
 AttributeValue = str | bool | int | float

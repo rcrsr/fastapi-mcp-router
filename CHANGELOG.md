@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **BREAKING: session IDs in logs are tags:** Log messages no longer carry a session ID; they carry an 8-character tag, the first 8 hex characters of `sha256(session_id)`. Migration: to find the lines of one session, compute `hashlib.sha256(session_id.encode()).hexdigest()[:8]` and search for it. A low-entropy ID from `session_creator` can still be guessed from its tag. The DEBUG request-header log shows the `Mcp-Session-Id` header as its tag too. See [Logging](docs/operations.md#logging). ([#77](https://github.com/rcrsr/fastapi-mcp-router/pull/77))
+- **BREAKING: session IDs in logs are tags:** Log messages no longer carry a session ID; they carry an 8-character tag, the first 8 hex characters of `sha256(session_id)`. Migration: to find the lines of one session, compute `hashlib.sha256(session_id.encode(errors="surrogatepass")).hexdigest()[:8]` and search for it. A low-entropy ID from `session_creator` can still be guessed from its tag. The DEBUG request-header log shows the `Mcp-Session-Id` header as its tag too. The "Creating new session for ..." log shows the caller identity (`oauth:<client_id>` or `conn:<connection_id>`) as its tag instead of a repr. See [Logging](docs/operations.md#logging). ([#77](https://github.com/rcrsr/fastapi-mcp-router/pull/77))
 
 ### Fixed
 
@@ -17,7 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- **Log forging:** Client-controlled values (the JSON-RPC `method`, the tool name, `MCPError` messages, the `jsonrpc` version, protocol-version and `Last-Event-ID` headers, and other client values) are now logged as quoted reprs cut to 80 characters (the DEBUG request-body log formats the whole body as a repr, uncut, so a top-level JSON string body cannot forge a line either), so a newline in them can no longer write a forged log line. Exceptions logged without a traceback are formatted the same way; exceptions logged with a traceback (message and traceback) are not escaped; see [Logging](docs/operations.md#logging). ([#77](https://github.com/rcrsr/fastapi-mcp-router/pull/77))
+- **Header redaction and span names:** The DEBUG request-header log now also redacts `Proxy-Authorization`, `X-Auth-Token` and `X-Access-Token`. The `tools/call` span name and `mcp.tool.name` attribute use the tool name only when it is registered and at most 128 characters; otherwise they use `unknown`. ([#77](https://github.com/rcrsr/fastapi-mcp-router/pull/77))
+- **Log forging:** Client-controlled values (the JSON-RPC `method`, the tool name, `MCPError` messages, the `jsonrpc` version, protocol-version and `Last-Event-ID` headers, and other client values) are now logged as quoted reprs cut to 80 characters (the DEBUG request-body log formats the whole body as a repr, uncut, so a top-level JSON string body cannot forge a line either), so a newline in them can no longer write a forged log line. Exceptions logged without a traceback are formatted the same way; exceptions logged with a traceback show only the exception type in the message line, and the traceback itself is not escaped; see [Logging](docs/operations.md#logging). ([#77](https://github.com/rcrsr/fastapi-mcp-router/pull/77))
 
 ## [0.6.0] - 2026-12-04
 

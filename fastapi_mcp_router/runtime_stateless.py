@@ -217,7 +217,7 @@ class _StatelessRuntime(_MethodsRuntime):
             status = 400 if e.code == _MISSING_REQUIRED_CLIENT_CAPABILITY else 200
             return json_rpc_error(request_id, e.code, e.message, e.data, status_code=status)
         except Exception as e:
-            logger.error("Internal error: %s", e, exc_info=True)
+            logger.error("Internal error: %s", type(e).__name__, exc_info=True)
             return json_rpc_error(request_id, -32603, "Internal error")
         if isinstance(dispatched, Response):
             return dispatched

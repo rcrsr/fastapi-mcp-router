@@ -82,7 +82,15 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             Dictionary with sensitive values redacted and the Mcp-Session-Id
             value replaced by its log tag
         """
-        sensitive = {"authorization", "x-api-key", "cookie", "x-csrf-token"}
+        sensitive = {
+            "authorization",
+            "proxy-authorization",
+            "x-api-key",
+            "x-auth-token",
+            "x-access-token",
+            "cookie",
+            "x-csrf-token",
+        }
 
         def _safe(name: str, value: str) -> str:
             lowered = name.lower()
@@ -129,7 +137,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         try:
             body = json.loads(raw_body)
         except ValueError as e:
-            logger.error("JSON parse error: %s", e, exc_info=True)
+            logger.error("JSON parse error: %s", type(e).__name__, exc_info=True)
             return json_rpc_error(
                 request_id=None,
                 code=-32700,
@@ -251,13 +259,14 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                     "error_description": missing_description,
                 },
             )
-        logger.info("Validating session for %s: %s", context, log_tag(sid))
+        sid_tag = log_tag(sid)
+        logger.info("Validating session for %s: %s", context, sid_tag)
         data = await lookup(sid)
         if data is not None and _session_owner_mismatch(data, caller):
-            logger.warning("Session owner mismatch for %s: %s", context, log_tag(sid))
+            logger.warning("Session owner mismatch for %s: %s", context, sid_tag)
             data = None
         if data is None:
-            logger.warning("Session not found or expired for %s: %s", context, log_tag(sid))
+            logger.warning("Session not found or expired for %s: %s", context, sid_tag)
             return JSONResponse(
                 status_code=404,
                 content={
@@ -266,7 +275,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                     "action": "reconnect",
                 },
             )
-        logger.info("Session validated for %s: %s", context, log_tag(sid))
+        logger.info("Session validated for %s: %s", context, sid_tag)
         return sid, getattr(data, "protocol_version", None)
 
     async def _resolve_session(
@@ -618,7 +627,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                 raise
             return None
         except Exception as e:
-            logger.error("Internal error: %s", e, exc_info=True)
+            logger.error("Internal error: %s", type(e).__name__, exc_info=True)
             return _error_frame(request_id, -32603, "Internal error")
 
     async def _flush_leftovers(self, stream: _RequestStream, active_session_id: str | None, request_id: object) -> None:
@@ -827,7 +836,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         except ValueError as e:
             # ValueError should not occur here since we already parsed the body
             # This catch is for any other unexpected ValueError
-            logger.error("Unexpected ValueError: %s", e, exc_info=True)
+            logger.error("Unexpected ValueError: %s", type(e).__name__, exc_info=True)
             return json_rpc_error(request_id=state.request_id, code=-32603, message="Internal error")
         except asyncio.CancelledError:
             # A cancelled call gets no JSON-RPC reply; a real server-task cancellation propagates.
@@ -846,7 +855,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             return json_rpc_error(request_id=state.request_id, code=e.code, message=e.message, data=e.data)
         except Exception as e:
             # Unexpected errors return Internal error
-            logger.error("Internal error: %s", e, exc_info=True)
+            logger.error("Internal error: %s", type(e).__name__, exc_info=True)
             return json_rpc_error(request_id=state.request_id, code=-32603, message="Internal error")
 
     async def _read_limited_body(self, request: Request) -> bytes | Response:
@@ -910,7 +919,8 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             The response for the request.
         """
         logger.info("Received MCP request")
-        logger.debug("Request headers: %s", self._sanitize_headers(dict(request.headers)))
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug("Request headers: %s", self._sanitize_headers(dict(request.headers)))
 
         # 0. Origin comes before auth so a rebinding page learns nothing about credentials
         forbidden = self._forbidden_origin_response(request)

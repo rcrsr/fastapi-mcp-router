@@ -570,10 +570,10 @@ class _SseRuntime(_RuntimeBase):
             return self._no_identity_response(request)
 
         auth_type = "oauth_client" if oauth_client_id else "connection"
-        logger.info("Creating new session for %s: %.80r%s", auth_type, identifier, suffix)
+        logger.info("Creating new session for %s: %s%s", auth_type, log_tag(identifier), suffix)
         session_id = await session_creator(oauth_client_id, connection_id)
-        # A misbehaving creator may return None; hash its text form so logging cannot crash.
-        session_tag = log_tag(str(session_id))
+        # A misbehaving creator may return None; log_tag hashes its text form so logging cannot crash.
+        session_tag = log_tag(session_id)
 
         # Fetch newly created session data
         session_data = await session_getter(session_id)
