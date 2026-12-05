@@ -213,11 +213,11 @@ class _StatelessRuntime(_MethodsRuntime):
                 caller,
             )
         except MCPError as e:
-            logger.warning("MCP protocol error: %s (code: %s)", e.message, e.code)
+            logger.warning("MCP protocol error: %.80r (code: %s)", e.message, e.code)
             status = 400 if e.code == _MISSING_REQUIRED_CLIENT_CAPABILITY else 200
             return json_rpc_error(request_id, e.code, e.message, e.data, status_code=status)
         except Exception as e:
-            logger.error("Internal error: %s", e, exc_info=True)
+            logger.error("Internal error: %s", type(e).__name__, exc_info=True)
             return json_rpc_error(request_id, -32603, "Internal error")
         if isinstance(dispatched, Response):
             return dispatched
@@ -371,7 +371,7 @@ class _StatelessRuntime(_MethodsRuntime):
             await self._open_listen_session(state, request, params)
         except MCPError as e:
             await self._abort_listen(state)
-            logger.warning("MCP protocol error: %s (code: %s)", e.message, e.code)
+            logger.warning("MCP protocol error: %.80r (code: %s)", e.message, e.code)
             return json_rpc_error(request_id, e.code, e.message, e.data)
         except BaseException:
             await self._abort_listen(state)
@@ -607,7 +607,7 @@ class _StatelessRuntime(_MethodsRuntime):
                     yield ": keepalive\n\n"
                 await asyncio.sleep(_LISTEN_POLL_SECONDS)
         except MCPError as e:
-            logger.warning("Listen stream ended by store error: %s (code: %s)", e.message, e.code)
+            logger.warning("Listen stream ended by store error: %.80r (code: %s)", e.message, e.code)
             yield state.frame({"jsonrpc": "2.0", "id": request_id, "error": {"code": e.code, "message": e.message}})
             return
         yield state.frame(
@@ -659,10 +659,10 @@ class _StatelessRuntime(_MethodsRuntime):
         )
         if rejection is not None:
             code, message, data = rejection
-            logger.warning("Rejected stateless request: %s (code: %s)", message, code)
+            logger.warning("Rejected stateless request: %.80r (code: %s)", message, code)
             return json_rpc_error(request_id, code, message, data, status_code=400)
 
-        logger.info("Processing stateless method: %s (id: %.80r)", method, request_id)
+        logger.info("Processing stateless method: %.80r (id: %.80r)", method, request_id)
         routable = method in self._stateless_routable_methods()
         self._count_stateless_request(method, routable)
         if not routable:
@@ -747,7 +747,7 @@ class _StatelessRuntime(_MethodsRuntime):
         except MCPError as e:
             if e.code != _MISSING_REQUIRED_CLIENT_CAPABILITY:
                 raise
-            logger.warning("MCP protocol error: %s (code: %s)", e.message, e.code)
+            logger.warning("MCP protocol error: %.80r (code: %s)", e.message, e.code)
             return json_rpc_error(request_id, e.code, e.message, e.data, status_code=400)
         if isinstance(dispatch_result, Response):
             return dispatch_result

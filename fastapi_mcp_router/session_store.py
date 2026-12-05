@@ -19,6 +19,7 @@ from enum import Enum
 from typing import Protocol, runtime_checkable
 
 from fastapi_mcp_router.exceptions import MCPError
+from fastapi_mcp_router.telemetry import log_tag
 
 try:
     import redis.asyncio as _aioredis_runtime  # type: ignore[import-untyped]
@@ -532,7 +533,7 @@ class InMemorySessionStore(SessionStore):
             if now - session.last_activity > timedelta(seconds=self.ttl_seconds):
                 del self._sessions[session_id]
                 self._unbind(session_id)
-                logger.debug("Session expired and removed: %s", session_id)
+                logger.debug("Session expired and removed: %s", log_tag(session_id))
                 return None
             session.last_activity = now
             return session
@@ -553,7 +554,7 @@ class InMemorySessionStore(SessionStore):
             if datetime.now(UTC) - session.last_activity > timedelta(seconds=self.ttl_seconds):
                 del self._sessions[session_id]
                 self._unbind(session_id)
-                logger.debug("Session expired and removed: %s", session_id)
+                logger.debug("Session expired and removed: %s", log_tag(session_id))
                 return None
             return session
 
@@ -640,7 +641,7 @@ class InMemorySessionStore(SessionStore):
             if session is None:
                 return
             if len(session.message_queue) >= _QUEUE_MAX:
-                logger.warning("Message queue full for session %s; dropping message", session_id)
+                logger.warning("Message queue full for session %s; dropping message", log_tag(session_id))
                 return
             session.message_queue.append(message)
 
@@ -1026,7 +1027,7 @@ class RedisSessionStore(SessionStore):
         try:
             current_len = await self._redis.llen(queue_key)
             if current_len >= _QUEUE_MAX:
-                logger.warning("Message queue full for session %s; dropping message", session_id)
+                logger.warning("Message queue full for session %s; dropping message", log_tag(session_id))
                 return
             await self._redis.lpush(queue_key, json.dumps(message))
             await self._redis.expire(queue_key, self.ttl_seconds)
@@ -1065,7 +1066,7 @@ class RedisSessionStore(SessionStore):
                 raise
             except (ConnectionError, TimeoutError, OSError) as e:
                 if attempt == 0:
-                    logger.warning("dequeue_messages transient failure for %s, retrying: %s", session_id, e)
+                    logger.warning("dequeue_messages transient failure for %s, retrying: %.80r", log_tag(session_id), e)
                     await asyncio.sleep(0.5)
                     continue
                 raise _redis_error("dequeuing messages", e) from e

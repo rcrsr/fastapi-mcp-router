@@ -307,7 +307,7 @@ class _MethodsRuntime(_TasksRuntime):
 
     async def _handle_tools_call_method(self, call: _MethodCall) -> dict | Response:
         """Run tools/call inside its trace context and span, tracking cancellation in stateful mode."""
-        logger.info("Handling tools/call request: %s", call.params.get("name"))
+        logger.info("Handling tools/call request: %.80r", call.params.get("name"))
         tool_name = call.params.get("name") if call.params else None
         excluded = call.excluded_tools if call.excluded_tools is not None else self._excluded_by_filter(call)
         with self._tools_call_telemetry(call.params, tool_name):
@@ -372,14 +372,18 @@ class _MethodsRuntime(_TasksRuntime):
         if self._tracer is None:
             return None, None
         try:
-            span_cm = self._tracer.start_as_current_span(f"mcp tools/call {tool_name}")
+            # Only a registered tool name reaches the span; a client-supplied name is unbounded.
+            span_name = "unknown"
+            if isinstance(tool_name, str) and len(tool_name) <= 128 and self.registry.get_tool(tool_name) is not None:
+                span_name = tool_name
+            span_cm = self._tracer.start_as_current_span(f"mcp tools/call {span_name}")
             span = span_cm.__enter__()
             span.set_attribute("rpc.system.name", "jsonrpc")
             span.set_attribute("rpc.method", "tools/call")
             span.set_attribute("rpc.jsonrpc.version", "2.0")
-            span.set_attribute("mcp.tool.name", (tool_name or "") if isinstance(tool_name, str | int | float) else "")
+            span.set_attribute("mcp.tool.name", span_name)
         except Exception as span_exc:
-            logger.warning("OTel span creation failed for tools/call: %s", span_exc)
+            logger.warning("OTel span creation failed for tools/call: %.80r", span_exc)
             return None, None
         return span_cm, span
 

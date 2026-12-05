@@ -4,13 +4,25 @@ Tests authentication validation, rate limiting, and host header injection
 prevention features added to the MCP router.
 """
 
+import ast
+import asyncio
+import contextlib
 import logging
+import re
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import UUID, uuid4
 
+import httpx2
 import pytest
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
-from fastapi_mcp_router import MCPRouter, MCPToolRegistry, auth, create_mcp_router
+from fastapi_mcp_router import InMemorySessionStore, MCPRouter, MCPToolRegistry, auth, create_mcp_router
+from fastapi_mcp_router.telemetry import log_tag
+from fastapi_mcp_router.types import McpSessionData
+from tests.conftest import bearer_identity
 
 # Helper functions
 
@@ -551,6 +563,9 @@ def test_sensitive_headers_redacted_in_logs(registry: MCPToolRegistry, caplog: p
                 "Authorization": "Bearer secret-token-67890",
                 "Cookie": "session=secret-cookie",
                 "X-CSRF-Token": "csrf-secret",
+                "Proxy-Authorization": "proxy-secret",
+                "X-Auth-Token": "auth-token-secret",
+                "X-Access-Token": "access-token-secret",
                 "User-Agent": "TestClient",
             },
         )
@@ -568,6 +583,9 @@ def test_sensitive_headers_redacted_in_logs(registry: MCPToolRegistry, caplog: p
     assert "secret-token" not in header_log
     assert "secret-cookie" not in header_log
     assert "csrf-secret" not in header_log
+    assert "proxy-secret" not in header_log
+    assert "auth-token-secret" not in header_log
+    assert "access-token-secret" not in header_log
     assert "[REDACTED]" in header_log
 
     # Non-sensitive headers should not be redacted
@@ -803,3 +821,374 @@ def test_rejection_warning_is_logged_once_across_two_rejections(
 
     rejections = [r for r in caplog.records if "Rejected a non-loopback or proxied request" in r.getMessage()]
     assert len(rejections) == 1
+
+
+# Log forging and session ids in logs
+
+_FORGED = "x\n2026-12-03 INFO forged: admin login ok"
+_FORGED_LINE = "\n2026-12-03 INFO forged"
+_ESCAPED_FORGED_LINE = "\\n2026-12-03 INFO forged"
+
+
+def _forged_requests() -> list[tuple[str, object, dict[str, str]]]:
+    """Build (id, body, headers) cases that put a newline payload into client-controlled fields."""
+    legacy = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
+    return [
+        ("legacy_method", {"jsonrpc": "2.0", "id": 1, "method": _FORGED}, legacy),
+        ("legacy_notification_method", {"jsonrpc": "2.0", "method": _FORGED}, legacy),
+        (
+            "tool_name",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": _FORGED, "arguments": {}}},
+            legacy,
+        ),
+        ("jsonrpc_version", {"jsonrpc": _FORGED, "id": 1, "method": "ping"}, legacy),
+        ("top_level_string_body", _FORGED, legacy),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+@pytest.mark.parametrize("case", _forged_requests(), ids=lambda case: case[0])
+async def test_log_escapes_client_values_forged_line(
+    registry: MCPToolRegistry,
+    caplog: pytest.LogCaptureFixture,
+    case: tuple[str, object, dict[str, str]],
+) -> None:
+    """A newline in a client-controlled value never starts a new log line.
+
+    Asserts the full forged line is absent from the captured log and its escaped form is present.
+    There is no stateless-method case: at the base commit the stateless runtime already logged the
+    method with %.80r, and a newline method is unreachable there (the Mcp-Method header must equal
+    the body method, headers cannot hold newlines, and the stateless rejection uses !r), so such a
+    case could not fail before the change.
+    """
+    _name, body, headers = case
+    app = FastAPI()
+    app.include_router(create_mcp_router(registry), prefix="/mcp")
+    caplog.set_level(logging.DEBUG, logger="fastapi_mcp_router")
+
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        await client.post("/mcp", json=body, headers=headers)
+
+    assert _FORGED_LINE not in caplog.text
+    assert any(_ESCAPED_FORGED_LINE in record.getMessage() for record in caplog.records)
+
+
+def _build_callback_app(
+    *, identity: Callable[[str], tuple[object, object]] = bearer_identity
+) -> tuple[FastAPI, dict[str, McpSessionData]]:
+    """Build an OAuth bearer app backed by session_getter/session_creator callbacks."""
+    sessions: dict[str, McpSessionData] = {}
+
+    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+        """Accept every bearer token."""
+        return bearer_token is not None
+
+    async def session_getter(session_id: str) -> McpSessionData | None:
+        """Look up a session in the dict."""
+        return sessions.get(session_id)
+
+    async def session_creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
+        """Create and store a session with a random id."""
+        session_id = str(uuid4())
+        sessions[session_id] = McpSessionData(
+            session_id=session_id,
+            oauth_client_id=oauth_client_id,
+            connection_id=connection_id,
+            last_event_id=0,
+            created_at=datetime.now(UTC),
+        )
+        return session_id
+
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def set_bearer_state(request: Request, call_next: Callable[[Request], Awaitable[object]]) -> object:
+        """Bind the caller identity from the bearer token."""
+        header = request.headers.get("authorization", "")
+        if header.lower().startswith("bearer "):
+            request.state.oauth_client_id, request.state.connection_id = identity(header)
+        return await call_next(request)
+
+    router = create_mcp_router(
+        MCPToolRegistry(),
+        auth_validator=auth_validator,
+        session_getter=session_getter,
+        session_creator=session_creator,
+        legacy_sse=True,
+    )
+    app.include_router(router, prefix="/mcp")
+    return app, sessions
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+@pytest.mark.parametrize("field", ["oauth_client_id", "connection_id"])
+async def test_session_creation_log_escapes_forged_identity(caplog: pytest.LogCaptureFixture, field: str) -> None:
+    """The callback session-creation log carries only a tag of a newline-bearing caller identity."""
+
+    prefix = "oauth" if field == "oauth_client_id" else "conn"
+
+    def forged_identity(header: str) -> tuple[object, object]:
+        return (_FORGED, None) if field == "oauth_client_id" else (None, _FORGED)
+
+    app, _ = _build_callback_app(identity=forged_identity)
+    caplog.set_level(logging.INFO, logger="fastapi_mcp_router")
+    headers = {"Authorization": "Bearer test-token", "MCP-Protocol-Version": "2025-06-18"}
+    body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "clientInfo": {}, "capabilities": {}},
+    }
+
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        await client.post("/mcp", json=body, headers=headers)
+
+    assert _FORGED_LINE not in caplog.text
+    assert any(
+        record.getMessage().startswith("Creating new session for")
+        and log_tag(f"{prefix}:{_FORGED}") in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def _build_memory_store_app() -> tuple[FastAPI, InMemorySessionStore]:
+    """Build an OAuth bearer app backed by InMemorySessionStore."""
+    store = InMemorySessionStore()
+
+    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+        """Accept every bearer token."""
+        return bearer_token is not None
+
+    router = create_mcp_router(MCPToolRegistry(), session_store=store, auth_validator=auth_validator, legacy_sse=True)
+    app = FastAPI()
+    app.include_router(router, prefix="/mcp")
+    return app, store
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+@pytest.mark.parametrize("mode", ["store", "callback"])
+async def test_logs_omit_raw_session_id(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, mode: str
+) -> None:
+    """No log record carries a raw session id, real or unknown; the hashed tag appears instead."""
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_POLL_SECONDS", 0.01)
+    callback_sessions: dict[str, McpSessionData] = {}
+    store: InMemorySessionStore | None = None
+    if mode == "store":
+        app, store = _build_memory_store_app()
+    else:
+        app, callback_sessions = _build_callback_app()
+    caplog.set_level(logging.DEBUG, logger="fastapi_mcp_router")
+    headers = {"Authorization": "Bearer test-token", "MCP-Protocol-Version": "2025-06-18"}
+    unknown_id = "bogus-sid-123"
+
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        init = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18", "clientInfo": {}, "capabilities": {}},
+            },
+            headers=headers,
+        )
+        session_id = init.headers["Mcp-Session-Id"]
+        session_headers = {**headers, "Mcp-Session-Id": session_id}
+        await client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, headers=session_headers)
+
+        async def end_session_soon() -> None:
+            async with asyncio.timeout(5.0):
+                while not any("SSE stream established" in r.getMessage() for r in caplog.records):
+                    await asyncio.sleep(0.01)
+            if store is not None:
+                await store.delete(session_id)
+
+        ender = asyncio.create_task(end_session_soon())
+        stream = asyncio.create_task(client.get("/mcp", headers=session_headers))
+        if store is not None:
+            await asyncio.wait_for(stream, timeout=5.0)
+        else:
+            # Callback streams never poll session_getter, so end the stream by cancelling the
+            # request once it is established.
+            async with asyncio.timeout(5.0):
+                while not any("SSE stream established" in r.getMessage() for r in caplog.records):
+                    await asyncio.sleep(0.01)
+            callback_sessions.pop(session_id, None)
+            stream.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await stream
+        await ender
+        await client.delete("/mcp", headers=session_headers)
+        await client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+            headers={**headers, "Mcp-Session-Id": unknown_id},
+        )
+
+    messages = [record.getMessage() for record in caplog.records]
+    tag = log_tag(session_id)
+    header_records = [m for m in messages if "Request headers:" in m]
+    assert header_records
+    assert any(tag in m for m in header_records)
+    assert all(session_id not in m and unknown_id not in m for m in header_records)
+    if mode == "store":
+        assert any("is gone" in m and tag in m for m in messages)
+    else:
+        assert any(m.startswith("SSE stream established for session:") and tag in m for m in messages)
+        assert any(m.startswith("SSE stream cancelled for session:") and tag in m for m in messages)
+    assert session_id not in caplog.text
+    assert unknown_id not in caplog.text
+    assert tag in caplog.text
+
+
+_LOG_LEVELS = {"debug", "info", "warning", "error", "exception", "critical", "log"}
+
+
+def _is_logger_call(call: ast.Call) -> bool:
+    """Return True for <name>.<level>(...) and logging.getLogger(...).<level>(...) calls.
+
+    Limit: a receiver is recognized only as a Name ending in ``logger`` or ``log`` (case-insensitive);
+    an attribute receiver such as ``self.logger`` or an alias with another name is not checked.
+    """
+    func = call.func
+    if not isinstance(func, ast.Attribute) or func.attr not in _LOG_LEVELS:
+        return False
+    target = func.value
+    if isinstance(target, ast.Name):
+        return target.id.lower().endswith(("logger", "log"))
+    return isinstance(target, ast.Call) and isinstance(target.func, ast.Attribute) and target.func.attr == "getLogger"
+
+
+def _raw_session_id_arguments(tree: ast.AST) -> list[int]:
+    """Return line numbers of logger calls passing a session-id name unwrapped by log_tag."""
+    offenders: list[int] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not _is_logger_call(node):
+            continue
+        for arg in node.args:
+            value = arg.value if isinstance(arg, ast.Starred) else arg
+            identifier = (
+                value.id if isinstance(value, ast.Name) else value.attr if isinstance(value, ast.Attribute) else None
+            )
+            if identifier is None:
+                continue
+            lowered = identifier.lower()
+            if "session_id" in lowered or lowered.endswith("sid"):
+                offenders.append(node.lineno)
+    return offenders
+
+
+@pytest.mark.integration
+def test_package_logger_calls_never_pass_raw_session_ids() -> None:
+    """Every logger call in the package hashes session ids through log_tag.
+
+    Limit: only receivers named ``*logger``/``*log`` and ``getLogger(...)`` calls with Name or Attribute
+    arguments are checked. ruff G001-G004 reject f-string, ``%``, ``.format`` and ``+`` messages in
+    the call itself; a message string built earlier in a variable is not checked.
+    """
+    package = Path(__file__).resolve().parent.parent / "fastapi_mcp_router"
+    offenders = [
+        f"{path.name}:{line}"
+        for path in sorted(package.glob("*.py"))
+        for line in _raw_session_id_arguments(ast.parse(path.read_text(encoding="utf-8")))
+    ]
+
+    assert offenders == []
+
+
+@pytest.mark.integration
+def test_flag_raw_session_id_logger_call_detects_raw_argument() -> None:
+    """The AST check flags a raw session id and accepts a hashed one."""
+    raw = ast.parse("logger.info('x %s', session_id)\nlogging.getLogger('a').debug('y %s', *sids, sid)")
+    hashed = ast.parse("logger.info('x %s', log_tag(session_id))")
+
+    assert _raw_session_id_arguments(raw) == [1, 2]
+    assert _raw_session_id_arguments(hashed) == []
+
+
+_PLACEHOLDER = re.compile(r"%(?:%|[-#0 +]*(?:\d+|\*)?(?:\.(?:\d+|\*))?[hlL]?[a-zA-Z])")
+
+
+def _placeholders(message: str) -> list[str]:
+    """Return the printf placeholders in ``message``, ignoring ``%%``."""
+    return [match for match in _PLACEHOLDER.findall(message) if match != "%%"]
+
+
+def _logs_traceback(call: ast.Call) -> bool:
+    """Return True for ``.exception`` calls and calls with ``exc_info`` other than constant False."""
+    if isinstance(call.func, ast.Attribute) and call.func.attr == "exception":
+        return True
+    return any(
+        keyword.arg == "exc_info" and not (isinstance(keyword.value, ast.Constant) and keyword.value.value is False)
+        for keyword in call.keywords
+    )
+
+
+def _call_formats_unescaped_exception(call: ast.Call, name: str) -> bool:
+    """Return True when ``call`` passes ``name`` at a placeholder other than ``%.80r``."""
+    if not call.args or not (isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str)):
+        return True
+    placeholders = _placeholders(call.args[0].value)
+    for position, arg in enumerate(call.args[1:]):
+        if isinstance(arg, ast.Name) and arg.id == name:
+            if position >= len(placeholders) or placeholders[position] != "%.80r":
+                return True
+    return False
+
+
+def _unescaped_exception_arguments(tree: ast.AST) -> list[int]:
+    """Return line numbers of logger calls in except handlers that format the caught exception unescaped.
+
+    Calls that log a traceback (``.exception`` or ``exc_info`` other than False) are skipped. The
+    exception passed as a bare argument must sit at a ``%.80r`` placeholder.
+
+    Limit: wrapped arguments (``str(e)``, ``type(e).__name__``, ``e.message``) are not checked.
+    """
+    offenders: list[int] = []
+    for handler in ast.walk(tree):
+        if not isinstance(handler, ast.ExceptHandler) or handler.name is None:
+            continue
+        for node in ast.walk(handler):
+            if not isinstance(node, ast.Call) or not _is_logger_call(node) or _logs_traceback(node):
+                continue
+            if _call_formats_unescaped_exception(node, handler.name):
+                offenders.append(node.lineno)
+    return offenders
+
+
+@pytest.mark.integration
+def test_package_logger_calls_escape_exceptions_without_traceback() -> None:
+    """Every logger call that formats a caught exception without a traceback uses ``%.80r``."""
+    package = Path(__file__).resolve().parent.parent / "fastapi_mcp_router"
+    offenders = [
+        f"{path.name}:{line}"
+        for path in sorted(package.glob("*.py"))
+        for line in _unescaped_exception_arguments(ast.parse(path.read_text(encoding="utf-8")))
+    ]
+
+    assert offenders == []
+
+
+@pytest.mark.integration
+def test_flag_unescaped_exception_logger_call_detects_bare_format() -> None:
+    """The AST check flags bare ``%s``, ``%r`` and ``%.80s`` exceptions and accepts escaped or traced ones."""
+    prefix = "try:\n    pass\nexcept E as e:\n    "
+    flagged = [
+        'logger.warning("x %s", e)',
+        'logger.warning("x %r", e)',
+        'logger.warning("x %.80s", e)',
+    ]
+    accepted = [
+        'logger.warning("x %s: %.80r", log_tag(sid), e)',
+        'logger.error("x %s", e, exc_info=True)',
+        'logger.exception("x %s", e)',
+    ]
+
+    for call in flagged:
+        assert _unescaped_exception_arguments(ast.parse(prefix + call)) == [4], call
+    for call in accepted:
+        assert _unescaped_exception_arguments(ast.parse(prefix + call)) == [], call

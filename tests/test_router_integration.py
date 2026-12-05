@@ -584,6 +584,38 @@ def test_invalid_jsonrpc_version_returns_error(client: TestClient):
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    ("protocol_version", "accept"),
+    [
+        ("2025-06-18", None),
+        ("2025-06-18", "text/event-stream"),
+        ("2026-07-28", None),
+        ("2026-07-28", "text/event-stream"),
+    ],
+)
+@pytest.mark.parametrize("body", [b'"ping"', b"42", b'[{"jsonrpc": "2.0", "id": 1, "method": "ping"}]', b"null"])
+def test_non_object_body_returns_invalid_request(
+    client: TestClient, body: bytes, protocol_version: str, accept: str | None
+):
+    """A JSON body that is not an object gets -32600 Invalid Request with a null id, not -32603."""
+    headers = {
+        "Content-Type": "application/json",
+        "MCP-Protocol-Version": protocol_version,
+        "X-API-Key": "test-api-key",
+    }
+    if accept is not None:
+        headers["Accept"] = accept
+
+    response = client.post("/mcp", content=body, headers=headers)
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["id"] is None
+    assert data["error"]["code"] == -32600
+    assert data["error"]["message"] == "Invalid Request: body must be a JSON object"
+
+
+@pytest.mark.integration
 def test_method_not_found_returns_error_32601(client: TestClient):
     """Test unknown method returns a JSON-RPC 2.0 error -32601 echoing the request id."""
     request = make_jsonrpc_request(method="unknown/method", request_id=456)

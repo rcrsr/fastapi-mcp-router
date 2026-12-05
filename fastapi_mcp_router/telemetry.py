@@ -1,10 +1,14 @@
-"""OTel (OpenTelemetry) wrapper functions for optional tracing and metrics.
+"""OTel (OpenTelemetry) wrapper functions for optional tracing and metrics, and log tags.
 
-Returns None for all calls when opentelemetry-api is not installed or when
-telemetry is explicitly disabled via enable=False.
+Returns None for all tracing and metrics calls when opentelemetry-api is not
+installed or when telemetry is explicitly disabled via enable=False.
+
+``log_tag`` produces the short hashed tag that log records use in place of a
+session or task identifier.
 """
 
 import contextlib
+import hashlib
 import logging
 from collections.abc import Generator
 from types import TracebackType
@@ -28,6 +32,19 @@ except ImportError:
     _otel_propagate = None
 
 logger = logging.getLogger(__name__)
+
+
+def log_tag(identifier: object) -> str:
+    """Return a short, non-reversible tag for logging an identifier without exposing it.
+
+    Args:
+        identifier: A session or task identifier, possibly client-controlled; lone
+            surrogates are accepted and a non-str value is hashed as its `str()`.
+
+    Returns:
+        The first 8 lowercase hex characters of the SHA-256 of the identifier.
+    """
+    return hashlib.sha256(str(identifier).encode(errors="surrogatepass")).hexdigest()[:8]
 
 
 AttributeValue = str | bool | int | float
@@ -192,7 +209,7 @@ def trace_context_from_meta(meta: object, enable: bool, baggage: bool = False) -
                 extracted = _otel_propagate.extract(carrier, context=_otel_context.get_current())
                 token = _otel_context.attach(extracted)
             except Exception as exc:
-                logger.warning("OTel trace context extraction failed: %s", exc)
+                logger.warning("OTel trace context extraction failed: %.80r", exc)
     try:
         yield
     finally:
@@ -200,4 +217,4 @@ def trace_context_from_meta(meta: object, enable: bool, baggage: bool = False) -
             try:
                 _otel_context.detach(token)
             except Exception as exc:
-                logger.warning("OTel trace context detach failed: %s", exc)
+                logger.warning("OTel trace context detach failed: %.80r", exc)

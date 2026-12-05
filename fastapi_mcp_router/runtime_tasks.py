@@ -63,8 +63,8 @@ from fastapi_mcp_router.tasks import (
     _task_support_extension_problem,
     _TaskSupervisor,
     _validate_input,
-    task_log_tag,
 )
+from fastapi_mcp_router.telemetry import log_tag
 
 # Keep the router logger name: caplog tests and operators filter on it.
 logger = logging.getLogger("fastapi_mcp_router.router")
@@ -188,7 +188,7 @@ class _StatelessToolContext:
         if self.task_run is not None and self.task_run.task_id is not None:
             return
         if self.stream is not None and not await self.stream.send(message, timeout=streams_module._STREAM_SEND_TIMEOUT):
-            logger.warning("Stream closed or full; dropped %s for tools/call %s", message["method"], self.tool_name)
+            logger.warning("Stream closed or full; dropped %s for tools/call %.80r", message["method"], self.tool_name)
 
     def _progress_callback(self) -> Callable[[int, int, str | None], Awaitable[None]] | None:
         """Return the progress callable, or None without a stream or a valid progressToken."""
@@ -404,7 +404,7 @@ class _TasksRuntime(_RuntimeBase):
         try:
             json.dumps(message, allow_nan=False)
         except (TypeError, ValueError):
-            logger.error("Task %s notification is not serializable; skipping", task_log_tag(record.task_id))
+            logger.error("Task %s notification is not serializable; skipping", log_tag(record.task_id))
             return None
         return message
 
@@ -415,10 +415,10 @@ class _TasksRuntime(_RuntimeBase):
                 (i for i, queued in enumerate(feed) if queued["params"]["status"] not in _TERMINAL_STATUSES), None
             )
             if victim is None and message["params"]["status"] not in _TERMINAL_STATUSES:
-                logger.warning("Task notification feed full for task %s; dropping notification", task_log_tag(task_id))
+                logger.warning("Task notification feed full for task %s; dropping notification", log_tag(task_id))
                 return
             if victim is not None:
-                logger.warning("Task notification feed full for task %s; dropping oldest update", task_log_tag(task_id))
+                logger.warning("Task notification feed full for task %s; dropping oldest update", log_tag(task_id))
                 del feed[victim]
         feed.append(message)
 
@@ -434,7 +434,7 @@ class _TasksRuntime(_RuntimeBase):
             for feed in feeds:
                 self._push_to_feed(feed, message, record.task_id)
         except Exception:
-            logger.exception("Failed to queue task notification for task %s", task_log_tag(record.task_id))
+            logger.exception("Failed to queue task notification for task %s", log_tag(record.task_id))
 
     def _warn_task_support_mismatch(self, tool_name: str, task_support: str) -> None:
         problem = _task_support_extension_problem(tool_name, task_support, self._task_supervisor is not None)
@@ -520,7 +520,7 @@ class _TasksRuntime(_RuntimeBase):
         else:
             logger.error(
                 "Task %s handler failed: %s",
-                task_log_tag(cast(str, task_run.task_id)),
+                log_tag(cast(str, task_run.task_id)),
                 type(exc).__name__,
                 exc_info=exc,
             )
@@ -555,7 +555,7 @@ class _TasksRuntime(_RuntimeBase):
         except Exception as e:
             logger.error(
                 "Task %s terminal write (%s) failed: %s",
-                task_log_tag(cast(str, task_run.task_id)),
+                log_tag(cast(str, task_run.task_id)),
                 status,
                 type(e).__name__,
                 exc_info=e,
@@ -603,7 +603,7 @@ class _TasksRuntime(_RuntimeBase):
         except Exception as e:
             logger.warning(
                 "Task %s not readable after creation (%s); answering with the created record",
-                task_log_tag(task_run.task_id),
+                log_tag(task_run.task_id),
                 type(e).__name__,
             )
         # The handler may already have parked on input; the pinned wire shape is "working".

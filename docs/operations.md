@@ -62,6 +62,15 @@ app = FastAPI(lifespan=lifespan)
 - **uvicorn:** Lifespan shutdown runs after connections drain. Set `--timeout-graceful-shutdown` so long-lived streams close promptly.
 - **Factory:** With `create_mcp_router()`, pass your own `shutdown_event` and set it instead.
 
+## Logging
+
+All loggers live under `fastapi_mcp_router.*`, so one handler or level on that name controls the library.
+
+- **Client values:** Values a client controls (the method, the tool name, error messages that embed them) appear as quoted reprs cut to 80 characters, so a newline cannot forge a log line.
+- **Session and task IDs:** IDs in log messages appear as 8-hex tags, not in full. Compute a tag with `hashlib.sha256(id.encode(errors="surrogatepass")).hexdigest()[:8]` to correlate lines. A low-entropy ID from `session_creator` can still be guessed from its tag.
+- **DEBUG:** `fastapi_mcp_router.router` at DEBUG logs each full request body as one escaped repr, uncut, so a newline in the body cannot forge a line; it may hold tool arguments with secrets. Request headers are logged too: `Authorization`, `Proxy-Authorization`, `X-API-Key`, `X-Auth-Token`, `X-Access-Token`, `Cookie`, `X-CSRF-Token`, and `Mcp-Param-*` are redacted, and `Mcp-Session-Id` is shown as its 8-hex tag. Do not enable DEBUG in production, or send it only to a restricted sink.
+- **Exceptions:** An exception logged without a traceback appears as its repr cut to 80 characters, so a newline in its message cannot forge a line. An exception logged with a traceback shows only its type name in the message line; the traceback itself is not escaped. Use a JSON formatter if your handlers put client input in exception messages.
+
 ## OpenTelemetry
 
 Install the optional dependency to enable tracing and metrics:
@@ -77,7 +86,7 @@ The library emits one span per `tools/call` invocation and increments a `mcp.ser
 | `rpc.system.name` | `jsonrpc` |
 | `rpc.method` | `tools/call` |
 | `rpc.jsonrpc.version` | `2.0` |
-| `mcp.tool.name` | Tool name from request params |
+| `mcp.tool.name` | Tool name if registered and at most 128 characters, otherwise `unknown`; the span name `mcp tools/call <name>` follows the same rule |
 | `error.type` | Exception class name (on error only) |
 
 A `tools/call` request that carries `traceparent` or `tracestate` string values in `params._meta` has that trace context extracted and used as the parent of the tool span, so client traces continue through the server. Missing or non-string values are ignored. Extraction is a no-op when `TelemetryConfig(enabled=False)` or `opentelemetry-api` is not installed.

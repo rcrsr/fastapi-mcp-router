@@ -12,7 +12,6 @@ and stop.
 
 import asyncio
 import copy
-import hashlib
 import heapq
 import logging
 import time
@@ -25,6 +24,7 @@ from functools import partial
 from typing import Final, Literal
 
 from fastapi_mcp_router.exceptions import MCPError, TaskExistsError
+from fastapi_mcp_router.telemetry import log_tag
 
 logger = logging.getLogger(__name__)
 
@@ -516,7 +516,7 @@ def _validate_input(request: Mapping[str, object], answer: object) -> object:
         requested_schema = params.get("requestedSchema")
         if mode == "form" and isinstance(requested_schema, dict):
             return _validate_elicitation_response(answer, requested_schema)
-    logger.error("Cannot validate answer for malformed or unsupported input request: method=%r", method)
+    logger.error("Cannot validate answer for malformed or unsupported input request: method=%.80r", method)
     raise MCPError(code=-32603, message="Internal error")
 
 
@@ -566,11 +566,6 @@ def _task_detail(record: TaskRecord) -> dict[str, object]:
 
 
 _MAX_WRITE_ATTEMPTS = 100
-
-
-def task_log_tag(task_id: str) -> str:
-    """Return a short, non-reversible tag for logging a task id without exposing the id."""
-    return hashlib.sha256(task_id.encode()).hexdigest()[:8]
 
 
 def _resolve(future: asyncio.Future[None]) -> None:
@@ -772,7 +767,7 @@ class _TaskSupervisor:
                 try:
                     await self._drop_request(task_id, key)
                 except Exception:
-                    logger.exception("Failed to clear an input request for task %s", task_log_tag(task_id))
+                    logger.exception("Failed to clear an input request for task %s", log_tag(task_id))
 
     async def answer(self, task_id: str, owner: str | None, input_responses: dict[str, object]) -> None:
         """Deliver answers to pending input requests (tasks/update).
@@ -875,7 +870,7 @@ class _TaskSupervisor:
                     if current is not None:
                         self._report_change(task_id, runtime, current)
                 except Exception:
-                    logger.exception("Failed to report a remote change to task %s", task_log_tag(task_id))
+                    logger.exception("Failed to report a remote change to task %s", log_tag(task_id))
             self._cancel_pending(runtime)
         return stored is not None
 
@@ -958,7 +953,7 @@ class _TaskSupervisor:
                     try:
                         await self.finish(task_id, "cancelled")
                     except Exception:
-                        logger.exception("Failed to record task cancellation for task %s", task_log_tag(task_id))
+                        logger.exception("Failed to record task cancellation for task %s", log_tag(task_id))
                     finally:
                         _call_on_owner_loop(runtime.runner.get_loop(), runtime.runner.cancel)
                     return
@@ -983,10 +978,10 @@ class _TaskSupervisor:
             except Exception:
                 missing = 0
                 if failing:
-                    logger.debug("Task watcher tick failed again for task %s", task_log_tag(task_id), exc_info=True)
+                    logger.debug("Task watcher tick failed again for task %s", log_tag(task_id), exc_info=True)
                 else:
                     failing = True
-                    logger.exception("Task watcher tick failed for task %s", task_log_tag(task_id))
+                    logger.exception("Task watcher tick failed for task %s", log_tag(task_id))
 
     def _report_change(self, task_id: str, runtime: _Runtime | None, record: TaskRecord) -> None:
         """Report ``record`` through ``on_change`` once per revision.
@@ -1003,7 +998,7 @@ class _TaskSupervisor:
         try:
             self._on_change(record)
         except Exception:
-            logger.exception("Failed to report a change to task %s", task_log_tag(task_id))
+            logger.exception("Failed to report a change to task %s", log_tag(task_id))
 
     @staticmethod
     def _wake_answered(runtime: _Runtime, record: TaskRecord) -> bool:

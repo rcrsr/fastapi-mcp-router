@@ -9,7 +9,10 @@ Integration tests verify router telemetry behavior using mock tracers/meters
 injected by patching get_tracer and get_meter before router creation.
 """
 
+import hashlib
+import logging
 from unittest.mock import MagicMock, patch
+from uuid import uuid4
 
 import httpx2
 import pytest
@@ -18,7 +21,7 @@ from fastapi import FastAPI
 from opentelemetry import baggage, context, trace
 
 from fastapi_mcp_router import MCPToolRegistry, TelemetryConfig, create_mcp_router
-from fastapi_mcp_router.telemetry import trace_context_from_meta
+from fastapi_mcp_router.telemetry import log_tag, trace_context_from_meta
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -243,6 +246,33 @@ async def test_tools_call_span_has_correct_attributes(
     mock_span.set_attribute.assert_any_call("mcp.tool.name", "echo")
 
 
+@pytest.mark.asyncio
+@pytest.mark.integration
+@pytest.mark.parametrize("tool_name", ["no_such_tool\nforged", "x" * 500])
+async def test_tools_call_span_name_omits_unknown_tool_name(
+    telemetry_registry: MCPToolRegistry, tool_name: str
+) -> None:
+    """An unregistered or oversized tool name never reaches the span name or attribute."""
+    mock_tracer = _make_mock_tracer()
+    mock_span = mock_tracer.start_as_current_span.return_value.__enter__.return_value
+
+    with patch("fastapi_mcp_router.router.get_tracer", return_value=mock_tracer):
+        fastapi_app = FastAPI()
+        mcp_router = create_mcp_router(telemetry_registry, telemetry=TelemetryConfig(enabled=True))
+        fastapi_app.include_router(mcp_router, prefix="/mcp")
+
+        transport = httpx2.ASGITransport(app=fastapi_app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+            await client.post(
+                "/mcp",
+                json=_tools_call_body(tool_name, {}),
+                headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"},
+            )
+
+    mock_tracer.start_as_current_span.assert_called_once_with("mcp tools/call unknown")
+    mock_span.set_attribute.assert_any_call("mcp.tool.name", "unknown")
+
+
 # ---------------------------------------------------------------------------
 # Integration test: TelemetryConfig(enabled=False) suppresses spans
 # ---------------------------------------------------------------------------
@@ -401,6 +431,37 @@ async def test_span_creation_failure_does_not_break_request(
     # JSON-RPC response must still have a valid result (no error).
     assert "result" in body
     assert "error" not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_span_creation_failure_log_escapes_forged_line(
+    telemetry_registry: MCPToolRegistry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A newline in the span creation error cannot forge a log line."""
+    broken_tracer = MagicMock()
+    broken_tracer.start_as_current_span = MagicMock(side_effect=RuntimeError("\n2026-12-03 INFO forged"))
+
+    with (
+        caplog.at_level(logging.WARNING, logger="fastapi_mcp_router"),
+        patch("fastapi_mcp_router.router.get_tracer", return_value=broken_tracer),
+    ):
+        fastapi_app = FastAPI()
+        mcp_router = create_mcp_router(telemetry_registry, telemetry=TelemetryConfig(enabled=True))
+        fastapi_app.include_router(mcp_router, prefix="/mcp")
+
+        transport = httpx2.ASGITransport(app=fastapi_app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                "/mcp",
+                json=_tools_call_body("echo", {"message": "resilience"}),
+                headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"},
+            )
+
+    assert response.status_code == 200
+    assert "\n2026-12-03 INFO forged" not in caplog.text
+    assert any("\\n2026-12-03 INFO forged" in r.getMessage() for r in caplog.records)
 
 
 # ---------------------------------------------------------------------------
@@ -581,6 +642,25 @@ def test_trace_context_from_meta_without_otel_modules_changes_nothing() -> None:
         assert _current_trace_id() == 0
 
 
+@pytest.mark.unit
+def test_trace_context_from_meta_extraction_failure_log_escapes_forged_line(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A newline in the extraction error cannot forge a log line."""
+    propagate = MagicMock()
+    propagate.extract = MagicMock(side_effect=ValueError("\n2026-12-03 INFO forged"))
+
+    with (
+        caplog.at_level(logging.WARNING, logger="fastapi_mcp_router"),
+        patch("fastapi_mcp_router.telemetry._otel_propagate", propagate),
+        trace_context_from_meta({"traceparent": "x"}, True),
+    ):
+        pass
+
+    assert "\n2026-12-03 INFO forged" not in caplog.text
+    assert any("\\n2026-12-03 INFO forged" in r.getMessage() for r in caplog.records)
+
+
 async def _post_trace_probe(
     *,
     meta: dict | None,
@@ -717,3 +797,45 @@ async def test_tools_call_span_is_parented_by_meta_context() -> None:
     await _post_trace_probe(meta={"traceparent": _TRACEPARENT}, version="2025-06-18", tracer=tracer)
 
     assert seen == [int(_TRACE_ID, 16)]
+
+
+@pytest.mark.unit
+def test_log_tag_returns_eight_lowercase_hex_chars() -> None:
+    """The tag is exactly 8 lowercase hex characters."""
+    tag = log_tag("session-abc")
+
+    assert len(tag) == 8
+    assert all(c in "0123456789abcdef" for c in tag)
+
+
+@pytest.mark.unit
+def test_log_tag_is_deterministic() -> None:
+    """The same input always yields the same tag."""
+    assert log_tag("session-abc") == log_tag("session-abc")
+
+
+@pytest.mark.unit
+def test_log_tag_does_not_contain_input() -> None:
+    """The tag never exposes the raw identifier."""
+    identifier = "deadbeef-session"
+
+    assert identifier not in log_tag(identifier)
+
+
+@pytest.mark.unit
+def test_log_tag_accepts_lone_surrogate() -> None:
+    """A lone surrogate in a client-supplied ID does not raise."""
+    assert len(log_tag("\ud800")) == 8
+
+
+@pytest.mark.unit
+def test_log_tag_accepts_none() -> None:
+    """A non-str identifier such as None is hashed as its text form instead of raising."""
+    assert log_tag(None) == log_tag("None")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("value", ["session-abc", str(uuid4()), "\ud800"])
+def test_log_tag_matches_documented_formula(value: str) -> None:
+    """The tag is the first 8 hex characters of the SHA-256 of the identifier encoded with surrogatepass."""
+    assert log_tag(value) == hashlib.sha256(value.encode(errors="surrogatepass")).hexdigest()[:8]
