@@ -73,7 +73,7 @@ def _json_text(value: object) -> str:
     try:
         return json.dumps(value, allow_nan=False)
     except (TypeError, ValueError) as e:
-        logger.error("Tool result is not JSON-serializable: %s", e)
+        logger.error("Tool result is not JSON-serializable: %.80r", e)
         raise ToolError("Tool result is not JSON-serializable") from e
 
 

@@ -199,7 +199,7 @@ class _McpRuntime(_PostRuntime):
         try:
             self._request_counter = meter.create_counter("mcp.server.request.count")
         except Exception as meter_exc:
-            logger.debug("OTel meter counter creation failed: %s", meter_exc)
+            logger.debug("OTel meter counter creation failed: %.80r", meter_exc)
 
     def _init_stateful_helpers(self, sampling_enabled: bool) -> None:
         """Create the progress, sampling, logging, and elicitation helpers; None without a session store.

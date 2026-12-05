@@ -10,6 +10,7 @@ injected by patching get_tracer and get_meter before router creation.
 """
 
 import hashlib
+import logging
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
@@ -405,6 +406,37 @@ async def test_span_creation_failure_does_not_break_request(
     assert "error" not in body
 
 
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_span_creation_failure_log_escapes_forged_line(
+    telemetry_registry: MCPToolRegistry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A newline in the span creation error cannot forge a log line."""
+    broken_tracer = MagicMock()
+    broken_tracer.start_as_current_span = MagicMock(side_effect=RuntimeError("\n2026-12-03 INFO forged"))
+
+    with (
+        caplog.at_level(logging.WARNING, logger="fastapi_mcp_router"),
+        patch("fastapi_mcp_router.router.get_tracer", return_value=broken_tracer),
+    ):
+        fastapi_app = FastAPI()
+        mcp_router = create_mcp_router(telemetry_registry, telemetry=TelemetryConfig(enabled=True))
+        fastapi_app.include_router(mcp_router, prefix="/mcp")
+
+        transport = httpx2.ASGITransport(app=fastapi_app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                "/mcp",
+                json=_tools_call_body("echo", {"message": "resilience"}),
+                headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"},
+            )
+
+    assert response.status_code == 200
+    assert "\n2026-12-03 INFO forged" not in caplog.text
+    assert any("\\n2026-12-03 INFO forged" in r.getMessage() for r in caplog.records)
+
+
 # ---------------------------------------------------------------------------
 # Integration test: AC-13 -- parent span context propagation
 # ---------------------------------------------------------------------------
@@ -581,6 +613,25 @@ def test_trace_context_from_meta_without_otel_modules_changes_nothing() -> None:
         trace_context_from_meta({"traceparent": _TRACEPARENT}, True),
     ):
         assert _current_trace_id() == 0
+
+
+@pytest.mark.unit
+def test_trace_context_from_meta_extraction_failure_log_escapes_forged_line(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A newline in the extraction error cannot forge a log line."""
+    propagate = MagicMock()
+    propagate.extract = MagicMock(side_effect=ValueError("\n2026-12-03 INFO forged"))
+
+    with (
+        caplog.at_level(logging.WARNING, logger="fastapi_mcp_router"),
+        patch("fastapi_mcp_router.telemetry._otel_propagate", propagate),
+        trace_context_from_meta({"traceparent": "x"}, True),
+    ):
+        pass
+
+    assert "\n2026-12-03 INFO forged" not in caplog.text
+    assert any("\\n2026-12-03 INFO forged" in r.getMessage() for r in caplog.records)
 
 
 async def _post_trace_probe(

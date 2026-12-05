@@ -1066,7 +1066,7 @@ class RedisSessionStore(SessionStore):
                 raise
             except (ConnectionError, TimeoutError, OSError) as e:
                 if attempt == 0:
-                    logger.warning("dequeue_messages transient failure for %s, retrying: %s", log_tag(session_id), e)
+                    logger.warning("dequeue_messages transient failure for %s, retrying: %.80r", log_tag(session_id), e)
                     await asyncio.sleep(0.5)
                     continue
                 raise _redis_error("dequeuing messages", e) from e

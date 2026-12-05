@@ -136,7 +136,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                 message=f"Parse error: {e}",
             )
 
-        logger.debug("Request body: %s", body)
+        logger.debug("Request body: %r", body)
         method = body.get("method")
 
         # A client reply (result or error) has "id" but no "method"; the caller

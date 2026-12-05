@@ -8,6 +8,7 @@ import ast
 import asyncio
 import contextlib
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -823,7 +824,7 @@ _FORGED_LINE = "\n2026-12-03 INFO forged"
 _ESCAPED_FORGED_LINE = "\\n2026-12-03 INFO forged"
 
 
-def _forged_requests() -> list[tuple[str, dict[str, object], dict[str, str]]]:
+def _forged_requests() -> list[tuple[str, object, dict[str, str]]]:
     """Build (id, body, headers) cases that put a newline payload into client-controlled fields."""
     legacy = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
     return [
@@ -835,6 +836,7 @@ def _forged_requests() -> list[tuple[str, dict[str, object], dict[str, str]]]:
             legacy,
         ),
         ("jsonrpc_version", {"jsonrpc": _FORGED, "id": 1, "method": "ping"}, legacy),
+        ("top_level_string_body", _FORGED, legacy),
     ]
 
 
@@ -844,7 +846,7 @@ def _forged_requests() -> list[tuple[str, dict[str, object], dict[str, str]]]:
 async def test_log_escapes_client_values_forged_line(
     registry: MCPToolRegistry,
     caplog: pytest.LogCaptureFixture,
-    case: tuple[str, dict[str, object], dict[str, str]],
+    case: tuple[str, object, dict[str, str]],
 ) -> None:
     """A newline in a client-controlled value never starts a new log line.
 
@@ -1091,3 +1093,87 @@ def test_flag_raw_session_id_logger_call_detects_raw_argument() -> None:
 
     assert _raw_session_id_arguments(raw) == [1, 2]
     assert _raw_session_id_arguments(hashed) == []
+
+
+_PLACEHOLDER = re.compile(r"%(?:%|[-#0 +]*(?:\d+|\*)?(?:\.(?:\d+|\*))?[hlL]?[a-zA-Z])")
+
+
+def _placeholders(message: str) -> list[str]:
+    """Return the printf placeholders in ``message``, ignoring ``%%``."""
+    return [match for match in _PLACEHOLDER.findall(message) if match != "%%"]
+
+
+def _logs_traceback(call: ast.Call) -> bool:
+    """Return True for ``.exception`` calls and calls with ``exc_info`` other than constant False."""
+    if isinstance(call.func, ast.Attribute) and call.func.attr == "exception":
+        return True
+    return any(
+        keyword.arg == "exc_info" and not (isinstance(keyword.value, ast.Constant) and keyword.value.value is False)
+        for keyword in call.keywords
+    )
+
+
+def _call_formats_unescaped_exception(call: ast.Call, name: str) -> bool:
+    """Return True when ``call`` passes ``name`` at a placeholder other than ``%.80r``."""
+    if not call.args or not (isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str)):
+        return True
+    placeholders = _placeholders(call.args[0].value)
+    for position, arg in enumerate(call.args[1:]):
+        if isinstance(arg, ast.Name) and arg.id == name:
+            if position >= len(placeholders) or placeholders[position] != "%.80r":
+                return True
+    return False
+
+
+def _unescaped_exception_arguments(tree: ast.AST) -> list[int]:
+    """Return line numbers of logger calls in except handlers that format the caught exception unescaped.
+
+    Calls that log a traceback (``.exception`` or ``exc_info`` other than False) are skipped. The
+    exception passed as a bare argument must sit at a ``%.80r`` placeholder.
+
+    Limit: wrapped arguments (``str(e)``, ``type(e).__name__``, ``e.message``) are not checked.
+    """
+    offenders: list[int] = []
+    for handler in ast.walk(tree):
+        if not isinstance(handler, ast.ExceptHandler) or handler.name is None:
+            continue
+        for node in ast.walk(handler):
+            if not isinstance(node, ast.Call) or not _is_logger_call(node) or _logs_traceback(node):
+                continue
+            if _call_formats_unescaped_exception(node, handler.name):
+                offenders.append(node.lineno)
+    return offenders
+
+
+@pytest.mark.integration
+def test_package_logger_calls_escape_exceptions_without_traceback() -> None:
+    """Every logger call that formats a caught exception without a traceback uses ``%.80r``."""
+    package = Path(__file__).resolve().parent.parent / "fastapi_mcp_router"
+    offenders = [
+        f"{path.name}:{line}"
+        for path in sorted(package.glob("*.py"))
+        for line in _unescaped_exception_arguments(ast.parse(path.read_text(encoding="utf-8")))
+    ]
+
+    assert offenders == []
+
+
+@pytest.mark.integration
+def test_flag_unescaped_exception_logger_call_detects_bare_format() -> None:
+    """The AST check flags bare ``%s``, ``%r`` and ``%.80s`` exceptions and accepts escaped or traced ones."""
+    prefix = "try:\n    pass\nexcept E as e:\n    "
+    flagged = [
+        'logger.warning("x %s", e)',
+        'logger.warning("x %r", e)',
+        'logger.warning("x %.80s", e)',
+    ]
+    accepted = [
+        'logger.warning("x %s: %.80r", log_tag(sid), e)',
+        'logger.error("x %s", e, exc_info=True)',
+        'logger.exception("x %s", e)',
+    ]
+
+    for call in flagged:
+        assert _unescaped_exception_arguments(ast.parse(prefix + call)) == [4], call
+    for call in accepted:
+        assert _unescaped_exception_arguments(ast.parse(prefix + call)) == [], call

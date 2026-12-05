@@ -209,7 +209,7 @@ def trace_context_from_meta(meta: object, enable: bool, baggage: bool = False) -
                 extracted = _otel_propagate.extract(carrier, context=_otel_context.get_current())
                 token = _otel_context.attach(extracted)
             except Exception as exc:
-                logger.warning("OTel trace context extraction failed: %s", exc)
+                logger.warning("OTel trace context extraction failed: %.80r", exc)
     try:
         yield
     finally:
@@ -217,4 +217,4 @@ def trace_context_from_meta(meta: object, enable: bool, baggage: bool = False) -
             try:
                 _otel_context.detach(token)
             except Exception as exc:
-                logger.warning("OTel trace context detach failed: %s", exc)
+                logger.warning("OTel trace context detach failed: %.80r", exc)

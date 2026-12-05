@@ -68,8 +68,8 @@ All loggers live under `fastapi_mcp_router.*`, so one handler or level on that n
 
 - **Client values:** Values a client controls (the method, the tool name, error messages that embed them) appear as quoted reprs cut to 80 characters, so a newline cannot forge a log line.
 - **Session and task IDs:** IDs in log messages appear as 8-hex tags, not in full. Compute a tag with `hashlib.sha256(id.encode()).hexdigest()[:8]` to correlate lines. A low-entropy ID from `session_creator` can still be guessed from its tag.
-- **DEBUG:** `fastapi_mcp_router.router` at DEBUG logs full request bodies, including tool arguments that may hold secrets. Request headers are logged too: `Authorization`, `X-API-Key`, `Cookie`, `X-CSRF-Token`, and `Mcp-Param-*` are redacted, and `Mcp-Session-Id` is shown as its 8-hex tag. Do not enable DEBUG in production, or send it only to a restricted sink.
-- **Tracebacks:** Exception tracebacks are not escaped. Use a JSON formatter if your handlers put client input in exception messages.
+- **DEBUG:** `fastapi_mcp_router.router` at DEBUG logs each full request body as one escaped repr, uncut, so a newline in the body cannot forge a line; it may hold tool arguments with secrets. Request headers are logged too: `Authorization`, `X-API-Key`, `Cookie`, `X-CSRF-Token`, and `Mcp-Param-*` are redacted, and `Mcp-Session-Id` is shown as its 8-hex tag. Do not enable DEBUG in production, or send it only to a restricted sink.
+- **Exceptions:** An exception logged without a traceback appears as its repr cut to 80 characters, so a newline in its message cannot forge a line. An exception logged with a traceback is not escaped, message or traceback. Use a JSON formatter if your handlers put client input in exception messages.
 
 ## OpenTelemetry
 

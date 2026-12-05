@@ -135,7 +135,7 @@ async def _dequeue_or_retry(store: SessionStore, session_id: str) -> list[dict]:
     try:
         return await store.dequeue_messages(session_id)
     except MCPError as e:
-        logger.warning("dequeue_messages failed for session %s, retrying next tick: %s", log_tag(session_id), e)
+        logger.warning("dequeue_messages failed for session %s, retrying next tick: %.80r", log_tag(session_id), e)
         return []
 
 
@@ -152,7 +152,7 @@ async def _refresh_session(store: SessionStore, session_id: str) -> bool:
     try:
         return await store.get(session_id) is not None
     except MCPError as e:
-        logger.warning("Session refresh failed for session %s, retrying next interval: %s", log_tag(session_id), e)
+        logger.warning("Session refresh failed for session %s, retrying next interval: %.80r", log_tag(session_id), e)
         return True
 
 

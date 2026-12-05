@@ -2101,3 +2101,17 @@ async def test_call_tool_failure_log_truncates_tool_name(variant: str, caplog: p
     assert messages
     assert all(long_name not in m for m in messages)
     assert any("'" + "t" * 79 in m for m in messages)
+
+
+@pytest.mark.unit
+def test_json_text_log_escapes_forged_type_name(caplog: pytest.LogCaptureFixture):
+    """A client-influenced type name cannot forge a log line via _json_text."""
+    from fastapi_mcp_router.registry import _json_text
+
+    evil = type("Evil\n2026-12-03 INFO forged", (), {})()
+
+    with caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.registry"), pytest.raises(ToolError):
+        _json_text(evil)
+
+    assert "\n2026-12-03 INFO forged" not in caplog.text
+    assert any("\\n2026-12-03 INFO forged" in r.getMessage() for r in caplog.records)

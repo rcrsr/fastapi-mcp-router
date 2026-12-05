@@ -516,7 +516,7 @@ def _validate_input(request: Mapping[str, object], answer: object) -> object:
         requested_schema = params.get("requestedSchema")
         if mode == "form" and isinstance(requested_schema, dict):
             return _validate_elicitation_response(answer, requested_schema)
-    logger.error("Cannot validate answer for malformed or unsupported input request: method=%r", method)
+    logger.error("Cannot validate answer for malformed or unsupported input request: method=%.80r", method)
     raise MCPError(code=-32603, message="Internal error")
 
 
