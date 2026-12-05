@@ -137,6 +137,13 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             )
 
         logger.debug("Request body: %r", body)
+        if not isinstance(body, dict):
+            logger.warning("Invalid JSON-RPC request: body is a JSON %s, not an object", type(body).__name__)
+            return json_rpc_error(
+                request_id=None,
+                code=-32600,
+                message="Invalid Request: body must be a JSON object",
+            )
         method = body.get("method")
 
         # A client reply (result or error) has "id" but no "method"; the caller
@@ -144,6 +151,25 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         if method is None and "id" in body and ("result" in body or "error" in body):
             return (body, None, body["id"], {})
 
+        rejection = self._reject_invalid_request(body, method)
+        if rejection is not None:
+            return rejection
+
+        request_id = body.get("id")
+        params = body.get("params") or {}
+        return (body, method, request_id, params)
+
+    @staticmethod
+    def _reject_invalid_request(body: dict, method: object) -> Response | None:
+        """Return a -32600 response when the JSON-RPC version or method is invalid, else None.
+
+        Args:
+            body: Parsed JSON-RPC request object.
+            method: The body's "method" value.
+
+        Returns:
+            The -32600 error response, or None when the request is valid.
+        """
         if body.get("jsonrpc") != "2.0":
             logger.warning("Invalid JSON-RPC version: %.80r", body.get("jsonrpc"))
             return json_rpc_error(
@@ -159,10 +185,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                 code=-32600,
                 message="Invalid Request: method must be a string",
             )
-
-        request_id = body.get("id")
-        params = body.get("params") or {}
-        return (body, method, request_id, params)
+        return None
 
     def _correlate_client_reply(self, body: dict, reply_session_id: str | None) -> Response:
         """Correlate a client JSON-RPC reply to the waiting server-initiated request.
