@@ -307,7 +307,7 @@ class _MethodsRuntime(_TasksRuntime):
 
     async def _handle_tools_call_method(self, call: _MethodCall) -> dict | Response:
         """Run tools/call inside its trace context and span, tracking cancellation in stateful mode."""
-        logger.info("Handling tools/call request: %s", call.params.get("name"))
+        logger.info("Handling tools/call request: %.80r", call.params.get("name"))
         tool_name = call.params.get("name") if call.params else None
         excluded = call.excluded_tools if call.excluded_tools is not None else self._excluded_by_filter(call)
         with self._tools_call_telemetry(call.params, tool_name):

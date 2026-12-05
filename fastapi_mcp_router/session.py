@@ -24,6 +24,7 @@ from fastapi_mcp_router.session_store import RedisSessionStore as RedisSessionSt
 from fastapi_mcp_router.session_store import Session as Session
 from fastapi_mcp_router.session_store import SessionStore as SessionStore
 from fastapi_mcp_router.tasks import _validate_elicitation_response
+from fastapi_mcp_router.telemetry import log_tag
 
 logger = logging.getLogger(__name__)
 
@@ -98,8 +99,8 @@ class ProgressTracker:
                 await self._session_store.enqueue_message(session_id, notification)
         except Exception:
             logger.exception(
-                "Failed to enqueue progress notification for session %s request %s",
-                session_id,
+                "Failed to enqueue progress notification for session %s request %.80r",
+                log_tag(session_id),
                 request_id,
             )
 
@@ -702,7 +703,7 @@ class MCPLoggingHandler:
         except Exception:
             logging.getLogger(__name__).exception(
                 "Failed to enqueue log notification for session %s",
-                session_id,
+                log_tag(session_id),
             )
 
 

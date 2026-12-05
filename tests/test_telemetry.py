@@ -9,7 +9,9 @@ Integration tests verify router telemetry behavior using mock tracers/meters
 injected by patching get_tracer and get_meter before router creation.
 """
 
+import hashlib
 from unittest.mock import MagicMock, patch
+from uuid import uuid4
 
 import httpx2
 import pytest
@@ -18,7 +20,7 @@ from fastapi import FastAPI
 from opentelemetry import baggage, context, trace
 
 from fastapi_mcp_router import MCPToolRegistry, TelemetryConfig, create_mcp_router
-from fastapi_mcp_router.telemetry import trace_context_from_meta
+from fastapi_mcp_router.telemetry import log_tag, trace_context_from_meta
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -717,3 +719,39 @@ async def test_tools_call_span_is_parented_by_meta_context() -> None:
     await _post_trace_probe(meta={"traceparent": _TRACEPARENT}, version="2025-06-18", tracer=tracer)
 
     assert seen == [int(_TRACE_ID, 16)]
+
+
+@pytest.mark.unit
+def test_log_tag_returns_eight_lowercase_hex_chars() -> None:
+    """The tag is exactly 8 lowercase hex characters."""
+    tag = log_tag("session-abc")
+
+    assert len(tag) == 8
+    assert all(c in "0123456789abcdef" for c in tag)
+
+
+@pytest.mark.unit
+def test_log_tag_is_deterministic() -> None:
+    """The same input always yields the same tag."""
+    assert log_tag("session-abc") == log_tag("session-abc")
+
+
+@pytest.mark.unit
+def test_log_tag_does_not_contain_input() -> None:
+    """The tag never exposes the raw identifier."""
+    identifier = "deadbeef-session"
+
+    assert identifier not in log_tag(identifier)
+
+
+@pytest.mark.unit
+def test_log_tag_accepts_lone_surrogate() -> None:
+    """A lone surrogate in a client-supplied ID does not raise."""
+    assert len(log_tag("\ud800")) == 8
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("value", ["session-abc", str(uuid4())])
+def test_log_tag_matches_documented_formula(value: str) -> None:
+    """The tag is the first 8 hex characters of the SHA-256 of the UTF-8 identifier."""
+    assert log_tag(value) == hashlib.sha256(value.encode()).hexdigest()[:8]

@@ -65,7 +65,7 @@ from fastapi_mcp_router.tasks import (
     TaskConfig,
     _task_support_extension_problem,
 )
-from fastapi_mcp_router.telemetry import get_meter, get_tracer
+from fastapi_mcp_router.telemetry import get_meter, get_tracer, log_tag
 from fastapi_mcp_router.types import (
     AuthValidator,
     EventSubscriber,
@@ -780,7 +780,7 @@ class MCPRouter(APIRouter):
             try:
                 await session_store.enqueue_message(session_id, notification)
             except Exception:
-                logger.exception(error_message, *error_args, session_id)
+                logger.exception(error_message, *error_args, log_tag(session_id))
 
     def tool(
         self,

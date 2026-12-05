@@ -43,7 +43,7 @@ from fastapi_mcp_router.tasks import (
     TaskConfig,
     _TaskSupervisor,
 )
-from fastapi_mcp_router.telemetry import CounterLike, TracerLike
+from fastapi_mcp_router.telemetry import CounterLike, TracerLike, log_tag
 from fastapi_mcp_router.types import (
     _MIN_REQUEST_STATE_SECRET_BYTES,
     AuthValidator,
@@ -524,7 +524,7 @@ class _RuntimeBase:
             headers["Mcp-Session-Id"] = session_id_to_return
             logger.info(
                 "Including Mcp-Session-Id header in SSE response: %s",
-                session_id_to_return,
+                log_tag(session_id_to_return),
             )
         return headers
 
@@ -585,7 +585,7 @@ class _RuntimeBase:
             response.headers["Mcp-Session-Id"] = session_id_to_return
             logger.info(
                 "Including Mcp-Session-Id header in response: %s",
-                session_id_to_return,
+                log_tag(session_id_to_return),
             )
 
         return response

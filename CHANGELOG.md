@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **BREAKING: session IDs in logs are tags:** Log messages no longer carry a session ID; they carry an 8-character tag, the first 8 hex characters of `sha256(session_id)`. Migration: to find the lines of one session, compute `hashlib.sha256(session_id.encode()).hexdigest()[:8]` and search for it. A low-entropy ID from `session_creator` can still be guessed from its tag. The DEBUG request-header log shows the `Mcp-Session-Id` header as its tag too. See [Logging](docs/operations.md#logging). ([#NN](https://github.com/rcrsr/fastapi-mcp-router/pull/NN))
+
+### Security
+
+- **Log forging:** Client-controlled values (the JSON-RPC `method`, the tool name, `MCPError` messages, the `jsonrpc` version, protocol-version and `Last-Event-ID` headers, and other client values) are now logged as quoted reprs cut to 80 characters, so a newline in them can no longer write a forged log line. ([#NN](https://github.com/rcrsr/fastapi-mcp-router/pull/NN))
+
 ## [0.6.0] - 2026-12-04
 
 ### Added

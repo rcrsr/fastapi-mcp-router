@@ -196,7 +196,7 @@ Or set it in an explicit `input_schema`: `{"type": "object", "properties": {"reg
 - **Registration:** The header name must be a valid HTTP token (letters, digits and ``!#$%&'*+-.^_`|~``), unique per tool ignoring case. The property must be a `string`, `integer`, `number`, or `boolean`. An invalid annotation raises `ValueError`.
 - **Wire format:** For `{"region": "eu"}` the client sends `Mcp-Param-Region: eu`. Non-string values compare as JSON text.
 - **Mismatch:** The router returns HTTP 400 with `-32020` when the header differs from the body, is missing or extra, or carries a malformed `=?base64?...?=` value.
-- **Secrets:** Proxies see mirrored values, so do not mirror secrets. The router redacts `Mcp-Param-*` from its own debug logs.
+- **Secrets:** Proxies see mirrored values, so do not mirror secrets. The `Mcp-Param-*` redaction covers the header log only; the DEBUG request-body log still contains the arguments (see [Logging](operations.md#logging)).
 
 See the [reference](protocol.md#x-mcp-header-rules) for the full rules.
 

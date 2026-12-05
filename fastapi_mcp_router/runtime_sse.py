@@ -19,6 +19,7 @@ from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.runtime_base import _RuntimeBase
 from fastapi_mcp_router.session_store import SessionStore, _session_refresh_seconds
 from fastapi_mcp_router.stateless import _SUPPORTED_PROTOCOL_VERSIONS, _is_stateless_request
+from fastapi_mcp_router.telemetry import log_tag
 from fastapi_mcp_router.types import McpSessionData, SessionCreator, SessionGetter, _format_owner
 
 # Keep the router logger name: caplog tests and operators filter on it.
@@ -114,7 +115,7 @@ def _parse_last_event_id(header: str | None, *, log: bool = False) -> int | None
         value = int(header)
     except ValueError:
         if log:
-            logger.warning("Invalid Last-Event-ID header: %s", header)
+            logger.warning("Invalid Last-Event-ID header: %.80r", header)
         return None
     if log:
         logger.info("Resuming from Last-Event-ID: %d", value)
@@ -134,7 +135,7 @@ async def _dequeue_or_retry(store: SessionStore, session_id: str) -> list[dict]:
     try:
         return await store.dequeue_messages(session_id)
     except MCPError as e:
-        logger.warning("dequeue_messages failed for session %s, retrying next tick: %s", session_id, e)
+        logger.warning("dequeue_messages failed for session %s, retrying next tick: %s", log_tag(session_id), e)
         return []
 
 
@@ -151,7 +152,7 @@ async def _refresh_session(store: SessionStore, session_id: str) -> bool:
     try:
         return await store.get(session_id) is not None
     except MCPError as e:
-        logger.warning("Session refresh failed for session %s, retrying next interval: %s", session_id, e)
+        logger.warning("Session refresh failed for session %s, retrying next interval: %s", log_tag(session_id), e)
         return True
 
 
@@ -323,12 +324,12 @@ class _SseRuntime(_RuntimeBase):
         if store_session is not None and _session_owner_mismatch(
             store_session, _caller_identity(request, api_key, bearer_token)
         ):
-            logger.warning("Session owner mismatch on GET: %.80r", session_id_hdr)
+            logger.warning("Session owner mismatch on GET: %s", log_tag(session_id_hdr))
             store_session = None
         if store_session is not None:
             store_session = await store.get(session_id_hdr)
         if store_session is None:
-            logger.warning("Session not found in store: %.80r", session_id_hdr)
+            logger.warning("Session not found in store: %s", log_tag(session_id_hdr))
             return JSONResponse(
                 status_code=404,
                 content={
@@ -369,7 +370,7 @@ class _SseRuntime(_RuntimeBase):
             SSE-formatted strings: events as ``id: N\nevent: message\n
             data: ...\n\n``, keepalives as ``: keepalive\n\n``.
         """
-        logger.info("SSE stream established for session_store session: %s", store_sid)
+        logger.info("SSE stream established for session_store session: %s", log_tag(store_sid))
         yield ": SSE stream established\n\n"
 
         feed = _EventFeed(
@@ -401,7 +402,7 @@ class _SseRuntime(_RuntimeBase):
                 if time.monotonic() - last_refresh >= refresh_seconds:
                     last_refresh = time.monotonic()
                     if not await _refresh_session(store, store_sid):
-                        logger.info("SSE stream ending, session %s is gone", store_sid)
+                        logger.info("SSE stream ending, session %s is gone", log_tag(store_sid))
                         return
 
                 # Send keepalive every 30s
@@ -414,10 +415,10 @@ class _SseRuntime(_RuntimeBase):
             yield ": server-shutdown\n\n"
 
         except asyncio.CancelledError:
-            logger.info("SSE stream cancelled for session_store session: %s", store_sid)
+            logger.info("SSE stream cancelled for session_store session: %s", log_tag(store_sid))
             raise
         except Exception:
-            logger.exception("SSE stream fatal error for session %s", store_sid)
+            logger.exception("SSE stream fatal error for session %s", log_tag(store_sid))
             await feed.close()
             error_payload = json.dumps(
                 {
@@ -490,13 +491,13 @@ class _SseRuntime(_RuntimeBase):
         Returns:
             The session data, or a 404 JSONResponse when it is unknown, expired, or owned by another caller.
         """
-        logger.info("Attempting to resume session: %.80r", session_id_header)
+        logger.info("Attempting to resume session: %s", log_tag(session_id_header))
         session_data = await session_getter(session_id_header)
         if session_data is not None and _session_owner_mismatch(session_data, caller):
-            logger.warning("Session owner mismatch on GET: %.80r", session_id_header)
+            logger.warning("Session owner mismatch on GET: %s", log_tag(session_id_header))
             session_data = None
         if session_data is None:
-            logger.warning("Session not found or expired: %.80r", session_id_header)
+            logger.warning("Session not found or expired: %s", log_tag(session_id_header))
             return JSONResponse(
                 status_code=404,
                 content={
@@ -505,7 +506,7 @@ class _SseRuntime(_RuntimeBase):
                     "action": "reconnect",
                 },
             )
-        logger.info("Session resumed: %.80r", session_id_header)
+        logger.info("Session resumed: %s", log_tag(session_id_header))
         return session_data
 
     def _no_identity_response(self, request: Request) -> JSONResponse:
@@ -569,13 +570,15 @@ class _SseRuntime(_RuntimeBase):
             return self._no_identity_response(request)
 
         auth_type = "oauth_client" if oauth_client_id else "connection"
-        logger.info("Creating new session for %s: %s%s", auth_type, identifier, suffix)
+        logger.info("Creating new session for %s: %.80r%s", auth_type, identifier, suffix)
         session_id = await session_creator(oauth_client_id, connection_id)
+        # A misbehaving creator may return None; hash its text form so logging cannot crash.
+        session_tag = log_tag(str(session_id))
 
         # Fetch newly created session data
         session_data = await session_getter(session_id)
         if session_data is None:
-            logger.error("Failed to retrieve newly created session: %s", session_id)
+            logger.error("Failed to retrieve newly created session: %s", session_tag)
             return JSONResponse(
                 status_code=500,
                 content={
@@ -584,7 +587,7 @@ class _SseRuntime(_RuntimeBase):
                 },
             )
         if _session_owner_mismatch(session_data, caller):
-            logger.error("Created session %s is not bound to its creator; refusing to serve it", session_id)
+            logger.error("Created session %s is not bound to its creator; refusing to serve it", session_tag)
             return JSONResponse(
                 status_code=500,
                 content={
@@ -592,7 +595,7 @@ class _SseRuntime(_RuntimeBase):
                     "error_description": "Failed to create session",
                 },
             )
-        logger.info("New session created%s: %s", suffix, session_id)
+        logger.info("New session created%s: %s", suffix, session_tag)
         return session_id, session_data
 
     async def _callback_event_stream(self, session_id: str, last_event_id: int | None) -> AsyncGenerator[str]:
@@ -612,7 +615,7 @@ class _SseRuntime(_RuntimeBase):
             ``id: N\nevent: message\ndata: ...\n\n``, or keepalive
             comments as ``: keepalive\n\n``.
         """
-        logger.info("SSE stream established for session: %s", session_id)
+        logger.info("SSE stream established for session: %s", log_tag(session_id))
         yield ": SSE stream established\n\n"
 
         feed = _EventFeed(
@@ -641,7 +644,7 @@ class _SseRuntime(_RuntimeBase):
                 yield ": server-shutdown\n\n"
         except asyncio.CancelledError:
             # client disconnected — log session ID, do not crash.
-            logger.info("SSE stream cancelled for session: %s", session_id)
+            logger.info("SSE stream cancelled for session: %s", log_tag(session_id))
             raise
         finally:
             # Also runs on GeneratorExit when the stream is closed at a yield.
@@ -677,10 +680,10 @@ class _SseRuntime(_RuntimeBase):
             return JSONResponse(status_code=404, content={"error": "session_not_found"})
         found = await self.session_store.peek(session_id_hdr)
         if found is not None and _session_owner_mismatch(found, _caller_identity(request, _api_key, _bearer_token)):
-            logger.warning("Session owner mismatch on DELETE: %.80r", session_id_hdr)
+            logger.warning("Session owner mismatch on DELETE: %s", log_tag(session_id_hdr))
             found = None
         if found is None:
             return JSONResponse(status_code=404, content={"error": "session_not_found"})
         await self.session_store.delete(session_id_hdr)
-        logger.info("Session deleted: %.80r", session_id_hdr)
+        logger.info("Session deleted: %s", log_tag(session_id_hdr))
         return Response(status_code=204)

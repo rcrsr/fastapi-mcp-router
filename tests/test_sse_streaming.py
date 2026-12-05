@@ -33,6 +33,7 @@ from fastapi import FastAPI, Request
 from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, create_mcp_router
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.session_store import Session
+from fastapi_mcp_router.telemetry import log_tag
 from fastapi_mcp_router.types import EventSubscriber, McpSessionData
 from tests.conftest import SseCapture, bearer_identity
 
@@ -699,7 +700,7 @@ async def test_store_stream_ends_when_session_deleted(
         await deleter
 
     assert response.status_code == 200
-    assert any(session_id in r.getMessage() and "gone" in r.getMessage() for r in caplog.records)
+    assert any(log_tag(session_id) in r.getMessage() and "gone" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -748,6 +749,8 @@ async def test_store_stream_survives_session_refresh_error(
     assert response.status_code == 200
     assert "event: error" not in response.text
     assert "-32603" not in response.text
-    assert any(session_id in r.getMessage() and "Session refresh failed" in r.getMessage() for r in caplog.records)
+    assert any(
+        log_tag(session_id) in r.getMessage() and "Session refresh failed" in r.getMessage() for r in caplog.records
+    )
     assert calls_after_failure >= 1
-    assert any(session_id in r.getMessage() and "gone" in r.getMessage() for r in caplog.records)
+    assert any(log_tag(session_id) in r.getMessage() and "gone" in r.getMessage() for r in caplog.records)

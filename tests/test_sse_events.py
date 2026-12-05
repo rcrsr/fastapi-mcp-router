@@ -22,6 +22,7 @@ import pytest
 from fastapi import FastAPI, Request
 
 from fastapi_mcp_router import MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router.telemetry import log_tag
 from fastapi_mcp_router.types import EventSubscriber, McpSessionData
 from tests.conftest import SseCapture, bearer_identity
 
@@ -433,7 +434,10 @@ async def test_sse_client_disconnect_logged(caplog: Any) -> None:
 
     # Router must log cancellation without crashing
     messages = [record.getMessage() for record in caplog.records]
-    assert f"SSE stream cancelled for session: {session_id}" in messages, f"Expected cancellation log, got: {messages}"
+    assert f"SSE stream cancelled for session: {log_tag(session_id)}" in messages, (
+        f"Expected cancellation log, got: {messages}"
+    )
+    assert not any(session_id in message for message in messages), f"Raw session id leaked into logs: {messages}"
 
 
 # ---------------------------------------------------------------------------

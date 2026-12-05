@@ -28,6 +28,7 @@ from fastapi_mcp_router.stateless import (
     _negotiate_protocol_version,
 )
 from fastapi_mcp_router.streams import _CleanupStreamingResponse, _error_frame, _RequestStream
+from fastapi_mcp_router.telemetry import log_tag
 from fastapi_mcp_router.types import SessionCreator, SessionGetter
 
 # Keep the router logger name: caplog tests and operators filter on it.
@@ -48,7 +49,7 @@ async def _delete_session_quietly(store: SessionStore, session_id: str) -> None:
     try:
         await store.delete(session_id)
     except Exception:
-        logger.exception("Failed to roll back session: %s", session_id)
+        logger.exception("Failed to roll back session: %s", log_tag(session_id))
 
 
 @dataclass
@@ -72,19 +73,26 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
 
     def _sanitize_headers(self, headers: dict[str, str]) -> dict[str, str]:
         """
-        Redact sensitive headers for safe logging.
+        Redact sensitive headers and tag the session id for safe logging.
 
         Args:
             headers: Request headers dictionary
 
         Returns:
-            Dictionary with sensitive values redacted
+            Dictionary with sensitive values redacted and the Mcp-Session-Id
+            value replaced by its log tag
         """
         sensitive = {"authorization", "x-api-key", "cookie", "x-csrf-token"}
-        return {
-            k: "[REDACTED]" if k.lower() in sensitive or k.lower().startswith("mcp-param-") else v
-            for k, v in headers.items()
-        }
+
+        def _safe(name: str, value: str) -> str:
+            lowered = name.lower()
+            if lowered in sensitive or lowered.startswith("mcp-param-"):
+                return "[REDACTED]"
+            if lowered == "mcp-session-id":
+                return log_tag(value)
+            return value
+
+        return {k: _safe(k, v) for k, v in headers.items()}
 
     def _parse_and_validate(
         self,
@@ -137,7 +145,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             return (body, None, body["id"], {})
 
         if body.get("jsonrpc") != "2.0":
-            logger.warning("Invalid JSON-RPC version: %s", body.get("jsonrpc"))
+            logger.warning("Invalid JSON-RPC version: %.80r", body.get("jsonrpc"))
             return json_rpc_error(
                 request_id=body.get("id"),
                 code=-32600,
@@ -212,7 +220,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         """
         sid = request.headers.get("Mcp-Session-Id")
         if not sid:
-            logger.warning("Missing Mcp-Session-Id header for %s (method: %s)", context, method)
+            logger.warning("Missing Mcp-Session-Id header for %s (method: %.80r)", context, method)
             return JSONResponse(
                 status_code=400,
                 content={
@@ -220,13 +228,13 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                     "error_description": missing_description,
                 },
             )
-        logger.info("Validating session for %s: %.80r", context, sid)
+        logger.info("Validating session for %s: %s", context, log_tag(sid))
         data = await lookup(sid)
         if data is not None and _session_owner_mismatch(data, caller):
-            logger.warning("Session owner mismatch for %s: %.80r", context, sid)
+            logger.warning("Session owner mismatch for %s: %s", context, log_tag(sid))
             data = None
         if data is None:
-            logger.warning("Session not found or expired for %s: %.80r", context, sid)
+            logger.warning("Session not found or expired for %s: %s", context, log_tag(sid))
             return JSONResponse(
                 status_code=404,
                 content={
@@ -235,7 +243,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                     "action": "reconnect",
                 },
             )
-        logger.info("Session validated for %s: %.80r", context, sid)
+        logger.info("Session validated for %s: %s", context, log_tag(sid))
         return sid, getattr(data, "protocol_version", None)
 
     async def _resolve_session(
@@ -368,7 +376,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             return result
         active_session_id, session_protocol_version = result
         if await store.get(active_session_id) is None:
-            logger.warning("Session expired before refresh: %.80r", active_session_id)
+            logger.warning("Session expired before refresh: %s", log_tag(active_session_id))
             return JSONResponse(
                 status_code=404,
                 content={
@@ -412,7 +420,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         if caller is None:
             logger.warning(
                 "session_store: initialize without a caller identity; session %s is unbound",
-                store_new.session_id,
+                log_tag(store_new.session_id),
             )
         else:
             store_new.owner = caller
@@ -428,7 +436,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                 code=-32603,
                 message="Session store did not persist the session owner",
             )
-        logger.info("session_store: new session created via initialize: %s", store_new.session_id)
+        logger.info("session_store: new session created via initialize: %s", log_tag(store_new.session_id))
         return store_new.session_id
 
     async def _resolve_callback_session(
@@ -577,7 +585,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                 return json.loads(self._response_text(dispatched))
             return {"jsonrpc": "2.0", "id": request_id, "result": dispatched}
         except MCPError as e:
-            logger.warning("MCP protocol error: %s (code: %s)", e.message, e.code)
+            logger.warning("MCP protocol error: %.80r (code: %s)", e.message, e.code)
             return _error_frame(request_id, e.code, e.message, e.data)
         except asyncio.CancelledError:
             logger.info("tools/call %.80r cancelled; closing stream without a response", request_id)
@@ -611,7 +619,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                 await self.session_store.enqueue_message(active_session_id, leftover)
             except Exception:
                 logger.error(
-                    "Failed to move undelivered message to the session queue for request %s",
+                    "Failed to move undelivered message to the session queue for request %.80r",
                     request_id,
                     exc_info=True,
                 )
@@ -635,14 +643,14 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         Raises:
             MCPError: If the requested version is below all supported versions.
         """
-        logger.debug("MCP-Protocol-Version header: %s", protocol_version)
+        logger.debug("MCP-Protocol-Version header: %.80r", protocol_version)
         if not protocol_version:
             logger.info("Missing MCP-Protocol-Version header, assuming 2025-03-26 for backwards compatibility")
             protocol_version = "2025-03-26"
         negotiated = _negotiate_protocol_version(protocol_version)
         if negotiated != protocol_version:
             logger.info(
-                "Negotiated protocol version %s clamped from requested %s",
+                "Negotiated protocol version %s clamped from requested %.80r",
                 negotiated,
                 protocol_version,
             )
@@ -811,7 +819,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             return JSONResponse(status_code=499, content={})
         except MCPError as e:
             # Protocol-level errors return JSON-RPC error response
-            logger.warning("MCP protocol error: %s (code: %s)", e.message, e.code)
+            logger.warning("MCP protocol error: %.80r (code: %s)", e.message, e.code)
             return json_rpc_error(request_id=state.request_id, code=e.code, message=e.message, data=e.data)
         except Exception as e:
             # Unexpected errors return Internal error
@@ -942,7 +950,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             if reply_session is not None and _session_owner_mismatch(
                 reply_session, _caller_identity(request, api_key, bearer_token)
             ):
-                logger.warning("Ignoring client reply from non-owner for session: %.80r", reply_sid)
+                logger.warning("Ignoring client reply from non-owner for session: %s", log_tag(reply_sid))
                 return self._accepted_response()
             if reply_session is not None and self.session_store is not None:
                 await self.session_store.get(reply_sid)
@@ -980,11 +988,11 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         # are handled by dispatch once the session resolves; any other is
         # accepted and ignored without touching session state.
         if "id" not in body and method not in _HANDLED_NOTIFICATIONS:
-            logger.debug("Ignoring unhandled notification: %s", method)
+            logger.debug("Ignoring unhandled notification: %.80r", method)
             return self._accepted_response()
 
         # 4. OTel counter
-        logger.info("Processing method: %s (id: %.80r)", method, request_id)
+        logger.info("Processing method: %.80r (id: %.80r)", method, request_id)
         if self._request_counter is not None:
             with contextlib.suppress(Exception):  # Meter failure must not break request handling
                 self._request_counter.add(1, {"rpc.method": method})
@@ -1025,5 +1033,5 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             return dispatch_result
 
         # 7. Format
-        logger.info("Returning successful response for method: %s", method)
+        logger.info("Returning successful response for method: %.80r", method)
         return self._format_response(dispatch_result, request_id, request, session_id_to_return)

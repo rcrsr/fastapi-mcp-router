@@ -32,6 +32,7 @@ from fastapi_mcp_router import (
 from fastapi_mcp_router import __all__ as package_all
 from fastapi_mcp_router import tasks as tasks_module
 from fastapi_mcp_router.tasks import _create_task_result, _task_detail, _TaskSupervisor
+from fastapi_mcp_router.telemetry import log_tag
 
 _BASE_KEYS = {"resultType", "taskId", "status", "createdAt", "lastUpdatedAt", "ttlMs"}
 _REQUEST: dict[str, object] = {"method": "roots/list", "params": {}}
@@ -2515,7 +2516,7 @@ async def test_watcher_survives_a_store_read_error(monkeypatch, caplog: pytest.L
     store = _GetFailsTaskStore()
     supervisor, _ = _new_supervisor(store=store)
     record, runner = await _start(supervisor)
-    tag = tasks_module.task_log_tag(record.task_id)
+    tag = log_tag(record.task_id)
 
     with caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.tasks"):
         store.fail_reads = True

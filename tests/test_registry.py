@@ -5,6 +5,8 @@ schema generation, tool listing, and tool execution across various scenarios.
 """
 
 import base64
+import logging
+from collections.abc import AsyncGenerator
 from enum import Enum
 from typing import Annotated, Literal, cast
 
@@ -2069,3 +2071,33 @@ def test_list_tools_keeps_object_output_schema_when_version_unknown_or_supported
 
     assert tools["record"]["outputSchema"] == object_schema
     assert "outputSchema" not in tools["numbers"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", ["coroutine", "generator"])
+async def test_call_tool_failure_log_truncates_tool_name(variant: str, caplog: pytest.LogCaptureFixture):
+    """A failing tool's long client-visible name is truncated in the error log."""
+    registry = MCPToolRegistry()
+    long_name = "t" * 200
+
+    if variant == "coroutine":
+
+        @registry.tool(name=long_name)
+        async def failing_tool() -> dict:
+            raise ValueError("boom")
+
+    else:
+
+        @registry.tool(name=long_name)
+        async def failing_tool() -> AsyncGenerator[dict]:
+            raise ValueError("boom")
+            yield {}
+
+    with caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.registry"), pytest.raises((MCPError, ToolError)):
+        await registry.call_tool(long_name, {})
+
+    messages = [r.getMessage() for r in caplog.records if r.name == "fastapi_mcp_router.registry"]
+    assert messages
+    assert all(long_name not in m for m in messages)
+    assert any("'" + "t" * 79 in m for m in messages)
