@@ -1,21 +1,20 @@
 """
 Shared test fixtures and helper classes for fastapi-mcp-router test suite.
 
-Provides five pytest fixtures used across integration test files:
+Provides four pytest fixtures used across integration test files:
 - registry: empty MCPToolRegistry per test
 - app: stateless FastAPI app with MCP router mounted at /mcp
 - client: AsyncClient for the stateless app (no auth)
 - auth_client: AsyncClient for app with X-API-Key auth validator (stateless)
-- session_client: AsyncClient for app with Bearer auth + session callbacks (stateful)
 
-Also provides one shared ASGI helper class:
+Also provides shared helpers:
+- bearer_identity: derives a distinct (oauth_client_id, connection_id) pair from an Authorization header value
 - SseCapture: ASGI middleware that captures SSE response headers and body chunks
 """
 
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from datetime import UTC, datetime
-from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 import httpx2
 import pytest
@@ -23,7 +22,6 @@ import pytest_asyncio
 from fastapi import FastAPI, Request
 
 from fastapi_mcp_router import MCPToolRegistry, create_mcp_router
-from fastapi_mcp_router.types import McpSessionData
 
 
 def bearer_identity(authorization: str) -> tuple[UUID, UUID]:
@@ -89,89 +87,12 @@ async def auth_client_fixture(registry: MCPToolRegistry) -> AsyncGenerator[httpx
         httpx2.AsyncClient configured with ASGITransport and base_url http://test.
     """
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept requests with X-API-Key: test-key."""
         return api_key == "test-key"
 
     fastapi_app = FastAPI()
     mcp_router = create_mcp_router(registry, auth_validator=auth_validator)
-    fastapi_app.include_router(mcp_router, prefix="/mcp")
-
-    transport = httpx2.ASGITransport(app=fastapi_app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as async_client:
-        yield async_client
-
-
-@pytest_asyncio.fixture(name="session_client")
-async def session_client_fixture(
-    registry: MCPToolRegistry,
-) -> AsyncGenerator[httpx2.AsyncClient]:
-    """Create an AsyncClient for an app with Bearer auth and session callbacks (stateful).
-
-    The app accepts Bearer tokens and maintains sessions in an in-memory dict.
-    Middleware sets request.state.oauth_client_id and request.state.connection_id
-    for Bearer token requests so the session_creator can associate them.
-
-    Args:
-        registry: Empty MCPToolRegistry provided by the registry fixture.
-
-    Yields:
-        httpx2.AsyncClient configured with ASGITransport and base_url http://test.
-    """
-    session_store: dict[str, McpSessionData] = {}
-
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
-        """Accept all Bearer token requests."""
-        return bearer_token is not None
-
-    async def session_getter(session_id: str) -> McpSessionData | None:
-        """Return session data or None when absent from store.
-
-        Args:
-            session_id: Session identifier to look up.
-
-        Returns:
-            McpSessionData if found, None otherwise.
-        """
-        return session_store.get(session_id)
-
-    async def session_creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
-        """Generate a UUID v4 session ID and store McpSessionData.
-
-        Args:
-            oauth_client_id: UUID of the OAuth client, or None.
-            connection_id: UUID of the connection, or None.
-
-        Returns:
-            The new session ID string.
-        """
-        session_id = str(uuid4())
-        session_store[session_id] = McpSessionData(
-            session_id=session_id,
-            oauth_client_id=oauth_client_id,
-            connection_id=connection_id,
-            last_event_id=0,
-            created_at=datetime.now(UTC),
-        )
-        return session_id
-
-    fastapi_app = FastAPI()
-
-    @fastapi_app.middleware("http")
-    async def set_bearer_state(request: Request, call_next):
-        """Set oauth_client_id and connection_id on request.state for Bearer tokens."""
-        auth_header = request.headers.get("authorization", "")
-        if auth_header.lower().startswith("bearer "):
-            request.state.oauth_client_id, request.state.connection_id = bearer_identity(auth_header)
-        response = await call_next(request)
-        return response
-
-    mcp_router = create_mcp_router(
-        registry,
-        auth_validator=auth_validator,
-        session_getter=session_getter,
-        session_creator=session_creator,
-    )
     fastapi_app.include_router(mcp_router, prefix="/mcp")
 
     transport = httpx2.ASGITransport(app=fastapi_app)

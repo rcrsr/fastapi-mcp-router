@@ -18,7 +18,7 @@ from typing import Any, cast
 import httpx2
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 
 from fastapi_mcp_router import (
     InMemorySessionStore,
@@ -542,7 +542,7 @@ def _start_sse_call(app: FastAPI, session_id: str, body: dict[str, object]) -> _
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_session_router_still_sends_elicitation_request_frame_and_ignores_key() -> None:
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         return api_key == API_KEY
 
     registry = MCPToolRegistry()
@@ -1048,7 +1048,7 @@ async def test_url_elicitation_over_sse_sends_no_completion_or_request_frames(cl
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_legacy_session_elicit_url_is_method_not_found_and_sends_no_frame() -> None:
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         return api_key == API_KEY
 
     registry = MCPToolRegistry()

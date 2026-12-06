@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx2
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 
 from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, create_mcp_router
 from fastapi_mcp_router.exceptions import MCPError
@@ -104,7 +104,7 @@ def _build_app(store: InMemorySessionStore) -> FastAPI:
         """Dummy tool."""
         return {}
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept any API key."""
         return api_key is not None
 

@@ -14,7 +14,7 @@ import base64
 import json
 from typing import Annotated
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from pydantic import Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -73,7 +73,7 @@ JSON_SCHEMA_2020_12_FIXTURE: dict[str, object] = {
 _REQUEST_STATE_SECRET = "conformance-fixture-request-state-secret-0123456789"
 
 
-async def _allow_all(_api_key: str | None, _bearer: str | None) -> bool:
+async def _allow_all(_request: Request, _api_key: str | None, _bearer: str | None) -> bool:
     return True
 
 

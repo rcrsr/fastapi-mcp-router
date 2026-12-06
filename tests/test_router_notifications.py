@@ -16,7 +16,7 @@ import time
 
 import httpx2
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 
 from fastapi_mcp_router import InMemorySessionStore, MCPRouter
 from tests.conftest import SseCapture
@@ -322,7 +322,7 @@ async def test_notification_reaches_active_sse_stream_within_one_dequeue_cycle()
     this suite.
     """
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         return bearer_token is not None
 
     store = InMemorySessionStore()

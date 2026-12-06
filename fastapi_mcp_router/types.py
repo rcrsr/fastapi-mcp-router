@@ -34,6 +34,7 @@ from typing import TypedDict
 from urllib.parse import unquote
 from uuid import UUID
 
+from fastapi import Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
@@ -794,7 +795,7 @@ class TelemetryConfig:
 
 
 # Type alias for authentication validator callback
-AuthValidator = Callable[[str | None, str | None], Awaitable[object]]
+AuthValidator = Callable[[Request, str | None, str | None], Awaitable[object]]
 # Type aliases for session management callbacks
 SessionGetter = Callable[[str], Awaitable[McpSessionData | None]]
 SessionCreator = Callable[[UUID | None, UUID | None], Awaitable[str]]

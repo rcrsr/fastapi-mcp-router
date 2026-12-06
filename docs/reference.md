@@ -53,7 +53,7 @@ All parameters are keyword-only.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `auth_validator` | `AuthValidator \| None` | `None` | Callback `(api_key, bearer_token) -> Any`. Falsy return (e.g. `None`, `False`) → 401 with `WWW-Authenticate: Bearer` header. Truthy return → stored at `request.state.auth_context`. `None` accepts only direct loopback requests (no `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, `X-Client-IP`, `Via`, `CF-Connecting-IP`, or `True-Client-IP` header) that carry `X-API-Key` or a Bearer token, and returns 401 otherwise; see [Authentication](auth.md#auth-validator). |
+| `auth_validator` | `AuthValidator \| None` | `None` | Callback `(request, api_key, bearer_token) -> Any`. Falsy return (e.g. `None`, `False`) → 401 with `WWW-Authenticate: Bearer` header. Truthy return → stored at `request.state.auth_context`. `None` accepts only direct loopback requests (no `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, `X-Client-IP`, `Via`, `CF-Connecting-IP`, or `True-Client-IP` header) that carry `X-API-Key` or a Bearer token, and returns 401 otherwise; see [Authentication](auth.md#auth-validator). |
 | `session_store` | `SessionStore \| None` | `None` | Session persistence backend |
 | `session_getter` | `SessionGetter \| None` | `None` | Legacy session retrieval callback |
 | `session_creator` | `SessionCreator \| None` | `None` | Legacy session creation callback |
@@ -1214,8 +1214,8 @@ from fastapi_mcp_router import AuthValidator
 Type alias for the `auth_validator` callback:
 
 ```python
-AuthValidator = Callable[[str | None, str | None], Awaitable[object]]
-#                         api_key,    bearer_token
+AuthValidator = Callable[[Request, str | None, str | None], Awaitable[object]]
+#                         request,  api_key,    bearer_token
 ```
 
 A falsy return rejects the request with HTTP 401. A truthy return is stored at `request.state.auth_context`. See [Auth Validator](auth.md#auth-validator).

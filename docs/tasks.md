@@ -77,6 +77,6 @@ A store implements `create`, `get`, and `update` (compare-and-set on `TaskRecord
 - `notifications/tasks` frames reach only streams on the worker that wrote or observed the change. The handler's worker also pushes the remote cancels and answers it picks up.
 - `TaskConfig.max_per_caller` is enforced across workers.
 
-**Ownership:** A task is bound to its caller, using the [Session Ownership](sessions.md#session-ownership) identity rules. Custom stores persist the owner, which may be a token digest, so treat it as sensitive. Anonymous callers share one owner and can read and cancel each other's tasks; the router logs a warning once when it creates such a task. Set `connection_id` or `oauth_client_id` in middleware to isolate them (see [Session Ownership](sessions.md#session-ownership)).
+**Ownership:** A task is bound to its caller, using the [Session Ownership](sessions.md#session-ownership) identity rules. Custom stores persist the owner, which may be a token digest, so treat it as sensitive. Anonymous callers share one owner and can read and cancel each other's tasks; the router logs a warning once when it creates such a task. Set `request.state.connection_id` or `request.state.oauth_client_id` in the `auth_validator` to isolate them (see [Session Ownership](sessions.md#session-ownership)).
 
 For session persistence, see [Session Stores](sessions.md#session-stores).

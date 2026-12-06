@@ -540,7 +540,7 @@ async def test_generator_without_output_schema_keeps_plain_content(serialization
 async def test_stateful_generator_with_output_schema(tool_name: str) -> None:
     """In a stateful session POST, output_schema generators return structuredContent or isError."""
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         return api_key == "test-key"
 
     app = FastAPI()

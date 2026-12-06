@@ -39,7 +39,7 @@ def _build_app(
     """
     session_store: dict[str, McpSessionData] = {}
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept all Bearer-token requests.
 
         Args:

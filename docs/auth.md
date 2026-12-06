@@ -10,10 +10,12 @@ Pass an `auth_validator` callback to validate credentials on every request:
 import secrets
 from typing import Any
 
+from fastapi import Request
+
 VALID_KEY = "sk-production-key"
 
 
-async def auth_validator(api_key: str | None, bearer_token: str | None) -> Any:
+async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> Any:
     if api_key:
         if not secrets.compare_digest(api_key, VALID_KEY):
             return False
@@ -29,6 +31,7 @@ mcp = MCPRouter(auth_validator=auth_validator)
 
 The callback receives:
 
+- `request`: the FastAPI `Request`. Set `request.state.connection_id` or `request.state.oauth_client_id` here for a stable per-user identity (see [Session ownership](sessions.md#session-ownership)). Do not read the request body in the validator: it runs before the `max_body_bytes` check.
 - `api_key`: value from the `X-API-Key` header, or `None`
 - `bearer_token`: token from the `Authorization: Bearer <token>` header, or `None`
 
@@ -60,14 +63,14 @@ The router logs a warning once per process when it is built without an `auth_val
 **Gateway-authenticated deployments:** When a gateway or sidecar already authenticates callers, pass a validator that accepts every request the gateway lets through:
 
 ```python
-async def accept_all(api_key: str | None, bearer_token: str | None) -> bool:
+async def accept_all(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
     return True  # the gateway authenticated the caller
 
 
 mcp = MCPRouter(auth_validator=accept_all)
 ```
 
-Only do this when nothing but the gateway can reach the endpoint. Caller identity still comes from the credential digest, `oauth_client_id`, or `connection_id`, so set `connection_id` in middleware (see [Session ownership](sessions.md#session-ownership)), and leave `oauth_client_id` unset because it takes precedence, when callers need separate sessions.
+Only do this when nothing but the gateway can reach the endpoint. Caller identity still comes from the credential digest, `oauth_client_id`, or `connection_id`, so set `connection_id` in the validator (see [Session ownership](sessions.md#session-ownership)), and leave `oauth_client_id` unset because it takes precedence, when callers need separate sessions.
 
 Authentication applies to POST, GET, and DELETE on the MCP endpoint.
 
