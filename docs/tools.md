@@ -96,7 +96,7 @@ The registry auto-injects several FastAPI and MCP types when they appear in a to
 | `ProgressCallback` | MCP types | Injected for progress reporting (no-op in stateless) |
 | `SamplingManager` | MCP session | Injected for server-to-client LLM sampling |
 | `ToolContext` | MCP request | Injected handle for progress, logging, sampling, and elicitation |
-| `Depends(fn)` | FastAPI | Resolved at call time, including nested `Request` deps |
+| `Depends(fn)` | FastAPI | Calls `fn` at call time and passes it `Request` if it asks for one (see limits below) |
 
 These parameters are excluded from the generated JSON Schema. The LLM client never sees them.
 
@@ -117,6 +117,23 @@ async def process(
     await progress(0, 1, "Processing")
     tasks.add_task(log_usage, api_key)
     return {"result": data.upper()}
+```
+
+**Known limits:**
+
+- **`Request` and `BackgroundTasks` need `input_schema`:** Without an explicit `input_schema=`, a tool that declares either one fails at decoration with `PydanticSchemaGenerationError` ([#78](https://github.com/rcrsr/fastapi-mcp-router/issues/78)). An explicit `input_schema` turns off argument validation.
+- **`Depends()` is not FastAPI's resolver:** The router calls the dependency function directly. It does not run `yield` teardown, resolve nested `Depends()`, apply `app.dependency_overrides`, or handle `Header()`/`Security()` ([#82](https://github.com/rcrsr/fastapi-mcp-router/issues/82)).
+- **`Annotated[T, Depends(fn)]` is not recognized:** The parameter appears in the tool schema as a required argument. Use the `= Depends(fn)` default form ([#79](https://github.com/rcrsr/fastapi-mcp-router/issues/79)).
+
+For a database session, open it in the tool body instead of using a `yield` dependency:
+
+```python
+@mcp.tool()
+async def get_order(order_id: int) -> dict:
+    """Fetch one order."""
+    async with session_factory() as db:
+        order = await db.get(Order, order_id)
+        return {"id": order.id, "status": order.status}
 ```
 
 ## Content Blocks
