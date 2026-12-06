@@ -1187,8 +1187,9 @@ class MCPToolRegistry:
 
         Iterates the tool handler signature and populates call_kwargs with
         injected values for Request, BackgroundTasks, ProgressCallback,
-        SamplingManager, and FastAPI Depends parameters. All other parameters
-        pass through from the provided arguments dict unchanged.
+        SamplingManager, and FastAPI Depends parameters. A solved Depends value
+        wins over a framework annotation on the same parameter, as in FastAPI.
+        All other parameters pass through from the provided arguments dict unchanged.
 
         Args:
             name: Tool name, used in error messages.
@@ -1214,6 +1215,10 @@ class MCPToolRegistry:
         call_kwargs = dict(arguments)
 
         for param_name, param in sig.parameters.items():
+            # A Depends marker wins over a framework annotation, as in a FastAPI route.
+            if param_name in solved:
+                call_kwargs[param_name] = solved[param_name]
+                continue
             value = _framework_value(
                 name,
                 param,
@@ -1224,7 +1229,7 @@ class MCPToolRegistry:
                 tool_context,
             )
             if value is _UNMATCHED:
-                value = solved.get(param_name, _NOT_INJECTED)
+                value = _NOT_INJECTED
             if value is not _NOT_INJECTED:
                 call_kwargs[param_name] = value
             elif _depends_marker(param) is not None or _is_injected_annotation(param.annotation):

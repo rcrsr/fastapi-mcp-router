@@ -3104,3 +3104,21 @@ async def test_solve_handler_dependencies_caps_long_http_exception_detail():
     assert exc_info.value.code == -32602
     assert exc_info.value.message == "x" * 197 + "..."
     assert exc_info.value.data == {"status": 403}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_depends_value_wins_over_framework_annotation():
+    """A Depends marker on a Request-annotated parameter injects the dependency's value, as in FastAPI."""
+    registry = MCPToolRegistry()
+
+    def current_user(request: Request) -> str:
+        return "alice"
+
+    @registry.tool()
+    async def handler(user: Annotated[Request, Depends(current_user)]) -> object:
+        return user
+
+    result = await registry.call_tool("handler", {}, request=_make_request({}))
+
+    assert result == "alice"

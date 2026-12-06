@@ -355,7 +355,12 @@ def _build_dependant(func_name: str, func: Callable) -> Dependant | None:
 
 @contextmanager
 def _installed_stack(scope: MutableMapping[str, object], stack: AsyncExitStack) -> Generator[None]:
-    """Install the stack under FastAPI's scope keys, restoring previous values on exit."""
+    """Install the stack under FastAPI's scope keys, restoring previous values on exit.
+
+    Mutates the shared scope so dependencies and the handler see the same Request
+    object, as in a FastAPI route. This assumes one solve per request at a time:
+    JSON-RPC batches run sequentially, and task runs solve before detaching.
+    """
     absent = object()
     previous = {key: scope.get(key, absent) for key in _STACK_SCOPE_KEYS}
     for key in _STACK_SCOPE_KEYS:
