@@ -80,7 +80,7 @@ For a team adding MCP to an existing FastAPI app. Facts are from each project's 
 | | fastapi-mcp-router | [FastMCP](https://github.com/PrefectHQ/fastmcp) 4.2.6 | [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) 2.3.0 |
 |---|---|---|---|
 | Integration with a FastAPI app | `include_router()` | Mounted ASGI app; host app must adopt its lifespan | Mounted ASGI app; host app must run its session manager |
-| FastAPI `Depends()` in tools | Yes | No, its own `Depends` | No |
+| FastAPI `Depends()` in tools | Partial: one level, no `yield`, no `dependency_overrides` ([#82](https://github.com/rcrsr/fastapi-mcp-router/issues/82)) | No, its own `Depends` | No |
 | Required packages beyond FastAPI and Pydantic | 0 | Installs 61 packages in a clean environment | 13 required packages |
 | Tasks extension (`io.modelcontextprotocol/tasks`) | Yes | Yes, in the separate `fastmcp-tasks` package | Not implemented |
 | `Origin` validation | On by default | Off by default | On by default |
