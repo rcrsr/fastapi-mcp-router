@@ -11,11 +11,14 @@
 - No prompts registered, method called -> MCPError -32601
 """
 
+from collections.abc import AsyncGenerator
+from typing import Annotated, cast
+
 import httpx2
 import pytest
-from fastapi import FastAPI
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
 
-from fastapi_mcp_router import MCPToolRegistry, PromptRegistry, ToolContext, create_mcp_router
+from fastapi_mcp_router import MCPToolRegistry, PromptRegistry, ToolContext, ToolError, create_mcp_router, injection
 from fastapi_mcp_router.exceptions import MCPError, _InputRequired
 
 # ---------------------------------------------------------------------------
@@ -803,3 +806,467 @@ async def test_get_prompt_input_required_signal_passes_through_unwrapped() -> No
     # Act / Assert
     with pytest.raises(_InputRequired):
         await registry.get_prompt("ask")
+
+
+# ---------------------------------------------------------------------------
+# Dependency injection
+# ---------------------------------------------------------------------------
+
+
+def _app_with(registry: PromptRegistry) -> FastAPI:
+    return build_app_with_prompts(registry)
+
+
+async def _get_prompt_rpc(app: FastAPI, name: str, arguments: dict[str, object], headers: dict[str, str] | None = None):
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        return await client.post(
+            "/mcp",
+            json=make_jsonrpc("prompts/get", {"name": name, "arguments": arguments}),
+            headers={**MCP_HEADERS, **(headers or {})},
+        )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_prompt_runs_yield_dependency_teardown_after_handler() -> None:
+    # Arrange
+    registry = PromptRegistry()
+    events: list[str] = []
+
+    async def resource() -> AsyncGenerator[str]:
+        events.append("setup")
+        try:
+            yield "db"
+        finally:
+            events.append("teardown")
+
+    @registry.prompt()
+    async def ask(topic: str, db: Annotated[str, Depends(resource)]) -> list[dict]:
+        events.append("handler")
+        return [{"role": "user", "content": f"{topic}:{db}"}]
+
+    # Act
+    result = await registry.get_prompt("ask", {"topic": "x"})
+
+    # Assert
+    assert result[0]["content"] == {"type": "text", "text": "x:db"}
+    assert events == ["setup", "handler", "teardown"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_prompt_runs_teardown_when_handler_raises() -> None:
+    # Arrange
+    registry = PromptRegistry()
+    events: list[str] = []
+
+    async def resource() -> AsyncGenerator[str]:
+        try:
+            yield "db"
+        finally:
+            events.append("teardown")
+
+    @registry.prompt()
+    async def ask(db: Annotated[str, Depends(resource)]) -> list[dict]:
+        raise RuntimeError("boom")
+
+    # Act / Assert
+    with pytest.raises(MCPError) as exc_info:
+        await registry.get_prompt("ask")
+    assert exc_info.value.code == -32603
+    assert events == ["teardown"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_prompt_solves_nested_dependencies() -> None:
+    # Arrange
+    registry = PromptRegistry()
+
+    def inner() -> str:
+        return "inner"
+
+    def outer(value: Annotated[str, Depends(inner)]) -> str:
+        return f"outer-{value}"
+
+    @registry.prompt()
+    async def ask(dep: Annotated[str, Depends(outer)]) -> list[dict]:
+        return [{"role": "user", "content": dep}]
+
+    # Act
+    result = await registry.get_prompt("ask")
+
+    # Assert
+    assert cast(dict, result[0]["content"])["text"] == "outer-inner"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_get_prompt_honors_dependency_overrides() -> None:
+    # Arrange
+    registry = PromptRegistry()
+
+    def real() -> str:
+        return "real"
+
+    def fake() -> str:
+        return "fake"
+
+    @registry.prompt()
+    async def ask(dep: Annotated[str, Depends(real)]) -> list[dict]:
+        return [{"role": "user", "content": dep}]
+
+    app = _app_with(registry)
+    app.dependency_overrides[real] = fake
+
+    # Act
+    response = await _get_prompt_rpc(app, "ask", {})
+
+    # Assert
+    assert response.json()["result"]["messages"][0]["content"]["text"] == "fake"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_get_prompt_reads_header_dependency_from_request() -> None:
+    # Arrange
+    registry = PromptRegistry()
+
+    def tenant(x_tenant: Annotated[str, Header()]) -> str:
+        return x_tenant
+
+    @registry.prompt()
+    async def ask(t: Annotated[str, Depends(tenant)]) -> list[dict]:
+        return [{"role": "user", "content": t}]
+
+    # Act
+    response = await _get_prompt_rpc(_app_with(registry), "ask", {}, {"X-Tenant": "acme"})
+
+    # Assert
+    assert response.json()["result"]["messages"][0]["content"]["text"] == "acme"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_get_prompt_injects_request() -> None:
+    # Arrange
+    registry = PromptRegistry()
+
+    @registry.prompt()
+    async def ask(request: Request) -> list[dict]:
+        return [{"role": "user", "content": request.url.path}]
+
+    # Act
+    response = await _get_prompt_rpc(_app_with(registry), "ask", {})
+
+    # Assert
+    assert response.json()["result"]["messages"][0]["content"]["text"] == "/mcp"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_prompt_raises_internal_error_when_request_required_but_none() -> None:
+    # Arrange
+    registry = PromptRegistry()
+
+    @registry.prompt()
+    async def ask(request: Request) -> list[dict]:
+        return [{"role": "user", "content": request.url.path}]
+
+    # Act
+    with pytest.raises(MCPError) as exc_info:
+        await registry.get_prompt("ask")
+
+    # Assert
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == "Prompt ask requires Request but none provided"
+
+
+@pytest.mark.unit
+def test_depends_and_request_params_are_absent_from_prompts_list_arguments() -> None:
+    # Arrange
+    registry = PromptRegistry()
+
+    def dep() -> str:
+        return "x"
+
+    @registry.prompt()
+    async def ask(
+        topic: str,
+        request: Request,
+        a: Annotated[str, Depends(dep)],
+        b: str = Depends(dep),
+    ) -> list[dict]:
+        return []
+
+    # Act
+    listed = cast(list[dict[str, object]], registry.list_prompts()[0]["arguments"])
+
+    # Assert
+    assert [arg["name"] for arg in listed] == ["topic"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_solved_dependency_overrides_client_argument_of_same_name() -> None:
+    # Arrange
+    registry = PromptRegistry()
+
+    def dep() -> str:
+        return "solved"
+
+    @registry.prompt()
+    async def ask(a: Annotated[str, Depends(dep)]) -> list[dict]:
+        return [{"role": "user", "content": a}]
+
+    # Act
+    result = await registry.get_prompt("ask", {"a": "client"})
+
+    # Assert
+    assert cast(dict, result[0]["content"])["text"] == "solved"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raised", "code", "message", "data"),
+    [
+        pytest.param(
+            HTTPException(status_code=403, detail="forbidden"), -32602, "forbidden", {"status": 403}, id="4xx"
+        ),
+        pytest.param(HTTPException(status_code=503, detail="down"), -32603, "Dependency failed", None, id="5xx"),
+        pytest.param(RuntimeError("secret"), -32603, "Dependency failed", None, id="other"),
+    ],
+)
+async def test_get_prompt_maps_dependency_errors_to_mcp_error(
+    raised: Exception, code: int, message: str, data: dict[str, object] | None
+) -> None:
+    # Arrange
+    registry = PromptRegistry()
+
+    def dep() -> str:
+        raise raised
+
+    @registry.prompt()
+    async def ask(a: Annotated[str, Depends(dep)]) -> list[dict]:
+        return []
+
+    # Act
+    with pytest.raises(MCPError) as exc_info:
+        await registry.get_prompt("ask")
+
+    # Assert
+    assert exc_info.value.code == code
+    assert exc_info.value.message == message
+    assert exc_info.value.data == data
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_prompt_maps_dependency_validation_error_to_invalid_params() -> None:
+    # Arrange
+    registry = PromptRegistry()
+
+    def dep(x_count: Annotated[int, Header()]) -> int:
+        return x_count
+
+    @registry.prompt()
+    async def ask(a: Annotated[int, Depends(dep)]) -> list[dict]:
+        return []
+
+    # Act
+    with pytest.raises(MCPError) as exc_info:
+        await registry.get_prompt("ask")
+
+    # Assert
+    assert exc_info.value.code == -32602
+    assert exc_info.value.message.startswith("Dependency validation failed:")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["dependency", "handler", "teardown"])
+async def test_get_prompt_tool_error_by_phase(phase: str) -> None:
+    # Arrange
+    registry = PromptRegistry()
+    boom = ToolError("boom")
+
+    async def dep() -> AsyncGenerator[str]:
+        if phase == "dependency":
+            raise boom
+        try:
+            yield "x"
+        finally:
+            if phase == "teardown":
+                raise boom
+
+    @registry.prompt()
+    async def ask(a: Annotated[str, Depends(dep)]) -> list[dict]:
+        if phase == "handler":
+            raise boom
+        return []
+
+    # Act
+    with pytest.raises((ToolError, MCPError)) as exc_info:
+        await registry.get_prompt("ask")
+
+    # Assert
+    if phase == "dependency":
+        assert exc_info.value is boom
+    else:
+        assert isinstance(exc_info.value, MCPError)
+        assert exc_info.value.code == -32603
+        assert exc_info.value.message == "Prompt handler failed"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_prompt_drops_client_value_for_optional_request_param_without_request() -> None:
+    # Arrange
+    registry = PromptRegistry()
+    seen: list[object] = []
+
+    @registry.prompt()
+    async def ask(request: Request | None = None) -> list[dict]:
+        seen.append(request)
+        return []
+
+    # Act
+    await registry.get_prompt("ask", {"request": "client"})
+
+    # Assert
+    assert seen == [None]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_prompt_passes_background_tasks_to_dependencies() -> None:
+    # Arrange
+    registry = PromptRegistry()
+    seen: list[object] = []
+    tasks = BackgroundTasks()
+
+    def dep(bg: BackgroundTasks) -> str:
+        seen.append(bg)
+        return "d"
+
+    @registry.prompt()
+    async def ask(a: Annotated[str, Depends(dep)]) -> list[dict]:
+        return []
+
+    # Act
+    await registry.get_prompt("ask", background_tasks=tasks)
+
+    # Assert
+    assert len(seen) == 1
+    assert seen[0] is tasks
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("with_depends", "expected_calls"), [(True, 1), (False, 0)])
+async def test_prompts_get_calls_dependency_solver_only_with_depends(
+    monkeypatch: pytest.MonkeyPatch, with_depends: bool, expected_calls: int
+) -> None:
+    # Arrange
+    real = injection.solve_dependencies
+    paths: list[str] = []
+
+    async def spy(**kwargs):
+        paths.append(kwargs["request"].url.path)
+        return await real(**kwargs)
+
+    monkeypatch.setattr(injection, "solve_dependencies", spy)
+    registry = PromptRegistry()
+
+    def dep() -> str:
+        return "d"
+
+    if with_depends:
+
+        @registry.prompt()
+        async def ask(a: Annotated[str, Depends(dep)]) -> list[dict]:
+            return []
+
+    else:
+
+        @registry.prompt()
+        async def ask() -> list[dict]:
+            return []
+
+    # Act
+    response = await _get_prompt_rpc(_app_with(registry), "ask", {})
+
+    # Assert
+    assert "error" not in response.json()
+    assert len(paths) == expected_calls
+    assert all(path == "/mcp" for path in paths)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_prompts_get_dependency_tool_error_returns_internal_error() -> None:
+    # Arrange
+    registry = PromptRegistry()
+
+    def dep() -> str:
+        raise ToolError("boom")
+
+    @registry.prompt()
+    async def ask(a: Annotated[str, Depends(dep)]) -> list[dict]:
+        return []
+
+    # Act
+    response = await _get_prompt_rpc(_app_with(registry), "ask", {})
+
+    # Assert
+    assert response.json()["error"]["code"] == -32603
+    assert response.json()["error"]["message"] == "Internal error"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_prompt_non_request_object_returns_dependency_failed() -> None:
+    # Arrange
+    registry = PromptRegistry()
+
+    def dep() -> str:
+        return "d"
+
+    @registry.prompt()
+    async def ask(a: Annotated[str, Depends(dep)]) -> list[dict]:
+        return []
+
+    # Act
+    with pytest.raises(MCPError) as exc_info:
+        await registry.get_prompt("ask", request=cast(Request, object()))
+
+    # Assert
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == "Dependency failed"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_prompt_handler_error_swallowed_by_yield_dependency_is_internal_error() -> None:
+    # Arrange
+    registry = PromptRegistry()
+    swallowed: list[str] = []
+
+    async def swallowing() -> AsyncGenerator[str]:
+        try:
+            yield "db"
+        except RuntimeError as e:
+            swallowed.append(str(e))
+
+    @registry.prompt()
+    async def ask(db: Annotated[str, Depends(swallowing)]) -> list[dict]:
+        raise RuntimeError("boom")
+
+    # Act / Assert
+    with pytest.raises(MCPError) as exc_info:
+        await registry.get_prompt("ask")
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == "Prompt handler failed"
+    assert swallowed == ["boom"]

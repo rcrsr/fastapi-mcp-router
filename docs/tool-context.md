@@ -30,8 +30,8 @@ What each method does depends on the request mode; see [ToolContext by mode](#to
 |------|----------------|-----------------|-------------------------|------------|--------------|
 | Legacy stateful | Sent through the session or the POST stream | Sends a request to the client and waits. Needs the client capability, and `sampling_enabled` for `sample`, else `-32601`. Times out after 60 s (sample) or 30 s (elicit) | `-32601` | No-op | Once |
 | Legacy stateless | No-op | `-32601` | `-32601` | No-op | Once |
-| `2026-07-28` | Sent on the POST's SSE stream only with a `progressToken` / `logLevel` | `input_required` plus `requestState`; `-32021` when the capability is undeclared | Same as sample / elicit | Bound only when tasks are enabled, the tool is not `forbidden`, and the client declared the extension | k+1 runs for k sequential rounds; asks batched with `asyncio.gather` count as one round |
-| Inside a task | No-op | Parks the task in `input_required` until `tasks/update` | Same | No-op on a second call | Once from escalation on; code before the call re-runs each round |
+| `2026-07-28` | Sent on the POST's SSE stream only with a `progressToken` / `logLevel` | `input_required` plus `requestState`; `-32021` when the capability is undeclared | Same as sample / elicit | Bound only when tasks are enabled, the tool is not `forbidden`, and the client declared the extension | k+1 runs for k sequential rounds, each tearing down its `yield` dependencies; asks batched with `asyncio.gather` count as one round |
+| Inside a task | No-op | Parks the task in `input_required` until `tasks/update` | Same | No-op on a second call | Once from escalation on, with `yield` dependencies torn down when the handler ends; code before the call re-runs each round |
 
 In legacy stateful mode, a POST with `Accept: text/event-stream` carries its own messages; see [Per-request streams](sessions.md#per-request-streams-and-delivery-notes).
 
@@ -45,7 +45,7 @@ There is no session, so `ToolContext` is bound from the request itself. The clas
 - **Client input:** `ctx.sample()`, `ctx.elicit()`, `ctx.elicit_url()`, and `ctx.list_roots()` never send a server-to-client request. See [Asking the client for input](#asking-the-client-for-input-2026-07-28).
 - **Undeclared capability:** Those calls raise `MCPError` `-32021` with `data.requiredCapabilities` (for example `{"sampling": {}}`). It is HTTP 400 when no SSE frame was sent yet.
 - **Cancellation:** After the first progress or log frame, a client disconnect cancels the tool and nothing is flushed. A disconnect before the first frame is not observed: the tool finishes and its result is discarded.
-- **Re-runs:** Code before an ask re-runs on every round, including `Depends()` resolution. The handler cannot tell which run it is on: there is no `ctx.is_retry` or `ctx.round`.
+- **Re-runs:** Code before an ask re-runs on every round, including `Depends()` resolution, and `yield` dependencies are torn down at the end of every run. The handler cannot tell which run it is on: there is no `ctx.is_retry` or `ctx.round`.
 - **Avoiding repeated side effects:** Put side effects after the last ask, or call `ctx.start_task()` before them. `start_task()` works only when tasks are enabled, the tool is not `task_support="forbidden"`, and the client declared the extension.
 
 ## Progress Notifications
@@ -163,7 +163,7 @@ async def greet(ctx: ToolContext) -> str:
 
 - **`key=`:** Each call takes an optional keyword-only `key` that names the request in `inputRequests` and `inputResponses`. Without it the key is `"<method>#<n>"`, counted from 1 per method on each run (for example `elicitation/create#1`). Use explicit keys when call order can change.
 - **Batching:** Calls made together with `asyncio.gather` are all recorded in one run, so they come back as one result with several `inputRequests`.
-- **Re-run semantics:** The handler re-runs from the start on every retry, including `Depends()` and `BackgroundTasks`. `k` sequential asks run it `k+1` times. See [Rules on 2026-07-28 requests](#rules-on-2026-07-28-requests).
+- **Re-run semantics:** The handler re-runs from the start on every retry, including `Depends()` (its `yield` teardown runs per run) and `BackgroundTasks`. `k` sequential asks run it `k+1` times. See [Rules on 2026-07-28 requests](#rules-on-2026-07-28-requests).
 - **Deterministic asks:** Ask before any side effect or background task, and keep questions deterministic for the given arguments and answers.
 - **Answer lookup:** Earlier answers come back immediately from the signed `requestState` or the current `inputResponses`. The current `inputResponses` wins on a key clash.
 - **Answer binding:** Each answer applies only to the request (method and params) it was given for. If the handler asks a different question under the same key on a retry, the stale answer is ignored and the request is issued again. Asking one key twice with different params in one run raises `-32602`.

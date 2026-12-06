@@ -20,12 +20,17 @@ import logging
 import re
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Callable
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from inspect import iscoroutinefunction
 from pathlib import Path
+from typing import cast
 
-from fastapi_mcp_router.exceptions import MCPError
-from fastapi_mcp_router.injection import _NOT_INJECTED, _check_dependencies, _resolve_depends, _resolved_signature
+from fastapi import BackgroundTasks, Request
+from fastapi.dependencies.models import Dependant
+
+from fastapi_mcp_router.exceptions import MCPError, ToolError
+from fastapi_mcp_router.injection import _build_dependant, _solve_handler_dependencies
 from fastapi_mcp_router.types import Icon
 
 logger = logging.getLogger(__name__)
@@ -203,6 +208,7 @@ class _ResourceDefinition:
         pattern: Compiled regex for matching incoming URIs
         param_names: Ordered list of parameter names from the template
         icons: Optional list of validated Icon descriptors
+        dependant: FastAPI dependency graph of the handler's Depends parameters, or None
     """
 
     def __init__(
@@ -213,6 +219,7 @@ class _ResourceDefinition:
         handler: Callable,
         mime_type: str | None = None,
         icons: list[Icon] | None = None,
+        dependant: Dependant | None = None,
     ) -> None:
         """Initialize resource definition.
 
@@ -223,6 +230,7 @@ class _ResourceDefinition:
             handler: Async callable implementing resource logic
             mime_type: Optional MIME type
             icons: Optional list of validated Icon descriptors
+            dependant: FastAPI dependency graph of the handler's Depends parameters, or None
         """
         self.uri_template = uri_template
         self.name = name
@@ -230,6 +238,7 @@ class _ResourceDefinition:
         self.mime_type = mime_type
         self.icons = icons
         self.handler = handler
+        self.dependant = dependant
         self.param_names, self.pattern = _compile_uri_template(uri_template)
 
 
@@ -621,7 +630,7 @@ class ResourceRegistry:
             if not iscoroutinefunction(func):
                 raise TypeError(f"Resource handler {func_name} must be async. Add 'async def' to function definition.")
 
-            _check_dependencies(func_name, func)
+            dependant = _build_dependant(func_name, func)
 
             resource_name = name or func_name
             resource_description = description or (getattr(func, "__doc__", None) or "").strip()
@@ -635,6 +644,7 @@ class ResourceRegistry:
                     handler=func,
                     mime_type=mime_type,
                     icons=validated_icons,
+                    dependant=dependant,
                 )
             )
             return func
@@ -747,7 +757,12 @@ class ResourceRegistry:
             if defn.param_names
         ]
 
-    async def read_resource(self, uri: str, request: object = None) -> ResourceContents:
+    async def read_resource(
+        self,
+        uri: str,
+        request: object | None = None,
+        background_tasks: object | None = None,
+    ) -> ResourceContents:
         """Invoke the handler or provider matching the URI.
 
         Matching order:
@@ -757,7 +772,9 @@ class ResourceRegistry:
 
         Args:
             uri: Resource URI to read
-            request: Optional FastAPI Request object for Depends() injection
+            request: Optional FastAPI Request object for Depends() injection; passed to
+                the dependency solver unchanged, so a non-Request fails with -32603
+            background_tasks: Optional BackgroundTasks handed to dependencies that take one
 
         Returns:
             ResourceContents with text or blob content
@@ -765,8 +782,12 @@ class ResourceRegistry:
         Raises:
             MCPError: -32602 if the URI is longer than 2,048 characters
             MCPError: -32602 if no handler or provider matches the URI
-            MCPError: -32603 if the handler raises an unexpected exception
+            MCPError: -32602 for dependency validation errors or HTTPException below 500
+            MCPError: -32603 if a dependency fails unexpectedly ("Dependency failed")
+            MCPError: -32603 if the handler or a dependency teardown raises, or a
+                yield dependency suppresses the handler's exception ("Resource handler failed")
             MCPError: -32603 if the handler returns an unsupported type
+            ToolError: Passed through from a dependency while it is solved.
 
         Example:
             >>> contents = await registry.read_resource("docs://readme")
@@ -780,7 +801,7 @@ class ResourceRegistry:
             if match is None:
                 continue
             kwargs = match.groupdict()
-            return await _invoke_handler(defn, uri, kwargs, request=request)
+            return await _invoke_handler(defn, uri, kwargs, request=request, background_tasks=background_tasks)
 
         # Try provider-based entries
         for prefix, provider in self._providers:
@@ -800,58 +821,64 @@ async def _invoke_handler(
     defn: _ResourceDefinition,
     uri: str,
     kwargs: dict[str, str],
-    request: object = None,
+    request: object | None = None,
+    background_tasks: object | None = None,
 ) -> ResourceContents:
     """Call a function-based resource handler and normalize its return value.
 
-    Resolves FastAPI Depends() parameters from the handler signature before
-    invocation, injecting the optional Request into dependencies that need it.
+    Solves the handler's FastAPI Depends() graph before invocation inside a
+    per-call exit stack, so generator dependencies close after the handler.
 
     Args:
         defn: Resource definition containing handler and metadata
         uri: Original request URI (used in returned ResourceContents)
         kwargs: Matched URI parameters to pass as keyword arguments
         request: Optional FastAPI Request object for Depends() injection
+        background_tasks: Optional BackgroundTasks handed to dependencies that take one
 
     Returns:
         ResourceContents built from the handler's return value
 
     Raises:
-        MCPError: -32603 if the handler raises an unexpected exception
+        MCPError: -32602 for dependency validation errors or HTTPException below 500
+        MCPError: -32603 if a dependency fails ("Dependency failed")
+        MCPError: -32603 if the handler or a dependency teardown raises, or a
+            yield dependency suppresses the handler's exception ("Resource handler failed")
         MCPError: -32603 if the handler returns an unsupported type
+        ToolError: Passed through from a dependency while it is solved.
     """
-    # Resolve Depends() OUTSIDE try — exceptions propagate
     call_kwargs: dict[str, object] = dict(kwargs)
-    await _resolve_handler_dependencies(defn, request, call_kwargs)
-
-    # Only handler invocation inside try
+    solved = defn.dependant is None
+    returned = False
     try:
-        result = await defn.handler(**call_kwargs)
+        async with AsyncExitStack() as stack:
+            if defn.dependant is not None:
+                call_kwargs.update(
+                    await _solve_handler_dependencies(
+                        defn.dependant,
+                        cast(Request | None, request),
+                        cast(BackgroundTasks | None, background_tasks),
+                        stack,
+                    )
+                )
+                solved = True
+            result = await defn.handler(**call_kwargs)
+            returned = True
     except MCPError:
         raise
+    except ToolError as e:
+        if not solved:
+            raise
+        logger.exception("Resource handler failed for template %s", defn.uri_template)
+        raise MCPError(code=-32603, message="Resource handler failed") from e
     except Exception as e:
         logger.exception("Resource handler failed for template %s", defn.uri_template)
         raise MCPError(code=-32603, message="Resource handler failed") from e
-
+    if not returned:
+        # A yield dependency suppressed the handler's exception.
+        logger.error("Resource handler failed for template %s (suppressed by a dependency)", defn.uri_template)
+        raise MCPError(code=-32603, message="Resource handler failed")
     return _normalize_handler_result(result, uri, defn.mime_type)
-
-
-async def _resolve_handler_dependencies(
-    defn: _ResourceDefinition,
-    request: object,
-    call_kwargs: dict[str, object],
-) -> None:
-    """Resolve Depends markers (default or Annotated) of a resource handler into call_kwargs.
-
-    Args:
-        defn: Resource definition containing the handler.
-        request: Optional FastAPI Request, passed to dependencies that take one.
-        call_kwargs: Keyword arguments to extend in place with resolved values.
-    """
-    for param_name, param in _resolved_signature(defn.handler).parameters.items():
-        value = await _resolve_depends(param, request)
-        if value is not _NOT_INJECTED:
-            call_kwargs[param_name] = value
 
 
 def _normalize_handler_result(result: object, uri: str, mime_type: str | None) -> ResourceContents:

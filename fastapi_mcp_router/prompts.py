@@ -13,10 +13,23 @@ Classes:
 import inspect
 import logging
 from collections.abc import Callable
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 
-from fastapi_mcp_router.exceptions import MCPError
-from fastapi_mcp_router.injection import _is_tool_context_annotation, _resolved_signature
+from fastapi import BackgroundTasks, Request
+from fastapi.dependencies.models import Dependant
+
+from fastapi_mcp_router.exceptions import MCPError, ToolError
+from fastapi_mcp_router.injection import (
+    _NOT_INJECTED,
+    _build_dependant,
+    _depends_marker,
+    _is_tool_context_annotation,
+    _is_type_or_contains_type,
+    _request_value,
+    _resolved_signature,
+    _solve_handler_dependencies,
+)
 from fastapi_mcp_router.session import ToolContext
 from fastapi_mcp_router.types import Icon, icons_supported
 
@@ -71,6 +84,8 @@ class PromptDefinition:
         icons: Optional list of validated Icon descriptors. Only emitted in
             prompts/list for clients negotiating a protocol version that
             supports icons.
+        dependant: FastAPI dependency graph of the handler's ``Depends``
+            parameters, or None when it has none.
     """
 
     name: str
@@ -78,6 +93,7 @@ class PromptDefinition:
     arguments: list[PromptArgument]
     handler: Callable
     icons: list[Icon] | None
+    dependant: Dependant | None
 
     def __init__(
         self,
@@ -86,6 +102,7 @@ class PromptDefinition:
         arguments: list[PromptArgument],
         handler: Callable,
         icons: list[Icon] | None = None,
+        dependant: Dependant | None = None,
     ) -> None:
         """Initialize prompt definition.
 
@@ -95,12 +112,14 @@ class PromptDefinition:
             arguments: List of PromptArgument descriptors
             handler: Sync or async function implementing prompt logic
             icons: Optional list of validated Icon descriptors
+            dependant: Dependency graph from ``_build_dependant``, or None
         """
         self.name = name
         self.description = description
         self.arguments = arguments
         self.handler = handler
         self.icons = icons
+        self.dependant = dependant
 
 
 class PromptRegistry:
@@ -203,6 +222,7 @@ class PromptRegistry:
                 arguments=arguments,
                 handler=func,
                 icons=validated_icons,
+                dependant=_build_dependant(prompt_name, func),
             )
 
             return func
@@ -316,6 +336,8 @@ class PromptRegistry:
         arguments: dict[str, object] | None = None,
         *,
         context: ToolContext | None = None,
+        request: Request | None = None,
+        background_tasks: BackgroundTasks | None = None,
     ) -> list[dict[str, object]]:
         """Call registered prompt handler with validated arguments.
 
@@ -329,6 +351,11 @@ class PromptRegistry:
             context: Context injected into handler parameters annotated
                 ``ToolContext`` or ``ToolContext | None``. A detached
                 ``ToolContext()`` is injected when omitted.
+            request: Request injected into ``Request``-typed parameters and
+                handed to ``Depends`` dependencies. Dependencies solve against
+                an empty request when omitted.
+            background_tasks: Tasks object handed to ``Depends`` dependencies
+                that take a ``BackgroundTasks`` parameter.
 
         Returns:
             List of message dicts with role and content keys. A string
@@ -340,6 +367,11 @@ class PromptRegistry:
             MCPError: code -32602 if prompt not found
             MCPError: code -32602 if a required argument is missing
             MCPError: code -32603 if handler raises an exception
+            MCPError: code -32602 if a dependency fails validation or raises
+                an HTTPException below 500; -32603 for any other dependency failure
+            MCPError: code -32603 if a dependency's teardown fails
+            ToolError: Passed through bare when a dependency raises it while
+                solving; a ToolError from the handler or a teardown is -32603.
 
         Example:
             >>> result = await prompts.get_prompt(
@@ -366,17 +398,9 @@ class PromptRegistry:
         for param_name in _context_param_names(defn.handler):
             call_args = {**call_args, param_name: context if context is not None else ToolContext()}
 
-        try:
-            if inspect.iscoroutinefunction(defn.handler):
-                result = await defn.handler(**call_args)
-            else:
-                result = defn.handler(**call_args)
-            return [_normalize_message(message) for message in result]
-        except MCPError:
-            raise
-        except Exception as e:
-            logger.exception("Prompt handler failed: %.80r", name)
-            raise MCPError(code=-32603, message="Prompt handler failed") from e
+        call_args = _with_request(name, defn.handler, call_args, request)
+
+        return await _run_handler(name, defn, call_args, request, background_tasks)
 
     def has_prompts(self) -> bool:
         """Check if any prompts are registered.
@@ -395,6 +419,73 @@ class PromptRegistry:
             True
         """
         return len(self._prompts) > 0
+
+
+async def _run_handler(
+    name: str,
+    defn: PromptDefinition,
+    call_args: dict[str, object],
+    request: Request | None,
+    background_tasks: BackgroundTasks | None,
+) -> list[dict[str, object]]:
+    """Solve dependencies, call the handler, and tear the dependencies down.
+
+    The handler's own exception propagates through the exit stack unchanged, so a
+    yield dependency sees it, as in a FastAPI route.
+
+    Raises:
+        ToolError: Passed through bare when a dependency raises it while solving.
+        MCPError: Passed through bare; -32603 "Prompt handler failed" when the
+            handler or a dependency teardown raises anything else, or when a yield
+            dependency suppresses the handler's exception.
+    """
+    phase = "solve"
+    try:
+        async with AsyncExitStack() as stack:
+            if defn.dependant is not None:
+                solved = await _solve_handler_dependencies(defn.dependant, request, background_tasks, stack)
+                call_args = {**call_args, **solved}
+            phase = "handler"
+            if inspect.iscoroutinefunction(defn.handler):
+                result = await defn.handler(**call_args)
+            else:
+                result = defn.handler(**call_args)
+            messages = [_normalize_message(message) for message in result]
+            phase = "teardown"
+            return messages
+    except MCPError:
+        raise
+    except ToolError:
+        if phase == "solve":
+            raise
+        logger.exception("Prompt %s failed: %.80r", phase, name)
+        raise MCPError(code=-32603, message="Prompt handler failed") from None
+    except Exception as e:
+        logger.exception("Prompt %s failed: %.80r", phase, name)
+        raise MCPError(code=-32603, message="Prompt handler failed") from e
+    # Reached only when a yield dependency suppressed the handler's exception.
+    logger.error("Prompt handler failed: %.80r (exception suppressed by a dependency)", name)
+    raise MCPError(code=-32603, message="Prompt handler failed")
+
+
+def _with_request(
+    name: str, func: Callable, call_args: dict[str, object], request: Request | None
+) -> dict[str, object]:
+    """Return call_args with the request added for each ``Request``-typed parameter.
+
+    Raises:
+        MCPError: -32603 if a required ``Request`` parameter has no request to receive.
+    """
+    for param_name, param in _resolved_signature(func).parameters.items():
+        if not _is_type_or_contains_type(param.annotation, Request, "Request"):
+            continue
+        value = _request_value("Prompt", name, param, request)
+        if value is _NOT_INJECTED:
+            # Router-owned parameter left to its default: drop any client-supplied value.
+            call_args = {k: v for k, v in call_args.items() if k != param_name}
+        else:
+            call_args = {**call_args, param_name: value}
+    return call_args
 
 
 def _context_param_names(func: Callable) -> list[str]:
@@ -417,7 +508,8 @@ def _extract_arguments(func: Callable) -> list[PromptArgument]:
     """Extract prompt arguments from a function signature.
 
     Inspects the function signature and creates a PromptArgument descriptor
-    for each parameter. Skips the `self` parameter. Parameters without
+    for each parameter. Skips the `self` parameter and parameters injected by
+    the framework (ToolContext, Request, ``Depends``). Parameters without
     defaults are marked as required; parameters with defaults are optional.
 
     Args:
@@ -438,6 +530,8 @@ def _extract_arguments(func: Callable) -> list[PromptArgument]:
         ):
             continue
         if _is_tool_context_annotation(param.annotation):
+            continue
+        if _depends_marker(param) is not None or _is_type_or_contains_type(param.annotation, Request, "Request"):
             continue
 
         required = param.default is inspect.Parameter.empty

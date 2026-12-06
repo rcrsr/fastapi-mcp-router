@@ -101,6 +101,14 @@ The registry inspects the function signature:
 
 Both sync and async handlers are supported. The handler must return `list[dict]` where each dict has `role` ("user" or "assistant") and `content` keys. A `str` content is wrapped as a `{"type": "text", "text": ...}` block on the wire. A `dict` content (text, image, audio, or embedded resource block) is forwarded unchanged, so a prompt can return an image or an embedded resource directly.
 
+## Depends() and Request
+
+Resource and prompt handlers both take `Depends()` parameters. The same FastAPI solver, `yield` teardown (after the handler returns), and dependency error mapping apply as for tools; see [Dependencies](tools.md#dependencies). `BackgroundTasks` in a dependency receives the request's tasks.
+
+Only prompt handlers get `Request` injected. A prompt handler's `Request` parameter receives the request of its `prompts/get` call; without one (`get_prompt()` called with no `request`), dependencies solve against an empty request and a required `Request` parameter fails with `-32603`. A resource handler gets the request through a dependency that takes `Request`; a `Request` parameter on the resource handler itself is not injected. `Depends` and `Request` parameters are not prompt arguments.
+
+A `ToolError` raised by a dependency while it is solved is passed through and reaches the client as `-32603` "Internal error". A `ToolError` or other exception from a resource or prompt handler, or from a `yield` teardown, is `-32603` "Resource handler failed" or "Prompt handler failed", with the details in the server log.
+
 ## Completions
 
 Argument completion suggestions help clients auto-complete prompt or resource arguments. Provide a `completion_handler` callback. Its presence advertises the `completions` capability:

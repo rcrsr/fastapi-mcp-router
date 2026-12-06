@@ -21,7 +21,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "fastapi>=0.115.0",
+    "fastapi>=0.121.0",
     "pydantic>=2.9.0",
 ]
 
@@ -48,6 +48,7 @@ dev = [
     "fastapi-mcp-router[otel,redis]",
     "lefthook==2.2.4",
     "uvicorn==0.55.0",
+    "python-multipart==0.0.34",
 ]
 
 [build-system]

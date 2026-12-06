@@ -14,7 +14,7 @@ from typing import Any, Literal, cast
 
 import httpx2
 import pytest
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 
 from fastapi_mcp_router import (
     TASKS_EXTENSION,
@@ -1242,6 +1242,38 @@ async def test_cancel_while_running_marks_cancelled_and_is_idempotent():
     assert detail["status"] == "cancelled"
     assert set(detail) == _BASE_KEYS
     assert cancelled.is_set()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_task_escalated_tool_keeps_yield_dependency_open_until_handler_ends():
+    gate = asyncio.Event()
+    events: list[str] = []
+    registry = MCPToolRegistry()
+
+    async def resource():
+        events.append("open")
+        yield "res"
+        events.append("closed")
+
+    @registry.tool(task_support="optional")
+    async def work(ctx: ToolContext, res: str = Depends(resource)) -> str:
+        await ctx.start_task()
+        await gate.wait()
+        events.append("handler-end")
+        return res
+
+    async with _tool_client(registry, {_TASKS_KEY: {}}) as client:
+        created = (await _call(client, "work")).json()["result"]
+        task_id = created["taskId"]
+        await asyncio.sleep(0.05)
+        events_while_running = list(events)
+        gate.set()
+        detail = await _wait_for_status(client, task_id, "completed")
+
+    assert events_while_running == ["open"]
+    assert events == ["open", "handler-end", "closed"]
+    assert detail["status"] == "completed"
 
 
 def _elicit_registry() -> MCPToolRegistry:
