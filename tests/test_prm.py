@@ -8,7 +8,7 @@ TypeError/ValueError guards on create_prm_router() and create_mcp_router().
 
 import httpx2
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 
 from fastapi_mcp_router import InMemorySessionStore, MCPRouter, MCPToolRegistry, create_mcp_router, create_prm_router
 
@@ -78,7 +78,7 @@ async def test_401_includes_www_authenticate_with_prm_url(registry: MCPToolRegis
         "authorization_servers": ["https://auth.example.io"],
     }
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Reject all requests to force 401."""
         return False
 

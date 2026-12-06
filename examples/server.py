@@ -10,14 +10,14 @@ import asyncio
 import json
 from datetime import UTC, datetime
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 
 from fastapi_mcp_router import InMemorySessionStore, MCPRouter, ProgressCallback, ServerInfo
 
 app = FastAPI(title="MCP Example Server")
 
 
-async def _allow_all(_api_key: str | None, _bearer: str | None) -> bool:
+async def _allow_all(_request: Request, _api_key: str | None, _bearer: str | None) -> bool:
     """Skip authentication for this demo server."""
     return True
 

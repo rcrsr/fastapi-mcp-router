@@ -204,7 +204,7 @@ def _build_session_store_app(*, legacy_sse: bool = False) -> FastAPI:
         """Dummy tool for test setup."""
         return {}
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept requests with X-API-Key: test-key."""
         return api_key == "test-key"
 
@@ -305,7 +305,7 @@ def _build_owner_app(
     """
     registry = MCPToolRegistry()
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept key-a and key-b, and optionally anonymous callers."""
         if allow_anonymous and api_key is None and bearer_token is None:
             return True
@@ -541,6 +541,123 @@ async def test_create_receives_only_the_original_three_arguments() -> None:
     assert set(store.create_kwargs[0]) == {"protocol_version", "client_info", "capabilities"}
 
 
+_ALICE = UUID(int=0xA11CE)
+_BOB = UUID(int=0xB0B)
+_TOKEN_USERS = {"tok-a1": _ALICE, "tok-a2": _ALICE, "tok-a3": _ALICE, "tok-b1": _BOB}
+
+
+async def _connection_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+    """Map each known token to its user and expose the user as request.state.connection_id."""
+    user = _TOKEN_USERS.get(bearer_token or "")
+    if user is None:
+        return False
+    request.state.connection_id = user
+    return True
+
+
+def _bearer(token: str, **extra: str) -> dict[str, str]:
+    """Return an Authorization header for a token plus any extra headers."""
+    return {"Authorization": f"Bearer {token}", **extra}
+
+
+def _build_connection_app(store: InMemorySessionStore) -> FastAPI:
+    """Build a legacy_sse app whose validator sets connection_id, with no middleware."""
+    router = create_mcp_router(
+        MCPToolRegistry(), session_store=store, auth_validator=_connection_validator, legacy_sse=True
+    )
+    app = FastAPI()
+    app.include_router(router, prefix="/mcp")
+    return app
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_keep_session_when_validator_sets_connection_id_and_token_changes() -> None:
+    """A session stays usable across rotated tokens of the same user, on POST, GET, and DELETE."""
+    store = InMemorySessionStore()
+    async with _client(_build_connection_app(store)) as client:
+        sid = await _init(client, _bearer("tok-a1"))
+        session = await store.peek(sid)
+        assert session is not None
+        assert session.owner == f"conn:{_ALICE}"
+
+        listed = await _list(client, sid, _bearer("tok-a2"))
+        assert listed.status_code == 200
+
+        stale = datetime.now(UTC) - timedelta(seconds=60)
+        session.last_activity = stale
+        get_headers = _bearer("tok-a2", **{"Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-06-18"})
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(client.get("/mcp", headers=get_headers), timeout=0.5)
+        assert session.last_activity > stale
+
+        deleted = await client.delete("/mcp", headers=_bearer("tok-a3", **{"Mcp-Session-Id": sid}))
+        assert deleted.status_code == 204
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_isolate_users_when_validator_sets_connection_id() -> None:
+    """Another user gets 404 on POST, GET, and DELETE, and the owner's session survives."""
+    store = InMemorySessionStore()
+    async with _client(_build_connection_app(store)) as client:
+        sid = await _init(client, _bearer("tok-a1"))
+        other_headers = _bearer("tok-b1", **{"Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-06-18"})
+
+        posted = await _list(client, sid, _bearer("tok-b1"))
+        fetched = await client.get("/mcp", headers=other_headers)
+        deleted = await client.delete("/mcp", headers=other_headers)
+
+        assert posted.status_code == 404
+        assert fetched.status_code == 404
+        assert deleted.status_code == 404
+        assert await store.peek(sid) is not None
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_create_callback_session_when_validator_sets_connection_id() -> None:
+    """Callback sessions bind to the validator's connection_id and reject other users."""
+    sessions: dict[str, McpSessionData] = {}
+
+    async def getter(session_id: str) -> McpSessionData | None:
+        """Look up a session."""
+        return sessions.get(session_id)
+
+    async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
+        """Create a session bound to the caller's ids."""
+        sid = f"s-{uuid4()}"
+        sessions[sid] = McpSessionData(
+            session_id=sid,
+            oauth_client_id=oauth_client_id,
+            connection_id=connection_id,
+            last_event_id=0,
+            created_at=datetime.now(),
+        )
+        return sid
+
+    app = FastAPI()
+    app.include_router(
+        create_mcp_router(
+            MCPToolRegistry(),
+            auth_validator=_connection_validator,
+            session_getter=getter,
+            session_creator=creator,
+            legacy_sse=True,
+        ),
+        prefix="/mcp",
+    )
+    async with _client(app) as client:
+        sid = await _init(client, _bearer("tok-a1"))
+        assert sessions[sid].connection_id == _ALICE
+
+        rotated = await _list(client, sid, _bearer("tok-a2"))
+        other = await _list(client, sid, _bearer("tok-b1"))
+
+    assert rotated.status_code == 200
+    assert other.status_code == 404
+
+
 # ---------------------------------------------------------------------------
 # Caller identity namespaces, owner persistence, callback-path ownership
 # ---------------------------------------------------------------------------
@@ -641,7 +758,7 @@ def _build_callback_app(sessions: dict[str, McpSessionData], store_none_ids: boo
         )
         return sid
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept tok-a and tok-b."""
         return bearer_token in {"tok-a", "tok-b"}
 
@@ -730,7 +847,7 @@ async def test_callback_initialize_with_empty_ids_returns_401_without_calling_cr
         """Never find a session."""
         return None
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept every caller."""
         return True
 

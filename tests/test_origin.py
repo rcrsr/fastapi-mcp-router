@@ -6,7 +6,7 @@ from typing import cast
 
 import httpx2
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 
 from fastapi_mcp_router import MCPRouter, create_mcp_router
 from fastapi_mcp_router.registry import MCPToolRegistry
@@ -17,7 +17,7 @@ _JSON_RPC_BODY = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
 _ALLOWED_STATUS = {"POST": 200, "GET": 200, "DELETE": 404}
 
 
-async def _validate_auth(api_key: str | None, bearer_token: str | None) -> bool:
+async def _validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
     """Accept one fixed API key."""
     return api_key == "valid-key"
 

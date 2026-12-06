@@ -14,7 +14,7 @@ from typing import Annotated, Any
 import httpx2
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from pydantic import Field
 
 from fastapi_mcp_router import (
@@ -909,7 +909,7 @@ async def test_stateless_request_without_credentials_is_401(tool_registry: MCPTo
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["tools/list", "tools/call", "server/discover"])
 async def test_stateless_request_rejected_by_auth_validator_is_401(tool_registry: MCPToolRegistry, method: str) -> None:
-    async def reject(api_key: str | None, bearer_token: str | None) -> bool:
+    async def reject(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         return False
 
     app = FastAPI()

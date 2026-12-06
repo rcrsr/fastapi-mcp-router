@@ -303,7 +303,8 @@ def create_mcp_router(
             POST) using Depends(). Should be an async callable that raises HTTPException
             when rate limit is exceeded. If None, no rate limiting is applied.
         auth_validator: Optional callback to validate authentication credentials.
-            Takes (api_key, bearer_token) and returns a truthy value if valid. If None,
+            Takes (request, api_key, bearer_token) and returns a truthy value if valid.
+            It may set request.state.oauth_client_id and request.state.connection_id. If None,
             only checks credential presence without validation, and only for direct
             loopback clients: remote or proxied requests get 401. Should use
             constant-time comparison for tokens to prevent timing attacks.
@@ -418,7 +419,7 @@ def create_mcp_router(
         ...     return f"Hello, {name}!"
         >>>
         >>> # Optional: Add authentication validator
-        >>> async def validate_auth(api_key: str | None, token: str | None) -> bool:
+        >>> async def validate_auth(request: Request, api_key: str | None, token: str | None) -> bool:
         ...     if api_key:
         ...         return api_key == "valid-key"  # Use secrets.compare_digest
         ...     if token:

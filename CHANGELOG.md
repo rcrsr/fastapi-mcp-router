@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING: auth_validator receives the request:** called as `auth_validator(request, api_key, bearer_token)`; `AuthValidator` is now `Callable[[Request, str | None, str | None], Awaitable[object]]`. Migration: add a leading `request: Request` parameter to your validator. The validator can set `request.state.connection_id` or `request.state.oauth_client_id` for a stable per-user identity across token refresh; middleware that runs before the router still works. Do not read the request body in the validator: it runs before the `max_body_bytes` check. See [Auth Validator](docs/auth.md#auth-validator). ([#80](https://github.com/rcrsr/fastapi-mcp-router/issues/80), [#86](https://github.com/rcrsr/fastapi-mcp-router/pull/86))
 - **BREAKING: session IDs in logs are tags:** Log messages no longer carry a session ID; they carry an 8-character tag, the first 8 hex characters of `sha256(session_id)`. Migration: to find the lines of one session, compute `hashlib.sha256(session_id.encode(errors="surrogatepass")).hexdigest()[:8]` and search for it. A low-entropy ID from `session_creator` can still be guessed from its tag. The DEBUG request-header log shows the `Mcp-Session-Id` header as its tag too. The "Creating new session for ..." log shows the caller identity (`oauth:<client_id>` or `conn:<connection_id>`) as its tag instead of a repr. See [Logging](docs/operations.md#logging). ([#77](https://github.com/rcrsr/fastapi-mcp-router/pull/77))
 
 ### Fixed

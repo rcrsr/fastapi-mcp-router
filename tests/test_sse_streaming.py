@@ -5,10 +5,8 @@ connections. Covers session creation, session resumption, error cases (expired
 session, API key in stateful mode), keepalive comment delivery, and
 session_getter failure after session_creator.
 
-Each test that uses session_client receives a stateful AsyncClient and the
-underlying FastAPI app. The local fixture shadows the conftest.py fixture
-because pytest-asyncio strict mode rejects async fixtures decorated with
-plain @pytest.fixture.
+Each test that uses session_client receives a StatefulSession bundling the
+stateful FastAPI app and an AsyncClient for it.
 
 SSE streaming uses an ASGI middleware (SseCapture) that intercepts
 http.response.start messages and signals an asyncio.Event. Tests await
@@ -38,7 +36,7 @@ from fastapi_mcp_router.types import EventSubscriber, McpSessionData
 from tests.conftest import SseCapture, bearer_identity
 
 # ---------------------------------------------------------------------------
-# Local session_client fixture (shadows conftest.py for this file)
+# Stateful session_client fixture
 # ---------------------------------------------------------------------------
 
 
@@ -59,17 +57,15 @@ class StatefulSession:
 async def session_client_fixture() -> AsyncGenerator[StatefulSession]:
     """Create a StatefulSession with Bearer auth and in-memory session store.
 
-    Mirrors the session_client fixture in conftest.py but uses
-    @pytest_asyncio.fixture so pytest-asyncio strict mode accepts it.
-    Returns StatefulSession instead of AsyncClient so tests can wrap
-    the app in SseCapture for streaming assertions.
+    Returns StatefulSession so tests can wrap the app in SseCapture for
+    streaming assertions.
 
     Yields:
         StatefulSession with app and AsyncClient configured.
     """
     session_store: dict[str, McpSessionData] = {}
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept all Bearer token requests."""
         return bearer_token is not None
 
@@ -240,7 +236,7 @@ async def test_sse_api_key_returns_405_in_stateful_mode() -> None:
     """
     session_store: dict[str, McpSessionData] = {}
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept both API key and Bearer token connections."""
         return api_key == "test-key" or bearer_token is not None
 
@@ -416,7 +412,7 @@ async def test_sse_session_getter_returns_none_after_create_returns_500() -> Non
     and hits the error branch at lines 374-375 when it returns None.
     """
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept all Bearer token requests."""
         return bearer_token is not None
 
@@ -497,7 +493,7 @@ def _build_store_app(event_subscriber: EventSubscriber | None = None) -> tuple[F
         """Dummy tool for test setup."""
         return {}
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         return bearer_token is not None
 
     router = create_mcp_router(

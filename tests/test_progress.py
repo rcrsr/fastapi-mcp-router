@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx2
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 
 from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, ProgressCallback, ToolContext, create_mcp_router
 from fastapi_mcp_router.session import ProgressTracker
@@ -32,7 +32,7 @@ _HEADERS = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
 def _make_stateless_app(registry: MCPToolRegistry) -> FastAPI:
     """Create a minimal stateless FastAPI app with API-key auth."""
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept requests with X-API-Key: test-key."""
         return api_key == "test-key"
 
@@ -48,7 +48,7 @@ def _make_stateful_app(
 ) -> FastAPI:
     """Create a stateful FastAPI app backed by InMemorySessionStore."""
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept requests with X-API-Key: test-key."""
         return api_key == "test-key"
 

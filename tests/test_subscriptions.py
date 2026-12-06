@@ -16,7 +16,7 @@ EC-17: Subscriptions exceed 100 per session → MCPError -32602
 
 import httpx2
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 
 from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, create_mcp_router
 
@@ -37,7 +37,7 @@ def _make_stateful_app(store: InMemorySessionStore) -> FastAPI:
         FastAPI app with stateful MCP router mounted at /mcp.
     """
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept requests with X-API-Key: test-key."""
         return api_key == "test-key"
 

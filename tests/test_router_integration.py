@@ -910,7 +910,7 @@ async def test_tool_raises_unexpected_exception_returns_32603(
 
     fastapi_app = FastAPI()
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         return api_key == "test-key"
 
     mcp_router = create_mcp_router(registry, auth_validator=auth_validator)
@@ -936,7 +936,7 @@ async def test_session_creation_failure_returns_500() -> None:
     """Test session_creator returning None causes HTTP 500 with internal_error JSON."""
     registry = MCPToolRegistry()
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         return bearer_token is not None
 
     async def session_getter(session_id: str | None) -> McpSessionData | None:
@@ -1017,7 +1017,7 @@ async def test_tools_call_with_non_object_arguments_returns_32602(registry: MCPT
 
     fastapi_app = FastAPI()
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         return api_key == "test-key"
 
     mcp_router = create_mcp_router(registry, auth_validator=auth_validator)
@@ -1055,7 +1055,7 @@ async def test_unexpected_error_in_handler_returns_32603(error: Exception) -> No
     registry = MCPToolRegistry()
     app = FastAPI()
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         return api_key == "test-key"
 
     mcp_router = create_mcp_router(registry, auth_validator=auth_validator)
@@ -1089,7 +1089,7 @@ async def test_sampling_reply_post_returns_202_empty_and_resolves_waiting_call()
     replies: list[httpx2.Response] = []
     headers = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         return api_key == "test-key"
 
     registry = MCPToolRegistry()

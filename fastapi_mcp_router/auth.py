@@ -175,7 +175,9 @@ async def _check_authentication(
     Check authentication headers and validate credentials.
 
     Extracts authentication credentials from request headers and optionally
-    validates them using the provided auth_validator callback.
+    validates them using the provided auth_validator callback. The validator
+    receives the request first and runs before any identity read, so it may set
+    request.state.oauth_client_id and request.state.connection_id.
 
     Args:
         request: FastAPI Request object
@@ -208,7 +210,7 @@ async def _check_authentication(
 
     # If validator provided, capture the full return value
     if auth_validator is not None:
-        auth_result = await auth_validator(api_key, bearer_token)
+        auth_result = await auth_validator(request, api_key, bearer_token)
         if auth_result:
             request.state.auth_context = auth_result
     else:

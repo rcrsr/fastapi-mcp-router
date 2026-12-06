@@ -71,7 +71,7 @@ def test_auth_validator_credential_scenarios(
 ) -> None:
     """Test auth_validator accepts/rejects API key and bearer token credentials."""
 
-    async def validate_auth(api_key: str | None, bearer_token: str | None) -> bool:
+    async def validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Validate that API key is 'valid-key' or bearer token is 'valid-token'."""
         if api_key:
             return api_key == "valid-key"
@@ -99,7 +99,7 @@ def test_auth_validator_credential_scenarios(
 def test_auth_validator_works_for_get_endpoint(registry: MCPToolRegistry):
     """Test auth_validator is applied to GET endpoint."""
 
-    async def validate_auth(api_key: str | None, bearer_token: str | None) -> bool:
+    async def validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Validate credentials."""
         if api_key:
             return api_key == "valid-key"
@@ -146,7 +146,7 @@ def test_delete_without_credentials_matches_post_401(registry: MCPToolRegistry, 
 def test_delete_with_falsy_validator_returns_401(registry: MCPToolRegistry):
     """DELETE where the auth validator returns a falsy value is rejected with 401."""
 
-    async def reject_all(api_key: str | None, bearer_token: str | None) -> bool:
+    async def reject_all(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         return False
 
     app = FastAPI()
@@ -330,7 +330,7 @@ def test_auth_validator_and_rate_limit_work_together(registry: MCPToolRegistry):
     """Test auth_validator and rate_limit_dependency work together."""
     request_count = 0
 
-    async def validate_auth(api_key: str | None, bearer_token: str | None) -> bool:
+    async def validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Validate credentials."""
         return api_key == "valid-key"
 
@@ -382,7 +382,7 @@ def test_auth_validator_falsy_return_yields_401(registry: MCPToolRegistry, falsy
     EC-1: All falsy values (None, False, 0, "", []) trigger 401.
     """
 
-    async def validate_auth(api_key: str | None, bearer_token: str | None) -> object:
+    async def validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> object:
         """Return the parametrized falsy value unconditionally."""
         return falsy_value
 
@@ -428,7 +428,7 @@ def test_auth_validator_returns_dict_stores_auth_context():
         captured["auth_context"] = ctx
         return "ok"
 
-    async def validate_auth(api_key: str | None, bearer_token: str | None) -> dict[str, object]:
+    async def validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> dict[str, object]:
         """Return a dict as auth context."""
         return expected_context
 
@@ -474,7 +474,7 @@ def test_auth_validator_returns_true_stores_auth_context_and_proceeds():
         captured["auth_context"] = ctx
         return "ok"
 
-    async def validate_auth(api_key: str | None, bearer_token: str | None) -> bool:
+    async def validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Return True unconditionally."""
         return True
 
@@ -510,7 +510,7 @@ def test_auth_validator_raises_exception_returns_internal_error(registry: MCPToo
     because the exception is caught within the route handler.
     """
 
-    async def validate_auth(api_key: str | None, bearer_token: str | None) -> bool:
+    async def validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Always raise an unexpected error."""
         raise RuntimeError("auth service unavailable")
 
@@ -595,7 +595,7 @@ def test_sensitive_headers_redacted_in_logs(registry: MCPToolRegistry, caplog: p
 # No-auth-validator startup warning
 
 
-async def _accept_any_credentials(api_key: str | None, bearer_token: str | None) -> bool:
+async def _accept_any_credentials(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
     """Validator that accepts every credential."""
     return True
 
@@ -880,7 +880,7 @@ def _build_callback_app(
     """Build an OAuth bearer app backed by session_getter/session_creator callbacks."""
     sessions: dict[str, McpSessionData] = {}
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept every bearer token."""
         return bearer_token is not None
 
@@ -957,7 +957,7 @@ def _build_memory_store_app() -> tuple[FastAPI, InMemorySessionStore]:
     """Build an OAuth bearer app backed by InMemorySessionStore."""
     store = InMemorySessionStore()
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept every bearer token."""
         return bearer_token is not None
 

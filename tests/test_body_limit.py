@@ -16,7 +16,7 @@ _MIB = 1024 * 1024
 _PING = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
 
 
-async def _validate_auth(api_key: str | None, bearer_token: str | None) -> bool:
+async def _validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
     """Accept one fixed API key."""
     return api_key == "valid-key"
 

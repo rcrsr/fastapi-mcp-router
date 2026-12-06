@@ -92,7 +92,7 @@ def test_oauth_initialize_creates_session_and_returns_header(
         )
         return session_id
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Validate bearer token and set connection_id in request.state."""
         return bearer_token == "valid-token"
 
@@ -181,7 +181,7 @@ def test_oauth_session_getter_path_does_not_persist_negotiated_protocol_version(
         )
         return session_id
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         return bearer_token == "valid-token"
 
     app = FastAPI()
@@ -243,7 +243,7 @@ def test_oauth_initialize_without_connection_id_returns_401(
         )
         return session_id
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Validate bearer token but DON'T set connection_id."""
         return bearer_token == "valid-token"
 
@@ -309,7 +309,7 @@ def test_oauth_request_without_session_id_returns_400(
         )
         return session_id
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Validate bearer token."""
         return bearer_token == "valid-token"
 
@@ -384,7 +384,7 @@ def test_oauth_request_with_valid_session_succeeds(
         )
         return new_sid
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Validate bearer token."""
         return bearer_token == "valid-token"
 
@@ -442,7 +442,7 @@ def test_oauth_tools_call_with_expired_session_returns_404(
         )
         return session_id
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Validate bearer token."""
         return bearer_token == "valid-token"
 
@@ -501,7 +501,7 @@ def test_api_key_connections_bypass_session_validation(
         )
         return session_id
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Validate credentials."""
         if api_key:
             return api_key == "valid-key"
@@ -564,7 +564,7 @@ def test_oauth_sse_without_connection_id_returns_401(
         )
         return session_id
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Validate bearer token but DON'T set connection_id."""
         return bearer_token == "valid-token"
 

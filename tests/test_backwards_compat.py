@@ -2,8 +2,8 @@
 
 Verifies that MCPToolRegistry + create_mcp_router() API is unchanged after
 the MCPRouter refactor: all expected exports remain in __all__, existing
-tool call flows work, and the conftest session_client fixture pattern
-functions correctly.
+tool call flows work, and a stateful app (Bearer auth plus session
+callbacks) built with the legacy API still functions correctly.
 """
 
 from collections.abc import AsyncGenerator
@@ -210,17 +210,17 @@ async def test_mcptoolregistry_create_mcp_router_tools_list_unchanged(
 
 
 # ---------------------------------------------------------------------------
-# conftest session_client fixture pattern works post-refactor
+# Stateful legacy-API app works post-refactor
 # ---------------------------------------------------------------------------
 
 
 @pytest_asyncio.fixture(name="session_client")
 async def session_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
-    """Replicate the conftest session_client fixture using the legacy create_mcp_router() API.
+    """Create a stateful app using the legacy MCPToolRegistry + create_mcp_router() API.
 
-    Existing test patterns that create session_client fixtures via
-    MCPToolRegistry + create_mcp_router() still function after the refactor.
-    The Bearer auth + session callbacks path exercises the stateful mode.
+    Bearer auth plus session_getter/session_creator callbacks exercise the
+    stateful mode. Caller identity is set in FastAPI middleware, the
+    secondary path described in docs/sessions.md.
 
     Yields:
         httpx2.AsyncClient configured with ASGITransport and base_url http://test.
@@ -234,7 +234,7 @@ async def session_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
 
     session_store: dict[str, McpSessionData] = {}
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept all Bearer token requests."""
         return bearer_token is not None
 
@@ -298,9 +298,9 @@ async def session_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
 async def test_session_client_fixture_pattern_tool_call_succeeds(
     session_client: httpx2.AsyncClient,
 ) -> None:
-    """Test the conftest session_client fixture pattern works post-refactor.
+    """Test a stateful legacy-API app handles a Bearer tools/call post-refactor.
 
-    Existing integration tests that inject session_client and POST
+    Tests that inject session_client and POST
     tools/call with Bearer auth still receive a successful JSON-RPC response.
     The stateful flow requires initialize first to obtain a session ID, then
     subsequent requests include the Mcp-Session-Id header.

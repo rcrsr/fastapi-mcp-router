@@ -24,7 +24,7 @@ from collections.abc import Callable
 
 import httpx2
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 
 from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, create_mcp_router
 from fastapi_mcp_router.methods import handle_tools_list
@@ -109,7 +109,7 @@ def _build_stateful_app(store: InMemorySessionStore) -> FastAPI:
     """
     registry, resource_registry, prompt_registry = _build_many_entries_registries()
 
-    async def auth_validator(api_key: str | None, bearer_token: str | None) -> bool:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         return api_key is not None or bearer_token is not None
 
     router = create_mcp_router(

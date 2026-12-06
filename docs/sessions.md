@@ -68,27 +68,29 @@ The identity is the first available of:
 4. `sha256:` plus the SHA-256 digest of the `X-API-Key` value
 
 - **No raw credentials:** The router stores only the digest. It is unsalted SHA-256, so API keys must be high-entropy.
-- **Per-user identity:** `oauth_client_id` names the client application, not the end user, and takes precedence: when it is set (non-empty), `connection_id` is ignored. All users of that client share one owner, so they can use each other's sessions and tasks given the id, and share one `max_sessions_per_caller` count (1,000 by default). To separate users, leave `oauth_client_id` unset and set a per-user `connection_id` in middleware (see below; for example the token's `sub` claim). Otherwise accept the shared identity and size `max_sessions_per_caller` for the client's whole user base, or pass `None`.
+- **Per-user identity:** `oauth_client_id` names the client application, not the end user, and takes precedence: when it is set (non-empty), `connection_id` is ignored. All users of that client share one owner, so they can use each other's sessions and tasks given the id, and share one `max_sessions_per_caller` count (1,000 by default). To separate users, leave `oauth_client_id` unset and set a per-user `connection_id` in the `auth_validator` (see below; for example the token's `sub` claim). Otherwise accept the shared identity and size `max_sessions_per_caller` for the client's whole user base, or pass `None`.
 - **Empty values:** Empty-string `oauth_client_id` and `connection_id` count as unset, here and for the identifier passed to `session_creator`.
 - **Anonymous sessions:** A session has no owner when the validator accepts a request with no Bearer token or `X-API-Key` and sets neither identifier. Only an anonymous caller can use it; an authenticated caller gets 404, the same as for another caller's session.
 - **Per-caller limits:** `max_sessions_per_caller` (derived default `max(1, max_sessions // 10)`) counts each identity separately in both stores. Without an `auth_validator`, every distinct `X-API-Key` or Bearer value is a new caller, so the limit is a fairness control, not an abuse boundary.
 
 When `oauth_client_id` is unset, set `request.state.connection_id` to a stable per-user value (for example the token's `sub` claim). Without it, a client that refreshes its Bearer token mid-session gets a new digest, receives 404, and must re-initialize. When `oauth_client_id` is set, the identity is `oauth:{id}`, stable across token refresh, and `connection_id` has no effect.
 
-`auth_validator` receives only the API key and Bearer token, not the request, so it cannot set `request.state` ([#80](https://github.com/rcrsr/fastapi-mcp-router/issues/80)). Set the identity in FastAPI middleware, which runs before the router:
+Set the identity in the `auth_validator`, which receives the request:
 
 ```python
-@app.middleware("http")
-async def set_mcp_identity(request: Request, call_next):
-    auth = request.headers.get("authorization", "")
-    if auth.startswith("Bearer "):
-        claims = await verify_token(auth.removeprefix("Bearer "))  # raises or returns None if invalid
-        if claims is not None:
-            request.state.connection_id = claims["sub"]
-    return await call_next(request)
+async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> object:
+    if bearer_token is None:
+        return False
+    claims = await verify_token(bearer_token)  # returns None if invalid
+    if claims is None:
+        return False
+    request.state.connection_id = claims["sub"]
+    return claims
 ```
 
-Set `connection_id` only from a credential the middleware has verified. An unverified claim lets any caller take over another user's sessions and tasks.
+FastAPI middleware that runs before the router also works.
+
+Set `connection_id` only from a credential the validator has verified. An unverified claim lets any caller take over another user's sessions and tasks.
 
 A `session_store` must return `Session.owner` from `get()` after `update()`. If the owner does not round-trip, the router deletes the new session and `initialize` fails with `-32603`. JSON-RPC replies from a different caller than the session owner (`session_store` or callback sessions) are ignored (the response is still 202).
 
