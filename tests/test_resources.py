@@ -4,10 +4,11 @@ import inspect
 import logging
 import time
 from collections.abc import Callable
+from typing import Annotated
 
 import httpx2
 import pytest
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
 
 from fastapi_mcp_router import MCPRouter, MCPToolRegistry, ResourceRegistry, create_mcp_router
 from fastapi_mcp_router.exceptions import MCPError
@@ -642,6 +643,114 @@ async def test_resource_depends_injected_via_http_endpoint() -> None:
     assert "result" in body
     contents = body["result"]["contents"]
     assert contents[0]["text"] == "tenant-abc:config"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_resource_annotated_depends_dependency_is_injected() -> None:
+    """Annotated[T, Depends(fn)] param is resolved and injected into the handler."""
+    registry = ResourceRegistry()
+
+    def get_db() -> str:
+        """Return a fake database connection string."""
+        return "db://test"
+
+    @registry.resource("item://{id}", name="Item", description="Item by id")
+    async def get_item(id: str, db: Annotated[str, Depends(get_db)]) -> str:
+        """Return item using injected db connection."""
+        return f"{db}:{id}"
+
+    contents = await registry.read_resource("item://42")
+
+    assert contents.text == "db://test:42"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_resource_annotated_depends_receives_request_via_http_endpoint() -> None:
+    """An Annotated Depends dependency typed as Request receives the live request."""
+    registry = ResourceRegistry()
+
+    def get_api_key(request: Request) -> str:
+        """Return the API key header from the request."""
+        return request.headers["x-api-key"]
+
+    @registry.resource("key://{name}", name="Key", description="Key echo")
+    async def get_key(name: str, api_key: Annotated[str, Depends(get_api_key)]) -> str:
+        """Return the header value injected through the dependency."""
+        return f"{api_key}:{name}"
+
+    app = _make_app_with_resource_registry(registry)
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/mcp",
+            json=_rpc("resources/read", {"uri": "key://abc"}),
+            headers=_MCP_HEADERS,
+        )
+
+    assert resp.status_code == 200
+    assert resp.json()["result"]["contents"][0]["text"] == "test-key:abc"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("form", ["default", "annotated"])
+async def test_resource_depends_without_dependency_is_not_injected(form: str) -> None:
+    """Depends() with no dependency leaves the handler's own default in place."""
+    registry = ResourceRegistry()
+    marker = Depends()
+
+    if form == "default":
+
+        @registry.resource("svc://{name}", name="Svc", description="Service by name")
+        async def get_default(name: str, db: object = marker) -> str:
+            """Report whether the handler received its own default object."""
+            return f"{name}:{db is marker}"
+
+        expected = "x:True"
+    else:
+
+        @registry.resource("svc://{name}", name="Svc", description="Service by name")
+        async def get_annotated(name: str, db: Annotated[str, Depends()] = "fallback") -> str:
+            """Return the value the handler received for db."""
+            return f"{name}:{db}"
+
+        expected = "x:fallback"
+
+    contents = await registry.read_resource("svc://x")
+
+    assert contents.text == expected
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("form", ["default", "annotated"])
+async def test_resource_depends_value_overwrites_uri_variable(form: str) -> None:
+    """A resolved dependency value replaces a URI variable of the same name."""
+    registry = ResourceRegistry()
+
+    def get_user() -> str:
+        """Return a fixed user."""
+        return "alice"
+
+    if form == "default":
+
+        @registry.resource("acct://{user}", name="Acct", description="Account")
+        async def get_default(user: str = Depends(get_user)) -> str:
+            """Return the user the handler received."""
+            return user
+
+    else:
+
+        @registry.resource("acct://{user}", name="Acct", description="Account")
+        async def get_annotated(user: Annotated[str, Depends(get_user)]) -> str:
+            """Return the user the handler received."""
+            return user
+
+    contents = await registry.read_resource("acct://mallory")
+
+    assert contents.text == "alice"
 
 
 # ---------------------------------------------------------------------------

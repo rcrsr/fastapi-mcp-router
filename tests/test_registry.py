@@ -2115,3 +2115,202 @@ def test_json_text_log_escapes_forged_type_name(caplog: pytest.LogCaptureFixture
 
     assert "\n2026-12-03 INFO forged" not in caplog.text
     assert any("\\n2026-12-03 INFO forged" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "injected_kind", ["request", "request_optional", "request_annotated", "background", "background_optional"]
+)
+def test_tool_decorator_excludes_request_from_generated_schema(injected_kind: str):
+    """Request and BackgroundTasks params are injected, so they stay out of the generated schema."""
+    from fastapi import BackgroundTasks, Request
+
+    registry = MCPToolRegistry()
+
+    if injected_kind == "request":
+
+        async def handler(query: str, req: Request) -> str:
+            return query
+
+    elif injected_kind == "request_optional":
+
+        async def handler(query: str, req: Request | None = None) -> str:
+            return query
+
+    elif injected_kind == "request_annotated":
+
+        async def handler(query: str, req: Annotated[Request, "meta"]) -> str:
+            return query
+
+    elif injected_kind == "background":
+
+        async def handler(query: str, req: BackgroundTasks) -> str:
+            return query
+
+    else:
+
+        async def handler(query: str, req: BackgroundTasks | None = None) -> str:
+            return query
+
+    registry.tool()(handler)
+
+    definition = registry._tools["handler"]
+    schema = definition.input_schema
+    assert set(schema["properties"]) == {"query"}
+    assert "req" not in schema.get("required", [])
+    assert "req" not in definition.arguments_model.model_fields
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_injects_request_with_generated_schema():
+    """A Request passed to call_tool reaches a handler that uses the generated schema."""
+    from fastapi import Request
+
+    registry = MCPToolRegistry()
+    received: list[object] = []
+
+    @registry.tool()
+    async def handler(query: str, req: Request) -> str:
+        received.append(req)
+        return query
+
+    stand_in = cast(Request, object())
+    result = await registry.call_tool("handler", {"query": "q"}, request=stand_in, background_tasks=None)
+
+    assert received == [stand_in]
+    assert result is not None
+
+
+def _annotated_depends_handler_dep() -> str:
+    return "sync-user"
+
+
+async def _annotated_depends_async_dep() -> str:
+    return "async-user"
+
+
+@pytest.mark.unit
+def test_generate_schema_filters_annotated_depends_parameter():
+    """An ``Annotated[T, Depends(...)]`` parameter stays out of the generated schema."""
+    registry = MCPToolRegistry()
+
+    async def my_func(value: str, user: Annotated[str, Depends(lambda: "anon")]) -> str:
+        return value
+
+    schema = registry._generate_schema(my_func)
+    props = cast(dict[str, object], schema.get("properties", {}))
+    assert "value" in props
+    assert "user" not in props
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_resolves_annotated_depends():
+    """Sync, async and Request-taking dependencies in Annotated metadata are resolved."""
+    from fastapi import Request
+
+    registry = MCPToolRegistry()
+    stand_in = cast(Request, object())
+
+    def needs_request(request: Request) -> object:
+        return request
+
+    @registry.tool()
+    async def handler(
+        value: str,
+        sync_user: Annotated[str, Depends(_annotated_depends_handler_dep)],
+        async_user: Annotated[str, Depends(_annotated_depends_async_dep)],
+        seen: Annotated[object, Depends(needs_request)],
+    ) -> str:
+        assert seen is stand_in
+        return f"{value}:{sync_user}:{async_user}"
+
+    result = await registry.call_tool("handler", {"value": "v"}, request=stand_in, background_tasks=None)
+
+    assert "v:sync-user:async-user" in str(result)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_rejects_client_value_for_annotated_depends():
+    """A client-supplied value for an Annotated Depends parameter is invalid arguments."""
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def handler(value: str, user: Annotated[str, Depends(_annotated_depends_handler_dep)]) -> str:
+        return value
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.call_tool("handler", {"value": "v", "user": "mallory"}, request=None, background_tasks=None)
+
+    assert exc_info.value.code == -32602
+    assert "user: Extra inputs are not permitted" in exc_info.value.message
+
+
+@pytest.mark.unit
+def test_depends_marker_prefers_default_over_annotated():
+    """The default Depends wins over a Depends in Annotated metadata."""
+    from inspect import Parameter
+
+    from fastapi_mcp_router.registry import _depends_marker
+
+    default_marker = Depends(_annotated_depends_handler_dep)
+    annotated_marker = Depends(_annotated_depends_async_dep)
+    param = Parameter(
+        "user",
+        Parameter.POSITIONAL_OR_KEYWORD,
+        default=default_marker,
+        annotation=Annotated[str, annotated_marker],
+    )
+
+    assert _depends_marker(param) is default_marker
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind",
+    ["request", "background_tasks", "progress", "sampling", "tool_context", "depends_default", "depends_annotated"],
+)
+async def test_injected_parameters_are_excluded_from_schema(kind: str):
+    """A parameter is excluded from the client schema exactly when the call path injects it."""
+    from inspect import Parameter
+
+    from fastapi import BackgroundTasks, Request
+
+    from fastapi_mcp_router import ProgressCallback
+    from fastapi_mcp_router.registry import (
+        _NOT_INJECTED,
+        _UNMATCHED,
+        _framework_value,
+        _is_client_parameter,
+        _resolve_depends,
+    )
+    from fastapi_mcp_router.session import SamplingManager
+
+    default: object = None
+    annotation: object
+    if kind == "request":
+        annotation = Request
+    elif kind == "background_tasks":
+        annotation = BackgroundTasks
+    elif kind == "progress":
+        annotation = ProgressCallback
+    elif kind == "sampling":
+        annotation = SamplingManager
+    elif kind == "tool_context":
+        annotation = ToolContext
+    elif kind == "depends_default":
+        annotation = str
+        default = Depends(_annotated_depends_handler_dep)
+    else:
+        annotation = Annotated[str, Depends(_annotated_depends_handler_dep)]
+        default = Parameter.empty
+    param = Parameter("p", Parameter.POSITIONAL_OR_KEYWORD, default=default, annotation=annotation)
+
+    framework = _framework_value("t", param, None, None, None, None, None)
+    resolved = await _resolve_depends(param, None)
+    injected = framework is not _UNMATCHED or resolved is not _NOT_INJECTED
+
+    assert injected is not _is_client_parameter("p", param)

@@ -15,7 +15,7 @@ import re
 import types
 from collections.abc import AsyncGenerator, Callable
 from inspect import Parameter, Signature, iscoroutinefunction, signature
-from typing import Literal, TypeVar, get_args, get_origin, get_type_hints
+from typing import Annotated, Literal, TypeVar, get_args, get_origin, get_type_hints
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
@@ -227,16 +227,49 @@ _UNMATCHED = object()
 _NOT_INJECTED = object()
 
 
-def _is_depends_default(default: object) -> bool:
-    """Return True when a parameter default is a FastAPI ``Depends`` marker.
+def _is_injected_annotation(annotation: object) -> bool:
+    """Check if an annotation marks a parameter injected by the framework.
+
+    Matches Request, BackgroundTasks, SamplingManager and ToolContext, bare or
+    inside a union or ``Annotated``, plus ProgressCallback by identity. This is
+    the set ``_framework_value`` dispatches on.
 
     Args:
-        default: Parameter default value.
+        annotation: Type annotation to check
 
     Returns:
-        True if the default's class is named ``Depends``.
+        True if the parameter is injected rather than supplied by the client
     """
-    return hasattr(default, "__class__") and default.__class__.__name__ == "Depends"
+    from fastapi import BackgroundTasks, Request
+
+    return (
+        _is_type_or_contains_type(annotation, Request, "Request")
+        or _is_type_or_contains_type(annotation, BackgroundTasks, "BackgroundTasks")
+        or _is_progress_callback_annotation(annotation)
+        or _is_sampling_manager_annotation(annotation)
+        or _is_tool_context_annotation(annotation)
+    )
+
+
+def _depends_marker(param: Parameter) -> object | None:
+    """Return the FastAPI ``Depends`` marker declared on a parameter, if any.
+
+    The default wins over ``Annotated`` metadata; among metadata items the last
+    ``Depends`` wins. Only a top-level ``Annotated`` is inspected.
+
+    Args:
+        param: Inspected parameter.
+
+    Returns:
+        The marker whose class is named ``Depends``, or None.
+    """
+    if type(param.default).__name__ == "Depends":
+        return param.default
+    if get_origin(param.annotation) is Annotated:
+        for item in reversed(get_args(param.annotation)[1:]):
+            if type(item).__name__ == "Depends":
+                return item
+    return None
 
 
 def _is_client_parameter(param_name: str, param: Parameter) -> bool:
@@ -247,21 +280,17 @@ def _is_client_parameter(param_name: str, param: Parameter) -> bool:
         param: Inspected parameter.
 
     Returns:
-        False for self/cls, *args/**kwargs, Depends defaults, and parameters
-        injected at call time (ProgressCallback, SamplingManager, ToolContext).
+        False for self/cls, *args/**kwargs, Depends markers, and parameters
+        injected at call time (Request, BackgroundTasks, ProgressCallback,
+        SamplingManager, ToolContext).
     """
     if param_name in ("self", "cls"):
         return False
     if param.kind in (Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD):
         return False
-    if _is_depends_default(param.default):
+    if _depends_marker(param) is not None:
         return False
-    annotation = param.annotation
-    return not (
-        _is_progress_callback_annotation(annotation)
-        or _is_sampling_manager_annotation(annotation)
-        or _is_tool_context_annotation(annotation)
-    )
+    return not _is_injected_annotation(param.annotation)
 
 
 async def _noop_progress(current: int, total: int, message: str | None) -> None:
@@ -359,22 +388,26 @@ def _framework_value(
     return _UNMATCHED
 
 
-async def _resolve_depends_default(param: Parameter, request: object | None) -> object:
-    """Resolve a ``Depends()`` default by calling its dependency.
+async def _resolve_depends(param: Parameter, request: object | None) -> object:
+    """Resolve the parameter's Depends marker, whether default or Annotated metadata.
+
+    Precedence follows ``_depends_marker``: the default wins, then the last
+    Depends in the Annotated metadata.
 
     Args:
-        param: Parameter whose default may be a Depends marker.
+        param: Parameter whose default or Annotated metadata may hold a Depends marker.
         request: Optional FastAPI Request, passed to dependencies that take one.
 
     Returns:
-        The dependency's result, or the not-injected marker when the default is
-        not a Depends marker or has no dependency.
+        The dependency's result, or the not-injected marker when the parameter
+        has no marker or the marker has no dependency (``Depends()``).
     """
     from fastapi import Request
 
-    if not _is_depends_default(param.default):
+    marker = _depends_marker(param)
+    if marker is None:
         return _NOT_INJECTED
-    dependency_fn = param.default.dependency
+    dependency_fn = getattr(marker, "dependency", None)
     if dependency_fn is None:
         return _NOT_INJECTED
 
@@ -855,8 +888,8 @@ class MCPToolRegistry:
     def _build_arguments_model(self, func: types.FunctionType) -> type[BaseModel]:
         """Build the dynamic Pydantic model of a handler's client-supplied parameters.
 
-        Injected parameters (Depends, ProgressCallback, SamplingManager,
-        ToolContext) and *args/**kwargs are excluded. The model has no fields
+        Injected parameters (Depends, Request, BackgroundTasks,
+        ProgressCallback, SamplingManager, ToolContext) and *args/**kwargs are excluded. The model has no fields
         when the handler takes no client parameters.
 
         Args:
@@ -1398,7 +1431,7 @@ class MCPToolRegistry:
                 tool_context,
             )
             if value is _UNMATCHED:
-                value = await _resolve_depends_default(param, request)
+                value = await _resolve_depends(param, request)
             if value is not _NOT_INJECTED:
                 call_kwargs[param_name] = value
 

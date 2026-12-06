@@ -23,9 +23,9 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from inspect import iscoroutinefunction, signature
 from pathlib import Path
-from typing import get_args, get_origin
 
 from fastapi_mcp_router.exceptions import MCPError
+from fastapi_mcp_router.registry import _NOT_INJECTED, _resolve_depends
 from fastapi_mcp_router.types import Icon
 
 logger = logging.getLogger(__name__)
@@ -45,41 +45,6 @@ def _check_uri_length(uri: str) -> None:
     """
     if len(uri) > _MAX_URI_LENGTH:
         raise MCPError(code=-32602, message=f"Resource URI exceeds {_MAX_URI_LENGTH} characters")
-
-
-def _is_type_or_contains_type(annotation: object, target_type: type, type_name: str) -> bool:
-    """Check if annotation is target_type or contains it in a Union.
-
-    Handles direct types, Union types (X | Y), and Optional types (X | None).
-    Uses both identity check and string name comparison for robustness.
-
-    Args:
-        annotation: Type annotation to check
-        target_type: Type class to search for (e.g., Request)
-        type_name: Simple type name for string comparison (e.g., "Request")
-
-    Returns:
-        True if annotation matches target_type or contains it in a Union
-    """
-    # Direct type match
-    if annotation is target_type:
-        return True
-
-    # String name match (handles different import sources)
-    if hasattr(annotation, "__name__") and annotation.__name__ == type_name:
-        return True
-
-    # Check for Union types (X | Y or Optional[X])
-    origin = get_origin(annotation)
-    if origin is not None:
-        args = get_args(annotation)
-        for arg in args:
-            if arg is type(None):
-                continue
-            if _is_type_or_contains_type(arg, target_type, type_name):
-                return True
-
-    return False
 
 
 _DEFAULT_ALLOWED_EXTENSIONS = {".txt", ".md", ".json", ".yaml"}
@@ -873,45 +838,17 @@ async def _resolve_handler_dependencies(
     request: object,
     call_kwargs: dict[str, object],
 ) -> None:
-    """Resolve Depends() defaults of a resource handler into call_kwargs.
+    """Resolve Depends markers (default or Annotated) of a resource handler into call_kwargs.
 
     Args:
         defn: Resource definition containing the handler.
         request: Optional FastAPI Request, passed to dependencies that take one.
         call_kwargs: Keyword arguments to extend in place with resolved values.
     """
-    handler_sig = signature(defn.handler)
-    for param_name, param in handler_sig.parameters.items():
-        if not (hasattr(param.default, "__class__") and param.default.__class__.__name__ == "Depends"):
-            continue
-
-        dependency_fn = param.default.dependency
-        if dependency_fn is None:
-            continue
-
-        call_kwargs[param_name] = await _call_dependency(dependency_fn, request)
-
-
-async def _call_dependency(dependency_fn: Callable, request: object) -> object:
-    """Call a dependency function, passing the Request to parameters typed as one.
-
-    Args:
-        dependency_fn: Sync or async dependency callable.
-        request: Optional FastAPI Request.
-
-    Returns:
-        The dependency's result.
-    """
-    from fastapi import Request
-
-    dep_kwargs: dict[str, object] = {}
-    for dep_param_name, dep_param in signature(dependency_fn).parameters.items():
-        if request is not None and _is_type_or_contains_type(dep_param.annotation, Request, "Request"):
-            dep_kwargs[dep_param_name] = request
-
-    if iscoroutinefunction(dependency_fn):
-        return await dependency_fn(**dep_kwargs)
-    return dependency_fn(**dep_kwargs)
+    for param_name, param in signature(defn.handler).parameters.items():
+        value = await _resolve_depends(param, request)
+        if value is not _NOT_INJECTED:
+            call_kwargs[param_name] = value
 
 
 def _normalize_handler_result(result: object, uri: str, mime_type: str | None) -> ResourceContents:
