@@ -5,15 +5,29 @@ ProgressCallback, SamplingManager, ToolContext, ``Depends`` markers), keeps them
 out of generated schemas, and produces the values injected at call time.
 """
 
+import logging
 import types
-from collections.abc import Callable
-from inspect import Parameter, Signature, iscoroutinefunction, isroutine, signature
+from collections.abc import Callable, Generator, MutableMapping
+from contextlib import AsyncExitStack, contextmanager
+from dataclasses import replace
+from inspect import Parameter, Signature, isroutine, signature
 from typing import Annotated, Union, get_args, get_origin, get_type_hints
 
-from fastapi_mcp_router.exceptions import MCPError
+from fastapi import BackgroundTasks, Request
+from fastapi.dependencies.models import Dependant
+from fastapi.dependencies.utils import get_dependant, solve_dependencies
+from fastapi.params import Depends, File, Form
+from starlette.exceptions import HTTPException
+
+from fastapi_mcp_router.exceptions import MCPError, ToolError
 from fastapi_mcp_router.session import SamplingManager, ToolContext
 from fastapi_mcp_router.types import ProgressCallback
 
+logger = logging.getLogger(__name__)
+
+_MAX_ERROR_ENTRIES = 10
+_MAX_ERROR_ENTRY_CHARS = 200
+_STACK_SCOPE_KEYS = ("fastapi_inner_astack", "fastapi_function_astack")
 _UNION_ORIGINS = (Union, types.UnionType)
 _FRAMEWORK_MODULES = ("fastapi", "starlette", "fastapi_mcp_router")
 
@@ -237,21 +251,222 @@ def _resolved_signature(func: Callable) -> Signature:
     return sig.replace(parameters=parameters)
 
 
-def _check_dependencies(func_name: str, func: Callable) -> None:
-    """Fail at decoration time when a ``Depends()`` parameter has no usable dependency.
+class _DependsShim:
+    """Callable whose signature holds only a handler's ``Depends`` parameters.
 
-    Args:
-        func_name: Handler name, used in the error message.
-        func: Handler to inspect.
+    ``get_dependant`` reads the signature of its ``call``; this stands in for the
+    handler so client-supplied parameters never become request parameters.
+    """
+
+    def __init__(self, name: str, sig: Signature) -> None:
+        self.__name__ = name
+        self.__signature__ = sig
+
+    def __call__(self) -> None:
+        raise NotImplementedError("the dependency shim is solved, never called")
+
+
+def _depends_parameters(func_name: str, func: Callable) -> list[Parameter]:
+    """Return one keyword-only parameter per ``Depends``-marked handler parameter.
+
+    Each parameter carries its marker (default wins, then the last ``Annotated``
+    marker) with a bare ``Depends()`` resolved to the annotated class.
 
     Raises:
         ValueError: If a ``Depends()`` marker has no function and no callable annotation.
     """
+    params: list[Parameter] = []
     for param in _resolved_signature(func).parameters.values():
         try:
-            _dependency_for(param)
+            dependency_fn = _dependency_for(param)
         except ValueError as e:
             raise ValueError(f"{func_name}: {e}") from e
+        found = _depends_marker(param)
+        if dependency_fn is None or found is None or not isinstance(found[0], Depends):
+            continue
+        marker = replace(found[0], dependency=dependency_fn)
+        params.append(Parameter(param.name, Parameter.KEYWORD_ONLY, annotation=Annotated[object, marker]))
+    return params
+
+
+def _unsupported_parameter(dependant: Dependant) -> tuple[str, str] | None:
+    """Return the (name, kind) of the first request-bound parameter of a dependency, if any."""
+    for kind, fields in (("query", dependant.query_params), ("path", dependant.path_params)):
+        if fields:
+            return fields[0].name, kind
+    if dependant.body_params:
+        body = dependant.body_params[0]
+        info = body.field_info
+        kind = "file" if isinstance(info, File) else "form" if isinstance(info, Form) else "body"
+        return body.name, kind
+    if dependant.response_param_name:
+        return dependant.response_param_name, "Response"
+    if dependant.websocket_param_name:
+        return dependant.websocket_param_name, "WebSocket"
+    return None
+
+
+def _reject_unsupported_parameters(func_name: str, dependant: Dependant) -> None:
+    """Raise ValueError when any dependency in the tree reads request-bound data.
+
+    Raises:
+        ValueError: Naming the dependency, parameter and kind.
+    """
+    pending = list(dependant.dependencies)
+    while pending:
+        sub = pending.pop()
+        found = _unsupported_parameter(sub)
+        if found is not None:
+            label = getattr(sub.call, "__name__", repr(sub.call))
+            raise ValueError(
+                f"{func_name}: dependency {label!r} parameter {found[0]!r} is a {found[1]} parameter; "
+                "dependencies may only use Header, Cookie, Security, SecurityScopes, Request, "
+                "HTTPConnection, BackgroundTasks or nested Depends"
+            )
+        pending.extend(sub.dependencies)
+
+
+def _build_dependant(func_name: str, func: Callable) -> Dependant | None:
+    """Build the FastAPI dependency graph for a handler's ``Depends`` parameters.
+
+    Args:
+        func_name: Handler name, used in error messages.
+        func: Handler to inspect.
+
+    Returns:
+        A Dependant whose dependencies are keyed by parameter name, or None when
+        the handler has no ``Depends`` or ``Security`` parameter.
+
+    Raises:
+        ValueError: If a ``Depends()`` has no usable callable, a dependency reads
+            query, path, body, form, file, Response or WebSocket data, or FastAPI
+            rejects the graph (for example a scope conflict).
+    """
+    params = _depends_parameters(func_name, func)
+    if not params:
+        return None
+    try:
+        dependant = get_dependant(path="", call=_DependsShim(func_name, Signature(params)))
+    except Exception as e:
+        raise ValueError(f"{func_name}: invalid dependency graph: {e}") from e
+    _reject_unsupported_parameters(func_name, dependant)
+    return dependant
+
+
+@contextmanager
+def _installed_stack(scope: MutableMapping[str, object], stack: AsyncExitStack) -> Generator[None]:
+    """Install the stack under FastAPI's scope keys, restoring previous values on exit."""
+    absent = object()
+    previous = {key: scope.get(key, absent) for key in _STACK_SCOPE_KEYS}
+    for key in _STACK_SCOPE_KEYS:
+        scope[key] = stack
+    try:
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is absent:
+                scope.pop(key, None)
+            else:
+                scope[key] = value
+
+
+def _truncate(text: str, limit: int) -> str:
+    """Return text cut to limit characters, ending in "..." when shortened."""
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _join_capped(entries: list[str]) -> str:
+    """Join the first entries, each cut in length, with "; " and note how many were dropped."""
+    shown = [_truncate(entry, _MAX_ERROR_ENTRY_CHARS) for entry in entries[:_MAX_ERROR_ENTRIES]]
+    if len(entries) > _MAX_ERROR_ENTRIES:
+        shown.append(f"... and {len(entries) - _MAX_ERROR_ENTRIES} more")
+    return "; ".join(shown)
+
+
+def _validation_error(errors: list[object]) -> MCPError:
+    """Return the -32602 error for solver validation errors, capped in count and length."""
+    entries: list[str] = []
+    for err in errors:
+        if isinstance(err, dict):
+            loc = ".".join(str(part) for part in err.get("loc", ()))
+            msg = str(err.get("msg", "invalid"))
+            entries.append(f"{loc}: {msg}" if loc else msg)
+        else:
+            entries.append(str(err))
+    return MCPError(code=-32602, message="Dependency validation failed: " + _join_capped(entries))
+
+
+def _http_exception_error(e: HTTPException) -> MCPError:
+    """Return the -32602 error for an HTTPException below 500, carrying its status."""
+    if isinstance(e.detail, str):
+        message = e.detail
+    else:
+        message = "Dependency validation failed: " + _truncate(str(e.detail), _MAX_ERROR_ENTRY_CHARS)
+    return MCPError(code=-32602, message=message, data={"status": e.status_code})
+
+
+def _dependency_failure(dependant: Dependant, e: Exception) -> MCPError:
+    """Log a dependency failure and return the generic -32603 error."""
+    logger.error(
+        "Dependency solve for %.80r failed: %s",
+        getattr(dependant.call, "__name__", "dependency"),
+        type(e).__name__,
+        exc_info=True,
+    )
+    return MCPError(code=-32603, message="Dependency failed")
+
+
+async def _solve_handler_dependencies(
+    dependant: Dependant,
+    request: Request | None,
+    background_tasks: BackgroundTasks | None,
+    stack: AsyncExitStack,
+) -> dict[str, object]:
+    """Solve a handler's dependencies and return the values keyed by parameter name.
+
+    Args:
+        dependant: Graph from ``_build_dependant``.
+        request: The request; None solves against an empty HTTP scope with no app.
+        background_tasks: Tasks object handed to dependencies that take one.
+        stack: Owns generator dependencies; the caller closes it.
+
+    Returns:
+        The solved values.
+
+    Raises:
+        MCPError: -32602 for validation errors and HTTPException below 500;
+            -32603 for HTTPException from 500 and any other Exception.
+        ToolError: Passed through from a dependency.
+    """
+    active = (
+        request
+        if request is not None
+        else Request({"type": "http", "method": "GET", "path": "/", "headers": [], "query_string": b""})
+    )
+    try:
+        app = active.scope.get("app")
+        provider = app if getattr(app, "dependency_overrides", None) is not None else None
+        with _installed_stack(active.scope, stack):
+            solved = await solve_dependencies(
+                request=active,
+                dependant=dependant,
+                background_tasks=background_tasks,
+                dependency_overrides_provider=provider,
+                dependency_cache={},
+                async_exit_stack=stack,
+                embed_body_fields=False,
+            )
+    except (ToolError, MCPError):
+        raise
+    except HTTPException as e:
+        if e.status_code < 500:
+            raise _http_exception_error(e) from e
+        raise _dependency_failure(dependant, e) from e
+    except Exception as e:
+        raise _dependency_failure(dependant, e) from e
+    if solved.errors:
+        raise _validation_error(list(solved.errors))
+    return solved.values
 
 
 def _is_client_parameter(param_name: str, param: Parameter) -> bool:
@@ -279,11 +494,12 @@ async def _noop_progress(current: int, total: int, message: str | None) -> None:
     """Accept progress reports and discard them."""
 
 
-def _request_value(name: str, param: Parameter, request: object | None) -> object:
+def _request_value(kind: str, name: str, param: Parameter, request: object | None) -> object:
     """Return the value to inject for a Request-typed parameter.
 
     Args:
-        name: Tool name, used in the error message.
+        kind: Handler kind ("Tool" or "Prompt"), used in the error message.
+        name: Handler name, used in the error message.
         param: Request-typed parameter.
         request: Optional FastAPI Request.
 
@@ -298,7 +514,7 @@ def _request_value(name: str, param: Parameter, request: object | None) -> objec
     if param.default is Parameter.empty:
         raise MCPError(
             code=-32603,
-            message=f"Tool {name} requires Request but none provided",
+            message=f"{kind} {name} requires Request but none provided",
         )
     return _NOT_INJECTED
 
@@ -358,7 +574,7 @@ def _framework_value(
 
     annotation = param.annotation
     if _is_type_or_contains_type(annotation, Request, "Request"):
-        return _request_value(name, param, request)
+        return _request_value("Tool", name, param, request)
     if _is_type_or_contains_type(annotation, BackgroundTasks, "BackgroundTasks"):
         return background_tasks if background_tasks is not None else _NOT_INJECTED
     if _is_progress_callback_annotation(annotation):
@@ -368,36 +584,3 @@ def _framework_value(
     if _is_tool_context_annotation(annotation):
         return tool_context if tool_context is not None else ToolContext()
     return _UNMATCHED
-
-
-async def _resolve_depends(param: Parameter, request: object | None) -> object:
-    """Resolve the parameter's Depends marker, whether default or Annotated metadata.
-
-    Precedence follows ``_depends_marker``: the default wins, then the last
-    Depends in the Annotated metadata.
-
-    Args:
-        param: Parameter whose default or Annotated metadata may hold a Depends marker.
-        request: Optional FastAPI Request, passed to dependencies that take one.
-
-    Returns:
-        The dependency's result, or the not-injected marker when the parameter
-        has no marker.
-
-    Raises:
-        ValueError: If ``Depends()`` has no function and no callable annotation.
-    """
-    from fastapi import Request
-
-    dependency_fn = _dependency_for(param)
-    if dependency_fn is None:
-        return _NOT_INJECTED
-
-    dep_kwargs: dict[str, object] = {}
-    for dep_param_name, dep_param in _resolved_signature(dependency_fn).parameters.items():
-        if request is not None and _is_type_or_contains_type(dep_param.annotation, Request, "Request"):
-            dep_kwargs[dep_param_name] = request
-
-    if iscoroutinefunction(dependency_fn):
-        return await dependency_fn(**dep_kwargs)
-    return dependency_fn(**dep_kwargs)

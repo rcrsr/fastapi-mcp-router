@@ -96,7 +96,7 @@ The registry auto-injects several FastAPI and MCP types when they appear in a to
 | `ProgressCallback` | MCP types | Injected for progress reporting (no-op in stateless) |
 | `SamplingManager` | MCP session | Injected for server-to-client LLM sampling |
 | `ToolContext` | MCP request | Injected handle for progress, logging, sampling, and elicitation |
-| `Depends(fn)` / `Annotated[T, Depends(fn)]` | FastAPI | Calls `fn` at call time and passes it `Request` if it asks for one (see limits below) |
+| `Depends(fn)` / `Annotated[T, Depends(fn)]` | FastAPI | Solved by FastAPI's dependency solver at call time (see [Dependencies](#dependencies)) |
 
 These parameters are excluded from the generated JSON Schema. The LLM client never sees them.
 
@@ -121,20 +121,61 @@ async def process(
     return {"result": data.upper()}
 ```
 
-**Known limits:**
+### Dependencies
 
-- **`Depends()` is not FastAPI's resolver:** The router calls the dependency function directly. It does not run `yield` teardown, resolve nested `Depends()`, apply `app.dependency_overrides`, or handle `Header()` or the scopes of `Security()` ([#82](https://github.com/rcrsr/fastapi-mcp-router/issues/82)).
-- **Dependencies take `Request` only:** The router passes a dependency its `Request` parameter and nothing else; a dependency that takes `BackgroundTasks` or a nested `Depends()` is called without it and fails with `-32603`.
+The router builds each tool's `Depends()` graph at registration and solves it with FastAPI's own solver on every call. FastAPI 0.121.0 or later is required.
 
-For a database session, open it in the tool body instead of using a `yield` dependency:
+**Supported:**
+
+- **Sync and async dependencies:** A sync dependency runs in the threadpool.
+- **`yield` dependencies:** Teardown runs after the call (see lifetime below).
+- **Nested `Depends()`:** A dependency can depend on others; one call solves a shared dependency once.
+- **`app.dependency_overrides`:** Overrides on the app that serves the request apply.
+- **Dependency parameters:** A dependency can take `Request`, `HTTPConnection`, `BackgroundTasks`, `SecurityScopes`, `Header()`, `Cookie()`, `Security()`, and nested `Depends()`.
+
+**Lifetime:** Each call owns one exit stack, and `yield` dependencies are torn down when it closes. `Depends(scope="function")` and `Depends(scope="request")` both mean "this call".
+
+| Call | The stack closes |
+|------|------------------|
+| Plain tool | When the handler returns or raises |
+| Generator tool, collected | After the router collects the items |
+| Generator tool, `call_tool(stateful=True)` | When the returned generator ends: it is exhausted, raises, or is closed. The generator exit exception reaches the dependency |
+| Task | When the detached handler ends, after the HTTP response (the stack lives in the task's runner) |
+| `2026-07-28` input rounds | Once per round; see [Rules on 2026-07-28 requests](tool-context.md#rules-on-2026-07-28-requests) |
+
+A `call_tool(stateful=True)` caller must exhaust or close the generator (`aclose()`) in the task that called `call_tool`. Closing it from another task, or never, leaves the dependency open.
+
+**Errors while solving:** The mapping is the same for tools, resources, and prompts. It is a JSON-RPC error on every protocol version, never an `isError` result.
+
+| Failure | Result |
+|---------|--------|
+| Solver validation error, such as a missing `Header()` | `-32602` "Dependency validation failed: `<loc>: <msg>`; ...", at most 10 entries of 200 characters each, then "... and N more" |
+| `HTTPException` with status below 500 | `-32602` with `data={"status": <code>}`; the message is `detail` when it is a string |
+| `HTTPException` with status 500 or above, or any other exception | `-32603` "Dependency failed"; the details go to the server log only |
+| `ToolError`, `MCPError`, or a `BaseException` such as cancellation | Passed through unchanged |
+
+A passed-through dependency `ToolError` is an `isError` result on `tools/call`, and a JSON-RPC `-32603` "Internal error" on `resources/read` and `prompts/get`. A `ToolError` from a resource or prompt handler is `-32603` "Resource handler failed" or "Prompt handler failed", with the details in the server log. On tools, errors from the handler and from `yield` teardown keep their usual handling. On resources and prompts, an exception from a `yield` teardown, `ToolError` included, is also `-32603` "Resource handler failed" or "Prompt handler failed"; an `MCPError` or `BaseException` from the handler or a teardown passes through.
+
+**Limits:**
+
+- **No request data in dependencies:** A parameter in a dependency with no marker is a query parameter to FastAPI. Registration raises `ValueError` for a dependency that reads query, path, body, form, file, `Response`, or `WebSocket` data. A default does not help, because a plain parameter with a default is still a query parameter and is rejected; take the value from a nested `Depends()`, `Header()` or `Cookie()`, or use a constant or closure inside the dependency.
+- **`Header()` on the handler:** A `Header()` directly on a handler parameter is not read from the request and stays unsupported. Put it in a dependency, or read `request.headers`.
+- **Request needed:** Pass a Starlette `Request` or `None` to `call_tool`, `read_resource`, and `get_prompt`. With `None`, dependencies solve against an empty request: no headers, no app, no overrides. Any other object fails with `-32603` "Dependency failed".
+- **`BackgroundTasks`:** For `tools/call`, `resources/read`, and `prompts/get`, the router passes the request's `BackgroundTasks` to dependencies, which Starlette runs after the response stream ends. A task added after the response is sent never runs. Tasks added from a `yield` teardown, which runs before the response stream ends, do run.
+
+For a database session, use a `yield` dependency:
 
 ```python
-@mcp.tool()
-async def get_order(order_id: int) -> dict:
-    """Fetch one order."""
+async def get_db():
     async with session_factory() as db:
-        order = await db.get(Order, order_id)
-        return {"id": order.id, "status": order.status}
+        yield db
+
+
+@mcp.tool()
+async def get_order(order_id: int, db=Depends(get_db)) -> dict:
+    """Fetch one order."""
+    order = await db.get(Order, order_id)
+    return {"id": order.id, "status": order.status}
 ```
 
 ## Content Blocks

@@ -1,10 +1,13 @@
 """Tests for FastAPI BackgroundTasks parameter injection in MCP tools."""
 
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from typing import Annotated
+
 import pytest
-from fastapi import BackgroundTasks, FastAPI, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Request
 from fastapi.testclient import TestClient
 
-from fastapi_mcp_router import MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router import MCPToolRegistry, PromptRegistry, ResourceRegistry, create_mcp_router, injection
 
 
 @pytest.fixture
@@ -266,3 +269,70 @@ def test_tool_with_background_tasks_auto_schema(registry: MCPToolRegistry, clien
     assert response.status_code == 200
     assert "result" in response.json()
     assert "task-auto" in tasks_executed
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("method", "params"),
+    [
+        ("tools/call", {"name": "probe", "arguments": {}}),
+        ("resources/read", {"uri": "probe://x"}),
+        ("prompts/get", {"name": "probe", "arguments": {}}),
+    ],
+)
+def test_yield_dependency_background_tasks_run_on_every_surface(
+    monkeypatch: pytest.MonkeyPatch, method: str, params: dict[str, object]
+) -> None:
+    """A yield dependency's BackgroundTasks run its setup and teardown tasks on tools, resources, and prompts."""
+    # Arrange
+    ran: list[str] = []
+    seen: list[object] = []
+    real_solve: Callable[..., Awaitable[object]] = injection.solve_dependencies
+
+    async def spy(**kwargs: object) -> object:
+        seen.append(kwargs["background_tasks"])
+        return await real_solve(**kwargs)
+
+    monkeypatch.setattr(injection, "solve_dependencies", spy)
+
+    def record(label: str) -> None:
+        ran.append(label)
+
+    async def dep(background_tasks: BackgroundTasks) -> AsyncGenerator[str]:
+        background_tasks.add_task(record, "setup")
+        yield "value"
+        background_tasks.add_task(record, "teardown")
+
+    registry = MCPToolRegistry()
+    resources = ResourceRegistry()
+    prompts = PromptRegistry()
+
+    @registry.tool(input_schema={"type": "object", "properties": {}})
+    async def probe(value: Annotated[str, Depends(dep)]) -> dict[str, str]:
+        return {"value": value}
+
+    @resources.resource("probe://{item}")
+    async def read_probe(item: str, value: Annotated[str, Depends(dep)]) -> str:
+        return value
+
+    @prompts.prompt(name="probe")
+    async def probe_prompt(value: Annotated[str, Depends(dep)]) -> list[dict]:
+        return [{"role": "user", "content": value}]
+
+    app = FastAPI()
+    app.include_router(create_mcp_router(registry, resource_registry=resources, prompt_registry=prompts), prefix="/mcp")
+    client = TestClient(app)
+
+    # Act
+    response = client.post(
+        "/mcp",
+        headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"},
+        json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+    )
+
+    # Assert
+    assert response.status_code == 200
+    assert "result" in response.json()
+    assert ran == ["setup", "teardown"]
+    assert len(seen) == 1
+    assert isinstance(seen[0], BackgroundTasks)

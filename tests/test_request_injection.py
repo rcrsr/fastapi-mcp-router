@@ -4,7 +4,7 @@ import json
 from typing import Annotated
 
 import pytest
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, Header, Request
 from fastapi.testclient import TestClient
 
 from fastapi_mcp_router import MCPToolRegistry, create_mcp_router
@@ -455,3 +455,69 @@ def test_tool_with_annotated_depends_kwargs_overwrites_client_value(registry: MC
     assert "error" not in data
     result = json.loads(data["result"]["content"][0]["text"])
     assert result == {"message": "hello", "user": "alice"}
+
+
+def _call_2025_11_25(client: TestClient, name: str, headers: dict[str, str]) -> dict:
+    """Post a tools/call on protocol 2025-11-25 and return the decoded JSON-RPC response."""
+    response = client.post(
+        "/mcp",
+        headers={"MCP-Protocol-Version": "2025-11-25", **headers},
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": {}}},
+    )
+    assert response.status_code == 200
+    return response.json()
+
+
+@pytest.mark.integration
+def test_tool_depends_uses_app_dependency_overrides(app: FastAPI, registry: MCPToolRegistry, client: TestClient):
+    """app.dependency_overrides replaces a dependency used by a tool."""
+
+    def real_dep() -> str:
+        return "real"
+
+    def fake_dep() -> str:
+        return "fake"
+
+    @registry.tool()
+    async def overridden(got: Annotated[str, Depends(real_dep)]) -> str:
+        return got
+
+    app.dependency_overrides[real_dep] = fake_dep
+
+    data = _call_2025_11_25(client, "overridden", {"X-API-Key": "k"})
+
+    assert data["result"]["content"][0]["text"] == "fake"
+
+
+@pytest.mark.integration
+def test_tool_depends_header_reads_request_header(registry: MCPToolRegistry, client: TestClient):
+    """Header() inside a dependency reads the header of the HTTP request."""
+
+    def tenant(x_tenant: Annotated[str, Header()]) -> str:
+        return x_tenant
+
+    @registry.tool()
+    async def whoami(got: Annotated[str, Depends(tenant)]) -> str:
+        return got
+
+    data = _call_2025_11_25(client, "whoami", {"X-API-Key": "k", "X-Tenant": "acme"})
+
+    assert data["result"]["content"][0]["text"] == "acme"
+
+
+@pytest.mark.integration
+def test_tool_depends_missing_header_is_invalid_params_json_rpc_error(registry: MCPToolRegistry, client: TestClient):
+    """A missing required Header() is a -32602 JSON-RPC error at HTTP 200, not an isError result."""
+
+    def tenant(x_tenant: Annotated[str, Header()]) -> str:
+        return x_tenant
+
+    @registry.tool()
+    async def whoami(got: Annotated[str, Depends(tenant)]) -> str:
+        return got
+
+    data = _call_2025_11_25(client, "whoami", {"X-API-Key": "k"})
+
+    assert "result" not in data
+    assert data["error"]["code"] == -32602
+    assert data["error"]["message"].startswith("Dependency validation failed: ")

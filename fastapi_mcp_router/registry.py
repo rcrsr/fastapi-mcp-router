@@ -14,23 +14,27 @@ import logging
 import re
 import types
 from collections.abc import AsyncGenerator, Callable
+from contextlib import AsyncExitStack, aclosing
 from inspect import Parameter, Signature, iscoroutinefunction
-from typing import Literal, TypeVar, get_args, get_origin, get_type_hints
+from typing import Literal, TypeVar, cast, get_args, get_origin, get_type_hints
 
+from fastapi import BackgroundTasks, Request
+from fastapi.dependencies.models import Dependant
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from fastapi_mcp_router.exceptions import MCPError, ToolError, _InvalidToolArguments
 from fastapi_mcp_router.injection import (
     _NOT_INJECTED,
     _UNMATCHED,
-    _check_dependencies,
+    _build_dependant,
     _depends_marker,
     _framework_value,
     _is_client_parameter,
     _is_injected_annotation,
     _is_tool_context_annotation,
-    _resolve_depends,
+    _join_capped,
     _resolved_signature,
+    _solve_handler_dependencies,
 )
 from fastapi_mcp_router.types import (
     Icon,
@@ -57,13 +61,15 @@ def _unknown_tool_error(name: str) -> MCPError:
     return MCPError(code=-32602, message=f"Tool not found: {name}")
 
 
-_MAX_ERROR_ENTRIES = 10
-_MAX_ERROR_ENTRY_CHARS = 200
+async def _generator_owning_stack(gen: AsyncGenerator[dict], stack: AsyncExitStack) -> AsyncGenerator[dict]:
+    """Yield from a stateful generator tool, closing its dependency stack when it ends.
 
-
-def _truncate(text: str, limit: int) -> str:
-    """Return text cut to limit characters, ending in "..." when shortened."""
-    return text if len(text) <= limit else text[: limit - 3] + "..."
+    The stack exits with the generator's own exit exception (the handler's error,
+    or GeneratorExit when the consumer closes early), so a yield dependency sees it.
+    """
+    async with stack, aclosing(gen):
+        async for item in gen:
+            yield item
 
 
 def _json_text(value: object) -> str:
@@ -214,6 +220,8 @@ class ToolDefinition:
             signature that call_tool validates arguments against. Non-None for
             every generated-schema tool (including tools without parameters),
             None for tools registered with a user-supplied input_schema.
+        dependant: FastAPI dependency graph of the handler's ``Depends``
+            parameters, solved on every call. None when the handler has none.
     """
 
     name: str
@@ -228,6 +236,7 @@ class ToolDefinition:
     mcp_headers: dict[str, str]
     arguments_model: type[BaseModel] | None
     task_support: str
+    dependant: Dependant | None
 
     def __init__(
         self,
@@ -243,6 +252,7 @@ class ToolDefinition:
         mcp_headers: dict[str, str] | None = None,
         arguments_model: type[BaseModel] | None = None,
         task_support: str = "forbidden",
+        dependant: Dependant | None = None,
     ) -> None:
         """Initialize tool definition.
 
@@ -259,6 +269,7 @@ class ToolDefinition:
             mcp_headers: Mapping of input property name to x-mcp-header name
             arguments_model: Internal params model used to validate call arguments
             task_support: Task augmentation support: "forbidden", "optional" or "required"
+            dependant: FastAPI dependency graph of the handler's Depends parameters
         """
         self.name = name
         self.description = description
@@ -272,6 +283,7 @@ class ToolDefinition:
         self.mcp_headers = mcp_headers or {}
         self.arguments_model = arguments_model
         self.task_support = task_support
+        self.dependant = dependant
 
 
 class MCPToolRegistry:
@@ -483,7 +495,7 @@ class MCPToolRegistry:
                     f"Tool {func.__name__}: task_support={task_support!r} requires a ToolContext parameter"
                 )
 
-            _check_dependencies(func.__name__, func)
+            dependant = _build_dependant(func.__name__, func)
 
             tool_name = name or func.__name__
             tool_description = description or (func.__doc__ or "").strip()
@@ -528,6 +540,7 @@ class MCPToolRegistry:
                 mcp_headers=mcp_headers,
                 arguments_model=arguments_model,
                 task_support=task_support,
+                dependant=dependant,
             )
 
             return func
@@ -1006,33 +1019,20 @@ class MCPToolRegistry:
         try:
             sig = _resolved_signature(tool.handler)
             validated = self._validate_arguments(tool, sig, arguments)
-            call_kwargs = await self._inject_parameters(
-                name, sig, validated, request, background_tasks, progress_callback, sampling_manager, tool_context
-            )
+            inject = (request, background_tasks, progress_callback, sampling_manager, tool_context)
+            if tool.dependant is None:
+                return await self._run_tool(tool, sig, validated, {}, stateful, inject)
 
-            # Bind before invoking so argument mismatches are told apart from
-            # TypeErrors raised by the tool body, on every path including generators.
-            try:
-                sig.bind(**call_kwargs)
-            except TypeError as e:
-                raise _InvalidToolArguments(f"Invalid arguments: {e}") from e
-
-            if tool.is_generator:
-                if stateful:
-                    return tool.handler(**call_kwargs)
-                collected = await self._collect_generator(tool.handler(**call_kwargs), name)
-                if tool.output_schema is not None:
-                    return _structured_result(collected)
-                return collected
-
-            result = await tool.handler(**call_kwargs)
-
-            # When output_schema is set, return structured content alongside
-            # backward-compatible text content (MCP 2025-06-18 structuredContent field).
-            if tool.output_schema is not None:
-                return _structured_result(result)
-
-            return result
+            # One exit stack per call owns generator dependencies: it closes when the
+            # handler ends, or, for a stateful generator, when that generator ends.
+            async with AsyncExitStack() as stack:
+                solved = await _solve_handler_dependencies(
+                    tool.dependant, cast(Request | None, request), cast(BackgroundTasks | None, background_tasks), stack
+                )
+                result = await self._run_tool(tool, sig, validated, solved, stateful, inject)
+                if stateful and tool.is_generator:
+                    return _generator_owning_stack(cast(AsyncGenerator[dict], result), stack.pop_all())
+                return result
         except ToolError:
             # Re-raise ToolError without wrapping
             # Let router handler convert to isError: true response
@@ -1043,6 +1043,70 @@ class MCPToolRegistry:
         except Exception as e:
             logger.error("Tool %.80r execution failed: %s", name, type(e).__name__, exc_info=True)
             raise MCPError(code=-32603, message="Tool execution failed") from e
+
+    async def _run_tool(
+        self,
+        tool: ToolDefinition,
+        sig: Signature,
+        validated: dict[str, object],
+        solved: dict[str, object],
+        stateful: bool,
+        inject: tuple[object | None, object | None, object | None, object | None, object | None],
+    ) -> object:
+        """Inject parameters, bind them and run the handler.
+
+        Args:
+            tool: Tool to run.
+            sig: Signature of the tool handler.
+            validated: Validated client arguments.
+            solved: Solved dependency values keyed by parameter name.
+            stateful: Return a generator handler's raw generator instead of collecting it.
+            inject: Request, background tasks, progress callback, sampling manager
+                and tool context, in that order.
+
+        Returns:
+            The tool result, structured when the tool has an output_schema; the
+            raw generator for a stateful generator tool.
+
+        Raises:
+            _InvalidToolArguments: If the final arguments do not bind to the signature.
+        """
+        request, background_tasks, progress_callback, sampling_manager, tool_context = inject
+        call_kwargs = self._inject_parameters(
+            tool.name,
+            sig,
+            validated,
+            solved,
+            request,
+            background_tasks,
+            progress_callback,
+            sampling_manager,
+            tool_context,
+        )
+
+        # Bind before invoking so argument mismatches are told apart from
+        # TypeErrors raised by the tool body, on every path including generators.
+        try:
+            sig.bind(**call_kwargs)
+        except TypeError as e:
+            raise _InvalidToolArguments(f"Invalid arguments: {e}") from e
+
+        if tool.is_generator:
+            if stateful:
+                return tool.handler(**call_kwargs)
+            collected = await self._collect_generator(tool.handler(**call_kwargs), tool.name)
+            if tool.output_schema is not None:
+                return _structured_result(collected)
+            return collected
+
+        result = await tool.handler(**call_kwargs)
+
+        # When output_schema is set, return structured content alongside
+        # backward-compatible text content (MCP 2025-06-18 structuredContent field).
+        if tool.output_schema is not None:
+            return _structured_result(result)
+
+        return result
 
     def _validate_arguments(
         self,
@@ -1089,10 +1153,7 @@ class MCPToolRegistry:
         if not has_var_keyword:
             entries.extend(f"{key}: Extra inputs are not permitted" for key in unknown)
         if entries:
-            shown = [_truncate(entry, _MAX_ERROR_ENTRY_CHARS) for entry in entries[:_MAX_ERROR_ENTRIES]]
-            if len(entries) > _MAX_ERROR_ENTRIES:
-                shown.append(f"... and {len(entries) - _MAX_ERROR_ENTRIES} more")
-            raise _InvalidToolArguments("Invalid arguments: " + "; ".join(shown))
+            raise _InvalidToolArguments("Invalid arguments: " + _join_capped(entries))
 
         validated: dict[str, object] = {}
         if instance is not None:
@@ -1101,11 +1162,12 @@ class MCPToolRegistry:
             validated.update({key: arguments[key] for key in unknown})
         return validated
 
-    async def _inject_parameters(
+    def _inject_parameters(
         self,
         name: str,
         sig: Signature,
         arguments: dict[str, object],
+        solved: dict[str, object],
         request: object | None,
         background_tasks: object | None,
         progress_callback: object | None,
@@ -1123,6 +1185,7 @@ class MCPToolRegistry:
             name: Tool name, used in error messages.
             sig: Inspected signature of the tool handler (from inspect.signature).
             arguments: Raw arguments dict from the MCP call.
+            solved: Solved dependency values keyed by parameter name.
             request: Optional FastAPI Request to inject into Request-typed params.
             background_tasks: Optional FastAPI BackgroundTasks to inject.
             progress_callback: Optional ProgressCallback to inject; a no-op is
@@ -1152,7 +1215,7 @@ class MCPToolRegistry:
                 tool_context,
             )
             if value is _UNMATCHED:
-                value = await _resolve_depends(param, request)
+                value = solved.get(param_name, _NOT_INJECTED)
             if value is not _NOT_INJECTED:
                 call_kwargs[param_name] = value
             elif _depends_marker(param) is not None or _is_injected_annotation(param.annotation):
@@ -1184,12 +1247,13 @@ class MCPToolRegistry:
         """
         results: list[dict] = []
         try:
-            async for item in gen:
-                if not isinstance(item, dict):
-                    raise ToolError(
-                        message=f"Generator yielded non-dict value: {type(item).__name__}",
-                    )
-                results.append(item)
+            async with aclosing(gen):
+                async for item in gen:
+                    if not isinstance(item, dict):
+                        raise ToolError(
+                            message=f"Generator yielded non-dict value: {type(item).__name__}",
+                        )
+                    results.append(item)
         except ToolError:
             raise
         except Exception as e:

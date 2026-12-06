@@ -643,7 +643,7 @@ class _MethodsRuntime(_TasksRuntime):
         logger.info("Handling resources/read request")
         registry = self._require_resources(call.method)
         uri = call.params.get("uri", "") if call.params else ""
-        contents = await registry.read_resource(str(uri), request=call.request)
+        contents = await registry.read_resource(str(uri), request=call.request, background_tasks=call.background_tasks)
         return {
             "contents": [
                 {
@@ -675,10 +675,22 @@ class _MethodsRuntime(_TasksRuntime):
         if call.protocol_version in _STATELESS_PROTOCOL_VERSIONS:
 
             async def _get_prompt(context: ToolContext, _progress: object | None) -> dict[str, object]:
-                return {"messages": await registry.get_prompt(str(prompt_name), prompt_args, context=context)}
+                return {
+                    "messages": await registry.get_prompt(
+                        str(prompt_name),
+                        prompt_args,
+                        context=context,
+                        request=call.request,
+                        background_tasks=call.background_tasks,
+                    )
+                }
 
             return await self._run_with_input_requests("prompts/get", call.params, call.caller, None, _get_prompt)
-        return {"messages": await registry.get_prompt(str(prompt_name), prompt_args)}
+        return {
+            "messages": await registry.get_prompt(
+                str(prompt_name), prompt_args, request=call.request, background_tasks=call.background_tasks
+            )
+        }
 
     async def _handle_logging_set_level(self, call: _MethodCall) -> dict | Response:
         """Set the session's log level (stateful mode only)."""

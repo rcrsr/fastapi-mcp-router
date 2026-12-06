@@ -571,15 +571,15 @@ async MCPToolRegistry.call_tool(
 ) -> object
 ```
 
-Executes a registered tool with dependency injection.
+Executes a registered tool with dependency injection. `Depends()` parameters go through FastAPI's solver; see [Dependencies](tools.md#dependencies).
 
 | Parameter | Description |
 |-----------|-------------|
 | `name` | Tool name to execute |
 | `arguments` | Arguments matching the input schema |
-| `request` | FastAPI Request for injection |
+| `request` | Starlette `Request` for injection and for solving dependencies, or `None` (dependencies solve against an empty request) |
 | `background_tasks` | FastAPI BackgroundTasks for injection |
-| `stateful` | Return raw AsyncGenerator for streaming tools |
+| `stateful` | Return raw AsyncGenerator for streaming tools. With dependencies, the caller must exhaust or close it in the calling task; its `yield` dependencies tear down then |
 | `progress_callback` | ProgressCallback for progress injection |
 | `sampling_manager` | SamplingManager for sampling injection |
 | `tool_context` | ToolContext for per-request context injection |
@@ -589,6 +589,8 @@ Executes a registered tool with dependency injection.
 **Raises:**
 - `MCPError(-32602)` — tool not found
 - `MCPError(-32602)` — invalid arguments (the router maps this to an `isError` result on protocol versions 2025-11-25 and later)
+- `MCPError(-32602)` — dependency validation error or `HTTPException` below 500; always a JSON-RPC error
+- `MCPError(-32603)` — "Dependency failed" for any other dependency failure
 - `ToolError` — structured result is not JSON-serializable
 - `MCPError(-32603)` — execution failure
 - `ToolError` — re-raised from tool (business logic)
@@ -652,10 +654,21 @@ Returns provider resources and function-based resources with static URIs. Handle
 #### read_resource()
 
 ```python
-async ResourceRegistry.read_resource(uri: str) -> ResourceContents
+async ResourceRegistry.read_resource(
+    uri: str,
+    request: object | None = None,
+    background_tasks: object | None = None,
+) -> ResourceContents
 ```
 
-Dispatches to the matching handler or provider. Returns `ResourceContents`. Raises `MCPError(-32602)` when the URI is longer than 2,048 characters; `resources/subscribe`, `resources/unsubscribe`, and `subscriptions/listen` `resourceSubscriptions` apply the same cap.
+Dispatches to the matching handler or provider. Returns `ResourceContents`. `request` is passed to the dependency solver for the handler's `Depends()` parameters (a Starlette `Request` or `None`; see [Dependencies](tools.md#dependencies)), and `background_tasks` goes to dependencies that take `BackgroundTasks`. Neither is injected into a handler parameter directly.
+
+**Raises:**
+- `MCPError(-32602)` — the URI is longer than 2,048 characters, or no handler or provider matches; `resources/subscribe`, `resources/unsubscribe`, and `subscriptions/listen` `resourceSubscriptions` apply the same cap
+- `MCPError(-32602)` — dependency validation error or `HTTPException` below 500
+- `MCPError(-32603)` — "Dependency failed" for any other dependency failure
+- `MCPError(-32603)` — "Resource handler failed" when the handler or a `yield` teardown raises, `ToolError` included; the details go to the server log
+- `ToolError` or `MCPError` raised by a dependency while it is solved is passed through; the router returns the `ToolError` as `-32603` "Internal error"
 
 #### subscribe() / unsubscribe()
 
@@ -740,14 +753,19 @@ async PromptRegistry.get_prompt(
     arguments: dict | None = None,
     *,
     context: ToolContext | None = None,
+    request: Request | None = None,
+    background_tasks: BackgroundTasks | None = None,
 ) -> list[dict]
 ```
 
-Validates required arguments, calls handler, returns message list. A handler parameter annotated `ToolContext` (or `ToolContext | None`) receives `context`, or a detached `ToolContext()` when none is given; it is excluded from the prompt's arguments. On stateless `2026-07-28` `prompts/get`, the router binds a context whose `elicit()`, `elicit_url()`, `sample()`, and `list_roots()` return an input-required result.
+Validates required arguments, calls handler, returns message list. A handler parameter annotated `ToolContext` (or `ToolContext | None`) receives `context`, or a detached `ToolContext()` when none is given; it is excluded from the prompt's arguments. `request` is injected into `Request` parameters and passed to `Depends()` dependencies, and `background_tasks` goes to dependencies that take `BackgroundTasks`. FastAPI's solver runs `Depends()` dependencies on every call (see [Dependencies](tools.md#dependencies)). `Depends` and `Request` parameters are not prompt arguments. On stateless `2026-07-28` `prompts/get`, the router binds a context whose `elicit()`, `elicit_url()`, `sample()`, and `list_roots()` return an input-required result.
 
 **Raises:**
 - `MCPError(-32602)` — prompt not found or missing required argument
-- `MCPError(-32603)` — handler raised an exception; the message is the fixed `Prompt handler failed` and the details go to the server log
+- `MCPError(-32602)` — dependency validation error or `HTTPException` below 500
+- `MCPError(-32603)` — a dependency failed ("Dependency failed"), or a required `Request` parameter got no request
+- `MCPError(-32603)` — handler or a `yield` teardown raised an exception, `ToolError` included; the message is the fixed `Prompt handler failed` and the details go to the server log
+- `ToolError` or `MCPError` raised by a dependency while it is solved is passed through; the router returns the `ToolError` as `-32603` "Internal error"
 
 #### has_prompts()
 

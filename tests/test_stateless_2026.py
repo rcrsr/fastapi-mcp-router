@@ -14,7 +14,7 @@ from typing import Annotated, Any
 import httpx2
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from pydantic import Field
 
 from fastapi_mcp_router import (
@@ -986,3 +986,49 @@ async def test_debug_header_log_redacts_mcp_param_values(
     header_logs = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Request headers")]
     assert header_logs
     assert all("zz-secret" not in message for message in header_logs)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_prompts_get_with_one_input_request_runs_dependency_teardown_twice() -> None:
+    events: list[str] = []
+
+    async def resource() -> AsyncGenerator[str]:
+        events.append("setup")
+        try:
+            yield "db"
+        finally:
+            events.append("teardown")
+
+    prompt_registry = PromptRegistry()
+
+    @prompt_registry.prompt()
+    async def intro(ctx: ToolContext, db: Annotated[str, Depends(resource)]) -> list[dict[str, object]]:
+        answer = await ctx.elicit("Who?", {"type": "object", "properties": {}}, key="who")
+        return [{"role": "user", "content": {"type": "text", "text": f"{db} {answer['action']}"}}]
+
+    app = FastAPI()
+    app.include_router(create_mcp_router(MCPToolRegistry(), prompt_registry=prompt_registry), prefix="/mcp")
+    meta = {**_meta(), META_CAPS: {"elicitation": {}}}
+
+    async with _client(app) as client:
+        headers = _headers("prompts/get", "intro")
+        first = await client.post("/mcp", json=_body("prompts/get", {"name": "intro", "_meta": meta}), headers=headers)
+        state = first.json()["result"]["requestState"]
+        retry = await client.post(
+            "/mcp",
+            json=_body(
+                "prompts/get",
+                {
+                    "name": "intro",
+                    "_meta": meta,
+                    "inputResponses": {"who": {"action": "accept", "content": {}}},
+                    "requestState": state,
+                },
+            ),
+            headers=headers,
+        )
+
+    assert first.json()["result"]["resultType"] == "input_required"
+    assert retry.json()["result"]["resultType"] == "complete"
+    assert events == ["setup", "teardown", "setup", "teardown"]

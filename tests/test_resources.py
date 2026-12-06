@@ -3,15 +3,15 @@
 import inspect
 import logging
 import time
-from collections.abc import Callable
-from typing import Annotated
+from collections.abc import AsyncIterator, Awaitable, Callable
+from typing import Annotated, cast
 
 import httpx2
 import pytest
-from fastapi import Depends, FastAPI, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, Request
 
 from fastapi_mcp_router import MCPRouter, MCPToolRegistry, ResourceRegistry, create_mcp_router
-from fastapi_mcp_router.exceptions import MCPError
+from fastapi_mcp_router.exceptions import MCPError, ToolError
 from fastapi_mcp_router.methods import _shape_resource, _shape_resource_template
 from fastapi_mcp_router.resources import (
     FileResourceProvider,
@@ -802,8 +802,8 @@ def test_resource_without_depends_list_resources_unchanged() -> None:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_resource_depends_exception_propagates_from_registry() -> None:
-    """EC-3: When a Depends() dependency raises, the exception propagates from read_resource."""
+async def test_read_resource_raising_dependency_returns_dependency_failed() -> None:
+    """A dependency that raises surfaces as MCPError -32603 "Dependency failed"."""
     registry = ResourceRegistry()
 
     def failing_dep() -> str:
@@ -815,8 +815,115 @@ async def test_resource_depends_exception_propagates_from_registry() -> None:
         """Return dep content."""
         return f"dep:{id}"
 
-    with pytest.raises(RuntimeError, match="dependency unavailable"):
+    with pytest.raises(MCPError) as exc_info:
         await registry.read_resource("dep://test")
+
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == "Dependency failed"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_read_resource_yield_dependency_tears_down_after_handler() -> None:
+    """A generator dependency is closed after the handler returns."""
+    registry = ResourceRegistry()
+    events: list[str] = []
+
+    async def get_conn():
+        events.append("open")
+        yield "conn"
+        events.append("close")
+
+    @registry.resource("conn://{id}", name="Conn", description="Conn resource")
+    async def get_item(id: str, conn: Annotated[str, Depends(get_conn)]) -> str:
+        """Return the connection."""
+        events.append("handler")
+        return f"{conn}:{id}"
+
+    contents = await registry.read_resource("conn://1")
+
+    assert contents.text == "conn:1"
+    assert events == ["open", "handler", "close"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_read_resource_nested_dependency_is_solved() -> None:
+    """A dependency that depends on another dependency receives the inner value."""
+    registry = ResourceRegistry()
+
+    def inner() -> str:
+        """Return the inner value."""
+        return "inner"
+
+    def outer(value: Annotated[str, Depends(inner)]) -> str:
+        """Wrap the inner value."""
+        return f"outer({value})"
+
+    @registry.resource("nest://{id}", name="Nest", description="Nested resource")
+    async def get_item(id: str, dep: Annotated[str, Depends(outer)]) -> str:
+        """Return the nested value."""
+        return dep
+
+    contents = await registry.read_resource("nest://1")
+
+    assert contents.text == "outer(inner)"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_read_resource_dependency_override_is_applied() -> None:
+    """app.dependency_overrides replaces a resource dependency."""
+    registry = ResourceRegistry()
+
+    def real_dep() -> str:
+        """Return the real value."""
+        return "real"
+
+    @registry.resource("ovr://{id}", name="Ovr", description="Override resource")
+    async def get_item(id: str, dep: Annotated[str, Depends(real_dep)]) -> str:
+        """Return the dependency value."""
+        return dep
+
+    app = _make_app_with_resource_registry(registry)
+    app.dependency_overrides[real_dep] = lambda: "fake"
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post("/mcp", json=_rpc("resources/read", {"uri": "ovr://1"}), headers=_MCP_HEADERS)
+
+    assert resp.json()["result"]["contents"][0]["text"] == "fake"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_read_resource_header_dependency_reads_request_header() -> None:
+    """A dependency declaring Header() receives the header; a missing one is -32602."""
+    registry = ResourceRegistry()
+
+    def get_tenant(x_tenant: Annotated[str, Header()]) -> str:
+        """Return the tenant header."""
+        return x_tenant
+
+    @registry.resource("hdr://{id}", name="Hdr", description="Header resource")
+    async def get_item(id: str, tenant: Annotated[str, Depends(get_tenant)]) -> str:
+        """Return the tenant."""
+        return f"{tenant}:{id}"
+
+    app = _make_app_with_resource_registry(registry)
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        ok = await client.post(
+            "/mcp",
+            json=_rpc("resources/read", {"uri": "hdr://1"}),
+            headers={**_MCP_HEADERS, "X-Tenant": "acme"},
+        )
+        missing = await client.post("/mcp", json=_rpc("resources/read", {"uri": "hdr://1"}), headers=_MCP_HEADERS)
+
+    assert ok.json()["result"]["contents"][0]["text"] == "acme:1"
+    assert missing.status_code == 200
+    assert missing.json()["error"]["code"] == -32602
+    assert missing.json()["error"]["message"].startswith("Dependency validation failed:")
+    assert "x_tenant" in missing.json()["error"]["message"] or "x-tenant" in missing.json()["error"]["message"]
 
 
 @pytest.mark.integration
@@ -1508,3 +1615,203 @@ async def test_resource_failure_chains_original_exception() -> None:
 
     assert isinstance(exc_info.value.__cause__, RuntimeError)
     assert str(exc_info.value.__cause__) == _SECRET_ERROR
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["dependency", "handler", "teardown"])
+async def test_read_resource_tool_error_follows_phase_contract(phase: str) -> None:
+    """A dependency ToolError passes through; handler and teardown ToolErrors map to -32603."""
+    registry = ResourceRegistry()
+
+    def denied() -> str:
+        """Dependency that raises a ToolError."""
+        if phase == "dependency":
+            raise ToolError("tenant disabled")
+        return "svc"
+
+    async def torn_down() -> AsyncIterator[str]:
+        """Yield a value, then raise a ToolError on teardown when requested."""
+        yield denied()
+        if phase == "teardown":
+            raise ToolError("teardown denied")
+
+    @registry.resource("tool://{id}", name="Tool", description="Tool error resource")
+    async def get_item(id: str, svc: Annotated[str, Depends(torn_down)]) -> str:
+        """Return the item."""
+        if phase == "handler":
+            raise ToolError("handler denied")
+        return f"{svc}:{id}"
+
+    if phase == "dependency":
+        with pytest.raises(ToolError, match="tenant disabled"):
+            await registry.read_resource("tool://1")
+        return
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.read_resource("tool://1")
+
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == "Resource handler failed"
+    assert isinstance(exc_info.value.__cause__, ToolError)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_read_resource_dependency_teardown_failure_returns_internal_error() -> None:
+    """An exception raised while a generator dependency tears down maps to -32603."""
+    registry = ResourceRegistry()
+
+    async def broken_teardown() -> AsyncIterator[str]:
+        """Yield a value, then fail during teardown."""
+        yield "value"
+        raise RuntimeError("teardown boom")
+
+    @registry.resource("td://{id}", name="Td", description="Teardown resource")
+    async def get_item(id: str, svc: Annotated[str, Depends(broken_teardown)]) -> str:
+        """Return the item."""
+        return f"{svc}:{id}"
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.read_resource("td://1")
+
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == "Resource handler failed"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_read_resource_rejects_non_request_with_dependencies() -> None:
+    """A handler with Depends fails with -32603 when the request is not a Starlette Request."""
+    registry = ResourceRegistry()
+
+    def dep() -> str:
+        """Return a value."""
+        return "value"
+
+    @registry.resource("dep://{id}", name="Dep", description="Dep resource")
+    async def get_item(id: str, v: Annotated[str, Depends(dep)]) -> str:
+        """Return the item."""
+        return v
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.read_resource("dep://1", request=cast(Request, object()))
+
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == "Dependency failed"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_read_resource_passes_background_tasks_to_dependency() -> None:
+    """The BackgroundTasks given to read_resource is the object a dependency receives."""
+    registry = ResourceRegistry()
+    received: list[object] = []
+
+    def dep(tasks: BackgroundTasks) -> str:
+        """Record the injected tasks object."""
+        received.append(tasks)
+        return "ok"
+
+    @registry.resource("bg://{id}", name="Bg", description="Bg resource")
+    async def get_item(id: str, v: Annotated[str, Depends(dep)]) -> str:
+        """Return the item."""
+        return v
+
+    tasks = BackgroundTasks()
+    scope = {"type": "http", "method": "POST", "path": "/mcp", "headers": [], "query_string": b""}
+    await registry.read_resource("bg://1", request=Request(scope), background_tasks=tasks)
+
+    assert received == [tasks]
+    assert received[0] is tasks
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_read_resource_handler_request_parameter_is_not_injected() -> None:
+    """A Request parameter on a resource handler keeps its default; only dependencies get the request."""
+    registry = ResourceRegistry()
+    seen: list[Request | None] = []
+
+    @registry.resource("req://{id}", name="Req", description="Req resource")
+    async def get_item(id: str, request: Request | None = None) -> str:
+        """Record the request parameter."""
+        seen.append(request)
+        return id
+
+    scope = {"type": "http", "method": "POST", "path": "/mcp", "headers": [], "query_string": b""}
+    await registry.read_resource("req://1", request=Request(scope))
+
+    assert seen == [None]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("with_depends", "expected_calls"), [(True, 1), (False, 0)])
+async def test_resources_read_http_solves_dependencies_only_with_depends(
+    monkeypatch: pytest.MonkeyPatch, with_depends: bool, expected_calls: int
+) -> None:
+    """resources/read runs the FastAPI solver once for a Depends handler and never otherwise."""
+    from fastapi_mcp_router import injection
+
+    paths: list[str] = []
+    real_solve = injection.solve_dependencies
+
+    async def spy(*args: object, **kwargs: object) -> object:
+        paths.append(cast(Request, kwargs["request"]).url.path)
+        return await cast(Callable[..., Awaitable[object]], real_solve)(*args, **kwargs)
+
+    monkeypatch.setattr(injection, "solve_dependencies", spy)
+    registry = ResourceRegistry()
+
+    def dep() -> str:
+        """Return a value."""
+        return "v"
+
+    if with_depends:
+
+        @registry.resource("spy://{id}", name="Spy", description="Spy resource")
+        async def with_dep(id: str, v: Annotated[str, Depends(dep)]) -> str:
+            """Return the item."""
+            return f"{v}:{id}"
+
+    else:
+
+        @registry.resource("spy://{id}", name="Spy", description="Spy resource")
+        async def without_dep(id: str) -> str:
+            """Return the item."""
+            return id
+
+    app = _make_app_with_resource_registry(registry)
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post("/mcp", json=_rpc("resources/read", {"uri": "spy://1"}), headers=_MCP_HEADERS)
+
+    assert "result" in resp.json()
+    assert len(paths) == expected_calls
+    assert paths == ["/mcp"] * expected_calls
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_resources_read_http_dependency_tool_error_is_internal_error() -> None:
+    """A dependency ToolError over resources/read reaches the client as -32603 Internal error."""
+    registry = ResourceRegistry()
+
+    def denied() -> str:
+        """Dependency that raises a ToolError."""
+        raise ToolError("tenant disabled")
+
+    @registry.resource("tool://{id}", name="Tool", description="Tool error resource")
+    async def get_item(id: str, svc: Annotated[str, Depends(denied)]) -> str:
+        """Return the item."""
+        return svc
+
+    app = _make_app_with_resource_registry(registry)
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post("/mcp", json=_rpc("resources/read", {"uri": "tool://1"}), headers=_MCP_HEADERS)
+
+    error = resp.json()["error"]
+    assert error["code"] == -32603
+    assert error["message"] == "Internal error"

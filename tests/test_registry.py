@@ -7,11 +7,13 @@ schema generation, tool listing, and tool execution across various scenarios.
 import base64
 import logging
 from collections.abc import AsyncGenerator
+from contextlib import AsyncExitStack
 from enum import Enum
+from inspect import Parameter, Signature
 from typing import Annotated, Literal, cast
 
 import pytest
-from fastapi import Depends, Security
+from fastapi import Body, Depends, File, Form, Header, HTTPException, Path, Request, Response, Security, WebSocket
 from pydantic import BaseModel, Field
 
 from fastapi_mcp_router import MCPError, MCPToolRegistry, ToolContext, ToolError
@@ -715,7 +717,7 @@ async def test_call_tool_raises_mcp_error_when_request_required_but_none():
         await registry.call_tool("needs_request", {}, request=None, background_tasks=None)
 
     assert exc_info.value.code == -32603
-    assert "requires Request" in exc_info.value.message
+    assert exc_info.value.message == "Tool needs_request requires Request but none provided"
 
 
 # ProgressCallback injection behavior
@@ -2205,7 +2207,7 @@ async def test_call_tool_resolves_annotated_depends():
     from fastapi import Request
 
     registry = MCPToolRegistry()
-    stand_in = cast(Request, object())
+    stand_in = _make_request({})
 
     def needs_request(request: Request) -> object:
         return request
@@ -2277,11 +2279,10 @@ async def test_injected_parameters_are_excluded_from_schema(kind: str):
 
     from fastapi_mcp_router import ProgressCallback
     from fastapi_mcp_router.injection import (
-        _NOT_INJECTED,
         _UNMATCHED,
+        _dependency_for,
         _framework_value,
         _is_client_parameter,
-        _resolve_depends,
     )
     from fastapi_mcp_router.session import SamplingManager
 
@@ -2306,8 +2307,7 @@ async def test_injected_parameters_are_excluded_from_schema(kind: str):
     param = Parameter("p", Parameter.POSITIONAL_OR_KEYWORD, default=default, annotation=annotation)
 
     framework = _framework_value("t", param, None, None, None, None, None)
-    resolved = await _resolve_depends(param, None)
-    injected = framework is not _UNMATCHED or resolved is not _NOT_INJECTED
+    injected = framework is not _UNMATCHED or _dependency_for(param) is not None
 
     assert injected is not _is_client_parameter("p", param)
 
@@ -2457,7 +2457,7 @@ def test_tool_decorator_excludes_request_subclass_from_generated_schema():
 @pytest.mark.asyncio
 async def test_call_tool_handles_postponed_annotations():
     """Handlers under ``from __future__ import annotations`` still get Request, BackgroundTasks and Depends."""
-    from fastapi import BackgroundTasks, Request
+    from fastapi import BackgroundTasks
 
     from tests.postponed_handlers import postponed_handler
 
@@ -2467,7 +2467,7 @@ async def test_call_tool_handles_postponed_annotations():
     result = await registry.call_tool(
         "postponed_handler",
         {"query": "q"},
-        request=cast(Request, object()),
+        request=_make_request({}),
         background_tasks=BackgroundTasks(),
     )
 
@@ -2521,3 +2521,542 @@ def test_is_injected_annotation_ignores_class_from_module_with_framework_prefix(
     Request.__module__ = "fastapi_users.models"
 
     assert _is_injected_annotation(Request) is False
+
+
+def _dep_with_query(q: int) -> int:
+    return q
+
+
+def _dep_with_defaulted_query(q: int = 5) -> int:
+    return q
+
+
+def _dep_with_path(p: Annotated[str, Path()]) -> str:
+    return p
+
+
+def _dep_with_body(b: Annotated[dict, Body()]) -> dict:
+    return b
+
+
+def _dep_with_form(f: Annotated[str, Form()]) -> str:
+    return f
+
+
+def _dep_with_file(f: Annotated[bytes, File()]) -> bytes:
+    return f
+
+
+def _dep_with_response(response: Response) -> str:
+    return "x"
+
+
+def _dep_with_websocket(ws: WebSocket) -> str:
+    return "x"
+
+
+def _dep_nested_query(inner: Annotated[int, Depends(_dep_with_query)]) -> int:
+    return inner
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("dep", "param", "kind"),
+    [
+        (_dep_with_query, "q", "query"),
+        (_dep_with_defaulted_query, "q", "query"),
+        (_dep_with_path, "p", "path"),
+        (_dep_with_body, "b", "body"),
+        (_dep_with_form, "f", "form"),
+        (_dep_with_file, "f", "file"),
+        (_dep_with_response, "response", "Response"),
+        (_dep_with_websocket, "ws", "WebSocket"),
+        (_dep_nested_query, "q", "query"),
+    ],
+)
+def test_build_dependant_rejects_request_bound_parameter_kinds(dep, param: str, kind: str):
+    """Dependencies that read query, path, body, form, file, Response or WebSocket are rejected at build time."""
+    from fastapi_mcp_router.injection import _build_dependant
+
+    async def handler(value: str, got: Annotated[object, Depends(dep)]) -> str:
+        return value
+
+    with pytest.raises(ValueError, match=r"^handler: dependency ") as exc_info:
+        _build_dependant("handler", handler)
+
+    assert f"parameter {param!r} is a {kind} parameter" in str(exc_info.value)
+
+
+@pytest.mark.unit
+def test_build_dependant_returns_none_without_depends():
+    """A handler with no Depends parameter yields no dependant."""
+    from fastapi_mcp_router.injection import _build_dependant
+
+    async def handler(value: str, request: Request) -> str:
+        return value
+
+    assert _build_dependant("handler", handler) is None
+
+
+@pytest.mark.unit
+def test_build_dependant_wraps_scope_construction_error():
+    """FastAPI construction errors surface as ValueError naming the handler."""
+    from fastapi.exceptions import DependencyScopeError
+
+    from fastapi_mcp_router.injection import _build_dependant
+
+    async def inner():
+        yield 1
+
+    async def outer(x: Annotated[int, Depends(inner, scope="function")]):
+        yield x
+
+    async def handler(o: Annotated[int, Depends(outer, scope="request")]) -> int:
+        return o
+
+    with pytest.raises(ValueError, match="handler") as exc_info:
+        _build_dependant("handler", handler)
+
+    assert isinstance(exc_info.value.__cause__, DependencyScopeError)
+
+
+async def _solve(handler, request: Request | None = None) -> dict[str, object]:
+    from fastapi_mcp_router.injection import _build_dependant, _solve_handler_dependencies
+
+    dependant = _build_dependant("handler", handler)
+    assert dependant is not None
+    async with AsyncExitStack() as stack:
+        return await _solve_handler_dependencies(dependant, request, None, stack)
+
+
+def _ok_dep() -> str:
+    return "ok"
+
+
+def _make_request(scope_extra: dict[str, object]) -> Request:
+    scope: dict[str, object] = {"type": "http", "method": "GET", "path": "/", "headers": [], "query_string": b""}
+    scope.update(scope_extra)
+    return Request(scope)
+
+
+_STACK_KEYS = ("fastapi_inner_astack", "fastapi_function_astack")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preset", [True, False])
+async def test_solve_handler_dependencies_restores_scope_keys_after_success(preset: bool):
+    """The stack keys return to their previous values, or absence, after a successful solve."""
+    sentinel = object()
+    request = _make_request({key: sentinel for key in _STACK_KEYS} if preset else {})
+
+    async def handler(v: Annotated[str, Depends(_ok_dep)]) -> str:
+        return v
+
+    values = await _solve(handler, request)
+
+    assert values == {"v": "ok"}
+    for key in _STACK_KEYS:
+        if preset:
+            assert request.scope[key] is sentinel
+        else:
+            assert key not in request.scope
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preset", [True, False])
+async def test_solve_handler_dependencies_restores_scope_keys_after_failure(preset: bool):
+    """The stack keys return to their previous values, or absence, after a failing solve."""
+    sentinel = object()
+    request = _make_request({key: sentinel for key in _STACK_KEYS} if preset else {})
+
+    def failing() -> str:
+        raise RuntimeError("secret detail")
+
+    async def handler(v: Annotated[str, Depends(failing)]) -> str:
+        return v
+
+    with pytest.raises(MCPError):
+        await _solve(handler, request)
+
+    for key in _STACK_KEYS:
+        if preset:
+            assert request.scope[key] is sentinel
+        else:
+            assert key not in request.scope
+
+
+def _many_headers_signature() -> Signature:
+    return Signature([Parameter(f"h{i}", Parameter.KEYWORD_ONLY, default=Header(), annotation=str) for i in range(12)])
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_solve_handler_dependencies_maps_validation_errors_to_invalid_params_with_cap():
+    """Missing headers yield -32602 listing at most ten entries and a remainder count."""
+
+    def many(**kwargs: str) -> str:
+        return "x"
+
+    many.__signature__ = _many_headers_signature()  # type: ignore[attr-defined]
+
+    async def handler(v: Annotated[str, Depends(many)]) -> str:
+        return v
+
+    with pytest.raises(MCPError) as exc_info:
+        await _solve(handler)
+
+    assert exc_info.value.code == -32602
+    assert exc_info.value.message.startswith("Dependency validation failed: ")
+    assert exc_info.value.message.count("Field required") == 10
+    assert exc_info.value.message.endswith("... and 2 more")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_solve_handler_dependencies_maps_client_http_exception_to_invalid_params():
+    """HTTPException below 500 becomes -32602 carrying its detail and status."""
+
+    def forbidden() -> str:
+        raise HTTPException(status_code=403, detail="nope")
+
+    async def handler(v: Annotated[str, Depends(forbidden)]) -> str:
+        return v
+
+    with pytest.raises(MCPError) as exc_info:
+        await _solve(handler)
+
+    assert exc_info.value.code == -32602
+    assert exc_info.value.message == "nope"
+    assert exc_info.value.data == {"status": 403}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [HTTPException(status_code=503, detail="down"), RuntimeError("secret detail")])
+async def test_solve_handler_dependencies_maps_server_failures_to_internal_error(error: Exception):
+    """HTTPException from 500 up and any other Exception become a generic -32603."""
+
+    def failing() -> str:
+        raise error
+
+    async def handler(v: Annotated[str, Depends(failing)]) -> str:
+        return v
+
+    with pytest.raises(MCPError) as exc_info:
+        await _solve(handler)
+
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == "Dependency failed"
+    assert "secret detail" not in exc_info.value.message
+
+
+# call_tool dependency solving
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_tears_down_yield_dependency_when_handler_returns_with_unclosed_route_stack():
+    """Teardown runs in order and completes before call_tool returns, though an outer route stack stays open."""
+    events: list[str] = []
+    registry = MCPToolRegistry()
+
+    async def resource() -> AsyncGenerator[str]:
+        events.append("enter")
+        yield "res"
+        events.append("exit")
+
+    @registry.tool()
+    async def handler(res: Annotated[str, Depends(resource)]) -> str:
+        events.append("body")
+        return res
+
+    async with AsyncExitStack() as route_stack:
+        route_stack.callback(events.append, "route_stack_closed")
+        request = _make_request({key: route_stack for key in _STACK_KEYS})
+        await registry.call_tool("handler", {}, request=request)
+
+        assert "route_stack_closed" not in events
+        assert events == ["enter", "body", "exit"]
+        assert all(request.scope[key] is route_stack for key in _STACK_KEYS)
+
+    assert events[-1] == "route_stack_closed"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_rejects_non_request_with_dependencies():
+    """A tool with dependencies fails with -32603 when the request is not a Starlette Request."""
+    registry = MCPToolRegistry()
+
+    def dep() -> str:
+        return "value"
+
+    @registry.tool()
+    async def handler(v: Annotated[str, Depends(dep)]) -> str:
+        return v
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.call_tool("handler", {}, request=cast(Request, object()))
+
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == "Dependency failed"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_resolves_nested_depends():
+    """A dependency that itself depends on another receives the nested value."""
+    registry = MCPToolRegistry()
+
+    def inner() -> str:
+        return "inner"
+
+    def outer(value: Annotated[str, Depends(inner)]) -> str:
+        return f"outer-{value}"
+
+    @registry.tool()
+    async def handler(got: Annotated[str, Depends(outer)]) -> str:
+        return got
+
+    result = await registry.call_tool("handler", {}, request=_make_request({}))
+
+    assert result == "outer-inner"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_caches_dependency_within_one_call_only():
+    """With use_cache a shared dependency runs once per call and again on the next call."""
+    calls: list[int] = []
+    registry = MCPToolRegistry()
+
+    def counted() -> int:
+        calls.append(1)
+        return len(calls)
+
+    def wrapper(c: Annotated[int, Depends(counted)]) -> int:
+        return c
+
+    @registry.tool()
+    async def handler(a: Annotated[int, Depends(counted)], b: Annotated[int, Depends(wrapper)]) -> list[int]:
+        return [a, b]
+
+    first = await registry.call_tool("handler", {}, request=_make_request({}))
+    second = await registry.call_tool("handler", {}, request=_make_request({}))
+
+    assert first == [1, 1]
+    assert second == [2, 2]
+    assert len(calls) == 2
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_passes_security_scopes_to_nested_dependency():
+    """Security(fn, scopes=...) exposes its scopes to a nested SecurityScopes parameter."""
+    from fastapi.security import SecurityScopes
+
+    registry = MCPToolRegistry()
+
+    def guard(scopes: SecurityScopes) -> list[str]:
+        return scopes.scopes
+
+    def outer(user: Annotated[list[str], Security(guard, scopes=["a"])]) -> list[str]:
+        return user
+
+    @registry.tool()
+    async def handler(got: Annotated[list[str], Depends(outer)]) -> list[str]:
+        return got
+
+    result = await registry.call_tool("handler", {}, request=_make_request({}))
+
+    assert result == ["a"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_tears_down_sync_yield_dependency():
+    """A sync generator dependency is torn down after the handler returns."""
+    events: list[str] = []
+    registry = MCPToolRegistry()
+
+    def resource():
+        events.append("enter")
+        yield "res"
+        events.append("exit")
+
+    @registry.tool()
+    async def handler(res: Annotated[str, Depends(resource)]) -> str:
+        events.append("body")
+        return res
+
+    await registry.call_tool("handler", {}, request=_make_request({}))
+
+    assert events == ["enter", "body", "exit"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["non_dict", "raises"])
+async def test_call_tool_tears_down_dependency_when_collected_generator_fails(failure: str):
+    """A non-dict yield or a raising generator still runs teardown, and the dependency sees the error."""
+    seen: list[BaseException] = []
+    events: list[str] = []
+    registry = MCPToolRegistry()
+
+    async def resource() -> AsyncGenerator[str]:
+        events.append("enter")
+        try:
+            yield "res"
+        except BaseException as e:
+            seen.append(e)
+            raise
+        finally:
+            events.append("exit")
+
+    @registry.tool()
+    async def stream(res: Annotated[str, Depends(resource)]) -> AsyncGenerator[dict]:
+        if failure == "non_dict":
+            yield "oops"  # type: ignore[misc]
+        else:
+            yield {"res": res}
+            raise RuntimeError("boom")
+
+    with pytest.raises(ToolError):
+        await registry.call_tool("stream", {}, request=_make_request({}))
+
+    assert events == ["enter", "exit"]
+    assert len(seen) == 1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_keeps_dependency_open_until_stateful_generator_is_closed():
+    """A stateful generator owns the stack: teardown waits for the generator to finish."""
+    events: list[str] = []
+    registry = MCPToolRegistry()
+
+    async def resource() -> AsyncGenerator[str]:
+        events.append("enter")
+        yield "res"
+        events.append("exit")
+
+    @registry.tool()
+    async def stream(res: Annotated[str, Depends(resource)]) -> AsyncGenerator[dict]:
+        events.append("body")
+        yield {"res": res}
+
+    gen = await registry.call_tool("stream", {}, request=_make_request({}), stateful=True)
+    assert events == ["enter"]
+    items = [item async for item in cast(AsyncGenerator[dict], gen)]
+
+    assert items == [{"res": "res"}]
+    assert events == ["enter", "body", "exit"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_stateful_generator_error_reaches_yield_dependency():
+    """A stateful generator that raises passes its exception into the yield dependency."""
+    seen: list[BaseException] = []
+    registry = MCPToolRegistry()
+
+    async def resource() -> AsyncGenerator[str]:
+        try:
+            yield "res"
+        except RuntimeError as e:
+            seen.append(e)
+            raise
+
+    @registry.tool()
+    async def stream(res: Annotated[str, Depends(resource)]) -> AsyncGenerator[dict]:
+        yield {"res": res}
+        raise RuntimeError("boom")
+
+    gen = await registry.call_tool("stream", {}, request=_make_request({}), stateful=True)
+    with pytest.raises(RuntimeError):
+        _ = [item async for item in cast(AsyncGenerator[dict], gen)]
+
+    assert len(seen) == 1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_without_depends_works_with_stand_in_request():
+    """A tool with no Depends never touches the request, so a stand-in object is accepted."""
+    from fastapi import Request
+
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def handler(query: str, req: Request) -> str:
+        return query
+
+    result = await registry.call_tool("handler", {"query": "q"}, request=cast(Request, object()))
+
+    assert result == "q"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_solves_only_tools_with_depends(monkeypatch: pytest.MonkeyPatch):
+    """The FastAPI solver runs once per call for a tool with Depends, with the caller's request, and never otherwise."""
+    from fastapi_mcp_router import injection as injection_module
+
+    calls: list[dict[str, object]] = []
+    original = injection_module.solve_dependencies
+
+    async def spy(**kwargs):
+        calls.append(kwargs)
+        return await original(**kwargs)
+
+    monkeypatch.setattr(injection_module, "solve_dependencies", spy)
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def plain(value: str) -> str:
+        return value
+
+    @registry.tool()
+    async def with_dep(got: Annotated[str, Depends(_ok_dep)]) -> str:
+        return got
+
+    plain_request = _make_request({})
+    await registry.call_tool("plain", {"value": "v"}, request=plain_request)
+    assert calls == []
+
+    dep_request = _make_request({})
+    await registry.call_tool("with_dep", {}, request=dep_request)
+
+    assert len(calls) == 1
+    assert calls[0]["request"] is dep_request
+
+    await registry.call_tool("with_dep", {}, request=dep_request)
+
+    assert len(calls) == 2
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_passes_dependency_value_to_handler_identically():
+    """The handler receives the very object the dependency returned, not a copy or a second call."""
+    produced: list[object] = []
+    received: list[object] = []
+    registry = MCPToolRegistry()
+
+    def dep() -> object:
+        value = object()
+        produced.append(value)
+        return value
+
+    @registry.tool()
+    async def handler(got: Annotated[object, Depends(dep)]) -> str:
+        received.append(got)
+        return "ok"
+
+    await registry.call_tool("handler", {}, request=_make_request({}))
+
+    assert len(produced) == 1
+    assert len(received) == 1
+    assert received[0] is produced[0]
