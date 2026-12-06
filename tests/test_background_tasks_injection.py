@@ -230,3 +230,39 @@ def test_tool_request_union_type(registry: MCPToolRegistry, client: TestClient):
     assert result["value"] == "test"
     assert result["has_request"] is True
     assert result["api_key"] == "secret-123"
+
+
+@pytest.mark.integration
+def test_tool_with_background_tasks_auto_schema(registry: MCPToolRegistry, client: TestClient):
+    """BackgroundTasks is hidden from the generated schema and injected at call time."""
+    tasks_executed = []
+
+    def background_task(task_id: str) -> None:
+        """Sample background task."""
+        tasks_executed.append(task_id)
+
+    @registry.tool()
+    async def auto_schema_bg(message: str, background_tasks: BackgroundTasks) -> dict[str, str]:
+        """Tool whose schema is generated from its signature."""
+        background_tasks.add_task(background_task, "task-auto")
+        return {"message": message}
+
+    headers = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
+    listing = client.post(headers=headers, url="/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    tool = next(t for t in listing.json()["result"]["tools"] if t["name"] == "auto_schema_bg")
+    assert "background_tasks" not in tool["inputSchema"]["properties"]
+
+    response = client.post(
+        "/mcp",
+        headers=headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "auto_schema_bg", "arguments": {"message": "hello"}},
+        },
+    )
+
+    assert response.status_code == 200
+    assert "result" in response.json()
+    assert "task-auto" in tasks_executed

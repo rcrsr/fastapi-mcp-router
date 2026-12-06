@@ -96,9 +96,11 @@ The registry auto-injects several FastAPI and MCP types when they appear in a to
 | `ProgressCallback` | MCP types | Injected for progress reporting (no-op in stateless) |
 | `SamplingManager` | MCP session | Injected for server-to-client LLM sampling |
 | `ToolContext` | MCP request | Injected handle for progress, logging, sampling, and elicitation |
-| `Depends(fn)` | FastAPI | Calls `fn` at call time and passes it `Request` if it asks for one (see limits below) |
+| `Depends(fn)` / `Annotated[T, Depends(fn)]` | FastAPI | Calls `fn` at call time and passes it `Request` if it asks for one (see limits below) |
 
 These parameters are excluded from the generated JSON Schema. The LLM client never sees them.
+
+A `Depends` marker is found as a default, in `Annotated` metadata, or in `Annotated[T, Depends(fn)] | None` (also `Optional[...]`); `Security(fn)` counts as `Depends`. `Depends()` with no function calls the annotated class, as FastAPI does; with no callable annotation the decorator raises `ValueError`. The dependency result replaces any client-supplied value under an explicit `input_schema` or `**kwargs`; a tool with a generated schema rejects such a value with `-32602`, and a resource URI variable with the same name is overwritten. A client value for any other injected parameter is dropped too.
 
 ```python
 from fastapi import Request, BackgroundTasks
@@ -121,9 +123,8 @@ async def process(
 
 **Known limits:**
 
-- **`Request` and `BackgroundTasks` need `input_schema`:** Without an explicit `input_schema=`, a tool that declares either one fails at decoration with `PydanticSchemaGenerationError` ([#78](https://github.com/rcrsr/fastapi-mcp-router/issues/78)). An explicit `input_schema` turns off argument validation.
-- **`Depends()` is not FastAPI's resolver:** The router calls the dependency function directly. It does not run `yield` teardown, resolve nested `Depends()`, apply `app.dependency_overrides`, or handle `Header()`/`Security()` ([#82](https://github.com/rcrsr/fastapi-mcp-router/issues/82)).
-- **`Annotated[T, Depends(fn)]` is not recognized:** The parameter appears in the tool schema as a required argument. Use the `= Depends(fn)` default form ([#79](https://github.com/rcrsr/fastapi-mcp-router/issues/79)).
+- **`Depends()` is not FastAPI's resolver:** The router calls the dependency function directly. It does not run `yield` teardown, resolve nested `Depends()`, apply `app.dependency_overrides`, or handle `Header()` or the scopes of `Security()` ([#82](https://github.com/rcrsr/fastapi-mcp-router/issues/82)).
+- **Dependencies take `Request` only:** The router passes a dependency its `Request` parameter and nothing else; a dependency that takes `BackgroundTasks` or a nested `Depends()` is called without it and fails with `-32603`.
 
 For a database session, open it in the tool body instead of using a `yield` dependency:
 
@@ -170,7 +171,7 @@ Non-dict yields produce a `ToolError` with `isError: true`. A generator that rai
 
 ## Explicit Schemas
 
-When a tool uses FastAPI `Depends()`, auto-generation cannot introspect the dependency. Provide `input_schema` explicitly:
+`input_schema` is optional. Pass it to give a hand-written schema (for example with property descriptions). An explicit schema skips argument validation:
 
 ```python
 from fastapi import Depends

@@ -504,7 +504,7 @@ async def get_weather(location: str) -> dict:
 
 **Filtered parameters** (excluded from auto-generated schema):
 - `self`, `cls`, `*args`, `**kwargs`
-- `FastAPI.Depends()` defaults
+- `FastAPI.Depends()` defaults and `Annotated[T, Depends(...)]` parameters
 - `Request`, `BackgroundTasks` (FastAPI types)
 - `ProgressCallback`, `SamplingManager`, `ToolContext` (MCP types)
 

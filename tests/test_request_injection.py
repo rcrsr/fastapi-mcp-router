@@ -1,5 +1,8 @@
 """Tests for FastAPI Request and Depends parameter injection in MCP tools."""
 
+import json
+from typing import Annotated
+
 import pytest
 from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
@@ -310,3 +313,145 @@ def test_tool_depends_without_request_in_dependency(registry: MCPToolRegistry, c
     assert result["action"] == "process"
     assert result["config"]["version"] == "1.0"
     assert result["config"]["env"] == "test"
+
+
+def _call(client: TestClient, name: str, arguments: dict[str, object], headers: dict[str, str]) -> dict:
+    """Post a tools/call request and return the decoded JSON-RPC response."""
+    response = client.post(
+        "/mcp",
+        headers={"MCP-Protocol-Version": "2025-06-18", **headers},
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}},
+    )
+    assert response.status_code == 200
+    return response.json()
+
+
+def _list_tools(client: TestClient) -> list[dict]:
+    """Post a tools/list request and return the tool definitions."""
+    response = client.post(
+        "/mcp",
+        headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+    )
+    assert response.status_code == 200
+    return response.json()["result"]["tools"]
+
+
+@pytest.mark.integration
+def test_tool_with_request_parameter_auto_schema_receives_request(registry: MCPToolRegistry, client: TestClient):
+    """A Request parameter is hidden from the generated schema and injected at call time."""
+
+    @registry.tool()
+    async def auto_schema_request(request: Request, message: str) -> dict[str, str]:
+        """Tool whose schema is generated from its signature."""
+        return {"message": message, "api_key": request.headers.get("x-api-key", "no-key")}
+
+    tools = _list_tools(client)
+    tool = next(t for t in tools if t["name"] == "auto_schema_request")
+    assert set(tool["inputSchema"]["properties"]) == {"message"}
+
+    data = _call(client, "auto_schema_request", {"message": "hello"}, {"X-API-Key": "test-key-123"})
+    result = json.loads(data["result"]["content"][0]["text"])
+    assert result["api_key"] == "test-key-123"
+
+
+@pytest.mark.integration
+def test_tool_with_annotated_depends_resolves_dependency(registry: MCPToolRegistry, client: TestClient):
+    """An Annotated Depends parameter is hidden from the schema and resolved from the request."""
+
+    def get_user(request: Request) -> str:
+        """Read the user from the X-User header."""
+        return request.headers.get("x-user", "anonymous")
+
+    @registry.tool()
+    async def annotated_depends(message: str, user: Annotated[str, Depends(get_user)]) -> dict[str, str]:
+        """Tool using Annotated Depends."""
+        return {"message": message, "user": user}
+
+    tool = next(t for t in _list_tools(client) if t["name"] == "annotated_depends")
+    assert "user" not in tool["inputSchema"]["properties"]
+
+    data = _call(client, "annotated_depends", {"message": "hello"}, {"X-User": "alice", "X-API-Key": "test-key"})
+    result = json.loads(data["result"]["content"][0]["text"])
+    assert result == {"message": "hello", "user": "alice"}
+
+
+@pytest.mark.integration
+def test_tool_with_annotated_depends_rejects_client_value(registry: MCPToolRegistry, client: TestClient):
+    """A client cannot override an Annotated Depends parameter through arguments."""
+
+    def get_user(request: Request) -> str:
+        """Read the user from the X-User header."""
+        return request.headers.get("x-user", "anonymous")
+
+    @registry.tool()
+    async def annotated_depends_guard(message: str, user: Annotated[str, Depends(get_user)]) -> dict[str, str]:
+        """Tool using Annotated Depends."""
+        return {"message": message, "user": user}
+
+    data = _call(
+        client,
+        "annotated_depends_guard",
+        {"message": "hello", "user": "mallory"},
+        {"X-User": "alice", "X-API-Key": "test-key"},
+    )
+    assert data["error"]["code"] == -32602
+
+
+@pytest.mark.integration
+def test_tool_with_annotated_depends_explicit_schema_overwrites_client_value(
+    registry: MCPToolRegistry, client: TestClient
+):
+    """With an explicit schema, the dependency result replaces a client-supplied value."""
+
+    def get_user(request: Request) -> str:
+        """Read the user from the X-User header."""
+        return request.headers.get("x-user", "anonymous")
+
+    @registry.tool(
+        input_schema={
+            "type": "object",
+            "properties": {"message": {"type": "string"}},
+            "required": ["message"],
+        }
+    )
+    async def annotated_depends_explicit(message: str, user: Annotated[str, Depends(get_user)]) -> dict[str, str]:
+        """Tool using Annotated Depends with an explicit input schema."""
+        return {"message": message, "user": user}
+
+    data = _call(
+        client,
+        "annotated_depends_explicit",
+        {"message": "hello", "user": "mallory"},
+        {"X-User": "alice", "X-API-Key": "test-key"},
+    )
+    assert "error" not in data
+    assert not data["result"].get("isError", False)
+    result = json.loads(data["result"]["content"][0]["text"])
+    assert result == {"message": "hello", "user": "alice"}
+
+
+@pytest.mark.integration
+def test_tool_with_annotated_depends_kwargs_overwrites_client_value(registry: MCPToolRegistry, client: TestClient):
+    """A **kwargs tool gets the dependency result in place of a client-supplied value."""
+
+    def get_user(request: Request) -> str:
+        """Read the user from the X-User header."""
+        return request.headers.get("x-user", "anonymous")
+
+    @registry.tool()
+    async def annotated_depends_kwargs(
+        message: str, user: Annotated[str, Depends(get_user)], **extra: object
+    ) -> dict[str, object]:
+        """Tool using Annotated Depends and **kwargs."""
+        return {"message": message, "user": user}
+
+    data = _call(
+        client,
+        "annotated_depends_kwargs",
+        {"message": "hello", "user": "mallory"},
+        {"X-User": "alice", "X-API-Key": "test-key"},
+    )
+    assert "error" not in data
+    result = json.loads(data["result"]["content"][0]["text"])
+    assert result == {"message": "hello", "user": "alice"}
