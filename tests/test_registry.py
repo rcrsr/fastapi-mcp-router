@@ -11,7 +11,7 @@ from enum import Enum
 from typing import Annotated, Literal, cast
 
 import pytest
-from fastapi import Depends
+from fastapi import Depends, Security
 from pydantic import BaseModel, Field
 
 from fastapi_mcp_router import MCPError, MCPToolRegistry, ToolContext, ToolError
@@ -609,23 +609,15 @@ def test_register_duplicate_tool_overwrites_first():
 
 
 @pytest.mark.unit
-@pytest.mark.asyncio
-async def test_call_tool_with_none_dependency_continues():
-    """Test that Depends(None) is skipped at call time without AttributeError."""
+def test_tool_decorator_rejects_depends_without_function_or_type():
+    """Depends() with no function and no annotation to derive one from fails at decoration."""
     registry = MCPToolRegistry()
 
-    @registry.tool(
-        input_schema={
-            "type": "object",
-            "properties": {"x": {"type": "integer"}},
-            "required": ["x"],
-        }
-    )
     async def my_tool(x: int, dep=Depends(None)) -> int:
         return x
 
-    result = await registry.call_tool("my_tool", {"x": 1}, request=None, background_tasks=None)
-    assert result == 1
+    with pytest.raises(ValueError, match="my_tool: Parameter 'dep' uses Depends\\(\\) without a function"):
+        registry.tool(input_schema={"type": "object", "properties": {}})(my_tool)
 
 
 # Phase 3 gap-closure tests
@@ -641,11 +633,13 @@ def test_is_type_or_contains_type_name_match():
     Line 42 fires when the annotation is not the same object as target_type
     but has a __name__ attribute equal to type_name.
     """
-    from fastapi_mcp_router.registry import _is_type_or_contains_type
+    from fastapi_mcp_router.injection import _is_type_or_contains_type
 
     # Create a fake class with matching __name__ but different identity
     class Request:
         pass
+
+    Request.__module__ = "starlette.requests"
 
     from fastapi import Request as RealRequest
 
@@ -2121,8 +2115,8 @@ def test_json_text_log_escapes_forged_type_name(caplog: pytest.LogCaptureFixture
 @pytest.mark.parametrize(
     "injected_kind", ["request", "request_optional", "request_annotated", "background", "background_optional"]
 )
-def test_tool_decorator_excludes_request_from_generated_schema(injected_kind: str):
-    """Request and BackgroundTasks params are injected, so they stay out of the generated schema."""
+def test_tool_decorator_excludes_injected_framework_types_from_generated_schema(injected_kind: str):
+    """Request and BackgroundTasks params (bare, optional, Annotated) stay out of the generated schema."""
     from fastapi import BackgroundTasks, Request
 
     registry = MCPToolRegistry()
@@ -2179,7 +2173,7 @@ async def test_call_tool_injects_request_with_generated_schema():
     result = await registry.call_tool("handler", {"query": "q"}, request=stand_in, background_tasks=None)
 
     assert received == [stand_in]
-    assert result is not None
+    assert "q" in str(result)
 
 
 def _annotated_depends_handler_dep() -> str:
@@ -2253,7 +2247,7 @@ def test_depends_marker_prefers_default_over_annotated():
     """The default Depends wins over a Depends in Annotated metadata."""
     from inspect import Parameter
 
-    from fastapi_mcp_router.registry import _depends_marker
+    from fastapi_mcp_router.injection import _depends_marker
 
     default_marker = Depends(_annotated_depends_handler_dep)
     annotated_marker = Depends(_annotated_depends_async_dep)
@@ -2264,7 +2258,9 @@ def test_depends_marker_prefers_default_over_annotated():
         annotation=Annotated[str, annotated_marker],
     )
 
-    assert _depends_marker(param) is default_marker
+    found = _depends_marker(param)
+    assert found is not None
+    assert found[0] is default_marker
 
 
 @pytest.mark.unit
@@ -2280,7 +2276,7 @@ async def test_injected_parameters_are_excluded_from_schema(kind: str):
     from fastapi import BackgroundTasks, Request
 
     from fastapi_mcp_router import ProgressCallback
-    from fastapi_mcp_router.registry import (
+    from fastapi_mcp_router.injection import (
         _NOT_INJECTED,
         _UNMATCHED,
         _framework_value,
@@ -2314,3 +2310,214 @@ async def test_injected_parameters_are_excluded_from_schema(kind: str):
     injected = framework is not _UNMATCHED or resolved is not _NOT_INJECTED
 
     assert injected is not _is_client_parameter("p", param)
+
+
+def _security_dep() -> str:
+    return "secured-user"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("form", ["annotated", "default"])
+async def test_call_tool_resolves_security_marker_and_hides_it_from_schema(form: str):
+    """fastapi.Security counts as a Depends marker, in Annotated metadata and as a default."""
+    registry = MCPToolRegistry()
+
+    if form == "annotated":
+
+        @registry.tool()
+        async def handler(value: str, user: Annotated[str, Security(_security_dep)]) -> str:
+            return f"{value}:{user}"
+
+    else:
+
+        @registry.tool()
+        async def handler(value: str, user: str = Security(_security_dep)) -> str:
+            return f"{value}:{user}"
+
+    result = await registry.call_tool("handler", {"value": "v"}, request=None, background_tasks=None)
+
+    assert set(registry._tools["handler"].input_schema["properties"]) == {"value"}
+    assert "v:secured-user" in str(result)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_resolves_optional_annotated_depends():
+    """``Annotated[T, Depends(fn)] | None`` is hidden from the schema and resolved."""
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def handler(value: str, user: Annotated[str, Depends(_annotated_depends_handler_dep)] | None = None) -> str:
+        return f"{value}:{user}"
+
+    result = await registry.call_tool("handler", {"value": "v"}, request=None, background_tasks=None)
+
+    assert set(registry._tools["handler"].input_schema["properties"]) == {"value"}
+    assert "v:sync-user" in str(result)
+
+
+class _ToolService:
+    """Class used as an implicit Depends() dependency."""
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("form", ["annotated", "default"])
+async def test_call_tool_depends_without_function_uses_annotated_type(form: str):
+    """Depends() with no function instantiates the annotated class."""
+    registry = MCPToolRegistry()
+
+    if form == "annotated":
+
+        @registry.tool()
+        async def handler(value: str, svc: Annotated[_ToolService, Depends()]) -> str:
+            return f"{value}:{type(svc).__name__}"
+
+    else:
+
+        @registry.tool()
+        async def handler(value: str, svc: _ToolService = Depends()) -> str:
+            return f"{value}:{type(svc).__name__}"
+
+    result = await registry.call_tool("handler", {"value": "v"}, request=None, background_tasks=None)
+
+    assert "v:_ToolService" in str(result)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["background_tasks", "request_default"])
+async def test_call_tool_drops_client_value_for_uninjected_framework_parameter(kind: str):
+    """A client value for a router-owned parameter never reaches the handler when nothing is injected."""
+    from fastapi import BackgroundTasks, Request
+
+    registry = MCPToolRegistry()
+    schema = {"type": "object", "properties": {"value": {"type": "string"}}}
+
+    if kind == "background_tasks":
+
+        @registry.tool(input_schema=schema)
+        async def handler(value: str, extra: BackgroundTasks | None = None) -> str:
+            return f"{value}:{extra}"
+
+    else:
+
+        @registry.tool(input_schema=schema)
+        async def handler(value: str, extra: Request | None = None) -> str:
+            return f"{value}:{extra}"
+
+    result = await registry.call_tool(
+        "handler", {"value": "v", "extra": "planted"}, request=None, background_tasks=None
+    )
+
+    assert "v:None" in str(result)
+
+
+@pytest.mark.unit
+def test_is_type_or_contains_type_ignores_user_class_named_request():
+    """A user class named Request stays a client parameter."""
+    from fastapi_mcp_router.injection import _is_injected_annotation
+
+    class Request:
+        pass
+
+    assert _is_injected_annotation(Request) is False
+
+
+@pytest.mark.unit
+def test_is_type_or_contains_type_ignores_generic_arguments():
+    """list[Request] is a client parameter, not an injected Request."""
+    from fastapi import Request
+
+    from fastapi_mcp_router.injection import _is_injected_annotation
+
+    assert _is_injected_annotation(list[Request]) is False
+    assert _is_injected_annotation(list[Request] | None) is False
+
+
+@pytest.mark.unit
+def test_tool_decorator_excludes_request_subclass_from_generated_schema():
+    """A Request subclass is injected and stays out of the generated schema."""
+    from fastapi import Request
+
+    class MyRequest(Request):
+        pass
+
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def handler(query: str, req: MyRequest) -> str:
+        return query
+
+    assert set(registry._tools["handler"].input_schema["properties"]) == {"query"}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_handles_postponed_annotations():
+    """Handlers under ``from __future__ import annotations`` still get Request, BackgroundTasks and Depends."""
+    from fastapi import BackgroundTasks, Request
+
+    from tests.postponed_handlers import postponed_handler
+
+    registry = MCPToolRegistry()
+    registry.tool()(postponed_handler)
+
+    result = await registry.call_tool(
+        "postponed_handler",
+        {"query": "q"},
+        request=cast(Request, object()),
+        background_tasks=BackgroundTasks(),
+    )
+
+    assert set(registry._tools["postponed_handler"].input_schema["properties"]) == {"query"}
+    assert "q:dep-user" in str(result)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_resolves_depends_when_return_annotation_is_unresolvable():
+    """An unresolvable return annotation does not leave Annotated Depends unresolved, so a client cannot choose it."""
+    from tests.postponed_handlers import handler_with_unresolvable_return
+
+    registry = MCPToolRegistry()
+    registry.tool(input_schema={"type": "object", "properties": {"message": {"type": "string"}}})(
+        handler_with_unresolvable_return
+    )
+
+    result = await registry.call_tool(
+        "handler_with_unresolvable_return",
+        {"message": "a", "user": "attacker"},
+        request=None,
+        background_tasks=None,
+    )
+
+    assert "a:dep-user" in str(result)
+    assert "attacker" not in str(result)
+
+
+@pytest.mark.unit
+def test_tool_decorator_rejects_unresolvable_parameter_annotation():
+    """A parameter annotation that cannot be evaluated fails at decoration, naming handler and parameter."""
+    from tests.postponed_handlers import handler_with_unresolvable_parameter
+
+    registry = MCPToolRegistry()
+
+    with pytest.raises(
+        ValueError, match=r"handler_with_unresolvable_parameter: cannot resolve annotation 'Sequence\[str\]'"
+    ):
+        registry.tool()(handler_with_unresolvable_parameter)
+
+
+@pytest.mark.unit
+def test_is_injected_annotation_ignores_class_from_module_with_framework_prefix():
+    """A class named Request from fastapi_users stays a client parameter."""
+    from fastapi_mcp_router.injection import _is_injected_annotation
+
+    class Request:
+        pass
+
+    Request.__module__ = "fastapi_users.models"
+
+    assert _is_injected_annotation(Request) is False

@@ -21,11 +21,11 @@ import re
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
-from inspect import iscoroutinefunction, signature
+from inspect import iscoroutinefunction
 from pathlib import Path
 
 from fastapi_mcp_router.exceptions import MCPError
-from fastapi_mcp_router.registry import _NOT_INJECTED, _resolve_depends
+from fastapi_mcp_router.injection import _NOT_INJECTED, _check_dependencies, _resolve_depends, _resolved_signature
 from fastapi_mcp_router.types import Icon
 
 logger = logging.getLogger(__name__)
@@ -604,7 +604,8 @@ class ResourceRegistry:
             TypeError: If the decorated function is not async
             ValueError: If uri_template uses anything other than simple
                 {name} placeholders (e.g. {+path} or an unbalanced brace),
-                or has two placeholders in one path segment
+                or has two placeholders in one path segment, or if a ``Depends()``
+                parameter has no function and no callable type annotation
             pydantic.ValidationError: If an icon dict fails Icon validation
                 (e.g. src uses a disallowed scheme)
 
@@ -619,6 +620,8 @@ class ResourceRegistry:
             func_name = getattr(func, "__name__", repr(func))
             if not iscoroutinefunction(func):
                 raise TypeError(f"Resource handler {func_name} must be async. Add 'async def' to function definition.")
+
+            _check_dependencies(func_name, func)
 
             resource_name = name or func_name
             resource_description = description or (getattr(func, "__doc__", None) or "").strip()
@@ -845,7 +848,7 @@ async def _resolve_handler_dependencies(
         request: Optional FastAPI Request, passed to dependencies that take one.
         call_kwargs: Keyword arguments to extend in place with resolved values.
     """
-    for param_name, param in signature(defn.handler).parameters.items():
+    for param_name, param in _resolved_signature(defn.handler).parameters.items():
         value = await _resolve_depends(param, request)
         if value is not _NOT_INJECTED:
             call_kwargs[param_name] = value

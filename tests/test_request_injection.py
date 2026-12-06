@@ -429,3 +429,29 @@ def test_tool_with_annotated_depends_explicit_schema_overwrites_client_value(
     assert not data["result"].get("isError", False)
     result = json.loads(data["result"]["content"][0]["text"])
     assert result == {"message": "hello", "user": "alice"}
+
+
+@pytest.mark.integration
+def test_tool_with_annotated_depends_kwargs_overwrites_client_value(registry: MCPToolRegistry, client: TestClient):
+    """A **kwargs tool gets the dependency result in place of a client-supplied value."""
+
+    def get_user(request: Request) -> str:
+        """Read the user from the X-User header."""
+        return request.headers.get("x-user", "anonymous")
+
+    @registry.tool()
+    async def annotated_depends_kwargs(
+        message: str, user: Annotated[str, Depends(get_user)], **extra: object
+    ) -> dict[str, object]:
+        """Tool using Annotated Depends and **kwargs."""
+        return {"message": message, "user": user}
+
+    data = _call(
+        client,
+        "annotated_depends_kwargs",
+        {"message": "hello", "user": "mallory"},
+        {"X-User": "alice", "X-API-Key": "test-key"},
+    )
+    assert "error" not in data
+    result = json.loads(data["result"]["content"][0]["text"])
+    assert result == {"message": "hello", "user": "alice"}

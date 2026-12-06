@@ -100,6 +100,8 @@ The registry auto-injects several FastAPI and MCP types when they appear in a to
 
 These parameters are excluded from the generated JSON Schema. The LLM client never sees them.
 
+A `Depends` marker is found as a default, in `Annotated` metadata, or in `Annotated[T, Depends(fn)] | None` (also `Optional[...]`); `Security(fn)` counts as `Depends`. `Depends()` with no function calls the annotated class, as FastAPI does; with no callable annotation the decorator raises `ValueError`. The dependency result replaces any client-supplied value under an explicit `input_schema` or `**kwargs`; a tool with a generated schema rejects such a value with `-32602`, and a resource URI variable with the same name is overwritten. A client value for any other injected parameter is dropped too.
+
 ```python
 from fastapi import Request, BackgroundTasks
 from fastapi_mcp_router import ProgressCallback
@@ -121,7 +123,8 @@ async def process(
 
 **Known limits:**
 
-- **`Depends()` is not FastAPI's resolver:** The router calls the dependency function directly. It does not run `yield` teardown, resolve nested `Depends()`, apply `app.dependency_overrides`, or handle `Header()`/`Security()` ([#82](https://github.com/rcrsr/fastapi-mcp-router/issues/82)).
+- **`Depends()` is not FastAPI's resolver:** The router calls the dependency function directly. It does not run `yield` teardown, resolve nested `Depends()`, apply `app.dependency_overrides`, or handle `Header()` or the scopes of `Security()` ([#82](https://github.com/rcrsr/fastapi-mcp-router/issues/82)).
+- **Dependencies take `Request` only:** The router passes a dependency its `Request` parameter and nothing else; a dependency that takes `BackgroundTasks` or a nested `Depends()` is called without it and fails with `-32603`.
 
 For a database session, open it in the tool body instead of using a `yield` dependency:
 

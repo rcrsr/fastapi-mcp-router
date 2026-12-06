@@ -693,34 +693,53 @@ async def test_resource_annotated_depends_receives_request_via_http_endpoint() -
     assert resp.json()["result"]["contents"][0]["text"] == "test-key:abc"
 
 
+class _ResourceService:
+    """Class used as an implicit Depends() dependency."""
+
+
 @pytest.mark.unit
 @pytest.mark.asyncio
-@pytest.mark.parametrize("form", ["default", "annotated"])
-async def test_resource_depends_without_dependency_is_not_injected(form: str) -> None:
-    """Depends() with no dependency leaves the handler's own default in place."""
+@pytest.mark.parametrize("form", ["default", "annotated", "optional_annotated"])
+async def test_resource_depends_without_function_instantiates_annotated_type(form: str) -> None:
+    """Depends() with no function calls the annotated class, as FastAPI does."""
     registry = ResourceRegistry()
-    marker = Depends()
 
     if form == "default":
 
         @registry.resource("svc://{name}", name="Svc", description="Service by name")
-        async def get_default(name: str, db: object = marker) -> str:
-            """Report whether the handler received its own default object."""
-            return f"{name}:{db is marker}"
+        async def get_default(name: str, svc: _ResourceService = Depends()) -> str:
+            """Report the type the handler received."""
+            return f"{name}:{type(svc).__name__}"
 
-        expected = "x:True"
+    elif form == "annotated":
+
+        @registry.resource("svc://{name}", name="Svc", description="Service by name")
+        async def get_annotated(name: str, svc: Annotated[_ResourceService, Depends()]) -> str:
+            """Report the type the handler received."""
+            return f"{name}:{type(svc).__name__}"
+
     else:
 
         @registry.resource("svc://{name}", name="Svc", description="Service by name")
-        async def get_annotated(name: str, db: Annotated[str, Depends()] = "fallback") -> str:
-            """Return the value the handler received for db."""
-            return f"{name}:{db}"
-
-        expected = "x:fallback"
+        async def get_optional(name: str, svc: Annotated[_ResourceService, Depends()] | None = None) -> str:
+            """Report the type the handler received."""
+            return f"{name}:{type(svc).__name__}"
 
     contents = await registry.read_resource("svc://x")
 
-    assert contents.text == expected
+    assert contents.text == "x:_ResourceService"
+
+
+@pytest.mark.unit
+def test_resource_decorator_rejects_depends_without_function_or_type() -> None:
+    """Depends() with no function and no annotation to derive one from fails at decoration."""
+    registry = ResourceRegistry()
+
+    async def handler(name: str, svc=Depends()) -> str:
+        return name
+
+    with pytest.raises(ValueError, match="handler: Parameter 'svc' uses Depends\\(\\) without a function"):
+        registry.resource("svc://{name}", name="Svc", description="Service by name")(handler)
 
 
 @pytest.mark.unit

@@ -16,6 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from fastapi_mcp_router.exceptions import MCPError
+from fastapi_mcp_router.injection import _is_tool_context_annotation, _resolved_signature
 from fastapi_mcp_router.session import ToolContext
 from fastapi_mcp_router.types import Icon, icons_supported
 
@@ -405,12 +406,9 @@ def _context_param_names(func: Callable) -> list[str]:
     Returns:
         Parameter names that receive the injected context
     """
-    # Deferred import: registry.py must not be imported at module load (§LIB.3.2).
-    from fastapi_mcp_router.registry import _is_tool_context_annotation
-
     return [
         name
-        for name, param in inspect.signature(func).parameters.items()
+        for name, param in _resolved_signature(func).parameters.items()
         if _is_tool_context_annotation(param.annotation)
     ]
 
@@ -428,10 +426,7 @@ def _extract_arguments(func: Callable) -> list[PromptArgument]:
     Returns:
         List of PromptArgument descriptors ordered by signature position
     """
-    # Deferred import: registry.py must not be imported at module load (§LIB.3.2).
-    from fastapi_mcp_router.registry import _is_tool_context_annotation
-
-    sig = inspect.signature(func)
+    sig = _resolved_signature(func)
     arguments: list[PromptArgument] = []
 
     for param_name, param in sig.parameters.items():
