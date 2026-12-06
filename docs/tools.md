@@ -143,7 +143,9 @@ The router builds each tool's `Depends()` graph at registration and solves it wi
 | Task | When the detached handler ends, after the HTTP response (the stack lives in the task's runner) |
 | `2026-07-28` input rounds | Once per round; see [Rules on 2026-07-28 requests](tool-context.md#rules-on-2026-07-28-requests) |
 
-A `call_tool(stateful=True)` caller must exhaust or close the generator (`aclose()`) in the task that called `call_tool`. Closing it from another task, or never, leaves the dependency open.
+A `call_tool(stateful=True)` caller must exhaust or close the generator (`aclose()`) in the task that called `call_tool`. Closing it from another task, or never, leaves the dependency open. The stack is entered on the first `__anext__()`, so `aclose()` on a generator that was never iterated is a no-op and also leaves the dependency open: iterate it at least once.
+
+A `yield` dependency sees the handler's own exception, as in a FastAPI route. If it suppresses that exception instead of re-raising, the call still fails: `-32603` "Tool execution failed", "Resource handler failed", or "Prompt handler failed".
 
 **Errors while solving:** The mapping is the same for tools, resources, and prompts. It is a JSON-RPC error on every protocol version, never an `isError` result.
 

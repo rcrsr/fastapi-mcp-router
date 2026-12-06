@@ -399,7 +399,7 @@ def _validation_error(errors: list[object]) -> MCPError:
 def _http_exception_error(e: HTTPException) -> MCPError:
     """Return the -32602 error for an HTTPException below 500, carrying its status."""
     if isinstance(e.detail, str):
-        message = e.detail
+        message = _truncate(e.detail, _MAX_ERROR_ENTRY_CHARS)
     else:
         message = "Dependency validation failed: " + _truncate(str(e.detail), _MAX_ERROR_ENTRY_CHARS)
     return MCPError(code=-32602, message=message, data={"status": e.status_code})

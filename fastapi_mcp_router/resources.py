@@ -784,7 +784,8 @@ class ResourceRegistry:
             MCPError: -32602 if no handler or provider matches the URI
             MCPError: -32602 for dependency validation errors or HTTPException below 500
             MCPError: -32603 if a dependency fails unexpectedly ("Dependency failed")
-            MCPError: -32603 if the handler or a dependency teardown raises ("Resource handler failed")
+            MCPError: -32603 if the handler or a dependency teardown raises, or a
+                yield dependency suppresses the handler's exception ("Resource handler failed")
             MCPError: -32603 if the handler returns an unsupported type
             ToolError: Passed through from a dependency while it is solved.
 
@@ -841,12 +842,14 @@ async def _invoke_handler(
     Raises:
         MCPError: -32602 for dependency validation errors or HTTPException below 500
         MCPError: -32603 if a dependency fails ("Dependency failed")
-        MCPError: -32603 if the handler or a dependency teardown raises ("Resource handler failed")
+        MCPError: -32603 if the handler or a dependency teardown raises, or a
+            yield dependency suppresses the handler's exception ("Resource handler failed")
         MCPError: -32603 if the handler returns an unsupported type
         ToolError: Passed through from a dependency while it is solved.
     """
     call_kwargs: dict[str, object] = dict(kwargs)
     solved = defn.dependant is None
+    returned = False
     try:
         async with AsyncExitStack() as stack:
             if defn.dependant is not None:
@@ -860,6 +863,7 @@ async def _invoke_handler(
                 )
                 solved = True
             result = await defn.handler(**call_kwargs)
+            returned = True
     except MCPError:
         raise
     except ToolError as e:
@@ -870,7 +874,10 @@ async def _invoke_handler(
     except Exception as e:
         logger.exception("Resource handler failed for template %s", defn.uri_template)
         raise MCPError(code=-32603, message="Resource handler failed") from e
-
+    if not returned:
+        # A yield dependency suppressed the handler's exception.
+        logger.error("Resource handler failed for template %s (suppressed by a dependency)", defn.uri_template)
+        raise MCPError(code=-32603, message="Resource handler failed")
     return _normalize_handler_result(result, uri, defn.mime_type)
 
 

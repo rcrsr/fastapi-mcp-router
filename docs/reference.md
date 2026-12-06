@@ -661,7 +661,7 @@ async ResourceRegistry.read_resource(
 ) -> ResourceContents
 ```
 
-Dispatches to the matching handler or provider. Returns `ResourceContents`. `request` is passed to the dependency solver for the handler's `Depends()` parameters (a Starlette `Request` or `None`; see [Dependencies](tools.md#dependencies)), and `background_tasks` goes to dependencies that take `BackgroundTasks`. Neither is injected into a handler parameter directly.
+Dispatches to the matching handler or provider. Returns `ResourceContents`. `request` is passed to the dependency solver for the handler's `Depends()` parameters (a Starlette `Request` or `None`; any other object fails with `-32603` "Dependency failed" when the handler has dependencies; see [Dependencies](tools.md#dependencies)), and `background_tasks` goes to dependencies that take `BackgroundTasks`. Neither is injected into a handler parameter directly.
 
 **Raises:**
 - `MCPError(-32602)` — the URI is longer than 2,048 characters, or no handler or provider matches; `resources/subscribe`, `resources/unsubscribe`, and `subscriptions/listen` `resourceSubscriptions` apply the same cap

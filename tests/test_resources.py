@@ -923,7 +923,7 @@ async def test_read_resource_header_dependency_reads_request_header() -> None:
     assert missing.status_code == 200
     assert missing.json()["error"]["code"] == -32602
     assert missing.json()["error"]["message"].startswith("Dependency validation failed:")
-    assert "x_tenant" in missing.json()["error"]["message"] or "x-tenant" in missing.json()["error"]["message"]
+    assert missing.json()["error"]["message"] == "Dependency validation failed: header.x-tenant: Field required"
 
 
 @pytest.mark.integration
@@ -1815,3 +1815,29 @@ async def test_resources_read_http_dependency_tool_error_is_internal_error() -> 
     error = resp.json()["error"]
     assert error["code"] == -32603
     assert error["message"] == "Internal error"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_read_resource_handler_error_swallowed_by_yield_dependency_is_internal_error() -> None:
+    """A yield dependency that swallows the handler's exception still yields -32603."""
+    registry = ResourceRegistry()
+    swallowed: list[str] = []
+
+    async def swallowing():
+        try:
+            yield "conn"
+        except RuntimeError as e:
+            swallowed.append(str(e))
+
+    @registry.resource("conn://{id}", name="Conn", description="Conn resource")
+    async def get_item(id: str, conn: Annotated[str, Depends(swallowing)]) -> str:
+        """Fail."""
+        raise RuntimeError("boom")
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.read_resource("conn://1")
+
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == "Resource handler failed"
+    assert swallowed == ["boom"]

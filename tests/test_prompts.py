@@ -1245,3 +1245,28 @@ async def test_get_prompt_non_request_object_returns_dependency_failed() -> None
     # Assert
     assert exc_info.value.code == -32603
     assert exc_info.value.message == "Dependency failed"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_prompt_handler_error_swallowed_by_yield_dependency_is_internal_error() -> None:
+    # Arrange
+    registry = PromptRegistry()
+    swallowed: list[str] = []
+
+    async def swallowing() -> AsyncGenerator[str]:
+        try:
+            yield "db"
+        except RuntimeError as e:
+            swallowed.append(str(e))
+
+    @registry.prompt()
+    async def ask(db: Annotated[str, Depends(swallowing)]) -> list[dict]:
+        raise RuntimeError("boom")
+
+    # Act / Assert
+    with pytest.raises(MCPError) as exc_info:
+        await registry.get_prompt("ask")
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == "Prompt handler failed"
+    assert swallowed == ["boom"]

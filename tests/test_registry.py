@@ -3060,3 +3060,47 @@ async def test_call_tool_passes_dependency_value_to_handler_identically():
     assert len(produced) == 1
     assert len(received) == 1
     assert received[0] is produced[0]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_handler_error_swallowed_by_yield_dependency_is_execution_failure():
+    """A yield dependency that swallows the handler's exception does not turn the call into a success."""
+    registry = MCPToolRegistry()
+    swallowed: list[str] = []
+
+    async def swallowing() -> AsyncGenerator[str]:
+        try:
+            yield "res"
+        except RuntimeError as e:
+            swallowed.append(str(e))
+
+    @registry.tool()
+    async def handler(res: Annotated[str, Depends(swallowing)]) -> str:
+        raise RuntimeError("boom")
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.call_tool("handler", {}, request=_make_request({}))
+
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == "Tool execution failed"
+    assert swallowed == ["boom"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_solve_handler_dependencies_caps_long_http_exception_detail():
+    """A long string HTTPException detail is cut to 200 characters, like other dependency errors."""
+
+    def forbidden() -> str:
+        raise HTTPException(status_code=403, detail="x" * 500)
+
+    async def handler(v: Annotated[str, Depends(forbidden)]) -> str:
+        return v
+
+    with pytest.raises(MCPError) as exc_info:
+        await _solve(handler)
+
+    assert exc_info.value.code == -32602
+    assert exc_info.value.message == "x" * 197 + "..."
+    assert exc_info.value.data == {"status": 403}

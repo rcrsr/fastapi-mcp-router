@@ -962,7 +962,13 @@ class MCPToolRegistry:
             ToolError: If generator yields non-dict or raises an exception
             ToolError: If an output_schema tool's result is not JSON-serializable
             ToolError: If tool raises business logic error (propagated to router)
+            ToolError: Passed through from a dependency, while solving or on teardown
             MCPError: If tool not found, invalid arguments, or execution fails
+            MCPError: -32602 for a dependency validation error or an HTTPException
+                below 500 raised by a dependency
+            MCPError: -32603 "Dependency failed" for any other dependency failure
+            MCPError: -32603 "Tool execution failed" when a yield dependency
+                suppresses the handler's exception
 
         Example:
             >>> tools = MCPToolRegistry()
@@ -1033,6 +1039,9 @@ class MCPToolRegistry:
                 if stateful and tool.is_generator:
                     return _generator_owning_stack(cast(AsyncGenerator[dict], result), stack.pop_all())
                 return result
+            # Reached only when a yield dependency suppressed the handler's exception.
+            logger.error("Tool %.80r execution failed: exception suppressed by a dependency", name)
+            raise MCPError(code=-32603, message="Tool execution failed")
         except ToolError:
             # Re-raise ToolError without wrapping
             # Let router handler convert to isError: true response

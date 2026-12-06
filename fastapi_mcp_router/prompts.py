@@ -430,39 +430,42 @@ async def _run_handler(
 ) -> list[dict[str, object]]:
     """Solve dependencies, call the handler, and tear the dependencies down.
 
+    The handler's own exception propagates through the exit stack unchanged, so a
+    yield dependency sees it, as in a FastAPI route.
+
     Raises:
         ToolError: Passed through bare when a dependency raises it while solving.
         MCPError: Passed through bare; -32603 "Prompt handler failed" when the
-            handler or a dependency teardown raises anything else.
+            handler or a dependency teardown raises anything else, or when a yield
+            dependency suppresses the handler's exception.
     """
-    solving = True
+    phase = "solve"
     try:
         async with AsyncExitStack() as stack:
             if defn.dependant is not None:
                 solved = await _solve_handler_dependencies(defn.dependant, request, background_tasks, stack)
                 call_args = {**call_args, **solved}
-            solving = False
-            try:
-                if inspect.iscoroutinefunction(defn.handler):
-                    result = await defn.handler(**call_args)
-                else:
-                    result = defn.handler(**call_args)
-                return [_normalize_message(message) for message in result]
-            except MCPError:
-                raise
-            except Exception as e:
-                logger.exception("Prompt handler failed: %.80r", name)
-                raise MCPError(code=-32603, message="Prompt handler failed") from e
+            phase = "handler"
+            if inspect.iscoroutinefunction(defn.handler):
+                result = await defn.handler(**call_args)
+            else:
+                result = defn.handler(**call_args)
+            messages = [_normalize_message(message) for message in result]
+            phase = "teardown"
+            return messages
     except MCPError:
         raise
     except ToolError:
-        if solving:
+        if phase == "solve":
             raise
-        logger.exception("Prompt dependency teardown failed: %.80r", name)
+        logger.exception("Prompt %s failed: %.80r", phase, name)
         raise MCPError(code=-32603, message="Prompt handler failed") from None
     except Exception as e:
-        logger.exception("Prompt dependency teardown failed: %.80r", name)
+        logger.exception("Prompt %s failed: %.80r", phase, name)
         raise MCPError(code=-32603, message="Prompt handler failed") from e
+    # Reached only when a yield dependency suppressed the handler's exception.
+    logger.error("Prompt handler failed: %.80r (exception suppressed by a dependency)", name)
+    raise MCPError(code=-32603, message="Prompt handler failed")
 
 
 def _with_request(
