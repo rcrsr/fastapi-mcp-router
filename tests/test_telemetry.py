@@ -396,6 +396,43 @@ async def test_request_counter_incremented_for_initialize(
 
 
 # ---------------------------------------------------------------------------
+# Integration test: legacy counter label cardinality is bounded
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_request_counter_labels_unknown_method_as_unknown_on_legacy_path(
+    telemetry_registry: MCPToolRegistry,
+) -> None:
+    """A client-supplied unhandled method is labelled "unknown" on the legacy path.
+
+    Using the raw method string as the label would make metric cardinality unbounded.
+    """
+    mock_meter = _make_mock_meter()
+    mock_counter = mock_meter.create_counter.return_value
+
+    with (
+        patch("fastapi_mcp_router.router.get_tracer", return_value=None),
+        patch("fastapi_mcp_router.router.get_meter", return_value=mock_meter),
+    ):
+        fastapi_app = FastAPI()
+        mcp_router = create_mcp_router(telemetry_registry, telemetry=TelemetryConfig(enabled=True))
+        fastapi_app.include_router(mcp_router, prefix="/mcp")
+
+        transport = httpx2.ASGITransport(app=fastapi_app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "method": "bogus/unique-7f3a", "id": 1},
+                headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"},
+            )
+
+    assert response.status_code == 200
+    mock_counter.add.assert_called_once_with(1, {"rpc.method": "unknown"})
+
+
+# ---------------------------------------------------------------------------
 # Integration test: AC-22 / EC-4 -- span creation failure does not break request
 # ---------------------------------------------------------------------------
 
