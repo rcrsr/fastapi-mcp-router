@@ -92,7 +92,7 @@ All parameters are keyword-only.
 MCPRouter.tool(
     name: str | None = None,
     description: str | None = None,
-    input_schema: dict | None = None,
+    input_schema: type[BaseModel] | None = None,
     annotations: dict | None = None,
     output_schema: dict | None = None,
     title: str | None = None,
@@ -107,7 +107,7 @@ Decorator. Registers an async function as an MCP tool. Delegates to internal `MC
 |-----------|---------|-------------|
 | `name` | Function name | Tool identifier |
 | `description` | Docstring | Tool description |
-| `input_schema` | Auto-generated | JSON Schema for parameters |
+| `input_schema` | Auto-generated | `BaseModel` subclass describing the parameters; advertised as `model_json_schema()` and used to validate arguments. A `dict` raises `ValueError` (see [Explicit Schemas](tools.md#explicit-schemas)) |
 | `annotations` | `None` | MCP tool annotations (e.g., `{"readOnlyHint": True}`) |
 | `output_schema` | `None` | JSON Schema for the structured result; enables `structuredContent`. Neither `outputSchema` nor `structuredContent` is emitted on `2025-03-26` (including requests with no session and no version header); the tool still returns text |
 | `title` | `None` | Human-readable tool title |
@@ -465,7 +465,7 @@ Creates an empty registry. No arguments.
 MCPToolRegistry.tool(
     name: str | None = None,
     description: str | None = None,
-    input_schema: dict | None = None,
+    input_schema: type[BaseModel] | None = None,
     annotations: dict | None = None,
     output_schema: dict | None = None,
     title: str | None = None,
@@ -480,7 +480,7 @@ Decorator. Registers an async function as an MCP tool.
 |-----------|---------|-------------|
 | `name` | Function name | Tool identifier |
 | `description` | Docstring | Tool description |
-| `input_schema` | Auto-generated | JSON Schema for parameters |
+| `input_schema` | Auto-generated | `BaseModel` subclass describing the parameters; advertised as `model_json_schema()` and used to validate arguments. A `dict` raises `ValueError` (see [Explicit Schemas](tools.md#explicit-schemas)) |
 | `annotations` | `None` | MCP annotations (dict, or a `ToolAnnotations` model dump) |
 | `output_schema` | `None` | JSON Schema for structured results, passed through unchanged (never generated from return annotations). `structuredContent` may be any JSON value only on `2026-07-28` and later; `2025-03-26` omits `outputSchema` and `structuredContent` entirely (including requests with no session and no version header; the tool still returns text), and other earlier versions require an object, so an `outputSchema` whose top-level `type` is not `object` is omitted from `tools/list` (a schema without `type` is kept) and a non-object structured result is returned as text content only |
 | `title` | `None` | Human-readable display label for the tool. Distinct from `name`; never defaults to it. Omitted from `tools/list` when not provided |
@@ -509,7 +509,7 @@ async def get_weather(location: str) -> dict:
 - `Request`, `BackgroundTasks` (FastAPI types)
 - `ProgressCallback`, `SamplingManager`, `ToolContext` (MCP types)
 
-Tools with a generated schema have their arguments validated and coerced against the function signature (Pydantic lax mode, so `True` is accepted for an `int` and `"yes"` for a `bool`); handlers receive the validated types (`BaseModel` instances, `Enum` members, tuples). Error messages list at most 10 problems, each cut to 200 characters. Tools with an explicit `input_schema` do not validate.
+Every tool has its arguments validated and coerced against the generated model or the `input_schema` model (Pydantic lax mode, so `True` is accepted for an `int` and `"yes"` for a `bool`); handlers receive the validated types (`BaseModel` instances, `Enum` members, tuples) for the fields the client supplied. Error messages list at most 10 problems, each cut to 200 characters.
 
 #### list_tools()
 

@@ -11,9 +11,12 @@ and stop.
 """
 
 import asyncio
+import calendar
 import copy
 import heapq
 import logging
+import math
+import re
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -22,6 +25,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
 from typing import Final, Literal
+from urllib.parse import urlsplit
 
 from fastapi_mcp_router.exceptions import MCPError, TaskExistsError
 from fastapi_mcp_router.telemetry import log_tag
@@ -277,11 +281,13 @@ def _validate_elicitation_response(client_response: object, requested_schema: di
         requested_schema: JSON Schema the accepted content must satisfy.
 
     Returns:
-        Dict with ``action`` and ``content``.
+        Dict with ``action`` and ``content``; accepted content is the normalised content
+        from ``_validate_elicitation_content`` (keys the schema does not declare are dropped).
 
     Raises:
         MCPError: -32602 if the answer is not an object, the action is unknown, or an
-            accepted answer lacks required content or has content that does not match the schema.
+            accepted answer lacks required content or has content that does not match the schema;
+            -32603 if the schema holds an invalid ``pattern``.
     """
     if not isinstance(client_response, dict):
         raise MCPError(code=-32602, message="Elicitation response must be an object")
@@ -301,7 +307,7 @@ def _validate_elicitation_response(client_response: object, requested_schema: di
                     message="Elicitation accept response requires content for the requested schema",
                 )
         else:
-            _validate_elicitation_content(content, requested_schema)
+            content = _validate_elicitation_content(content, requested_schema)
     return {"action": action, "content": content}
 
 
@@ -368,58 +374,213 @@ def _check_required_fields(content: dict, schema: dict) -> None:
             )
 
 
+def _is_number(value: object) -> bool:
+    """Return True for a finite int or float that is not a bool."""
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, int) or (isinstance(value, float) and math.isfinite(value))
+
+
+def _is_integer(value: object) -> bool:
+    """Return True for an int that is not a bool, or a finite float with an integral value."""
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, int) or (isinstance(value, float) and math.isfinite(value) and value.is_integer())
+
+
+# Elicitation value types: the predicate and the article-qualified name.
+_ELICITATION_TYPES: dict[str, tuple[Callable[[object], bool], str]] = {
+    "array": (lambda v: isinstance(v, list), "an array"),
+    "string": (lambda v: isinstance(v, str), "a string"),
+    "number": (_is_number, "a number"),
+    "integer": (_is_integer, "an integer"),
+    "boolean": (lambda v: isinstance(v, bool), "a boolean"),
+}
+
+_EMAIL_PATTERN: Final = re.compile(
+    r"[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@"
+    r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
+    r"(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*"
+)
+_URI_SCHEME_PATTERN: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:")
+_DATE_PATTERN: Final = re.compile(r"(\d{4})-(\d{2})-(\d{2})", re.ASCII)
+_DATE_TIME_PATTERN: Final = re.compile(
+    r"(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|[+-](\d{2}):(\d{2}))", re.ASCII
+)
+
+
+def _is_email(value: str) -> bool:
+    """Return True if ``value`` matches the WHATWG HTML valid e-mail address grammar."""
+    return _EMAIL_PATTERN.fullmatch(value) is not None
+
+
+def _is_uri(value: str) -> bool:
+    """Return True if ``value`` starts with an RFC 3986 scheme, has no whitespace or control characters, and parses."""
+    if _URI_SCHEME_PATTERN.match(value) is None or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in value):
+        return False
+    try:
+        urlsplit(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_calendar_date(year: str, month: str, day: str) -> bool:
+    """Return True if the ASCII digit strings name a real calendar date."""
+    y, m, d = int(year), int(month), int(day)
+    if not 1 <= m <= 12:
+        return False
+    # Year 0000 is valid RFC 3339 but below datetime.MINYEAR; it is a leap year like 2000.
+    return 1 <= d <= calendar.monthrange(y or 2000, m)[1]
+
+
+def _is_date(value: str) -> bool:
+    """Return True if ``value`` is an RFC 3339 full-date naming a real calendar date."""
+    match = _DATE_PATTERN.fullmatch(value)
+    return match is not None and _is_calendar_date(*match.groups())
+
+
+def _is_date_time(value: str) -> bool:
+    """Return True if ``value`` is an RFC 3339 date-time with a required offset; leap seconds are rejected."""
+    match = _DATE_TIME_PATTERN.fullmatch(value)
+    if match is None:
+        return False
+    year, month, day, hour, minute, second, off_hour, off_minute = match.groups()
+    limits = [(hour, 23), (minute, 59), (second, 59), (off_hour or "0", 23), (off_minute or "0", 59)]
+    return _is_calendar_date(year, month, day) and all(int(text) <= limit for text, limit in limits)
+
+
+_ELICITATION_FORMATS: dict[str, Callable[[str], bool]] = {
+    "email": _is_email,
+    "uri": _is_uri,
+    "date": _is_date,
+    "date-time": _is_date_time,
+}
+
+
+def _field_error(field_name: str, problem: str) -> MCPError:
+    """Build the -32602 error for a content field; it never includes the client value."""
+    return MCPError(code=-32602, message=f"Elicitation content field {field_name!r} {problem}")
+
+
+def _limit(prop: dict, keyword: str) -> float | None:
+    """Return a schema limit keyword's value, or None when it is absent or not a JSON number."""
+    limit = prop.get(keyword)
+    return None if isinstance(limit, bool) or not isinstance(limit, int | float) else limit
+
+
+def _check_pattern(field_name: str, value: str, pattern: object) -> None:
+    """Raise if ``value`` has no match for the regular expression ``pattern``.
+
+    Raises:
+        MCPError: -32602 when nothing matches; -32603 when the schema pattern is not a valid regex.
+    """
+    if not isinstance(pattern, str):
+        return
+    try:
+        matched = re.search(pattern, value) is not None
+    except re.error as e:
+        logger.error("Invalid pattern in elicitation schema for field %.80r: %.80r", field_name, e)
+        raise MCPError(code=-32603, message="Internal error") from e
+    if not matched:
+        raise _field_error(field_name, "does not match the required pattern")
+
+
+def _check_string(field_name: str, value: str, prop: dict) -> None:
+    """Raise if a string violates ``minLength``, ``maxLength``, ``pattern``, or a known ``format``."""
+    min_length, max_length = _limit(prop, "minLength"), _limit(prop, "maxLength")
+    if min_length is not None and len(value) < min_length:
+        raise _field_error(field_name, f"is shorter than {min_length} characters")
+    if max_length is not None and len(value) > max_length:
+        raise _field_error(field_name, f"is longer than {max_length} characters")
+    _check_pattern(field_name, value, prop.get("pattern"))
+    fmt = prop.get("format")
+    check = _ELICITATION_FORMATS.get(fmt) if isinstance(fmt, str) else None
+    if check is not None and not check(value):
+        raise _field_error(field_name, f"is not a valid {fmt}")
+
+
+def _check_number(field_name: str, value: float, prop: dict) -> None:
+    """Raise if a number is outside the inclusive ``minimum`` and ``maximum``."""
+    minimum, maximum = _limit(prop, "minimum"), _limit(prop, "maximum")
+    if minimum is not None and value < minimum:
+        raise _field_error(field_name, f"is below the minimum of {minimum}")
+    if maximum is not None and value > maximum:
+        raise _field_error(field_name, f"is above the maximum of {maximum}")
+
+
+def _check_array(field_name: str, value: list, prop: dict) -> None:
+    """Raise if an array has fewer than ``minItems`` or more than ``maxItems`` items."""
+    min_items, max_items = _limit(prop, "minItems"), _limit(prop, "maxItems")
+    if min_items is not None and len(value) < min_items:
+        raise _field_error(field_name, f"has fewer than {min_items} items")
+    if max_items is not None and len(value) > max_items:
+        raise _field_error(field_name, f"has more than {max_items} items")
+
+
+def _check_constraints(field_name: str, value: object, prop: dict) -> None:
+    """Apply each constraint keyword whose value has the right JSON type."""
+    if isinstance(value, str):
+        _check_string(field_name, value, prop)
+    elif isinstance(value, int | float) and not isinstance(value, bool):
+        _check_number(field_name, value, prop)
+    elif isinstance(value, list):
+        _check_array(field_name, value, prop)
+
+
 def _property_allowed_values(prop: dict) -> tuple[list | None, bool]:
-    """Return the allowed values of a string or string-array property.
+    """Return the allowed values of a property and whether it is multi-valued.
 
     Args:
         prop: Property schema.
 
     Returns:
-        Tuple of the allowed values (None when unconstrained or not a string or
-        string-array property) and whether the property is multi-valued.
+        Tuple of the allowed values (None when the property declares no ``enum`` or
+        ``oneOf``/``anyOf`` ``const``) and whether they constrain the items of an array.
     """
     if prop.get("type") == "array" and isinstance(prop.get("items"), dict):
         return _allowed_values(prop["items"]), True
-    if prop.get("type") == "string":
-        return _allowed_values(prop), False
-    return None, False
+    return _allowed_values(prop), False
 
 
-def _check_enum_properties(content: dict, properties: dict) -> None:
-    """Raise if a content field holds a value outside its enum/const values.
+def _check_allowed_values(field_name: str, value: object, prop: dict) -> None:
+    """Raise if a value (or any array item) is outside the property's enum/const values."""
+    allowed, multi = _property_allowed_values(prop)
+    if allowed is None:
+        return
+    values = value if multi and isinstance(value, list) else [value]
+    if any(not _is_allowed_value(v, allowed) for v in values):
+        raise _field_error(field_name, "has a value outside the allowed values")
 
-    Args:
-        content: Object content returned by the client.
-        properties: Schema ``properties`` mapping.
+
+def _check_property(field_name: str, value: object, prop: dict) -> None:
+    """Validate one content value against its property schema.
 
     Raises:
-        MCPError: -32602 naming the first offending field.
+        MCPError: -32602 naming the field when the type, allowed values, or a constraint fails;
+            -32603 when the schema holds an invalid ``pattern``.
     """
-    for field_name, value in content.items():
-        prop = properties.get(field_name)
-        if not isinstance(prop, dict):
-            continue
-        allowed, multi = _property_allowed_values(prop)
-        if allowed is None:
-            continue
-        values = value if multi and isinstance(value, list) else [value]
-        if (multi and not isinstance(value, list)) or any(not _is_allowed_value(v, allowed) for v in values):
-            raise MCPError(
-                code=-32602,
-                message=(f"Elicitation content field {field_name!r} has a value outside the allowed values"),
-            )
+    prop_type = prop.get("type")
+    typed = _ELICITATION_TYPES.get(prop_type) if isinstance(prop_type, str) else None
+    if typed is not None and not typed[0](value):
+        raise _field_error(field_name, f"must be {typed[1]}")
+    _check_allowed_values(field_name, value, prop)
+    _check_constraints(field_name, value, prop)
 
 
-def _validate_object_content(content: object, schema: dict) -> None:
-    """Validate object-typed elicitation content: shape, required and enum fields.
+def _validate_object_content(content: object, schema: dict) -> dict:
+    """Validate object-typed elicitation content and return it reduced to the declared keys.
 
     Args:
         content: The content value returned by the client.
         schema: JSON Schema dict of type ``object``.
 
+    Returns:
+        A new dict holding only the keys declared in ``properties`` or listed in ``required``.
+
     Raises:
-        MCPError: -32602 if content is not an object, lacks a required field,
-            or has a value outside its allowed values.
+        MCPError: -32602 if content is not an object, lacks a required field, or a field fails
+            its property schema; -32603 if a property holds an invalid ``pattern``.
     """
     if not isinstance(content, dict):
         raise MCPError(
@@ -428,49 +589,49 @@ def _validate_object_content(content: object, schema: dict) -> None:
         )
     _check_required_fields(content, schema)
     properties = schema.get("properties")
-    if isinstance(properties, dict):
-        _check_enum_properties(content, properties)
+    properties = properties if isinstance(properties, dict) else {}
+    for field_name, prop in properties.items():
+        if field_name in content and isinstance(prop, dict):
+            _check_property(field_name, content[field_name], prop)
+    required = schema.get("required")
+    declared = set(properties) | (set(required) if isinstance(required, list) else set())
+    return {key: value for key, value in content.items() if key in declared}
 
 
-# Scalar and array schema types: the accepted Python type(s) and the article-qualified name.
-_ELICITATION_SIMPLE_TYPES: dict[str, tuple[type | tuple[type, ...], str]] = {
-    "array": (list, "an array"),
-    "string": (str, "a string"),
-    "number": ((int, float), "a number"),
-    "boolean": (bool, "a boolean"),
-}
+def _validate_elicitation_content(content: object, schema: dict) -> object:
+    """Validate elicitation content against the supported JSON Schema checks and normalise it.
 
-
-def _validate_elicitation_content(content: object, schema: dict) -> None:
-    """Validate elicitation content against a JSON Schema (limited checks).
-
-    Checks the top-level ``type``; required field presence for object schemas;
-    and enum/const membership (``enum`` or ``oneOf``/``anyOf`` ``const``) for
-    string properties and array items, keeping bool and number distinct
-    (``True`` never matches ``1``; ``1.0`` matches ``1``). Full JSON Schema
-    validation requires an external library not in scope.
+    Object schemas check required fields, then each declared property in order: ``type``
+    (a bool is never a number or integer, and numbers must be finite), enum/const membership
+    (``enum`` or ``oneOf``/``anyOf`` ``const``, keeping bool and number distinct), then
+    ``minLength``/``maxLength`` (code points), ``pattern`` (unanchored search),
+    ``minimum``/``maximum`` (inclusive), ``minItems``/``maxItems``, and the ``format`` values
+    ``email``, ``uri``, ``date`` and ``date-time`` (other formats are ignored). A keyword
+    applies only when its own value has the right JSON type. Keys the schema does not declare
+    in ``properties`` or ``required`` are stripped; values are never coerced, defaults are not
+    filled, and the caller's dict is not mutated. Other schema keywords are not checked.
 
     Args:
         content: The content value returned by the client.
         schema: JSON Schema dict with optional ``type`` and ``properties``.
 
+    Returns:
+        A new dict for object schemas; ``content`` unchanged otherwise.
+
     Raises:
-        MCPError: -32602 if content type or required properties do not match,
-            or if a field value is outside its allowed values.
+        MCPError: -32602 if content type, required properties, or a field value do not match;
+            -32603 if a schema ``pattern`` is not a valid regular expression.
     """
     schema_type = schema.get("type")
     if schema_type == "object":
-        _validate_object_content(content, schema)
-        return
-    simple = _ELICITATION_SIMPLE_TYPES.get(schema_type) if isinstance(schema_type, str) else None
-    if simple is None:
-        return
-    expected, description = simple
-    if not isinstance(content, expected):
+        return _validate_object_content(content, schema)
+    typed = _ELICITATION_TYPES.get(schema_type) if isinstance(schema_type, str) else None
+    if typed is not None and not typed[0](content):
         raise MCPError(
             code=-32602,
-            message=f"Elicitation content must be {description}, got {type(content).__name__}",
+            message=f"Elicitation content must be {typed[1]}, got {type(content).__name__}",
         )
+    return content
 
 
 def _validate_sampling_response(answer: object) -> dict[str, object]:

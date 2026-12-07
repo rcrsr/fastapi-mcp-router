@@ -497,8 +497,7 @@ def test_auth_validator_returns_dict_stores_auth_context():
     """AC-3: Validator returning dict → request.state.auth_context == returned dict.
 
     Uses a tool that reads request.state.auth_context and stores it in a shared
-    dict. The tool provides an explicit input_schema to bypass Pydantic schema
-    generation for the Request-typed parameter.
+    dict.
     """
     from fastapi import Request
 
@@ -507,7 +506,7 @@ def test_auth_validator_returns_dict_stores_auth_context():
 
     registry = MCPToolRegistry()
 
-    @registry.tool(input_schema={"type": "object", "properties": {}, "required": []})
+    @registry.tool()
     async def get_auth_context(request: Request) -> str:
         """Read auth_context from request.state for assertion."""
         ctx = getattr(request.state, "auth_context", None)
@@ -542,18 +541,14 @@ def test_auth_validator_returns_dict_stores_auth_context():
 
 @pytest.mark.integration
 def test_auth_validator_returns_true_stores_auth_context_and_proceeds():
-    """AC-4: Validator returning True → request proceeds and auth_context == True.
-
-    Provides an explicit input_schema to bypass Pydantic schema generation
-    for the Request-typed parameter.
-    """
+    """AC-4: Validator returning True → request proceeds and auth_context == True."""
     from fastapi import Request
 
     captured: dict[str, object] = {}
 
     registry = MCPToolRegistry()
 
-    @registry.tool(input_schema={"type": "object", "properties": {}, "required": []})
+    @registry.tool()
     async def get_auth_context(request: Request) -> str:
         """Capture auth_context from request.state."""
         ctx = getattr(request.state, "auth_context", None)

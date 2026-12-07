@@ -35,13 +35,7 @@ def client(app: FastAPI, registry: MCPToolRegistry) -> TestClient:
 def test_tool_with_request_parameter_receives_request(registry: MCPToolRegistry, client: TestClient):
     """Test that tools with Request parameter receive the Request object."""
 
-    @registry.tool(
-        input_schema={
-            "type": "object",
-            "properties": {"message": {"type": "string"}},
-            "required": ["message"],
-        }
-    )
+    @registry.tool()
     async def tool_with_request(request: Request, message: str) -> dict[str, str]:
         """Tool that requires Request parameter."""
         api_key = request.headers.get("x-api-key", "no-key")
@@ -79,13 +73,7 @@ def test_tool_with_request_parameter_receives_request(registry: MCPToolRegistry,
 def test_tool_with_request_and_optional_params(registry: MCPToolRegistry, client: TestClient):
     """Test that Request injection works with optional parameters."""
 
-    @registry.tool(
-        input_schema={
-            "type": "object",
-            "properties": {"name": {"type": "string"}},
-            "required": ["name"],
-        }
-    )
+    @registry.tool()
     async def tool_with_optional(request: Request, name: str, count: int | None = None) -> dict[str, object]:
         """Tool with Request and optional parameters."""
         user_agent = request.headers.get("user-agent", "unknown")
@@ -122,16 +110,7 @@ def test_tool_with_request_and_optional_params(registry: MCPToolRegistry, client
 def test_tool_with_request_in_middle_of_params(registry: MCPToolRegistry, client: TestClient):
     """Test that Request injection works when Request is not the first parameter."""
 
-    @registry.tool(
-        input_schema={
-            "type": "object",
-            "properties": {
-                "first": {"type": "string"},
-                "second": {"type": "string"},
-            },
-            "required": ["first", "second"],
-        }
-    )
+    @registry.tool()
     async def tool_request_middle(first: str, request: Request, second: str) -> dict[str, str]:
         """Tool with Request parameter in the middle."""
         path = request.url.path
@@ -172,13 +151,7 @@ def test_tool_with_depends_resolves_dependency(registry: MCPToolRegistry, client
         """Extract user from X-User header."""
         return request.headers.get("x-user", "anonymous")
 
-    @registry.tool(
-        input_schema={
-            "type": "object",
-            "properties": {"message": {"type": "string"}},
-            "required": ["message"],
-        }
-    )
+    @registry.tool()
     async def tool_with_depends(
         request: Request, message: str, user: str = Depends(get_user_from_header)
     ) -> dict[str, str]:
@@ -224,13 +197,7 @@ def test_tool_with_async_depends_resolves_dependency(registry: MCPToolRegistry, 
         api_key = request.headers.get("x-api-key", "none")
         return {"api_key": api_key, "authenticated": api_key != "none"}
 
-    @registry.tool(
-        input_schema={
-            "type": "object",
-            "properties": {"data": {"type": "string"}},
-            "required": ["data"],
-        }
-    )
+    @registry.tool()
     async def tool_with_async_depends(
         request: Request,
         data: str,
@@ -276,13 +243,7 @@ def test_tool_depends_without_request_in_dependency(registry: MCPToolRegistry, c
         """Simple dependency without Request."""
         return {"version": "1.0", "env": "test"}
 
-    @registry.tool(
-        input_schema={
-            "type": "object",
-            "properties": {"action": {"type": "string"}},
-            "required": ["action"],
-        }
-    )
+    @registry.tool()
     async def tool_simple_depends(
         request: Request, action: str, config: dict[str, str] = Depends(get_config)
     ) -> dict[str, object]:
@@ -396,39 +357,6 @@ def test_tool_with_annotated_depends_rejects_client_value(registry: MCPToolRegis
         {"X-User": "alice", "X-API-Key": "test-key"},
     )
     assert data["error"]["code"] == -32602
-
-
-@pytest.mark.integration
-def test_tool_with_annotated_depends_explicit_schema_overwrites_client_value(
-    registry: MCPToolRegistry, client: TestClient
-):
-    """With an explicit schema, the dependency result replaces a client-supplied value."""
-
-    def get_user(request: Request) -> str:
-        """Read the user from the X-User header."""
-        return request.headers.get("x-user", "anonymous")
-
-    @registry.tool(
-        input_schema={
-            "type": "object",
-            "properties": {"message": {"type": "string"}},
-            "required": ["message"],
-        }
-    )
-    async def annotated_depends_explicit(message: str, user: Annotated[str, Depends(get_user)]) -> dict[str, str]:
-        """Tool using Annotated Depends with an explicit input schema."""
-        return {"message": message, "user": user}
-
-    data = _call(
-        client,
-        "annotated_depends_explicit",
-        {"message": "hello", "user": "mallory"},
-        {"X-User": "alice", "X-API-Key": "test-key"},
-    )
-    assert "error" not in data
-    assert not data["result"].get("isError", False)
-    result = json.loads(data["result"]["content"][0]["text"])
-    assert result == {"message": "hello", "user": "alice"}
 
 
 @pytest.mark.integration

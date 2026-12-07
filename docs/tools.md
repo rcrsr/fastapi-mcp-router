@@ -102,7 +102,7 @@ The registry auto-injects several FastAPI and MCP types when they appear in a to
 
 These parameters are excluded from the generated JSON Schema. The LLM client never sees them.
 
-A `Depends` marker is found as a default, in `Annotated` metadata, or in `Annotated[T, Depends(fn)] | None` (also `Optional[...]`); `Security(fn)` counts as `Depends`. `Depends()` with no function calls the annotated class, as FastAPI does; with no callable annotation the decorator raises `ValueError`. The dependency result replaces any client-supplied value under an explicit `input_schema` or `**kwargs`; a tool with a generated schema rejects such a value with `-32602`, and a resource URI variable with the same name is overwritten. A client value for any other injected parameter is dropped too.
+A `Depends` marker is found as a default, in `Annotated` metadata, or in `Annotated[T, Depends(fn)] | None` (also `Optional[...]`); `Security(fn)` counts as `Depends`. `Depends()` with no function calls the annotated class, as FastAPI does; with no callable annotation the decorator raises `ValueError`. A client value for a `Depends` parameter is rejected with `-32602`, or dropped under `**kwargs` where the dependency result replaces it; a resource URI variable with the same name is overwritten. A client value for any other injected parameter follows the same rule.
 
 ```python
 from fastapi import Request, BackgroundTasks
@@ -216,24 +216,64 @@ Every yield must be a dict: any other yield, including a Pydantic model or conte
 
 ## Explicit Schemas
 
-`input_schema` is optional. Pass it to give a hand-written schema (for example with property descriptions). An explicit schema skips argument validation:
+The router generates the input schema from the handler signature and validates every call against it. To describe or constrain a parameter, put `Field` in `Annotated`:
 
 ```python
+from typing import Annotated
+
 from fastapi import Depends
+from pydantic import Field
 
 
-@mcp.tool(
-    input_schema={
-        "type": "object",
-        "properties": {"message": {"type": "string"}},
-        "required": ["message"],
-    }
-)
-async def send(message: str, db=Depends(get_db)) -> dict:
+@mcp.tool()
+async def send(
+    message: Annotated[str, Field(description="Text to send.", pattern=r"^\S", max_length=500)],
+    db=Depends(get_db),
+) -> dict:
     """Send a message."""
     await db.insert(message)
     return {"sent": True}
 ```
+
+To declare the parameters as a model, pass a `BaseModel` subclass as `input_schema`. The advertised `inputSchema` is `Model.model_json_schema()`, and arguments are validated against the model:
+
+```python
+from pydantic import BaseModel, Field
+
+
+class Args(BaseModel):
+    message: str = Field(description="Text to send.", max_length=500)
+    urgent: bool = False
+
+
+@mcp.tool(input_schema=Args)
+async def send(message: str, urgent: bool = False, db=Depends(get_db)) -> dict:
+    """Send a message."""
+    await db.insert(message)
+    return {"sent": True}
+```
+
+For tools built at runtime, for example from a proxied API, build the model with `pydantic.create_model` and take `**kwargs`:
+
+```python
+from pydantic import create_model
+
+Args = create_model("Args", city=(str, ...), days=(int, 3))
+
+
+@mcp.tool(name="forecast", input_schema=Args)
+async def forecast(**kwargs: object) -> dict:
+    """Fetch a forecast."""
+    return await upstream.get(kwargs["city"], days=kwargs.get("days", 3))
+```
+
+Rules:
+
+- **Handler gets validated values.** The handler receives validated types (`BaseModel` instances, `Enum` members) for the fields the client supplied or a `model_validator` set. An omitted field is absent, so the handler's own default applies; under `**kwargs`, use `kwargs.get`. Model defaults are advertised, never injected.
+- **Unknown arguments** are rejected with `-32602` unless the handler takes `**kwargs` and the model does not set `extra="forbid"`; then the raw value reaches `**kwargs`.
+- **Registration checks.** `ValueError` is raised when the model and handler disagree: a model field that is not a handler parameter (unless the handler takes `**kwargs`), a field named like an injected or `Depends` parameter, a handler parameter without a default that is not a required field, or a field with an alias different from its name. The root schema must have `"type": "object"`.
+- **Only a model class is accepted.** A `dict` raises `ValueError` naming this migration, as do a `RootModel` subclass, a model instance, and any other value.
+- **Advertised, not enforced.** Keys added only through `json_schema_extra` (`allOf`, `if`/`then`/`else`) appear in `tools/list` but are not checked. Enforce them with a `model_validator`.
 
 ## x-mcp-header Tools
 
@@ -254,7 +294,7 @@ async def query(
     return {"region": region}
 ```
 
-Or set it in an explicit `input_schema`: `{"type": "object", "properties": {"region": {"type": "string", "x-mcp-header": "Region"}}, "required": ["region"]}`.
+Or set it on a field of an `input_schema` model: `region: str = Field(json_schema_extra={"x-mcp-header": "Region"})`.
 
 - **Registration:** The header name must be a valid HTTP token (letters, digits and ``!#$%&'*+-.^_`|~``), unique per tool ignoring case. The property must be a `string`, `integer`, `number`, or `boolean`. An invalid annotation raises `ValueError`.
 - **Wire format:** For `{"region": "eu"}` the client sends `Mcp-Param-Region: eu`. Non-string values compare as JSON text.
@@ -317,7 +357,6 @@ An unhandled exception reaches the client as `-32603` with the fixed message `To
 
 Invalid arguments:
 
-- **Validation:** Tools with a generated schema validate arguments in Pydantic lax mode (`True` passes for an `int`, `"yes"` for a `bool`). The handler receives validated types (`BaseModel` instances, `Enum` members, tuples).
-- **Explicit schemas:** Tools with `input_schema` skip schema validation. Missing or unexpected arguments still count as invalid.
+- **Validation:** Every tool validates arguments in Pydantic lax mode (`True` passes for an `int`, `"yes"` for a `bool`), against the generated model or the `input_schema` model. The handler receives validated types (`BaseModel` instances, `Enum` members, tuples).
 - **Result:** On `2025-11-25` and later, invalid arguments return an `isError: true` result. Earlier versions return JSON-RPC `-32602`.
 - **Error text:** At most 10 problems, each cut to 200 characters.

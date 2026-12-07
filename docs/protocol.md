@@ -216,7 +216,7 @@ Each stream creates a `2026-07-28` session in the store, owned by the caller, an
 
 ## x-mcp-header Rules
 
-A tool input property annotated with `x-mcp-header` is mirrored by the client into an `Mcp-Param-<Name>` request header. Declare it with `Annotated[str, Field(json_schema_extra={"x-mcp-header": "Region"})]` or in an explicit `input_schema`. The router stores the property-to-header map on the tool definition.
+A tool input property annotated with `x-mcp-header` is mirrored by the client into an `Mcp-Param-<Name>` request header. Declare it with `Annotated[str, Field(json_schema_extra={"x-mcp-header": "Region"})]` or on a field of an `input_schema` model. The router stores the property-to-header map on the tool definition.
 
 Registration fails with `ValueError` when:
 

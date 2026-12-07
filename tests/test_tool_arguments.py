@@ -2,12 +2,13 @@
 
 import json
 from collections.abc import AsyncGenerator
-from typing import Any
+from typing import Annotated, Any
 
 import httpx2
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
+from pydantic import BaseModel, Field
 
 from fastapi_mcp_router import InMemorySessionStore, MCPError, MCPToolRegistry, create_mcp_router
 
@@ -20,6 +21,10 @@ _MISSING: dict[str, object] = {}
 _WRONG_TYPE: dict[str, object] = {"count": "not-an-int", "label": "x"}
 
 
+class _SchemaArgs(BaseModel):
+    a: Annotated[str, Field(pattern=r"^[a-z]+$", max_length=5)]
+
+
 @pytest_asyncio.fixture(name="args_client")
 async def args_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
     """Client for an app with typed, schema-declared and failing tools."""
@@ -30,7 +35,7 @@ async def args_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
         """Typed tool."""
         return f"{label}{count}"
 
-    @registry.tool(input_schema={"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]})
+    @registry.tool(input_schema=_SchemaArgs)
     async def schema_tool(a: str) -> str:
         """Tool with an explicit input schema."""
         return a
@@ -153,6 +158,24 @@ async def test_input_schema_tool_missing_argument_is_tool_error(args_client: htt
     body = _decode(await _call(args_client, "2025-11-25", "schema_tool", {}))
 
     assert body["result"]["isError"] is True
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_input_schema_model_violation_is_tool_error_on_2025_11_25(args_client: httpx2.AsyncClient) -> None:
+    body = _decode(await _call(args_client, "2025-11-25", "schema_tool", {"a": "BAD"}))
+
+    assert body["result"]["isError"] is True
+    assert body["result"]["content"][0]["text"].startswith("Invalid arguments: ")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_input_schema_model_violation_is_jsonrpc_error_on_2025_06_18(args_client: httpx2.AsyncClient) -> None:
+    body = _decode(await _call(args_client, "2025-06-18", "schema_tool", {"a": "toolongvalue"}))
+
+    assert body["error"]["code"] == -32602
+    assert "result" not in body
 
 
 @pytest.mark.integration

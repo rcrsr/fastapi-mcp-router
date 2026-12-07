@@ -66,6 +66,12 @@ def _register_tools(registry: MCPToolRegistry) -> None:
         return f"hello {answer['content']['name']}"
 
     @registry.tool()
+    async def ask_keys(ctx: ToolContext) -> str:
+        """Report the keys of the elicited content."""
+        answer = await ctx.elicit("Your name?", NAME_SCHEMA, key="name")
+        return ",".join(sorted(answer["content"]))
+
+    @registry.tool()
     async def ask_other(ctx: ToolContext) -> str:
         """Same as ask, under another name."""
         answer = await ctx.elicit("Your name?", NAME_SCHEMA, key="name")
@@ -1147,3 +1153,14 @@ async def test_batched_asks_rerun_handler_once() -> None:
     assert set(first["inputRequests"]) == {"a", "b"}
     assert _text(second) == "A+B"
     assert len(runs) == 2
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_handler_sees_no_undeclared_key_from_input_responses(client: httpx2.AsyncClient) -> None:
+    first = _result(await _call(client, "ask_keys"))
+    answer = {"action": "accept", "content": {"name": "Ada", "confirm": True}}
+
+    done = _result(await _call(client, "ask_keys", responses={"name": answer}, state=first["requestState"]))
+
+    assert _text(done) == "name"

@@ -140,7 +140,7 @@ async def book_table(ctx: ToolContext) -> str:
 
 The client responds with `{"action": "accept", "content": {...}}`, `{"action": "decline"}`, or `{"action": "cancel"}`.
 
-The response content is validated against the requested schema. Legacy elicitation times out after 30 s.
+The response content is validated against the requested schema, and an invalid answer is rejected with `-32602`. For each declared property the router checks `type` (a boolean is never a number or integer, numbers must be finite), `enum` and `oneOf`/`anyOf` `const` values, `minLength`/`maxLength` (counted in code points), `pattern` (an unanchored search), `minimum`/`maximum` (inclusive), `minItems`/`maxItems`, and the `email`, `uri`, `date`, and `date-time` formats (other formats are ignored). A schema `pattern` that is not a valid regular expression fails with `-32603`. Error messages name the field, never the submitted value. Keys that the schema neither declares in `properties` nor lists in `required` are dropped from the content your handler receives; values are not coerced and defaults are not filled in. Legacy elicitation times out after 30 s.
 
 URL-mode elicitation (`ctx.elicit_url()`) exists only on `2026-07-28` requests; see [Asking the client for input](#asking-the-client-for-input-2026-07-28).
 
