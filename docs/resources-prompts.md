@@ -47,9 +47,10 @@ mcp.add_resource_provider(
 - Path traversal protection (rejects `..`)
 - 10 MB file size limit
 - Extension allowlist (default: `.txt`, `.md`, `.json`, `.yaml`), checked on the resolved path
-- Root-relative URIs: listing returns `file:///<path relative to root_path>`, never the absolute root, and lists only files a read accepts (no symlink that leaves the root or points to a disallowed extension); reading accepts `file:///a.md`, `file://a.md` and `a.md` alike, and absolute filesystem paths are not accepted
+- Root-relative URIs: listing returns `file:///<path relative to root_path>`, never the absolute root, and lists only files a read accepts (no symlink that leaves the root or points to a disallowed extension); calling the provider directly accepts `file:///a.md`, `file://a.md` and `a.md` alike (over MCP the registered prefix routes the URI), and absolute filesystem paths are not accepted
 - One not-found error: a path outside the root (including a symlink escape), a missing file, a directory, or a disallowed extension all return `-32602` `Resource not found: <uri>`
 - Threaded reads: file bytes are read in a worker thread, off the event loop
+- Prefix: registering a `FileResourceProvider` under any prefix other than `file://` or `file:///` raises `ValueError`
 - One root per prefix: register a provider under `file:///` (or `file://`) to receive every URI it lists; several `FileResourceProvider` roots under one prefix are unsupported because the first matching prefix wins
 
 ### Custom Providers

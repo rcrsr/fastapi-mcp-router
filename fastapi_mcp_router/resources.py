@@ -356,7 +356,9 @@ class FileResourceProvider(ResourceProvider):
     def list_resources(self) -> list[Resource]:
         """List every file under root_path that read_resource accepts.
 
-        A symlink that leaves the root or points to a disallowed extension is skipped.
+        A symlink that leaves the root or points to a disallowed extension is skipped. The entry's own
+        suffix is checked too, so a symlink without an allowed suffix (e.g. ``latest`` -> ``v1.md``)
+        is not listed.
 
         Returns:
             List of Resource objects for each accessible file, each with a
@@ -371,13 +373,17 @@ class FileResourceProvider(ResourceProvider):
             return resources
 
         for file_path in self.root_path.rglob("*"):
+            # The entry's own suffix decides: a symlink without an allowed suffix is not listed.
+            # A symlink with an allowed suffix is still resolved below so a disallowed target is caught
+            if file_path.suffix not in self.allowed_extensions:
+                continue
             relative = file_path.relative_to(self.root_path)
             uri = f"file:///{relative.as_posix()}"
             # List only what read_resource accepts: a symlink leaving the root or onto a
             # disallowed extension would otherwise be listed yet read as not found
             try:
                 _resolve_file_uri(uri, self.root_path, self.allowed_extensions)
-            except MCPError:
+            except (MCPError, OSError):
                 continue
             mime_type = _guess_mime_type(file_path.suffix)
             resources.append(
@@ -395,6 +401,7 @@ class FileResourceProvider(ResourceProvider):
 
         Args:
             uri: Root-relative file URI: "file:///<path>", "file://<path>" or "<path>"
+                (equivalent for direct calls; over MCP the registered prefix routes the URI)
 
         Returns:
             ResourceContents with text content for text files, blob for binary
@@ -681,10 +688,19 @@ class ResourceRegistry:
                 "file:///" or "file://" to receive every URI it lists.
             provider: ResourceProvider instance to handle matching URIs
 
+        Raises:
+            ValueError: If a FileResourceProvider is registered under a prefix other than
+                "file://" or "file:///"; it lists root-relative "file:///" URIs that another
+                prefix would never route to it.
+
         Example:
             >>> provider = FileResourceProvider("/data/docs")
             >>> registry.register_provider("file:///", provider)
         """
+        if isinstance(provider, FileResourceProvider) and uri_prefix not in ("file://", "file:///"):
+            raise ValueError(
+                f'FileResourceProvider must be registered under "file://" or "file:///", got {uri_prefix!r}'
+            )
         self._providers.append((uri_prefix, provider))
 
     def has_resources(self) -> bool:

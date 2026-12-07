@@ -79,7 +79,7 @@ All parameters are keyword-only.
 - `ValueError` if both `session_store` and `session_getter` are provided
 - `ValueError` if `sampling_enabled=True` and `session_store` is `None`
 - `ValueError` if `oauth_resource_metadata` is missing `resource` or `authorization_servers`
-- `ValueError` if `oauth_resource_metadata` is set and `base_url` is `None` or empty
+- `ValueError` if `oauth_resource_metadata` is set and `base_url` is not an absolute http(s) URL with a host and no userinfo, query, fragment, whitespace, quotes or control characters
 - `ValueError` if `tasks` is given without the `TASKS_EXTENSION` key in `extensions`
 - `ValueError` if `stateless.max_listen_streams_per_caller` is explicitly set (any value) and `session_store` is `None`
 - `ValueError` if `extensions` is not a dict or `None`, a key is not a non-empty string, a value is not a dict, or the mapping is not JSON-serializable
@@ -643,6 +643,8 @@ ResourceRegistry.register_provider(uri_prefix: str, provider: ResourceProvider) 
 ```
 
 Registers a `ResourceProvider` for all URIs matching `uri_prefix`.
+
+**Raises:** `ValueError` if a `FileResourceProvider` is registered under a prefix other than `file://` or `file:///`.
 
 #### list_resources()
 

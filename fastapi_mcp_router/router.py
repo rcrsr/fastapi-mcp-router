@@ -157,7 +157,9 @@ class _McpRuntime(_PostRuntime):
             registry: Tool registry served by tools/list and tools/call.
             rate_limit_dependency: Optional dependency applied to every route.
             auth_validator: Optional credential validator.
-            base_url: Base URL for the resource_metadata URL; required (non-empty) with oauth_resource_metadata.
+            base_url: Base URL for the resource_metadata URL; required with oauth_resource_metadata, as an absolute
+                http(s) URL with a host and no whitespace, quotes, control characters, userinfo, query or
+                fragment.
             session_getter: Optional session lookup callback.
             session_creator: Optional session creation callback.
             tool_filter: Optional per-request tool exclusion callback (sync or async).
@@ -423,7 +425,8 @@ def create_mcp_router(
         ValueError: If sampling_enabled=True and session_store is None.
         ValueError: If oauth_resource_metadata is missing "resource" or
             "authorization_servers" keys.
-        ValueError: If oauth_resource_metadata is set and base_url is None or empty.
+        ValueError: If oauth_resource_metadata is set and base_url is None, empty, or not an absolute
+            http(s) URL with a host and no whitespace, quotes, control characters, userinfo, query or fragment.
         ValueError: If tasks is given without the tasks extension.
         ValueError: If extensions is not a dict or None, a key is not a
             non-empty string, a value is not a dict, or the mapping is not
@@ -502,7 +505,9 @@ class MCPRouter(APIRouter):
     Use ``app.include_router(mcp, prefix="/mcp")`` to mount endpoints.
 
     Attributes:
-        base_url: Base URL passed at construction; None or empty only when oauth_resource_metadata is None.
+        base_url: Base URL passed at construction; None or empty only when oauth_resource_metadata is None;
+            otherwise an absolute http(s) URL with a host and no whitespace, quotes,
+            control characters, userinfo, query or fragment.
         oauth_resource_metadata: RFC 9728 PRM fields passed at construction (may be None).
         _tool_registry: Internal MCPToolRegistry for tool registration
         _resource_registry: Internal ResourceRegistry for resource registration
@@ -565,7 +570,9 @@ class MCPRouter(APIRouter):
                 tools are hidden from tools/list and not callable (-32602).
             server_info: Optional server metadata for MCP initialize response.
             extensions: Optional extension settings advertised as capabilities.extensions.
-            base_url: Base URL for the resource_metadata URL; required with oauth_resource_metadata.
+            base_url: Base URL for the resource_metadata URL; required with oauth_resource_metadata, as an absolute
+                http(s) URL with a host and no whitespace, quotes, control characters, userinfo, query or
+                fragment.
             oauth_resource_metadata: Optional RFC 9728 PRM fields.
             rate_limit_dependency: Optional rate limiting dependency.
             sampling_enabled: If True, enables sampling. Requires session_store.
@@ -1062,7 +1069,7 @@ def create_prm_router(
         raise TypeError("one of mcp or oauth_resource_metadata is required")
 
     if mcp is not None:
-        resource = f"{mcp.base_url}/mcp" if mcp.base_url is not None else None
+        resource = f"{mcp.base_url.rstrip('/')}/mcp" if mcp.base_url is not None else None
         mcp_metadata = mcp.oauth_resource_metadata or {}
         oauth_resource_metadata = dict(mcp_metadata)
         if resource is not None:

@@ -305,6 +305,28 @@ def test_oauth_resource_metadata_without_base_url_raises_value_error(
             entry_point(registry, oauth_resource_metadata=_PRM_DOC, base_url=base_url)
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "   ",
+        "example.com",
+        "ftp://example.com",
+        "https://",
+        'https://a.com/"x',
+        "https://a.com/\nx",
+        "https://a .com",
+        "https://a.com?x",
+        "https://a.com#f",
+        "https://u:p@a.com",
+    ],
+)
+def test_oauth_resource_metadata_with_malformed_base_url_raises_value_error(base_url: str) -> None:
+    """A whitespace-only, scheme-less, hostless or quote/control-character base_url is rejected."""
+    with pytest.raises(ValueError, match="base_url must be an absolute http"):
+        MCPRouter(oauth_resource_metadata=_PRM_DOC, base_url=base_url)
+
+
 @pytest.mark.integration
 def test_host_header_never_reaches_www_authenticate(registry: MCPToolRegistry):
     """A forged Host header does not change the resource_metadata URL on POST or legacy GET 401s."""

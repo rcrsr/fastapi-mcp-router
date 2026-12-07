@@ -145,6 +145,27 @@ def _parse_origin(value: str) -> tuple[str, str] | None:
     return f"{parts.scheme}://{netloc_host}", host
 
 
+def _is_valid_base_url(value: str) -> bool:
+    """Return whether ``value`` is an absolute http(s) URL with a host and no unsafe characters.
+
+    Args:
+        value: Configured base_url.
+
+    Returns:
+        False for a non-http(s) or scheme-less value, a missing host, or any whitespace,
+        quote, or control character; True otherwise.
+    """
+    if any(char.isspace() or char in "\"'" or not char.isprintable() for char in value):
+        return False
+    try:
+        parts = urlsplit(value)
+        if parts.query or parts.fragment or "?" in value or "#" in value or "@" in parts.netloc:
+            return False
+        return parts.scheme in ("http", "https") and bool(parts.hostname)
+    except ValueError:
+        return False
+
+
 def _origin_is_allowed(origin: str, allowed: frozenset[str]) -> bool:
     """Return whether ``origin`` is a loopback origin or equals a configured origin.
 
@@ -312,6 +333,11 @@ class _RuntimeBase:
                 raise ValueError(
                     "oauth_resource_metadata requires base_url; the resource_metadata URL is never taken "
                     "from the request Host header."
+                )
+            if not _is_valid_base_url(self.base_url):
+                raise ValueError(
+                    "base_url must be an absolute http(s) URL with a host and no whitespace, quotes or "
+                    f"control characters, got {self.base_url!r}"
                 )
             self.resource_metadata_url = f"{self.base_url.rstrip('/')}/.well-known/oauth-protected-resource"
         server_info_icons = (self.server_info or {}).get("icons")

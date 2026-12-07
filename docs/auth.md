@@ -140,6 +140,12 @@ prm = create_prm_router(
 app.include_router(prm)  # Mounts at /.well-known/oauth-protected-resource
 ```
 
+Pass the same document and the public origin to the router so 401 responses point at the PRM URL:
+
+```python
+mcp_router = create_mcp_router(registry, base_url="https://api.example.com", oauth_resource_metadata=prm_doc)
+```
+
 The `base_url` parameter controls the PRM URL in `WWW-Authenticate` headers and is required with `oauth_resource_metadata`: construction raises `ValueError` without it. The `Host` header is never used.
 
 ## Rate Limiting

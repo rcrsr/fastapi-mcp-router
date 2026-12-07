@@ -455,6 +455,7 @@ async def test_read_resource_rejects_absolute_path_uri(tmp_path) -> None:
         "absent.env",
         "absent.md",
         "sub",
+        "d.md",
         "link.txt",
         pytest.param("a\x00.md", id="nul-byte"),
         pytest.param("a" * 300 + ".md", id="name-too-long"),
@@ -467,6 +468,7 @@ async def test_read_resource_unreadable_target_gives_identical_not_found(tmp_pat
     root.mkdir()
     (root / "secret.env").write_text("sensitive")
     (root / "sub").mkdir()
+    (root / "d.md").mkdir()
     outside = tmp_path / "outside.txt"
     outside.write_text("sensitive")
     (root / "link.txt").symlink_to(outside)
@@ -2004,3 +2006,66 @@ async def test_read_resource_handler_error_swallowed_by_yield_dependency_is_inte
     assert exc_info.value.code == -32603
     assert exc_info.value.message == "Resource handler failed"
     assert swallowed == ["boom"]
+
+
+@pytest.mark.unit
+def test_list_resources_skips_entries_that_raise_os_error(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """One entry whose resolution raises OSError is skipped instead of aborting the listing."""
+    (tmp_path / "good.md").write_text("ok")
+    (tmp_path / "bad.md").write_text("no")
+    real_resolve = Path.resolve
+
+    def fake_resolve(self: Path, strict: bool = False) -> Path:
+        if self.name == "bad.md":
+            raise PermissionError(errno.EACCES, "denied")
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+
+    resources = FileResourceProvider(root_path=tmp_path).list_resources()
+
+    assert {r.uri for r in resources} == {"file:///good.md"}
+
+
+@pytest.mark.unit
+def test_list_resources_skips_directories_and_disallowed_extensions_without_resolving(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Entries with a disallowed suffix are skipped before any path resolution."""
+    (tmp_path / "a.md").write_text("ok")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "x.env").write_text("k")
+    resolved: list[str] = []
+    real_resolve = Path.resolve
+
+    def spy_resolve(self: Path, strict: bool = False) -> Path:
+        resolved.append(self.name)
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", spy_resolve)
+
+    FileResourceProvider(root_path=tmp_path).list_resources()
+
+    assert "sub" not in resolved
+    assert "x.env" not in resolved
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("prefix", ["file:///data", "mem://", ""])
+def test_register_provider_rejects_file_provider_under_other_prefix(tmp_path, prefix: str) -> None:
+    """A FileResourceProvider under a prefix that cannot route its file:/// URIs raises ValueError."""
+    registry = ResourceRegistry()
+
+    with pytest.raises(ValueError, match="FileResourceProvider must be registered under"):
+        registry.register_provider(prefix, FileResourceProvider(root_path=tmp_path))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("prefix", ["file://", "file:///"])
+def test_register_provider_accepts_file_provider_under_file_prefix(tmp_path, prefix: str) -> None:
+    """A FileResourceProvider registers under file:// and file:///."""
+    registry = ResourceRegistry()
+
+    registry.register_provider(prefix, FileResourceProvider(root_path=tmp_path))
+
+    assert registry.has_resources()
