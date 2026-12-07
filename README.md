@@ -66,7 +66,7 @@ That's it. Your FastAPI app now speaks MCP over Streamable HTTP.
 - **Content blocks**: image, audio, resource link, and embedded resource results on `2025-11-25`+.
 - **Icons**: validated `Icon` on tools (`title`/`icons`) and `ServerIcon` on `ServerInfo`.
 - **Streamable HTTP**: JSON or SSE response based on the `Accept` header.
-- **Generator tools**: return an `AsyncGenerator`; the router collects the yields into one result.
+- **Generator tools**: write the tool as an async generator (`async def` with `yield`); the router collects the yields into one result.
 - **Sessions**: in-memory and Redis stores for stateful connections.
 - **ToolContext**: one injected handle for progress, logging, sampling, elicitation, and tasks.
 - **Auth**: `auth_validator` callback and OAuth 2.1 Protected Resource Metadata (RFC 9728).

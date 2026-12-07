@@ -836,8 +836,10 @@ class MCPRouter(APIRouter):
                 for protocol versions 2025-06-18 and later; earlier versions get
                 text content only.
                 The schema may describe any JSON value (object, array, string,
-                number, boolean, null), and structuredContent is the tool's
-                return value unchanged.
+                number, boolean, null). structuredContent is the return value
+                with every Pydantic model, at any depth in lists, tuples and dicts,
+                replaced by `model_dump(mode="json", by_alias=True)`; the result is
+                not validated against the schema.
             title: Human-readable display label for the tool. Distinct from name;
                 never defaults to it. Omitted from tools/list when not provided.
             icons: Optional list of icon descriptor dicts. Each entry is

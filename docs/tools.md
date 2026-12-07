@@ -80,10 +80,12 @@ async def analyze(text: str) -> dict:
 When `output_schema` is set, `tools/call` returns both `structuredContent` and backward-compatible text `content`. Without it, results are text content only.
 
 - **`2026-07-28`:** `structuredContent` may be any JSON value (object, array, or scalar).
-- **`2025-11-25` and `2025-06-18`:** structured content must be an object. An `outputSchema` whose top-level `type` is not `object` is omitted from `tools/list`, and a non-object result is text only. A schema without `type` (`$ref`, `oneOf`) is kept.
-- **`2025-03-26`:** `outputSchema` and `structuredContent` are omitted, including on requests with no session and no version header.
+- **`2025-11-25` and `2025-06-18`:** structured content must be an object. An `outputSchema` whose top-level `type` is not `object` is omitted from `tools/list`, and a non-object result is text only. A schema without `type` (`$ref`, `oneOf`) is kept. A tool-supplied raw dict whose `structuredContent` is not an object has that key dropped.
+- **`2025-03-26`:** `outputSchema` and `structuredContent` are omitted, including on requests with no session and no version header. A tool-supplied raw dict has its `structuredContent` dropped whatever the value's type.
+- **Dropped `structuredContent`:** On every version that drops a tool-supplied `structuredContent`, a dict whose `content` is missing or an empty list gets one text block holding the value (a string as-is, anything else as JSON). Any other `content` is returned unchanged.
 - **Generation:** The schema is never generated from the return annotation. A supplied `output_schema`, including `$defs` and `$ref`, is emitted unchanged.
-- **Strict JSON:** A result that is not strict JSON (NaN included) becomes an `isError: true` result. The message is the fixed `Tool result is not JSON-serializable`; the detail goes to the server log.
+- **Strict JSON:** A Pydantic model that a tool returns, or that sits at any depth inside a list, tuple or dict, is sent as `model_dump(mode="json", by_alias=True)`, so its `datetime`, `UUID` and similar fields become JSON. The same types outside a model, and `NaN` or `Infinity`, give an `isError: true` result. The message is the fixed `Tool result is not JSON-serializable`; the detail goes to the server log. Models are not converted inside a set, a dataclass or another non-JSON container, or, for a tool without `output_schema`, inside a wire-format dict the tool returns itself (one with a `structuredContent` key); those give the same `isError` result on every protocol version. With `output_schema` set, a returned dict is an ordinary value: the router wraps it as `structuredContent`, so models inside it are converted like any other.
+- **Validation:** Results are not validated against `output_schema`. The router builds `structuredContent` and emits the supplied schema unchanged, so matching the schema is the tool author's job. To keep them in step, pass `Model.model_json_schema()`; its default alias mode matches `by_alias=True`.
 
 ## Dependency Injection
 
@@ -195,7 +197,7 @@ async def read_note() -> EmbeddedResource:
 
 ## Generator Tools
 
-Return `AsyncGenerator[dict, None]` for incremental results:
+Write the tool as an async generator (`async def` with `yield`) for incremental results. The router detects it from the function, so the return annotation may be `AsyncGenerator[dict, None]`, `AsyncGenerator[dict[str, object]]`, `AsyncIterator[dict]`, or absent:
 
 ```python
 from collections.abc import AsyncGenerator
@@ -208,7 +210,7 @@ async def process_batch(items: list[str]) -> AsyncGenerator[dict, None]:
         yield {"item": item, "status": "done"}
 ```
 
-In every mode the router collects all yields into a single JSON-RPC response; yields are not streamed as individual SSE events. With `output_schema` set, `structuredContent` is the array of yielded items.
+In every mode the router collects all yields into one result and handles it like a returned list; yields are not streamed as individual SSE events. When every yield is a content-block dict, the yields are the `content`. Otherwise the list (including an empty list) becomes one JSON text block, so the example above gives one JSON text block in every mode. With `output_schema` set, `structuredContent` is the array of yielded items.
 
 Non-dict yields produce a `ToolError` with `isError: true`. A generator that raises produces an `isError: true` result with the fixed message `Generator raised an exception`; the details go to the server log. Raise `ToolError` to show text to the client.
 

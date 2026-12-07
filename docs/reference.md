@@ -584,7 +584,7 @@ Executes a registered tool with dependency injection. `Depends()` parameters go 
 | `sampling_manager` | SamplingManager for sampling injection |
 | `tool_context` | ToolContext for per-request context injection |
 
-**Returns:** Tool result (any JSON-serializable value). Non-stateful generator tools return the collected `list[dict]`; with `output_schema` set they return a dict holding the list as `structuredContent` plus its JSON text as `content`. With `stateful=True`, generator tools return the raw `AsyncGenerator` whether or not `output_schema` is set, and the router collects it and applies the same wrapping.
+**Returns:** Tool result (any JSON-serializable value, or a Pydantic `BaseModel`). With `output_schema` set, `structuredContent` holds the value with every Pydantic model (at any depth in lists, tuples and dicts) replaced by its JSON-mode dump (`model_dump(mode="json", by_alias=True)`), not the instance. Non-stateful generator tools return the collected `list[dict]`; with `output_schema` set they return a dict holding the list as `structuredContent` plus its JSON text as `content`. With `stateful=True`, generator tools return the raw `AsyncGenerator` whether or not `output_schema` is set, and the router collects it and applies the same wrapping.
 
 **Raises:**
 - `MCPError(-32602)` — tool not found

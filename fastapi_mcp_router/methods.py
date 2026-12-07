@@ -17,7 +17,13 @@ from pydantic import BaseModel, ValidationError
 from fastapi_mcp_router._version import __version__
 from fastapi_mcp_router.exceptions import MCPError, ToolError, _InvalidToolArguments
 from fastapi_mcp_router.protocol import paginate
-from fastapi_mcp_router.registry import MCPToolRegistry, _json_text, _structured_result, _unknown_tool_error
+from fastapi_mcp_router.registry import (
+    MCPToolRegistry,
+    _json_text,
+    _jsonable,
+    _structured_result,
+    _unknown_tool_error,
+)
 from fastapi_mcp_router.resources import Resource, ResourceTemplate
 from fastapi_mcp_router.session_store import SessionStore
 from fastapi_mcp_router.stateless import _ALL_PROTOCOL_VERSIONS, _META_SERVER_INFO, _SUPPORTED_PROTOCOL_VERSIONS
@@ -514,8 +520,10 @@ def _gate_structured_content(wire: dict[str, object], protocol_version: str) -> 
     Before "2025-06-18" structuredContent does not exist, so it is dropped
     whatever its type. Before "2026-07-28" it must be an object, so a non-object
     value is dropped. The text content block already carries the value, so it is
-    kept as the only output. When the wire dict has no "content", a text block is
-    built from the dropped value (the string itself, else its JSON encoding).
+    kept as the only output. When the wire dict's "content" is missing or an empty
+    list, a text block is built from the dropped value (the string itself, else its
+    JSON encoding); any other content, including a non-list value, is returned
+    unchanged.
     """
     if "structuredContent" not in wire:
         return wire
@@ -525,7 +533,7 @@ def _gate_structured_content(wire: dict[str, object], protocol_version: str) -> 
     ):
         return wire
     gated = {key: item for key, item in wire.items() if key != "structuredContent"}
-    if "content" not in gated:
+    if "content" not in gated or gated["content"] == []:
         gated["content"] = _structured_result(value)["content"]
     return gated
 
@@ -558,19 +566,18 @@ async def _tool_result_wire(
         stateful_tool = registry.get_tool(tool_name)
         if stateful_tool is not None and stateful_tool.output_schema is not None:
             return _gate_structured_content(_structured_result(collected), negotiated_version)
-        collected_result = {"content": collected}
-        _json_text(collected_result)
-        return collected_result
+        result = collected
 
     # Pass through structured content if tool returned MCP wire format directly
     if isinstance(result, dict) and "structuredContent" in result:
-        wire = _gate_structured_content({str(k): v for k, v in result.items()}, negotiated_version)
+        supplied = {str(k): v for k, v in result.items()}
         # The registry already encoded its own structured wire dict; only a
-        # tool-supplied dict still needs the strict-JSON check.
+        # tool-supplied dict needs the strict-JSON check, and it runs before
+        # gating so a value that would be dropped is still rejected.
         called_tool = registry.get_tool(tool_name)
         if called_tool is None or called_tool.output_schema is None:
-            _json_text(wire)
-        return wire  # Already in correct MCP wire format with structuredContent + content
+            _json_text(supplied)
+        return _gate_structured_content(supplied, negotiated_version)
 
     # Tool returned one or more content-block model instances directly
     # (e.g. ImageContent, mixed TextContent + ImageContent) — build each
@@ -582,7 +589,7 @@ async def _tool_result_wire(
         return blocks_result
 
     # Wrap successful result in MCP format; dict/list results become a JSON string, strings stay as-is
-    return {"content": [{"type": "text", "text": _json_text(result)}]}
+    return {"content": [{"type": "text", "text": _json_text(_jsonable(result))}]}
 
 
 async def handle_tools_call(
@@ -606,8 +613,9 @@ async def handle_tools_call(
 
     For stateful mode with a generator tool (is_generator=True) and an active
     session_store + session_id: the registry returns the raw AsyncGenerator.
-    The router collects all yielded dicts synchronously and returns them as a
-    list in the POST response body. If the generator raises mid-iteration
+    The router collects all yielded items synchronously and builds the result
+    exactly as for a returned value: content blocks when every yield is one,
+    else a JSON text of the collected list. If the generator raises mid-iteration
     the response contains isError: true with the error message. When the tool
     has an output_schema, the collected list is returned as structuredContent
     with its JSON text as content; a result that is not JSON-serializable
@@ -673,10 +681,9 @@ async def handle_tools_call(
             ]
         }
 
-        Stateful generator collected structure:
-        {
-            "content": [<dict>, ...]
-        }
+        A stateful generator without output_schema returns the same shape as
+        a returned value: its content blocks when every yield is one, else one
+        text block holding the JSON of the collected list.
 
         Error result structure:
         {
