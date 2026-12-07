@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-06
+
 ### Changed
 
 - **BREAKING: tool_filter receives the request:** called as `tool_filter(request)`; `ToolFilter` is now `Callable[[Request], list[str] | Awaitable[list[str] | None] | None]`, so sync and async filters are both accepted. Migration: change `(is_oauth: bool)` to `(request: Request)`, where `is_oauth == request.headers.get("authorization", "").lower().startswith("bearer ")`. A filter whose first parameter is annotated `bool` or named `is_oauth` raises `ValueError` when the router is built, since the `Request` is truthy and would otherwise behave as if every caller used Bearer. A filter must return a list of tool names or `None`; any other result (a bare string, non-string items) fails the request with `-32603`. The filter runs once per `tools/list` and `tools/call` request in every mode, and never for other methods. See [Tool Filtering](docs/auth.md#tool-filtering). ([#84](https://github.com/rcrsr/fastapi-mcp-router/issues/84), [#88](https://github.com/rcrsr/fastapi-mcp-router/pull/88))
