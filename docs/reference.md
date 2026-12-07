@@ -1401,4 +1401,4 @@ Dataclasses for resource metadata and content. `ResourceContents` uses mutually 
 from fastapi_mcp_router.types import McpSessionData
 ```
 
-Dataclass for session metadata (session_id, oauth_client_id, connection_id, last_event_id, created_at). `owner` is a read-only property derived from the ids (`oauth:{id}`, else `conn:{id}`, else `None`); the `owner=` constructor argument is removed.
+Dataclass for session metadata (session_id, oauth_client_id, connection_id, last_event_id, created_at). `owner` is a read-only property derived from the ids (`oauth+conn:{n}:{oauth_client_id}:{connection_id}` when both are set, else `oauth:{id}`, else `conn:{id}`, else `None`); the `owner=` constructor argument is removed.

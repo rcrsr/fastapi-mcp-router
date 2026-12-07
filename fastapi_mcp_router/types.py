@@ -629,15 +629,25 @@ Returns:
 
 
 def _format_owner(oauth_client_id: object, connection_id: object) -> str | None:
-    """Build the owner string from the identity ids, preferring the OAuth client.
+    """Build the owner string from the identity ids.
+
+    When both ids are set they are combined, so callers sharing an OAuth client
+    but holding different connections get different owners. The decimal length
+    of the client id text prefixes the pair, which keeps the encoding injective
+    even when an id contains ``:``.
 
     Args:
         oauth_client_id: OAuth client id, or None; a falsy value counts as unset.
         connection_id: Connection id, or None; a falsy value counts as unset.
 
     Returns:
-        ``oauth:{id}``, else ``conn:{id}``, else None.
+        ``oauth+conn:{n}:{oauth_client_id}:{connection_id}`` with ``n`` the
+        length of the client id text when both are set, else ``oauth:{id}``,
+        else ``conn:{id}``, else None.
     """
+    if oauth_client_id and connection_id:
+        client = str(oauth_client_id)
+        return f"oauth+conn:{len(client)}:{client}:{connection_id}"
     if oauth_client_id:
         return f"oauth:{oauth_client_id}"
     if connection_id:
@@ -655,15 +665,14 @@ class McpSessionData:
 
     Note:
         oauth_client_id and connection_id are stored separately to allow downstream
-        code to discriminate between OAuth and API key authentication. Currently,
-        only one is set per session. This design allows future flexibility - for
-        example, OAuth users could choose a "default" connection, in which case
-        both fields would be populated.
+        code to discriminate between OAuth and API key authentication. Either or
+        both may be set; when both are set (an OAuth client acting through a
+        connection), the owner combines them.
 
     Attributes:
         session_id: Unique identifier for the MCP session
-        oauth_client_id: UUID of associated OAuth client (for OAuth Bearer auth), None for API key auth
-        connection_id: UUID of associated connection (for API key auth), None for OAuth auth
+        oauth_client_id: UUID of associated OAuth client (for OAuth Bearer auth), or None
+        connection_id: UUID of associated connection (for API key auth), or None
         last_event_id: Last event sequence number delivered to this session
         created_at: Timestamp when the session was created
 

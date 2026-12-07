@@ -19,11 +19,17 @@ logger = logging.getLogger("fastapi_mcp_router.router")
 def _caller_identity(request: Request, api_key: str | None, bearer_token: str | None) -> str | None:
     """Derive an opaque identity for the authenticated caller.
 
-    Preference order: ``oauth:{request.state.oauth_client_id}``, then
-    ``conn:{request.state.connection_id}`` (falsy values such as an empty
-    string count as unset, matching the session creators), then ``sha256:`` plus an unsalted
-    SHA-256 digest of the bearer token, then ``sha256:`` plus one of the API
-    key. The prefixes keep the namespaces from colliding. Call only after
+    Preference order:
+
+    1. ``oauth+conn:...`` when both ``request.state.oauth_client_id`` and
+       ``request.state.connection_id`` are set.
+    2. ``oauth:{oauth_client_id}``.
+    3. ``conn:{connection_id}``.
+    4. ``sha256:`` plus an unsalted SHA-256 digest of the bearer token.
+    5. ``sha256:`` plus an unsalted SHA-256 digest of the API key.
+
+    Falsy ids such as an empty string count as unset, matching the session
+    creators. The prefixes keep the namespaces from colliding. Call only after
     ``_check_authentication`` so validators and middleware have set state.
 
     Args:

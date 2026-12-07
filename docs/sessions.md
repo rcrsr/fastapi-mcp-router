@@ -62,18 +62,19 @@ A session is bound at `initialize` to the identity of the caller that created it
 
 The identity is the first available of:
 
-1. `oauth:{request.state.oauth_client_id}`
-2. `conn:{request.state.connection_id}`
-3. `sha256:` plus the SHA-256 digest of the Bearer token
-4. `sha256:` plus the SHA-256 digest of the `X-API-Key` value
+1. `oauth+conn:{n}:{oauth_client_id}:{connection_id}` when both `request.state.oauth_client_id` and `request.state.connection_id` are set (`n` is the length of `oauth_client_id` in characters, so the pair is unambiguous)
+2. `oauth:{request.state.oauth_client_id}` when only `oauth_client_id` is set
+3. `conn:{request.state.connection_id}` when only `connection_id` is set
+4. `sha256:` plus the SHA-256 digest of the Bearer token
+5. `sha256:` plus the SHA-256 digest of the `X-API-Key` value
 
 - **No raw credentials:** The router stores only the digest. It is unsalted SHA-256, so API keys must be high-entropy.
-- **Per-user identity:** `oauth_client_id` names the client application, not the end user, and takes precedence: when it is set (non-empty), `connection_id` is ignored. All users of that client share one owner, so they can use each other's sessions and tasks given the id, and share one `max_sessions_per_caller` count (1,000 by default). To separate users, leave `oauth_client_id` unset and set a per-user `connection_id` in the `auth_validator` (see below; for example the token's `sub` claim). Otherwise accept the shared identity and size `max_sessions_per_caller` for the client's whole user base, or pass `None`.
+- **Per-user identity:** `oauth_client_id` names the client application, not the end user. With only `oauth_client_id` set, all users of that client share one owner, so they can use each other's sessions and tasks given the id, and share one `max_sessions_per_caller` count (1,000 by default). To separate users, set a per-user `connection_id` (for example the token's `sub` claim) in the `auth_validator` alongside it (see below); the owner is then the pair, which separates sessions, tasks, and per-caller counts. Otherwise accept the shared identity and size `max_sessions_per_caller` for the client's whole user base, or pass `None`.
 - **Empty values:** Empty-string `oauth_client_id` and `connection_id` count as unset, here and for the identifier passed to `session_creator`.
 - **Anonymous sessions:** A session has no owner when the validator accepts a request with no Bearer token or `X-API-Key` and sets neither identifier. Only an anonymous caller can use it; an authenticated caller gets 404, the same as for another caller's session.
 - **Per-caller limits:** `max_sessions_per_caller` (derived default `max(1, max_sessions // 10)`) counts each identity separately in both stores. Without an `auth_validator`, every distinct `X-API-Key` or Bearer value is a new caller, so the limit is a fairness control, not an abuse boundary.
 
-When `oauth_client_id` is unset, set `request.state.connection_id` to a stable per-user value (for example the token's `sub` claim). Without it, a client that refreshes its Bearer token mid-session gets a new digest, receives 404, and must re-initialize. When `oauth_client_id` is set, the identity is `oauth:{id}`, stable across token refresh, and `connection_id` has no effect.
+When `oauth_client_id` is unset, set `request.state.connection_id` to a stable per-user value (for example the token's `sub` claim). Without it, a client that refreshes its Bearer token mid-session gets a new digest, receives 404, and must re-initialize. When `oauth_client_id` is set, the identity is `oauth:{id}`, stable across token refresh, unless `connection_id` is also set: the identity is then the pair, so `connection_id` must be stable across token refresh.
 
 Set the identity in the `auth_validator`, which receives the request:
 
@@ -94,7 +95,7 @@ Set `connection_id` only from a credential the validator has verified. An unveri
 
 A `session_store` must return `Session.owner` from `get()` after `update()`. If the owner does not round-trip, the router deletes the new session and `initialize` fails with `-32603`. JSON-RPC replies from a different caller than the session owner (`session_store` or callback sessions) are ignored (the response is still 202).
 
-With `session_getter`/`session_creator` callbacks, your `session_creator` builds `McpSessionData`. `McpSessionData.owner` is a read-only property derived from `oauth_client_id` and `connection_id` (`oauth:{oauth_client_id}`, else `conn:{connection_id}`, else `None`); there is no `owner=` argument. Persist both ids in `session_creator` and return them from `session_getter`. GET and POST with a session ID from a different caller then get 404. Creation fails closed: when the session that `session_getter` returns is not bound to the creating caller, the router logs an error, refuses the session, and the request gets HTTP 500 (`internal_error`, "Failed to create session"). The refused session stays in your store because the router has no delete hook, so the creator must bind the ids it receives. `session_creator` is not called when both ids are unset or empty; the request gets 401.
+With `session_getter`/`session_creator` callbacks, your `session_creator` builds `McpSessionData`. `McpSessionData.owner` is a read-only property derived from `oauth_client_id` and `connection_id` (`oauth+conn:{n}:{oauth_client_id}:{connection_id}` when both are set, else `oauth:{oauth_client_id}`, else `conn:{connection_id}`, else `None`); there is no `owner=` argument. Persist both ids in `session_creator` and return them from `session_getter`. GET and POST with a session ID from a different caller then get 404. Creation fails closed: when the session that `session_getter` returns is not bound to the creating caller, the router logs an error, refuses the session, and the request gets HTTP 500 (`internal_error`, "Failed to create session"). The refused session stays in your store because the router has no delete hook, so the creator must bind the ids it receives. `session_creator` is not called when both ids are unset or empty; the request gets 401.
 
 ## Message Queue
 

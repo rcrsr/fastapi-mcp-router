@@ -13,7 +13,7 @@ from fastapi import FastAPI, Request
 
 from fastapi_mcp_router import InMemorySessionStore, MCPError, MCPToolRegistry, create_mcp_router
 from fastapi_mcp_router.session_store import Session, _check_client_params_size
-from fastapi_mcp_router.types import McpSessionData
+from fastapi_mcp_router.types import McpSessionData, _format_owner
 from tests.conftest import SseCapture
 
 # ---------------------------------------------------------------------------
@@ -291,6 +291,7 @@ def _build_owner_app(
     use_tenant_header: bool = False,
     allow_anonymous: bool = False,
     legacy_sse: bool = False,
+    oauth_client_id: str | None = None,
 ) -> FastAPI:
     """Build a session_store app accepting key-a and key-b.
 
@@ -299,6 +300,7 @@ def _build_owner_app(
         use_tenant_header: Set request.state.connection_id from X-Tenant.
         allow_anonymous: Let requests without credentials authenticate.
         legacy_sse: Register the GET endpoint.
+        oauth_client_id: Also set request.state.oauth_client_id when the tenant header is used.
 
     Returns:
         Configured FastAPI app.
@@ -327,6 +329,8 @@ def _build_owner_app(
             tenant = request.headers.get("x-tenant")
             if tenant is not None:
                 request.state.connection_id = UUID(int=int(tenant))
+                if oauth_client_id is not None:
+                    request.state.oauth_client_id = oauth_client_id
             return await call_next(request)
 
     app.include_router(router, prefix="/mcp")
@@ -389,6 +393,53 @@ async def test_initialize_rejects_caller_past_per_caller_limit_while_other_calle
         assert len(await store.list_sessions()) == 2
 
         await _init(client, {"X-API-Key": "key-b"})
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_sessions_of_tenants_sharing_an_oauth_client_are_isolated() -> None:
+    """Two tenants behind one OAuth client and one API key cannot reach each other's session."""
+    store = InMemorySessionStore()
+    app = _build_owner_app(store, use_tenant_header=True, oauth_client_id="app", legacy_sse=True)
+    async with _client(app) as client:
+        tenant_1 = {"X-API-Key": "key-a", "X-Tenant": "1"}
+        tenant_2 = {"X-API-Key": "key-a", "X-Tenant": "2"}
+        sid = await _init(client, tenant_1)
+
+        foreign_post = await _list(client, sid, tenant_2)
+        # A GET that wrongly resumes the stream would never return; bound it so the test fails instead of hanging.
+        foreign_get = await asyncio.wait_for(client.get("/mcp", headers={**tenant_2, "Mcp-Session-Id": sid}), timeout=5)
+        foreign_delete = await client.delete("/mcp", headers={**tenant_2, "Mcp-Session-Id": sid})
+        unknown_delete = await client.delete("/mcp", headers={**tenant_2, "Mcp-Session-Id": "no-such-id"})
+
+        assert foreign_post.status_code == 404
+        assert foreign_get.status_code == 404
+        assert foreign_delete.status_code == 404
+        assert foreign_delete.json() == unknown_delete.json()
+
+        assert (await _list(client, sid, tenant_1)).status_code == 200
+        session = await store.peek(sid)
+        assert (await client.delete("/mcp", headers={**tenant_1, "Mcp-Session-Id": sid})).status_code == 204
+
+    assert session is not None
+    assert session.owner == _format_owner("app", UUID(int=1))
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_per_caller_limit_counts_tenants_sharing_an_oauth_client_separately() -> None:
+    """One tenant reaching its limit does not block another tenant behind the same OAuth client."""
+    store = InMemorySessionStore(max_sessions_per_caller=1)
+    app = _build_owner_app(store, use_tenant_header=True, oauth_client_id="app")
+    async with _client(app) as client:
+        tenant_1 = {"X-API-Key": "key-a", "X-Tenant": "1"}
+        await _init(client, tenant_1)
+        await _init(client, {"X-API-Key": "key-a", "X-Tenant": "2"})
+
+        rejected = await client.post("/mcp", json=_INIT_BODY, headers=tenant_1)
+
+        assert rejected.json()["error"]["code"] == -32000
+        assert "for this caller" in rejected.json()["error"]["message"]
 
 
 @pytest.mark.integration
@@ -678,10 +729,40 @@ def test_caller_identity_namespaces_state_ids_and_digests() -> None:
 
     assert _caller_identity(_identity_request(oauth_client_id="abc"), None, None) == "oauth:abc"
     assert _caller_identity(_identity_request(connection_id="abc"), None, None) == "conn:abc"
-    assert _caller_identity(_identity_request(oauth_client_id="app", connection_id="u1"), None, None) == "oauth:app"
+    assert (
+        _caller_identity(_identity_request(oauth_client_id="app", connection_id="u1"), None, None)
+        == "oauth+conn:3:app:u1"
+    )
     assert str(_caller_identity(_identity_request(), None, "tok")).startswith("sha256:")
     assert str(_caller_identity(_identity_request(), "key", None)).startswith("sha256:")
     assert _caller_identity(_identity_request(), None, None) is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("oauth_client_id", "connection_id", "expected"),
+    [
+        ("app", "u1", "oauth+conn:3:app:u1"),
+        ("a:b", "c", "oauth+conn:3:a:b:c"),
+        ("a", "b:c", "oauth+conn:1:a:b:c"),
+        ("a", "", "oauth:a"),
+        ("", "c", "conn:c"),
+        ("", "", None),
+    ],
+)
+def test_format_owner_encodes_id_pairs(oauth_client_id: str, connection_id: str, expected: str | None) -> None:
+    """Single ids get a prefix, no ids are anonymous, and both ids encode with the client id length."""
+    assert _format_owner(oauth_client_id, connection_id) == expected
+
+
+@pytest.mark.unit
+def test_format_owner_combines_ids_injectively() -> None:
+    """No two id pairs share an owner, and combined owners never look like single-id owners."""
+    parts = ["a", ":", "|", "1", "a:1", "1:a", "a|conn:b", str(UUID(int=1))]
+    owners = [_format_owner(left, right) for left in parts for right in parts]
+
+    assert len(set(owners)) == len(owners)
+    assert not any(str(owner).startswith(("oauth:", "conn:", "sha256:")) for owner in owners)
 
 
 @pytest.mark.integration
