@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Design decisions page:** [docs/design-decisions.md](docs/design-decisions.md) lists deliberate behavior, such as rejected plain dependency parameters and no bare `Request` on resource handlers, with the reason for each and a link to the full rules.
+- **CI against the newest FastAPI:** A daily and per-PR job tests against the newest FastAPI and Starlette, because the router calls FastAPI's internal dependency solver.
+
 ## [0.7.0] - 2026-12-06
 
 ### Changed
