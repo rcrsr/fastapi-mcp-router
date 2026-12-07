@@ -40,6 +40,7 @@ Key features:
 """
 
 import asyncio
+import inspect
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Literal
@@ -78,6 +79,28 @@ from fastapi_mcp_router.types import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _reject_legacy_tool_filter(tool_filter: ToolFilter | None) -> None:
+    """Raise when ``tool_filter`` still has the removed ``(is_oauth: bool)`` signature.
+
+    A ``Request`` is always truthy, so an unmigrated filter would silently treat every caller as OAuth.
+    Callables without an inspectable signature are accepted.
+
+    Args:
+        tool_filter: The callback passed to the router, or None.
+
+    Raises:
+        ValueError: When the first parameter is annotated ``bool`` or named ``is_oauth``.
+    """
+    if tool_filter is None:
+        return
+    try:
+        parameters = list(inspect.signature(tool_filter).parameters.values())
+    except (TypeError, ValueError):
+        return
+    if parameters and (parameters[0].name == "is_oauth" or parameters[0].annotation in (bool, "bool")):
+        raise ValueError("tool_filter now receives the Request: change `(is_oauth: bool)` to `(request: Request)`")
 
 
 # Upper bound on concurrent enqueue_message() calls during a notification
@@ -137,7 +160,7 @@ class _McpRuntime(_PostRuntime):
             base_url: Optional base URL for OAuth discovery metadata.
             session_getter: Optional session lookup callback.
             session_creator: Optional session creation callback.
-            tool_filter: Optional per-connection tool exclusion callback.
+            tool_filter: Optional per-request tool exclusion callback (sync or async).
             server_info: Optional server metadata merged into initialize.
             extensions: Optional extension settings keyed by identifier.
             event_subscriber: Optional legacy SSE event source.
@@ -163,6 +186,7 @@ class _McpRuntime(_PostRuntime):
         self.base_url = base_url
         self.session_getter = session_getter
         self.session_creator = session_creator
+        _reject_legacy_tool_filter(tool_filter)
         self.tool_filter = tool_filter
         self.server_info = server_info
         self.event_subscriber = event_subscriber
@@ -318,10 +342,8 @@ def create_mcp_router(
         session_creator: Optional callback to create new session for user.
             Takes user_id (str) and returns new session_id (str). Used when
             initializing SSE streaming connection.
-        tool_filter: Optional callback to filter tools based on connection type.
-            Takes is_oauth (bool) and returns list of tool names to exclude,
-            or None to include all tools. Used to hide tools from specific
-            connection types (e.g., hide connection_info from OAuth connections).
+        tool_filter: Optional per-request callback (sync or async) receiving the Request
+            and returning tool names to exclude, or None.
             Excluded tools are hidden from tools/list and rejected on tools/call
             with -32602 "Tool not found", exactly like an unregistered tool.
         server_info: Optional server metadata for MCP initialize response.
@@ -397,6 +419,8 @@ def create_mcp_router(
             that is not exactly scheme://host[:port], a "*" inside a host, or
             "*" combined with other entries.
         ValueError: If both session_store and session_getter are provided.
+        ValueError: If tool_filter's first parameter is annotated ``bool`` or named
+            ``is_oauth``.
         ValueError: If sampling_enabled=True and session_store is None.
         ValueError: If oauth_resource_metadata is missing "resource" or
             "authorization_servers" keys.
@@ -537,7 +561,7 @@ class MCPRouter(APIRouter):
             session_getter: Optional legacy callback to retrieve session data.
             session_creator: Optional legacy callback to create a new session.
             event_subscriber: Optional SSE event source callable.
-            tool_filter: Optional per-connection tool filtering callback. Excluded
+            tool_filter: Optional per-request tool filtering callback. Excluded
                 tools are hidden from tools/list and not callable (-32602).
             server_info: Optional server metadata for MCP initialize response.
             extensions: Optional extension settings advertised as capabilities.extensions.

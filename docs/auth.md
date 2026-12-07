@@ -1,6 +1,6 @@
 # Authentication and Access Control
 
-This page covers credential validation, per-connection tool filtering, OAuth discovery metadata, and rate limiting.
+This page covers credential validation, per-request tool filtering, OAuth discovery metadata, and rate limiting.
 
 ## Auth Validator
 
@@ -99,24 +99,29 @@ Migration: pass `allowed_origins=[...]` for browser clients on other origins, or
 
 ## Tool Filtering
 
-Use `ToolFilter` to hide tools based on connection type:
+Use `ToolFilter` to hide tools based on the request:
 
 ```python
+from fastapi import Request
+
 from fastapi_mcp_router import ToolFilter
 
 
-def my_filter(is_oauth: bool) -> list[str] | None:
-    if is_oauth:
-        return ["admin_tool", "debug_tool"]  # Exclude from OAuth
-    return None  # Include all for API key
+async def my_filter(request: Request) -> list[str] | None:
+    auth = getattr(request.state, "auth_context", None)  # set by your auth_validator
+    if auth is None or auth.get("role") != "admin":
+        return ["admin_tool", "debug_tool"]  # Exclude these tools
+    return None  # Include all
 
 
 mcp = MCPRouter(tool_filter=my_filter)
 ```
 
-The callback receives `is_oauth` (True when the client authenticated with a Bearer token) and returns a list of tool names to exclude, or `None` to include all.
+The callback receives the `Request` and returns a list of tool names to exclude, or `None` to include all. It reads headers and `request.state.auth_context` (unset when there is no `auth_validator`). The filter may be sync or async; a sync filter runs on the event loop, so do I/O in an async filter. It runs after authentication. Key decisions on a field your `auth_validator` set, such as `request.state.auth_context["role"]`, never on a client-controlled header. The filter must not mutate the request, and exception messages are logged, so they must not contain request values.
 
-The filter is enforced on `tools/call` as well as `tools/list`. Calling an excluded tool is rejected exactly like an unknown tool (HTTP 200, JSON-RPC `-32602`) in every mode, and on 2026-07-28 it skips `Mcp-Param-*` header validation. The callback runs once per `tools/call` request on 2026-07-28 and again on `tools/list`; keep it cheap and pure, with no side effects.
+The filter is called as `tool_filter(request)`: a filter still declared as `(is_oauth: bool)` is rejected with `ValueError` when the router is built. It runs only at `tools/list` and `tools/call`. `tasks/get` and `tasks/cancel` never consult it: a task stays bound to the caller that created it, so that caller can still read or cancel it after the filter starts hiding the tool.
+
+The filter is enforced on `tools/call` as well as `tools/list`. Calling an excluded tool is rejected exactly like an unknown tool (HTTP 200, JSON-RPC `-32602`) in every mode, and on 2026-07-28 it skips `Mcp-Param-*` header validation. The callback runs once per `tools/list` and `tools/call` request in every mode, never for other methods. An exception fails the request with `-32603` (an `MCPError` keeps its code).
 
 ## OAuth Protected Resource Metadata
 

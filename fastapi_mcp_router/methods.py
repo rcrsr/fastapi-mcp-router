@@ -647,8 +647,8 @@ async def handle_tools_call(
             "2025-06-18" never get structuredContent, only text.
         tool_context: Optional ToolContext injected into tools that declare a
             ``ToolContext`` parameter. A detached context is used when None.
-        excluded_tools: Optional collection of tool names hidden from this
-            connection. Calling one raises the same error as an unregistered
+        excluded_tools: Optional collection of tool names hidden for this
+            request. Calling one raises the same error as an unregistered
             tool, and the handler is never invoked.
 
     Returns:

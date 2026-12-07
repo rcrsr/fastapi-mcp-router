@@ -523,7 +523,6 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         background_tasks: BackgroundTasks,
         method_params: dict,
         request_id: object,
-        is_oauth_connection: bool,
         active_session_id: str | None,
         session_id_to_return: str | None,
         protocol_version: str,
@@ -541,7 +540,6 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             background_tasks: FastAPI BackgroundTasks, run after the stream ends.
             method_params: Parsed params of the tools/call request.
             request_id: JSON-RPC request ID.
-            is_oauth_connection: True when connection uses Bearer token auth.
             active_session_id: Current session ID.
             session_id_to_return: Session ID for the response header, or None.
             protocol_version: Negotiated MCP protocol version string.
@@ -556,7 +554,6 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             request_id,
             request,
             background_tasks,
-            is_oauth_connection,
             active_session_id,
             protocol_version,
             stream,
@@ -608,7 +605,6 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                 request_id,
                 call.request,
                 call.background_tasks,
-                call.is_oauth_connection,
                 call.active_session_id,
                 call.protocol_version,
                 stream,
@@ -949,7 +945,6 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                 method,
                 request_id,
                 params,
-                bearer_token is not None,
                 _caller_identity(request, api_key, bearer_token),
             )
 
@@ -1047,7 +1042,6 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                 background_tasks,
                 params,
                 request_id,
-                is_oauth_connection,
                 active_session_id,
                 session_id_to_return,
                 effective_protocol_version,
@@ -1058,7 +1052,6 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             request_id,
             request,
             background_tasks,
-            is_oauth_connection,
             active_session_id,
             effective_protocol_version,
         )

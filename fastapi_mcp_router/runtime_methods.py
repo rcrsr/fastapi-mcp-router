@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import sys
 from collections.abc import Awaitable, Callable, Collection, Generator
@@ -165,7 +166,6 @@ class _MethodsRuntime(_TasksRuntime):
         request_id: object,
         request: Request,
         background_tasks: BackgroundTasks,
-        is_oauth_connection: bool,
         active_session_id: str | None,
         protocol_version: str,
         stream: _RequestStream | None = None,
@@ -184,7 +184,6 @@ class _MethodsRuntime(_TasksRuntime):
             request_id: JSON-RPC request ID.
             request: FastAPI Request object.
             background_tasks: FastAPI BackgroundTasks for async operations.
-            is_oauth_connection: True when connection uses Bearer token auth.
             active_session_id: Current session ID, or None in stateless mode.
             protocol_version: Negotiated MCP protocol version string.
             stream: Per-request SSE stream for tools/call, or None. While open,
@@ -203,7 +202,6 @@ class _MethodsRuntime(_TasksRuntime):
             request_id,
             request,
             background_tasks,
-            is_oauth_connection,
             active_session_id,
             protocol_version,
             stream,
@@ -291,34 +289,59 @@ class _MethodsRuntime(_TasksRuntime):
         return handle_server_discover(self._offered_capabilities(), self.server_info)
 
     async def _handle_tools_list(self, call: _MethodCall) -> dict | Response:
-        """Answer tools/list, minus the tools the filter hides from this connection."""
+        """Answer tools/list, minus the tools the filter hides for this request."""
         logger.info("Handling tools/list request")
         return handle_tools_list(
             self.registry,
-            excluded_tools=self._excluded_by_filter(call),
+            excluded_tools=await self._excluded_by_filter(call.request),
             cursor=_cursor_param(call.params),
             protocol_version=call.protocol_version,
             tasks_enabled=self._task_supervisor is not None and call.protocol_version in _STATELESS_PROTOCOL_VERSIONS,
         )
 
-    def _excluded_by_filter(self, call: _MethodCall) -> Collection[str] | None:
-        """Return the tool names ``tool_filter`` hides from this connection, or None without a filter."""
-        return self.tool_filter(call.is_oauth_connection) if self.tool_filter else None
+    async def _excluded_by_filter(self, request: Request) -> frozenset[str] | None:
+        """Return the tool names ``tool_filter`` hides for this request, or None without a filter.
+
+        Args:
+            request: The request the filter inspects; a sync or async filter is called once.
+
+        Returns:
+            A frozenset (which keeps "no exclusions" distinct from "not resolved"), or None.
+        """
+        if not self.tool_filter:
+            return None
+        result = self.tool_filter(request)
+        if inspect.isawaitable(result):
+            result = await result
+        if result is None:
+            return frozenset()
+        if isinstance(result, str | bytes):
+            raise TypeError("tool_filter must return a list of tool name strings or None")
+        names = list(result)  # materialize once: a generator would be consumed by the validation
+        if not all(isinstance(name, str) for name in names):
+            raise TypeError("tool_filter must return a list of tool name strings or None")
+        return frozenset(names)
 
     async def _handle_tools_call_method(self, call: _MethodCall) -> dict | Response:
         """Run tools/call inside its trace context and span, tracking cancellation in stateful mode."""
         logger.info("Handling tools/call request: %.80r", call.params.get("name"))
         tool_name = call.params.get("name") if call.params else None
-        excluded = call.excluded_tools if call.excluded_tools is not None else self._excluded_by_filter(call)
         with self._tools_call_telemetry(call.params, tool_name):
             cancel_key: str | None = None
             try:
+                if call.protocol_version not in _STATELESS_PROTOCOL_VERSIONS:
+                    # Track before the filter runs so a cancel that arrives during a slow filter is honoured.
+                    cancel_key = self._track_cancellation(call)
+                excluded = (
+                    call.excluded_tools
+                    if call.excluded_tools is not None
+                    else await self._excluded_by_filter(call.request)
+                )
                 called_tool = self.registry.get_tool(tool_name) if isinstance(tool_name, str) else None
                 if called_tool is not None and tool_name not in (excluded or ()):
                     self._warn_task_support_mismatch(called_tool.name, called_tool.task_support)
                 if call.protocol_version in _STATELESS_PROTOCOL_VERSIONS:
                     return await self._call_tool_stateless(call, tool_name, called_tool, excluded)
-                cancel_key = self._track_cancellation(call)
                 return await self._call_tool_stateful(call, tool_name, excluded, cancel_key)
             finally:
                 if self._progress_tracker is not None and cancel_key is not None:
@@ -403,7 +426,7 @@ class _MethodsRuntime(_TasksRuntime):
             call: The routed call.
             tool_name: Tool name from the params.
             called_tool: The registered tool, or None.
-            excluded: Tool names hidden from this connection.
+            excluded: Tool names ``tool_filter`` hid for this request.
 
         Returns:
             The tool result, the CreateTaskResult, or the input_required result.
@@ -512,7 +535,7 @@ class _MethodsRuntime(_TasksRuntime):
         Args:
             call: The routed call.
             tool_name: Tool name from the params.
-            excluded: Tool names hidden from this connection.
+            excluded: Tool names ``tool_filter`` hid for this request.
             cancel_key: Key the request is tracked under, or None without a session.
 
         Returns:

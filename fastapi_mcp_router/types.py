@@ -800,5 +800,5 @@ AuthValidator = Callable[[Request, str | None, str | None], Awaitable[object]]
 SessionGetter = Callable[[str], Awaitable[McpSessionData | None]]
 SessionCreator = Callable[[UUID | None, UUID | None], Awaitable[str]]
 # Type alias for tool filtering callback
-# (is_oauth) -> excluded_tool_names or None
-ToolFilter = Callable[[bool], list[str] | None]
+# (request) -> excluded_tool_names or None; sync or async
+ToolFilter = Callable[[Request], list[str] | Awaitable[list[str] | None] | None]
