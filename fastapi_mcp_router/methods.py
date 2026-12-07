@@ -571,12 +571,12 @@ async def _tool_result_wire(
     # Pass through structured content if tool returned MCP wire format directly
     if isinstance(result, dict) and "structuredContent" in result:
         supplied = {str(k): v for k, v in result.items()}
-        # The registry already encoded its own structured wire dict; only a
-        # tool-supplied dict needs the strict-JSON check, and it runs before
-        # gating so a value that would be dropped is still rejected.
+        # The registry already converted its own structured wire dict; a
+        # tool-supplied dict is converted here, before gating, so a value that
+        # would be dropped is still rejected and only JSON-ready data is sent.
         called_tool = registry.get_tool(tool_name)
         if called_tool is None or called_tool.output_schema is None:
-            _json_text(supplied)
+            supplied = cast(dict[str, object], _encode_result(supplied)[0])
         return _gate_structured_content(supplied, negotiated_version)
 
     # Tool returned one or more content-block model instances directly

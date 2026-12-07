@@ -21,6 +21,7 @@ from typing import Literal, TypeVar, cast
 from fastapi import BackgroundTasks, Request
 from fastapi.dependencies.models import Dependant
 from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic_core import to_jsonable_python
 
 from fastapi_mcp_router.exceptions import MCPError, ToolError, _InvalidToolArguments
 from fastapi_mcp_router.injection import (
@@ -93,38 +94,25 @@ def _json_text(value: object) -> str:
         raise ToolError("Tool result is not JSON-serializable") from e
 
 
-def _replace_models(value: object) -> object:
-    """Replace every BaseModel at any depth with its JSON-mode, aliased dump."""
-    if isinstance(value, BaseModel):
-        return value.model_dump(mode="json", by_alias=True)
-    if isinstance(value, list):
-        return [_replace_models(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_replace_models(item) for item in value)
-    if isinstance(value, dict):
-        return {key: _replace_models(item) for key, item in value.items()}
-    return value
-
-
 def _encode_result(value: object) -> tuple[object, str]:
-    """Convert Pydantic models inside a tool result and encode it once.
+    """Convert a tool result to JSON-ready data, as FastAPI does for a route, and encode it once.
 
     Args:
         value: The tool's return value.
 
     Returns:
-        The value with every BaseModel (at any depth) replaced by
-        `model_dump(mode="json", by_alias=True)`, and its text: the string
-        itself, else its strict JSON encoding. Converting the converted value
-        again returns the same value.
+        The value converted by `pydantic_core.to_jsonable_python` (Pydantic models
+        dumped by alias, dataclasses, `datetime`, `UUID`, `Enum`, sets and tuples
+        made JSON-ready, at any depth), and its text: the string itself, else its
+        strict JSON encoding. Converting the converted value again returns the
+        same value.
 
     Raises:
-        ToolError: If a model cannot be dumped, the value is self-referential, or
-            the converted value is not strict JSON (NaN/Infinity, or a non-JSON
-            type outside a model).
+        ToolError: If the value holds a type Pydantic cannot serialize, is
+            self-referential, or holds NaN/Infinity.
     """
     try:
-        converted = _replace_models(value)
+        converted = to_jsonable_python(value)
     except (TypeError, ValueError, RecursionError) as e:
         # Model serializer errors can quote field values, so log only the type.
         logger.error("Tool result is not JSON-serializable: %s", type(e).__name__)

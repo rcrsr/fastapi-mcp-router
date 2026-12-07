@@ -3203,12 +3203,22 @@ async def test_call_tool_rejects_model_with_unserializable_field(caplog: pytest.
 
 
 @pytest.mark.unit
-def test_structured_result_rejects_non_json_value_outside_model() -> None:
-    """A datetime outside a model still raises ToolError."""
+def test_structured_result_converts_datetime_outside_model() -> None:
+    """A datetime outside a model becomes its ISO string, as in a FastAPI route."""
+    from fastapi_mcp_router.registry import _structured_result
+
+    result = _structured_result({"when": datetime(2026, 1, 1)})
+
+    assert result["structuredContent"] == {"when": "2026-01-01T00:00:00"}
+
+
+@pytest.mark.unit
+def test_structured_result_rejects_unknown_type() -> None:
+    """A value Pydantic cannot serialize raises the fixed ToolError."""
     from fastapi_mcp_router.registry import _structured_result
 
     with pytest.raises(ToolError, match="Tool result is not JSON-serializable"):
-        _structured_result({"when": datetime(2026, 1, 1)})
+        _structured_result({"thing": object()})
 
 
 @pytest.mark.unit

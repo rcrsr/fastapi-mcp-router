@@ -12,6 +12,7 @@ from collections.abc import AsyncGenerator, Awaitable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, cast
+from uuid import UUID
 
 import httpx2
 import pytest
@@ -420,6 +421,10 @@ class _Box:
     item: _Item
 
 
+class _Opaque:
+    """An object Pydantic cannot serialize."""
+
+
 def _make_item() -> _Item:
     return _Item.model_validate({"itemId": 3, "when": datetime(2026, 1, 1)})
 
@@ -428,9 +433,9 @@ def _build_serialization_registry() -> MCPToolRegistry:
     registry = MCPToolRegistry()
 
     @registry.tool(output_schema={})
-    async def returns_datetime() -> object:
+    async def returns_opaque() -> object:
         """Return a value json cannot encode."""
-        return datetime(2026, 1, 1)
+        return _Opaque()
 
     @registry.tool(output_schema={})
     async def returns_nan() -> float:
@@ -446,12 +451,12 @@ def _build_serialization_registry() -> MCPToolRegistry:
     @registry.tool(output_schema={"type": "array"})
     async def gen_bad() -> AsyncGenerator[dict]:
         """Yield a dict holding a non-serializable value."""
-        yield {"when": datetime(2026, 1, 1)}
+        yield {"when": _Opaque()}
 
     @registry.tool()
-    async def plain_datetime() -> dict[str, object]:
+    async def plain_opaque() -> dict[str, object]:
         """Return a dict json cannot encode, without an output schema."""
-        return {"when": datetime(2026, 1, 1)}
+        return {"when": _Opaque()}
 
     @registry.tool()
     async def plain_nan() -> dict[str, object]:
@@ -461,12 +466,12 @@ def _build_serialization_registry() -> MCPToolRegistry:
     @registry.tool()
     async def raw_wire() -> dict[str, object]:
         """Return wire format whose structuredContent json cannot encode."""
-        return {"structuredContent": {"when": datetime(2026, 1, 1)}, "content": []}
+        return {"structuredContent": {"when": _Opaque()}, "content": []}
 
     @registry.tool()
     async def gen_plain_bad() -> AsyncGenerator[dict]:
         """Yield a non-serializable dict without an output schema."""
-        yield {"when": datetime(2026, 1, 1)}
+        yield {"when": _Opaque()}
 
     @registry.tool()
     async def gen_plain() -> AsyncGenerator[dict]:
@@ -497,7 +502,7 @@ def _build_serialization_registry() -> MCPToolRegistry:
     @registry.tool()
     async def raw_wire_dropped_bad() -> dict[str, object]:
         """Return wire format with an unencodable list structuredContent and text content."""
-        return {"structuredContent": [datetime(2026, 1, 1)], "content": [{"type": "text", "text": "x"}]}
+        return {"structuredContent": [_Opaque()], "content": [{"type": "text", "text": "x"}]}
 
     @registry.tool()
     async def plain_cyclic() -> object:
@@ -565,6 +570,11 @@ def _build_serialization_registry() -> MCPToolRegistry:
         """Return a dataclass holding a model, with an output schema."""
         return _Box(item=_make_item())
 
+    @registry.tool()
+    async def plain_stdlib_values() -> object:
+        """Return datetime, UUID and set values outside any model."""
+        return {"when": datetime(2026, 1, 1), "id": UUID(int=1), "tags": {"a"}}
+
     return registry
 
 
@@ -597,9 +607,7 @@ async def _call_in_mode(client: httpx2.AsyncClient, mode: str, name: str) -> dic
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "tool_name", ["returns_datetime", "returns_nan", "gen_bad", "schema_dataclass_model", "schema_cyclic"]
-)
+@pytest.mark.parametrize("tool_name", ["returns_opaque", "returns_nan", "gen_bad", "schema_cyclic"])
 @pytest.mark.parametrize("mode", _MODES)
 async def test_non_serializable_output_schema_result_is_tool_error(
     serialization_client: httpx2.AsyncClient, mode: str, tool_name: str
@@ -616,13 +624,10 @@ async def test_non_serializable_output_schema_result_is_tool_error(
 @pytest.mark.parametrize(
     "tool_name",
     [
-        "plain_datetime",
+        "plain_opaque",
         "plain_nan",
         "raw_wire",
         "raw_wire_dropped_bad",
-        "set_model",
-        "frozenset_model",
-        "dataclass_model",
         "plain_cyclic",
     ],
 )
@@ -648,6 +653,11 @@ async def test_non_serializable_plain_result_is_tool_error(
         ("plain_dict_models", {"item": _ITEM_DUMP, "items": [_ITEM_DUMP]}),
         ("schema_dict_models", {"item": _ITEM_DUMP, "items": [_ITEM_DUMP]}),
         ("schema_wire_shaped_model", {"structuredContent": _ITEM_DUMP, "content": []}),
+        ("set_model", [{"item_id": 1}]),
+        ("frozenset_model", [{"item_id": 1}]),
+        ("dataclass_model", {"item": _ITEM_DUMP}),
+        ("schema_dataclass_model", {"item": _ITEM_DUMP}),
+        ("plain_stdlib_values", {"when": "2026-01-01T00:00:00", "id": str(UUID(int=1)), "tags": ["a"]}),
     ],
 )
 @pytest.mark.parametrize("mode", _MODES)
@@ -801,7 +811,7 @@ async def test_session_sse_non_serializable_plain_result_ends_with_tool_error() 
     app = _stream_app(_build_serialization_registry(), InMemorySessionStore())
     session_id = await _initialize(app)
 
-    call = _start_call(app, session_id, _call_body("plain_datetime"))
+    call = _start_call(app, session_id, _call_body("plain_opaque"))
     await call.wait_finished()
 
     result = call.frames[-1]["result"]
@@ -1022,10 +1032,10 @@ async def test_non_serializable_result_message_omits_exception_text_and_logs_det
         caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.registry"),
         pytest.raises(ToolError) as exc_info,
     ):
-        await registry.call_tool("returns_datetime", {})
+        await registry.call_tool("returns_opaque", {})
 
     assert exc_info.value.message == _NOT_SERIALIZABLE_PREFIX
-    assert "datetime" in caplog.text
+    assert "PydanticSerializationError" in caplog.text
 
 
 @pytest.mark.integration
@@ -1073,11 +1083,11 @@ async def test_model_result_without_output_schema_is_one_json_text_block(
 @pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", _MODES)
-async def test_raw_wire_model_structured_content_is_tool_error(
+async def test_raw_wire_model_structured_content_is_converted(
     serialization_client: httpx2.AsyncClient, mode: str
 ) -> None:
-    """A tool-supplied wire dict holding a model stays a not-serializable isError result."""
+    """A tool-supplied wire dict holding a model is sent with the model's JSON dump."""
     result = await _call_in_mode(serialization_client, mode, "raw_wire_model")
 
-    assert result["isError"] is True
-    assert result["content"][0]["text"].startswith(_NOT_SERIALIZABLE_PREFIX)
+    assert "isError" not in result
+    assert result["structuredContent"] == _ITEM_DUMP
