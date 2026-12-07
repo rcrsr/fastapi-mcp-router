@@ -883,8 +883,8 @@ class MCPRouter(APIRouter):
             ValueError: If task_support is unknown, or is not "forbidden" and
                 the function has no ToolContext parameter or the tasks
                 extension is not enabled; or if input_schema is not a
-                Pydantic model class or disagrees with the handler; nothing
-                is registered
+                Pydantic model class, cannot produce a JSON schema, or
+                disagrees with the handler; nothing is registered
             pydantic.ValidationError: If an icon dict fails Icon validation
                 (e.g. src uses a disallowed scheme), or if a known annotation
                 field (e.g. readOnlyHint) fails ToolAnnotations validation

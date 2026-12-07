@@ -20,7 +20,7 @@ from typing import Literal, TypeVar, cast
 
 from fastapi import BackgroundTasks, Request
 from fastapi.dependencies.models import Dependant
-from pydantic import BaseModel, RootModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, PydanticUserError, RootModel, TypeAdapter, ValidationError
 from pydantic_core import to_jsonable_python
 
 from fastapi_mcp_router.exceptions import MCPError, ToolError, _InvalidToolArguments
@@ -161,7 +161,8 @@ def _collect_mcp_headers(tool_name: str, schema: dict[str, object]) -> dict[str,
         ValueError: If a header value is not a non-empty string, is not a
             valid HTTP token (RFC 9110 tchar set), duplicates another
             header ignoring case, or annotates a property whose type is not
-            string, integer, number or boolean.
+            string, integer, number or boolean (an optional ``T | None``
+            field emits ``anyOf`` without ``type`` and is rejected).
     """
     properties = schema.get("properties")
     if not isinstance(properties, dict):
@@ -229,8 +230,8 @@ def _check_model_matches_handler(tool_name: str, func: Callable, model: type[Bas
     Raises:
         ValueError: If a field has an alias, shares a name with an injected or
             Depends parameter, or is no handler client parameter (and the
-            handler has no **kwargs); or if a handler client parameter without
-            default is not a required field.
+            handler has no **kwargs); or if a handler client parameter is not a
+            model field, or has no default and is not a required field.
     """
     where = f"Tool {tool_name!r}"
     params = _resolved_signature(func).parameters
@@ -250,7 +251,9 @@ def _check_model_matches_handler(tool_name: str, func: Callable, model: type[Bas
             raise ValueError(f"{where}: model field {name!r} is not a handler parameter; add it or accept **kwargs")
     for name in client:
         field = model.model_fields.get(name)
-        if params[name].default is Parameter.empty and (field is None or not field.is_required()):
+        if field is None:
+            raise ValueError(f"{where}: handler parameter {name!r} is not a model field; add it to the model")
+        if params[name].default is Parameter.empty and not field.is_required():
             raise ValueError(f"{where}: handler parameter {name!r} has no default, so the model must require it")
 
 
@@ -619,15 +622,19 @@ class MCPToolRegistry:
             The arguments model and the inputSchema it produces.
 
         Raises:
-            ValueError: If input_schema is not a plain BaseModel subclass, its
-                root schema is not an object, or it disagrees with the handler.
+            ValueError: If input_schema is not a plain BaseModel subclass, it
+                cannot produce a JSON schema, its root schema is not an object,
+                or it disagrees with the handler.
         """
         if input_schema is None:
             model = self._build_arguments_model(func)
             return model, self._schema_from_model(model)
         model = _require_model_class(tool_name, input_schema)
         _check_model_matches_handler(tool_name, func, model)
-        schema = model.model_json_schema()
+        try:
+            schema = model.model_json_schema()
+        except PydanticUserError as e:
+            raise ValueError(f"Tool {tool_name!r}: input_schema model cannot produce a JSON schema: {e}") from e
         if schema.get("type") != "object":
             raise ValueError(f"Tool {tool_name!r}: input_schema model must produce a schema with type 'object'")
         return model, schema

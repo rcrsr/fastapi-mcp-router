@@ -469,8 +469,43 @@ def _limit(prop: dict, keyword: str) -> float | None:
     return None if isinstance(limit, bool) or not isinstance(limit, int | float) else limit
 
 
+def _ecma_dollar_anchors(pattern: str) -> str:
+    """Rewrite each unescaped ``$`` outside a character class to the end-of-string anchor.
+
+    ECMA-262 ``$`` matches only at the end of the input, while Python's also matches before a
+    trailing newline.
+    """
+    out: list[str] = []
+    in_class = False
+    class_start = False  # just after "[" or "[^", where Python reads "]" as a literal
+    chars = iter(pattern)
+    for char in chars:
+        if char == "\\":
+            out.append(char)
+            out.append(next(chars, ""))
+            class_start = False
+            continue
+        if in_class:
+            if char == "^" and class_start and out[-1] == "[":
+                out.append(char)
+                continue
+            in_class = char != "]" or class_start
+            class_start = False
+        elif char == "[":
+            in_class = class_start = True
+        elif char == "$":
+            out.append("\\Z")
+            continue
+        out.append(char)
+    return "".join(out)
+
+
 def _check_pattern(field_name: str, value: str, pattern: object) -> None:
     """Raise if ``value`` has no match for the regular expression ``pattern``.
+
+    The pattern runs as an ASCII-mode Python regex whose ``$`` matches only at the very end, which
+    approximates the ECMA-262 dialect of JSON Schema. Syntax Python lacks, such as Unicode property
+    escapes, is an invalid pattern.
 
     Raises:
         MCPError: -32602 when nothing matches; -32603 when the schema pattern is not a valid regex.
@@ -478,7 +513,7 @@ def _check_pattern(field_name: str, value: str, pattern: object) -> None:
     if not isinstance(pattern, str):
         return
     try:
-        matched = re.search(pattern, value) is not None
+        matched = re.compile(_ecma_dollar_anchors(pattern), re.ASCII).search(value) is not None
     except re.error as e:
         logger.error("Invalid pattern in elicitation schema for field %.80r: %.80r", field_name, e)
         raise MCPError(code=-32603, message="Internal error") from e
@@ -510,12 +545,17 @@ def _check_number(field_name: str, value: float, prop: dict) -> None:
 
 
 def _check_array(field_name: str, value: list, prop: dict) -> None:
-    """Raise if an array has fewer than ``minItems`` or more than ``maxItems`` items."""
+    """Raise if an array breaks ``minItems``, ``maxItems`` or the JSON type of ``items``."""
     min_items, max_items = _limit(prop, "minItems"), _limit(prop, "maxItems")
     if min_items is not None and len(value) < min_items:
         raise _field_error(field_name, f"has fewer than {min_items} items")
     if max_items is not None and len(value) > max_items:
         raise _field_error(field_name, f"has more than {max_items} items")
+    items = prop.get("items")
+    item_type = items.get("type") if isinstance(items, dict) else None
+    typed = _ELICITATION_TYPES.get(item_type) if isinstance(item_type, str) else None
+    if typed is not None and not all(typed[0](item) for item in value):
+        raise _field_error(field_name, f"has an item that is not {typed[1]}")
 
 
 def _check_constraints(field_name: str, value: object, prop: dict) -> None:
@@ -569,14 +609,15 @@ def _check_property(field_name: str, value: object, prop: dict) -> None:
 
 
 def _validate_object_content(content: object, schema: dict) -> dict:
-    """Validate object-typed elicitation content and return it reduced to the declared keys.
+    """Validate object-typed elicitation content and return it without undeclared keys.
 
     Args:
         content: The content value returned by the client.
         schema: JSON Schema dict of type ``object``.
 
     Returns:
-        A new dict holding only the keys declared in ``properties`` or listed in ``required``.
+        A new dict holding the keys declared in ``properties`` or listed in ``required``, plus
+        every other key when ``additionalProperties`` is true or a schema.
 
     Raises:
         MCPError: -32602 if content is not an object, lacks a required field, or a field fails
@@ -594,6 +635,9 @@ def _validate_object_content(content: object, schema: dict) -> dict:
         if field_name in content and isinstance(prop, dict):
             _check_property(field_name, content[field_name], prop)
     required = schema.get("required")
+    additional = schema.get("additionalProperties")
+    if additional is True or isinstance(additional, dict):
+        return dict(content)
     declared = set(properties) | (set(required) if isinstance(required, list) else set())
     return {key: value for key, value in content.items() if key in declared}
 
@@ -604,12 +648,13 @@ def _validate_elicitation_content(content: object, schema: dict) -> object:
     Object schemas check required fields, then each declared property in order: ``type``
     (a bool is never a number or integer, and numbers must be finite), enum/const membership
     (``enum`` or ``oneOf``/``anyOf`` ``const``, keeping bool and number distinct), then
-    ``minLength``/``maxLength`` (code points), ``pattern`` (unanchored search),
-    ``minimum``/``maximum`` (inclusive), ``minItems``/``maxItems``, and the ``format`` values
-    ``email``, ``uri``, ``date`` and ``date-time`` (other formats are ignored). A keyword
-    applies only when its own value has the right JSON type. Keys the schema does not declare
-    in ``properties`` or ``required`` are stripped; values are never coerced, defaults are not
-    filled, and the caller's dict is not mutated. Other schema keywords are not checked.
+    ``minLength``/``maxLength`` (code points), ``pattern`` (unanchored ASCII-mode search where ``$``
+    matches only at the end), ``minimum``/``maximum`` (inclusive), ``minItems``/``maxItems``, the JSON
+    type of ``items``, and the ``format`` values ``email``, ``uri``, ``date`` and ``date-time`` (other
+    formats are ignored). A keyword applies only when its own value has the right JSON type. Keys the
+    schema does not declare in ``properties`` or ``required`` are stripped unless ``additionalProperties``
+    is true or a schema; values are never coerced, defaults are not filled, and the caller's dict is not
+    mutated. Other schema keywords are not checked.
 
     Args:
         content: The content value returned by the client.

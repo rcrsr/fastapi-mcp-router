@@ -1052,3 +1052,76 @@ async def test_create_decline_with_invalid_content_is_unaffected_by_validation()
     result = await _elicit_with_response(schema, {"action": "decline", "content": {"n": "x", "extra": 1}})
 
     assert result == {"action": "decline", "content": {"n": "x", "extra": 1}}
+
+
+@pytest.mark.unit
+def test_validate_elicitation_content_pattern_dollar_rejects_trailing_newline() -> None:
+    """A ``$`` anchor matches only at the end, as in ECMA-262, so a trailing newline fails."""
+    assert _check({"type": "string", "pattern": "^[a-z]+$"}, "abc") == {"f": "abc"}
+    with pytest.raises(MCPError) as exc_info:
+        _check({"type": "string", "pattern": "^[a-z]+$"}, "abc\n")
+
+    assert exc_info.value.code == -32602
+
+
+@pytest.mark.unit
+def test_validate_elicitation_content_pattern_digit_class_is_ascii_only() -> None:
+    """``\\d`` matches ASCII digits only, so Arabic-Indic digits fail."""
+    assert _check({"type": "string", "pattern": r"^\d+$"}, "123") == {"f": "123"}
+    with pytest.raises(MCPError) as exc_info:
+        _check({"type": "string", "pattern": r"^\d+$"}, "١٢")
+
+    assert exc_info.value.code == -32602
+
+
+@pytest.mark.unit
+def test_validate_elicitation_content_pattern_keeps_dollar_in_class_and_escape() -> None:
+    """A ``$`` inside a character class or escaped is a literal, not an anchor."""
+    assert _check({"type": "string", "pattern": r"^[$]a\$$"}, "$a$") == {"f": "$a$"}
+
+
+@pytest.mark.unit
+def test_validate_elicitation_content_keeps_undeclared_keys_when_additional_properties_allowed() -> None:
+    """additionalProperties true or a schema keeps undeclared keys; false or absent strips them."""
+    content = {"name": "Ada", "extra": 1}
+    props = {"name": {"type": "string"}}
+
+    assert (
+        _validate_elicitation_content(content, {"type": "object", "properties": props, "additionalProperties": True})
+        == content
+    )
+    assert (
+        _validate_elicitation_content(content, {"type": "object", "properties": props, "additionalProperties": {}})
+        == content
+    )
+    assert _validate_elicitation_content(
+        content, {"type": "object", "properties": props, "additionalProperties": False}
+    ) == {"name": "Ada"}
+
+
+@pytest.mark.unit
+def test_validate_elicitation_content_checks_array_item_type() -> None:
+    """items.type is enforced on every element."""
+    prop = {"type": "array", "items": {"type": "string"}}
+
+    assert _check(prop, ["a", "b"]) == {"f": ["a", "b"]}
+    with pytest.raises(MCPError) as exc_info:
+        _check(prop, [1, 2])
+
+    assert exc_info.value.code == -32602
+    assert exc_info.value.message == "Elicitation content field 'f' has an item that is not a string"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("pattern", "good", "bad"), [("^[]$]$", "$", "x"), ("^[^]$]$", "b", "$")])
+def test_validate_elicitation_content_pattern_keeps_leading_bracket_literal_in_class(
+    pattern: str, good: str, bad: str
+) -> None:
+    """A ``]`` right after ``[`` or ``[^`` is a literal, so a following ``$`` stays inside the class."""
+    prop = {"type": "string", "pattern": pattern}
+
+    assert _check(prop, good) == {"f": good}
+    with pytest.raises(MCPError) as exc_info:
+        _check(prop, bad)
+
+    assert exc_info.value.code == -32602

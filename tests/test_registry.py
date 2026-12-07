@@ -3731,7 +3731,7 @@ async def test_call_tool_model_tool_still_injects_request_and_context_beside_fie
         return f"{slug}:{user}"
 
     sentinel = Request({"type": "http", "method": "POST", "path": "/", "headers": [], "query_string": b""})
-    result = background = BackgroundTasks()
+    background = BackgroundTasks()
     result = await registry.call_tool("handler", {"slug": "abc"}, request=sentinel, background_tasks=background)
 
     assert result == "abc:dep-user"
@@ -3755,3 +3755,39 @@ async def test_call_tool_create_model_runtime_tool_end_to_end() -> None:
     assert registry.get_tool("forecast").input_schema["required"] == ["city"]
     assert await registry.call_tool("forecast", {"city": "Oslo"}) == {"city": "Oslo"}
     assert await registry.call_tool("forecast", {"city": "Oslo", "days": "5"}) == {"city": "Oslo", "days": 5}
+
+
+@pytest.mark.unit
+def test_tool_rejects_defaulted_handler_parameter_missing_from_model() -> None:
+    """A named handler parameter with a default must be a model field, even under **kwargs."""
+
+    class OnlyA(BaseModel):
+        a: int
+
+    registry = MCPToolRegistry()
+
+    async def handler(a: int, b: str = "x", **kwargs: object) -> dict:
+        return {}
+
+    with pytest.raises(ValueError, match="'b' is not a model field"):
+        registry.tool(input_schema=OnlyA)(handler)
+
+
+@pytest.mark.unit
+def test_tool_raises_value_error_when_model_cannot_produce_json_schema() -> None:
+    """A model whose JSON schema generation fails raises ValueError at registration."""
+
+    class Opaque:
+        pass
+
+    class Bad(BaseModel):
+        model_config = {"arbitrary_types_allowed": True}
+        a: Opaque
+
+    registry = MCPToolRegistry()
+
+    async def handler(a: Opaque) -> dict:
+        return {}
+
+    with pytest.raises(ValueError, match="cannot produce a JSON schema"):
+        registry.tool(input_schema=Bad)(handler)
