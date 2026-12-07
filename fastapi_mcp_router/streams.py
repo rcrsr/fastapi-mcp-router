@@ -1,6 +1,7 @@
 """Request streams and streaming response helpers for the MCP router."""
 
 import asyncio
+import contextlib
 import json
 from collections.abc import AsyncGenerator, Callable
 
@@ -167,11 +168,28 @@ class _CleanupStreamingResponse(StreamingResponse):
 
         Args:
             content: The SSE frame generator.
-            on_close: Synchronous cleanup run when the response ends; it must not raise.
+            on_close: Synchronous cleanup run once when the response ends, from the
+                body generator or the response call, whichever finishes first; it must not raise.
             headers: Response headers.
         """
-        super().__init__(content, media_type="text/event-stream", headers=headers)
-        self._on_close = on_close
+        closed = False
+
+        def close_once() -> None:
+            nonlocal closed
+            if not closed:
+                closed = True
+                on_close()
+
+        async def frames() -> AsyncGenerator[str]:
+            try:
+                async with contextlib.aclosing(content):
+                    async for frame in content:
+                        yield frame
+            finally:
+                close_once()
+
+        super().__init__(frames(), media_type="text/event-stream", headers=headers)
+        self._on_close = close_once
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Serve the response, then run the cleanup."""

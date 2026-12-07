@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
+import fakeredis
 import httpx2
 import pytest
 from fastapi import FastAPI
@@ -328,6 +329,24 @@ async def test_enqueue_message_runs_one_capped_push_script():
     redis_mock.llen.assert_not_called()
     redis_mock.lpush.assert_not_called()
     redis_mock.expire.assert_not_called()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_enqueue_message_script_caps_queue_in_redis_semantics(caplog: pytest.LogCaptureFixture):
+    """Running the capped-push script on a Lua-capable Redis keeps 1,000 messages and reports the drop."""
+    redis_client = fakeredis.FakeAsyncRedis(decode_responses=True)
+    with patch("fastapi_mcp_router.session_store._aioredis_runtime", new=object()):
+        store = RedisSessionStore(redis_client=redis_client, ttl_seconds=7200)
+
+    for index in range(_QUEUE_MAX):
+        await store.enqueue_message("sess-1", {"n": index})
+    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.session"):
+        await store.enqueue_message("sess-1", {"n": _QUEUE_MAX})
+
+    assert await redis_client.llen("mcp:queue:sess-1") == _QUEUE_MAX
+    assert "Message queue full" in caplog.text
+    assert 0 < await redis_client.ttl("mcp:queue:sess-1") <= 7200
 
 
 @pytest.mark.unit

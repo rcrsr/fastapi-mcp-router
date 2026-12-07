@@ -614,6 +614,9 @@ class MCPLoggingHandler:
     Log levels in ascending priority: debug, info, notice, warning, error,
     critical, alert, emergency. Default minimum level is info.
 
+    Levels are kept for at most ``_max_levels`` sessions; evicting a session's
+    entry resets its minimum level to the default until the client sets it again.
+
     Attributes:
         _session_store: SessionStore used to enqueue log notifications.
         _levels: Per-session minimum log level strings, least recently used first.
@@ -678,7 +681,9 @@ class MCPLoggingHandler:
         self._levels.pop(session_id, None)
         self._levels[session_id] = normalised
         while len(self._levels) > self._max_levels:
-            del self._levels[next(iter(self._levels))]
+            evicted = next(iter(self._levels))
+            del self._levels[evicted]
+            logger.debug("Evicted log level, session reverts to default: %s", log_tag(evicted))
 
     async def log_message(
         self,

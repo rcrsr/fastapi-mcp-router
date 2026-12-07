@@ -27,10 +27,12 @@ import httpx2
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI, Request
+from starlette.requests import ClientDisconnect
 
 from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, StatelessConfig, create_mcp_router
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.session_store import Session
+from fastapi_mcp_router.streams import _CleanupStreamingResponse
 from fastapi_mcp_router.telemetry import log_tag
 from fastapi_mcp_router.types import EventSubscriber, McpSessionData
 from tests.conftest import SseCapture, bearer_identity
@@ -871,7 +873,7 @@ async def test_store_stream_slot_is_freed_after_disconnect() -> None:
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_store_stream_unknown_session_uses_no_slot() -> None:
-    """A 404 GET releases its slot, so a later valid GET at cap 1 succeeds."""
+    """An unknown session fails peek and reserves no slot, so a later valid GET at cap 1 succeeds."""
     app, _store = _build_store_app(stateless=StatelessConfig(max_listen_streams_per_caller=1))
     session_id = await _new_store_session(app)
     missing = _open_get(app, "no-such-session")
@@ -883,6 +885,43 @@ async def test_store_stream_unknown_session_uses_no_slot() -> None:
     await valid.close()
 
     assert missing.status == 404
+    assert valid.status == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_store_stream_releases_slot_when_get_returns_none() -> None:
+    """A session that vanishes between peek and get returns 404 and frees its slot."""
+    app, store = _build_store_app(stateless=StatelessConfig(max_listen_streams_per_caller=1))
+    session_id = await _new_store_session(app)
+    with patch.object(store, "get", return_value=None):
+        vanished = _open_get(app, session_id)
+        await vanished.wait_started()
+        await vanished.wait_done()
+
+    valid = _open_get(app, session_id)
+    await valid.wait_started()
+    await valid.close()
+
+    assert vanished.status == 404
+    assert valid.status == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_store_stream_releases_slot_when_get_raises() -> None:
+    """A store.get failure frees the reserved slot, so a later GET at cap 1 succeeds."""
+    app, store = _build_store_app(stateless=StatelessConfig(max_listen_streams_per_caller=1))
+    session_id = await _new_store_session(app)
+    with patch.object(store, "get", side_effect=RuntimeError("store down")):
+        failing = _open_get(app, session_id)
+        with pytest.raises(RuntimeError, match="store down"):
+            await failing.wait_done()
+
+    valid = _open_get(app, session_id)
+    await valid.wait_started()
+    await valid.close()
+
     assert valid.status == 200
 
 
@@ -935,3 +974,48 @@ async def test_store_stream_counts_against_open_listen_streams() -> None:
 
     assert listen.status == 200
     assert get.status == 429
+
+
+async def _two_frames() -> AsyncGenerator[str]:
+    yield "data: 1\n\n"
+    yield "data: 2\n\n"
+
+
+async def _noop_receive() -> dict[str, object]:
+    await asyncio.Event().wait()
+    return {"type": "http.disconnect"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.unit
+async def test_cleanup_response_runs_on_close_once_after_normal_run() -> None:
+    """A response that streams to the end runs its cleanup exactly once."""
+    closed: list[str] = []
+    response = _CleanupStreamingResponse(_two_frames(), lambda: closed.append("closed"), {})
+
+    async def send(message: MutableMapping[str, object]) -> None:
+        """Accept every ASGI message."""
+
+    await response({"type": "http", "asgi": {"spec_version": "2.4"}}, _noop_receive, send)
+
+    assert closed == ["closed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.unit
+async def test_cleanup_response_runs_on_close_once_after_send_error() -> None:
+    """A send error runs the cleanup once, even when the body generator is closed afterwards."""
+    closed: list[str] = []
+    response = _CleanupStreamingResponse(_two_frames(), lambda: closed.append("closed"), {})
+
+    async def send(message: MutableMapping[str, object]) -> None:
+        """Fail on the first body chunk."""
+        if message["type"] == "http.response.body":
+            raise OSError("client gone")
+
+    with pytest.raises(ClientDisconnect):
+        await response({"type": "http", "asgi": {"spec_version": "2.4"}}, _noop_receive, send)
+    assert isinstance(response.body_iterator, AsyncGenerator)
+    await response.body_iterator.aclose()
+
+    assert closed == ["closed"]

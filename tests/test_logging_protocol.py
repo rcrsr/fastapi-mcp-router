@@ -8,6 +8,7 @@ Covers:
 - Logging without stateful mode → MCPError -32601
 """
 
+import logging
 from typing import ClassVar
 from unittest.mock import MagicMock
 
@@ -22,6 +23,7 @@ from fastapi_mcp_router import (
     create_mcp_router,
 )
 from fastapi_mcp_router.session import MCPLoggingHandler
+from fastapi_mcp_router.telemetry import log_tag
 
 # ---------------------------------------------------------------------------
 # Shared constants and helpers
@@ -330,7 +332,7 @@ async def test_delete_session_forgets_log_level(monkeypatch: pytest.MonkeyPatch)
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_set_level_evicts_least_recently_used_past_store_cap() -> None:
+async def test_set_level_evicts_least_recently_used_past_store_cap(caplog: pytest.LogCaptureFixture) -> None:
     """With max_sessions=2, a third level evicts the first; its debug logs drop at the default level."""
     handler = MCPLoggingHandler(InMemorySessionStore(max_sessions=2))
     sent: list[str] = []
@@ -339,9 +341,12 @@ async def test_set_level_evicts_least_recently_used_past_store_cap() -> None:
         """Record that a notification was delivered."""
         sent.append("delivered")
 
-    for sid in ("a", "b", "c"):
-        handler.set_level(sid, "debug")
+    with caplog.at_level(logging.DEBUG, logger="fastapi_mcp_router.session"):
+        for sid in ("a", "b", "c"):
+            handler.set_level(sid, "debug")
 
+    assert log_tag("a") in caplog.text
+    assert "default: a" not in caplog.text
     delivered = {}
     for sid in ("a", "b", "c"):
         sent.clear()
