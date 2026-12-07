@@ -8,11 +8,19 @@ Covers:
 - Logging without stateful mode → MCPError -32601
 """
 
+from typing import ClassVar
+from unittest.mock import MagicMock
+
 import httpx2
 import pytest
 from fastapi import FastAPI, Request
 
-from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router import (
+    InMemorySessionStore,
+    MCPToolRegistry,
+    SessionStore,
+    create_mcp_router,
+)
 from fastapi_mcp_router.session import MCPLoggingHandler
 
 # ---------------------------------------------------------------------------
@@ -281,3 +289,109 @@ async def test_log_message_send_replaces_session_queue() -> None:
             "params": {"level": "error", "logger": "app", "data": "boom"},
         }
     ]
+
+
+# ---------------------------------------------------------------------------
+# Per-session log levels are removed on delete and bounded for expiry
+# ---------------------------------------------------------------------------
+
+
+class _RecordingHandler(MCPLoggingHandler):
+    """MCPLoggingHandler that records every instance the router builds."""
+
+    instances: ClassVar[list["_RecordingHandler"]] = []
+
+    def __init__(self, session_store: InMemorySessionStore | None) -> None:
+        """Record this instance, then initialise normally."""
+        super().__init__(session_store)
+        _RecordingHandler.instances.append(self)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_delete_session_forgets_log_level(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ending a session with HTTP DELETE removes its stored log level."""
+    _RecordingHandler.instances = []
+    monkeypatch.setattr("fastapi_mcp_router.router.MCPLoggingHandler", _RecordingHandler)
+    app = _make_stateful_app(InMemorySessionStore())
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        session_id = await _initialize_session(client)
+        headers = {**_HEADERS, "Mcp-Session-Id": session_id}
+        await client.post("/mcp", json=_rpc("logging/setLevel", {"level": "debug"}), headers=headers)
+        handler = _RecordingHandler.instances[-1]
+        assert session_id in handler._levels
+
+        resp = await client.delete("/mcp", headers=headers)
+
+    assert resp.status_code == 204
+    assert session_id not in handler._levels
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_set_level_evicts_least_recently_used_past_store_cap() -> None:
+    """With max_sessions=2, a third level evicts the first; its debug logs drop at the default level."""
+    handler = MCPLoggingHandler(InMemorySessionStore(max_sessions=2))
+    sent: list[str] = []
+
+    async def record(message: object) -> None:
+        """Record that a notification was delivered."""
+        sent.append("delivered")
+
+    for sid in ("a", "b", "c"):
+        handler.set_level(sid, "debug")
+
+    delivered = {}
+    for sid in ("a", "b", "c"):
+        sent.clear()
+        await handler.log_message(sid, "debug", "app", "x", send=record)
+        delivered[sid] = bool(sent)
+
+    assert delivered == {"a": False, "b": True, "c": True}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_log_message_hit_protects_level_from_eviction() -> None:
+    """A log_message for an existing entry marks it used so the other entry is evicted first."""
+    store = InMemorySessionStore(max_sessions=2)
+    handler = MCPLoggingHandler(store)
+    handler.set_level("a", "debug")
+    handler.set_level("b", "debug")
+
+    await handler.log_message("a", "debug", "app", "x", send=_discard)
+    handler.set_level("c", "debug")
+
+    assert "a" in handler._levels
+    assert "b" not in handler._levels
+    assert "c" in handler._levels
+
+
+async def _discard(_message: object) -> None:
+    """Accept and ignore a notification."""
+
+
+@pytest.mark.unit
+def test_handler_bounds_levels_at_default_without_store_cap() -> None:
+    """A store without max_sessions, or with None, bounds levels at 10,000."""
+    store = InMemorySessionStore(max_sessions=None)
+    bare_store = MagicMock(spec=SessionStore)
+    assert not hasattr(bare_store, "max_sessions")
+    bare = MCPLoggingHandler(bare_store)
+
+    for handler in (MCPLoggingHandler(store), bare):
+        for i in range(10_001):
+            handler.set_level(f"s{i}", "debug")
+        assert len(handler._levels) == 10_000
+        assert "s0" not in handler._levels
+
+
+@pytest.mark.unit
+def test_forget_unknown_session_is_noop() -> None:
+    """forget on an id with no stored level does nothing and does not raise."""
+    handler = MCPLoggingHandler(InMemorySessionStore())
+
+    handler.forget("missing")
+
+    assert handler._levels == {}

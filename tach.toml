@@ -126,6 +126,7 @@ depends_on = [
   "fastapi_mcp_router.runtime_base",
   "fastapi_mcp_router.session_store",
   "fastapi_mcp_router.stateless",
+  "fastapi_mcp_router.streams",
   "fastapi_mcp_router.telemetry",
   "fastapi_mcp_router.types",
 ]

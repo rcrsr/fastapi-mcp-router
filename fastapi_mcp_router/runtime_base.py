@@ -309,8 +309,34 @@ class _RuntimeBase:
         if self.session_store is None and self.stateless._max_listen_streams_explicit:
             raise ValueError(
                 "StatelessConfig.max_listen_streams_per_caller requires session_store; "
-                "subscriptions/listen is only served with a session store."
+                "subscriptions/listen and legacy GET store streams are only served with a session store."
             )
+
+    def _reserve_listen_slot(self, caller: str | None) -> bool:
+        """Reserve an open-stream slot for a caller, unless it is at its cap.
+
+        Call with no await between this and the code that depends on the result,
+        so concurrent opens cannot overshoot the cap.
+
+        Args:
+            caller: Identity from ``_caller_identity``, or None for anonymous.
+
+        Returns:
+            True when a slot was reserved, False when the caller is at the cap.
+        """
+        cap = self.stateless.max_listen_streams_per_caller
+        if cap is not None and self.open_listen_streams.get(caller, 0) >= cap:
+            return False
+        self.open_listen_streams[caller] = self.open_listen_streams.get(caller, 0) + 1
+        return True
+
+    def _release_listen_slot(self, caller: str | None) -> None:
+        """Give back the open-stream slot a stream reserved for its caller."""
+        remaining = self.open_listen_streams[caller] - 1
+        if remaining > 0:
+            self.open_listen_streams[caller] = remaining
+        else:
+            self.open_listen_streams.pop(caller, None)
 
     def _check_metadata_options(
         self, extensions: dict[str, dict[str, object]] | None, tasks: TaskConfig | None

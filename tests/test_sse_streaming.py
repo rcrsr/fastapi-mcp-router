@@ -17,7 +17,7 @@ task that drives the infinite streaming generator.
 import asyncio
 import contextlib
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, MutableMapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
@@ -28,7 +28,7 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI, Request
 
-from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, StatelessConfig, create_mcp_router
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.session_store import Session
 from fastapi_mcp_router.telemetry import log_tag
@@ -476,11 +476,14 @@ async def test_sse_session_getter_returns_none_after_create_returns_500() -> Non
 # ---------------------------------------------------------------------------
 
 
-def _build_store_app(event_subscriber: EventSubscriber | None = None) -> tuple[FastAPI, InMemorySessionStore]:
+def _build_store_app(
+    event_subscriber: EventSubscriber | None = None, stateless: StatelessConfig | None = None
+) -> tuple[FastAPI, InMemorySessionStore]:
     """Build a FastAPI app using InMemorySessionStore for the session_store code path.
 
     Args:
         event_subscriber: Optional subscriber passed through to the router.
+        stateless: Optional stateless config, used to set the per-caller stream cap.
 
     Returns:
         Tuple of (FastAPI app, InMemorySessionStore instance).
@@ -502,6 +505,7 @@ def _build_store_app(event_subscriber: EventSubscriber | None = None) -> tuple[F
         auth_validator=auth_validator,
         event_subscriber=event_subscriber,
         legacy_sse=True,
+        stateless=stateless,
     )
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
@@ -750,3 +754,184 @@ async def test_store_stream_survives_session_refresh_error(
     )
     assert calls_after_failure >= 1
     assert any(log_tag(session_id) in r.getMessage() and "gone" in r.getMessage() for r in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# Per-caller cap on open legacy GET store streams
+# ---------------------------------------------------------------------------
+
+
+class _OpenExchange:
+    """A raw ASGI exchange that stays open until disconnect is set or the response ends."""
+
+    def __init__(self, app: FastAPI, method: str, headers: dict[str, str], body: dict[str, object] | None) -> None:
+        self.status = 0
+        self.body = b""
+        self.disconnect = asyncio.Event()
+        self.started = asyncio.Event()
+        payload = json.dumps(body).encode() if body is not None else b""
+        header_map = dict(headers)
+        if body is not None:
+            header_map["content-type"] = "application/json"
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": method,
+            "scheme": "http",
+            "path": "/mcp",
+            "raw_path": b"/mcp",
+            "root_path": "",
+            "query_string": b"",
+            "headers": [(k.lower().encode(), v.encode()) for k, v in header_map.items()],
+            "server": ("test", 80),
+            "client": ("127.0.0.1", 1234),
+        }
+        sent = False
+
+        async def receive() -> dict[str, object]:
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": payload, "more_body": False}
+            await self.disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message: MutableMapping[str, object]) -> None:
+            if message["type"] == "http.response.start":
+                status = message["status"]
+                assert isinstance(status, int)
+                self.status = status
+                self.started.set()
+            chunk = message.get("body", b"")
+            if message["type"] == "http.response.body" and isinstance(chunk, bytes):
+                self.body += chunk
+
+        self.task = asyncio.ensure_future(app(scope, receive, send))
+
+    async def wait_started(self) -> None:
+        await asyncio.wait_for(self.started.wait(), timeout=5.0)
+
+    async def wait_done(self) -> None:
+        await asyncio.wait_for(self.task, timeout=2.0)
+
+    async def close(self) -> None:
+        self.disconnect.set()
+        await asyncio.wait_for(self.task, timeout=5.0)
+
+
+def _open_get(app: FastAPI, session_id: str) -> _OpenExchange:
+    return _OpenExchange(app, "GET", {"Authorization": "Bearer test-token", "Mcp-Session-Id": session_id}, None)
+
+
+async def _new_store_session(app: FastAPI) -> str:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        return await _init_store_session(client)
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_store_stream_over_the_per_caller_cap_returns_429() -> None:
+    """A second GET from the same caller at cap 1 is refused with the legacy error body."""
+    app, _store = _build_store_app(stateless=StatelessConfig(max_listen_streams_per_caller=1))
+    session_id = await _new_store_session(app)
+    first = _open_get(app, session_id)
+    await first.wait_started()
+
+    second = _open_get(app, session_id)
+    await second.wait_started()
+    await second.wait_done()
+    await first.close()
+
+    assert first.status == 200
+    assert second.status == 429
+    assert json.loads(second.body) == {
+        "error": "too_many_streams",
+        "error_description": "Too many open streams for this caller",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_store_stream_slot_is_freed_after_disconnect() -> None:
+    """Once the first stream ends, the same caller can open another."""
+    app, _store = _build_store_app(stateless=StatelessConfig(max_listen_streams_per_caller=1))
+    session_id = await _new_store_session(app)
+    first = _open_get(app, session_id)
+    await first.wait_started()
+    await first.close()
+
+    second = _open_get(app, session_id)
+    await second.wait_started()
+    await second.close()
+
+    assert second.status == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_store_stream_unknown_session_uses_no_slot() -> None:
+    """A 404 GET releases its slot, so a later valid GET at cap 1 succeeds."""
+    app, _store = _build_store_app(stateless=StatelessConfig(max_listen_streams_per_caller=1))
+    session_id = await _new_store_session(app)
+    missing = _open_get(app, "no-such-session")
+    await missing.wait_started()
+    await missing.wait_done()
+
+    valid = _open_get(app, session_id)
+    await valid.wait_started()
+    await valid.close()
+
+    assert missing.status == 404
+    assert valid.status == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_store_stream_has_no_limit_when_cap_is_none() -> None:
+    """With the cap set to None, concurrent GET streams are not refused."""
+    app, _store = _build_store_app(stateless=StatelessConfig(max_listen_streams_per_caller=None))
+    session_id = await _new_store_session(app)
+    streams = [_open_get(app, session_id) for _ in range(3)]
+    for stream in streams:
+        await stream.wait_started()
+    for stream in streams:
+        await stream.close()
+
+    assert [stream.status for stream in streams] == [200, 200, 200]
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_store_stream_counts_against_open_listen_streams() -> None:
+    """An open listen stream and a legacy GET from one caller share the cap."""
+    app, _store = _build_store_app(stateless=StatelessConfig(max_listen_streams_per_caller=1))
+    session_id = await _new_store_session(app)
+    listen_headers = {
+        "Authorization": "Bearer test-token",
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "subscriptions/listen",
+        "Accept": "text/event-stream",
+    }
+    listen_body: dict[str, object] = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "subscriptions/listen",
+        "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
+            "notifications": {"toolsListChanged": True},
+        },
+    }
+    listen = _OpenExchange(app, "POST", listen_headers, listen_body)
+    await listen.wait_started()
+
+    get = _open_get(app, session_id)
+    await get.wait_started()
+    await get.wait_done()
+    await listen.close()
+
+    assert listen.status == 200
+    assert get.status == 429

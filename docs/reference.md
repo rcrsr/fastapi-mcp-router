@@ -354,7 +354,7 @@ Frozen keyword-only dataclass grouping settings for stateless (`2026-07-28`) req
 |-------|------|---------|-------------|
 | `request_state_secret` | `str \| bytes \| None` | `None` | HMAC key (at least 32 bytes; `str` is UTF-8 encoded; reads back as immutable `bytes`) signing `requestState` for `2026-07-28` input-required results. `None` generates a random key per router and logs a warning on the first input-required result; set it for multi-worker and Lambda deployments |
 | `request_state_ttl_seconds` | `int` | `300` | Seconds a `requestState` stays valid. Tokens are signed, not encrypted (elicited content is readable by anyone who sees the token) and not single-use, so handlers must treat replayed answers as possibly stale |
-| `max_listen_streams_per_caller` | `int \| None` | `10` | Maximum open `subscriptions/listen` streams per caller (anonymous callers share one count); `None` is unlimited. Over the limit the request fails with `-32000` at HTTP 429. Counted per process (per worker), not across workers. Requires `session_store` |
+| `max_listen_streams_per_caller` | `int \| None` | `10` | Maximum open `subscriptions/listen` streams and legacy `GET /mcp` store streams per caller, counted together (anonymous callers share one count); `None` is unlimited. Over the limit a listen request fails with `-32000` at HTTP 429, and a legacy GET returns HTTP 429 with `{"error": "too_many_streams"}`. Callback-mode GET streams are not counted. Counted per process (per worker), not across workers. Requires `session_store` |
 
 **Raises** at construction:
 - `ValueError` if `request_state_secret` is shorter than 32 bytes
@@ -389,7 +389,7 @@ Frozen keyword-only dataclass grouping OpenTelemetry settings. Pass it as `telem
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | `bool` | `True` | Emit OTel spans and counters when `opentelemetry-api` is installed |
-| `extract_trace_context` | `bool` | `True` | Use `traceparent` and `tracestate` from `tools/call` `params._meta` as the parent of the tool span. These values are client-controlled; set `False` for untrusted clients |
+| `extract_trace_context` | `bool` | `False` | Use `traceparent` and `tracestate` from `tools/call` `params._meta` as the parent of the tool span. These values are client-controlled, so extraction is opt-in; set `True` for trusted clients |
 | `extract_baggage` | `bool` | `False` | Also extract `baggage` from `params._meta` (it propagates to downstream services, so it is opt-in); requires `extract_trace_context` and `enabled` |
 
 **Raises** at construction:
@@ -1081,7 +1081,7 @@ async SessionStore.find_subscribers(uri: str) -> list[str]
 | Method | Description |
 |--------|-------------|
 | `create` | Creates session with UUID4 id and UTC timestamps. Raises `MCPError` when the session cannot be created: `-32000` ("Too many active sessions") from either built-in store at its `max_sessions` cap, `-32603` from a `RedisSessionStore` failure, including a Redis client or ACL user that rejects the sorted-set commands the cap uses |
-| `get` | Returns session or `None` if expired/absent; updates `last_activity` |
+| `get` | Returns session or `None` if expired/absent; returns it with `last_activity` set to now. `RedisSessionStore` refreshes only the TTL (and index and owner entries) and does not rewrite the stored value |
 | `peek` | Returns session or `None` like `get` without updating `last_activity` or the TTL. Abstract: implement it as a read-only lookup. The router uses it before the owner check so a non-owner cannot keep another caller's session alive |
 | `update` | Persists changes to an existing session. A built-in store with a per-caller limit raises `MCPError` `-32000` here when the owner is at the limit; this can occur only when `update()` stores an unbound session: its first `update()` after `create()`, or one that was deleted or expired after the request read it (for example `resources/subscribe` racing a `DELETE`) |
 | `delete` | Removes a session |
@@ -1307,7 +1307,7 @@ Dataclass tracking a single MCP session.
 |-------|------|-------------|
 | `session_id` | `str` | UUID4 identifier |
 | `created_at` | `datetime` | UTC creation time |
-| `last_activity` | `datetime` | Last access time |
+| `last_activity` | `datetime` | Last access time. `get()` sets it to now on the returned object; `RedisSessionStore` persists it only on `create()` and `update()` |
 | `protocol_version` | `str` | Negotiated protocol version |
 | `client_info` | `dict` | Client `clientInfo` |
 | `capabilities` | `dict` | Client capabilities |
@@ -1338,7 +1338,7 @@ RedisSessionStore(
 | `max_sessions` | `10000` | Maximum live sessions; `None` is unlimited. Raises `ValueError` unless a positive `int` or `None` (a `bool` is rejected) |
 | `max_sessions_per_caller` | `max(1, max_sessions // 10)` (`None` when `max_sessions` is `None`) | Maximum live sessions per caller across workers; pass `None` to opt out. Same `ValueError` rules as [`InMemorySessionStore`](#inmemorysessionstore); binding semantics are in [Session Stores](sessions.md#session-stores) |
 
-Requires `redis.asyncio` (install `redis` package). Keys: `mcp:session:{id}`, `mcp:queue:{id}`, one sorted set per owner at `mcp:session-owner:{sha256(owner)}` (`mcp:session-owner:anonymous` for an anonymous caller) when a per-caller limit applies, and, when `max_sessions` is set, the sorted set `mcp:session-index` that scores each session id by its key's expiry time. `get()` and `update()` refresh the score whenever they refresh the key TTL; with `max_sessions` set, the score is written in the same pipeline as the `SET` and `EXPIRE`, so there is no extra round trip; `None` skips the index. `create()` prunes expired index entries, counts the rest, and raises `MCPError(-32000, "Too many active sessions")` at the cap. The cap is soft: the count and the insert are not atomic, so concurrent creates can overshoot slightly. With `max_sessions` set (the default), the Redis client and ACL user must also allow the sorted-set commands `ZADD`, `ZCARD`, `ZREMRANGEBYSCORE`, and `ZREM`; otherwise `create()`, `get()`, `update()`, and `delete()` raise `MCPError(-32603)`, so every `initialize` fails. The store also sends them when `max_sessions_per_caller` is not `None`, so an ACL that blocks them needs both `max_sessions` and `max_sessions_per_caller` set to `None`. With a per-caller limit, `get()` adds the session to its owner set, `update()` raises `MCPError(-32000)` at the limit (binding semantics: see [Session Ownership](sessions.md#session-ownership)), and `delete()` first makes an extra `GET` to find the owner and removes the owner entry before deleting the key (two extra round trips; a record whose owner cannot be read is still deleted).
+Requires `redis.asyncio` (install `redis` package). Keys: `mcp:session:{id}`, `mcp:queue:{id}`, one sorted set per owner at `mcp:session-owner:{sha256(owner)}` (`mcp:session-owner:anonymous` for an anonymous caller) when a per-caller limit applies, and, when `max_sessions` is set, the sorted set `mcp:session-index` that scores each session id by its key's expiry time. `create()` and `update()` write with `SET key value EX ttl`. `get()` sends no `SET`: one pipeline refreshes the TTL with `EXPIRE`, which does not create a missing key, so it does not overwrite a concurrent `update()` or recreate a deleted session; when `EXPIRE` finds the key gone, it removes the index and owner entries it just added and returns `None`. With `max_sessions` set, the same pipeline sends the index `ZADD`. `None` for `max_sessions` skips the index. `enqueue_message` runs one `EVAL` script on `mcp:queue:{id}`: below 1,000 messages it runs `LPUSH` and `EXPIRE` and returns 1; otherwise it pushes nothing, returns 0, and the store logs the drop. A command the Redis ACL denies raises `MCPError(-32603)`; see [Redis ACL](operations.md#redis-acl). `create()` prunes expired index entries, counts the rest, and raises `MCPError(-32000, "Too many active sessions")` at the cap. The cap is soft: the count and the insert are not atomic, so concurrent creates can overshoot slightly. With `max_sessions` set (the default), or `max_sessions_per_caller` not `None`, the store sends sorted-set commands, so an ACL that blocks them needs both set to `None`; otherwise `create()`, `get()`, `update()`, and `delete()` raise `MCPError(-32603)` and every `initialize` fails. Keys and commands are listed in [Redis ACL](operations.md#redis-acl). With a per-caller limit, `get()` adds the session to its owner set, `update()` raises `MCPError(-32000)` at the limit (binding semantics: see [Session Ownership](sessions.md#session-ownership)), and `delete()` first makes an extra `GET` to find the owner and removes the owner entry before deleting the key (two extra round trips; a record whose owner cannot be read is still deleted).
 
 #### RedisSessionStore.list_sessions() / find_subscribers()
 

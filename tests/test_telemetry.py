@@ -759,7 +759,9 @@ async def _post_trace_probe(
 @pytest.mark.parametrize("version", ["2025-06-18", "2026-07-28"])
 async def test_tools_call_meta_traceparent_is_current_in_tool(version: str) -> None:
     """The tool sees the inbound trace id on legacy and stateless versions."""
-    ids = await _post_trace_probe(meta={"traceparent": _TRACEPARENT}, version=version)
+    ids = await _post_trace_probe(
+        meta={"traceparent": _TRACEPARENT}, version=version, telemetry=TelemetryConfig(extract_trace_context=True)
+    )
 
     assert ids == [int(_TRACE_ID, 16)]
 
@@ -768,9 +770,23 @@ async def test_tools_call_meta_traceparent_is_current_in_tool(version: str) -> N
 @pytest.mark.integration
 async def test_tools_call_without_meta_after_meta_sees_no_trace() -> None:
     """A following request without _meta does not inherit the earlier trace id."""
-    ids = await _post_trace_probe(meta={"traceparent": _TRACEPARENT}, version="2025-06-18", second_without_meta=True)
+    ids = await _post_trace_probe(
+        meta={"traceparent": _TRACEPARENT},
+        version="2025-06-18",
+        telemetry=TelemetryConfig(extract_trace_context=True),
+        second_without_meta=True,
+    )
 
     assert ids == [int(_TRACE_ID, 16), 0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_tools_call_meta_ignored_by_default() -> None:
+    """The default TelemetryConfig leaves the tool with no client trace context."""
+    ids = await _post_trace_probe(meta={"traceparent": _TRACEPARENT}, version="2025-06-18")
+
+    assert ids == [0]
 
 
 @pytest.mark.asyncio
@@ -811,7 +827,7 @@ async def test_tools_call_meta_baggage_follows_extract_baggage_setting(
     await _post_trace_probe(
         meta={"traceparent": _TRACEPARENT, "baggage": "user=alice"},
         version="2025-06-18",
-        telemetry=TelemetryConfig(extract_baggage=extract_baggage),
+        telemetry=TelemetryConfig(extract_trace_context=True, extract_baggage=extract_baggage),
         seen_baggage=seen,
     )
 
@@ -831,7 +847,12 @@ async def test_tools_call_span_is_parented_by_meta_context() -> None:
 
     tracer.start_as_current_span.side_effect = _record
 
-    await _post_trace_probe(meta={"traceparent": _TRACEPARENT}, version="2025-06-18", tracer=tracer)
+    await _post_trace_probe(
+        meta={"traceparent": _TRACEPARENT},
+        version="2025-06-18",
+        telemetry=TelemetryConfig(extract_trace_context=True),
+        tracer=tracer,
+    )
 
     assert seen == [int(_TRACE_ID, 16)]
 

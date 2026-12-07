@@ -32,7 +32,7 @@ class _AsyncRedisPipeline(Protocol):
 
     def lrange(self, name: str, start: int, end: int) -> object: ...
     def delete(self, *names: str) -> object: ...
-    def set(self, name: str, value: str) -> object: ...
+    def set(self, name: str, value: str, ex: int | None = None) -> object: ...
     def expire(self, name: str, time: int) -> object: ...
     def zadd(self, name: str, mapping: dict[str, float]) -> object: ...
     def zremrangebyscore(self, name: str, min: float | str, max: float | str) -> object: ...
@@ -45,13 +45,9 @@ class _AsyncRedisPipeline(Protocol):
 class _AsyncRedisClient(Protocol):
     """Structural protocol for the redis.asyncio.Redis interface used by RedisSessionStore."""
 
-    def set(self, name: str, value: str) -> Awaitable[object]: ...
     def get(self, name: str) -> Awaitable[str | bytes | None]: ...
-    def expire(self, name: str, time: int) -> Awaitable[object]: ...
     def delete(self, *names: str) -> Awaitable[object]: ...
-    def llen(self, name: str) -> Awaitable[int]: ...
-    def lpush(self, name: str, *values: str) -> Awaitable[object]: ...
-    def lrange(self, name: str, start: int, end: int) -> Awaitable[list[str | bytes]]: ...
+    def eval(self, script: str, numkeys: int, *keys_and_args: str | int) -> Awaitable[object]: ...
     def pipeline(self) -> _AsyncRedisPipeline: ...
     def scan_iter(self, match: str | None = None) -> AsyncIterator[str | bytes]: ...
     def mget(self, keys: list[str]) -> Awaitable[list[str | bytes | None]]: ...
@@ -66,6 +62,15 @@ logger = logging.getLogger("fastapi_mcp_router.session")
 
 
 _QUEUE_MAX = 1000
+# Atomic capped push on one key: LPUSH + EXPIRE only below the cap, so the newest message is dropped at the cap.
+_CAPPED_PUSH_SCRIPT = """
+if redis.call('LLEN', KEYS[1]) < tonumber(ARGV[2]) then
+    redis.call('LPUSH', KEYS[1], ARGV[1])
+    redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]))
+    return 1
+end
+return 0
+"""
 _SUBSCRIPTIONS_MAX = 100
 _SCAN_MGET_CHUNK_SIZE = 500
 
@@ -97,7 +102,9 @@ class Session:
     Attributes:
         session_id: UUID4 string, immutable after creation.
         created_at: UTC datetime when the session was created, immutable.
-        last_activity: UTC datetime of the last access; updated on each get().
+        last_activity: UTC datetime of the last access. A store's get() sets it to the
+            current time on the returned object; the Redis store persists it only on
+            create() and update().
         protocol_version: Negotiated MCP protocol version string.
         client_info: Client implementation info (clientInfo) from the initialize request.
         capabilities: Client capabilities from the initialize request.
@@ -703,7 +710,16 @@ class RedisSessionStore(SessionStore):
 
     Stores session data as a JSON string at key ``mcp:session:{session_id}``
     and the message queue as a Redis list at ``mcp:queue:{session_id}``.
-    TTL is set on both keys after every create or update operation.
+    create() and update() write the session with ``SET key value EX ttl``. get()
+    sends no ``SET``: it refreshes the TTL with ``EXPIRE``, which does not create a
+    missing key, so it does not overwrite a concurrent update() or recreate a
+    deleted session; when ``EXPIRE`` finds the key gone, it removes the index and
+    owner entries it just added and returns None. The stored ``last_activity`` is
+    the time of the last create() or update() (informational); get() returns a
+    Session whose last_activity is the current time. enqueue_message runs one
+    ``EVAL`` script on ``mcp:queue:{id}``: below 1,000 messages it runs ``LPUSH``
+    and ``EXPIRE`` and returns 1; otherwise it pushes nothing, returns 0, and the
+    store logs the drop.
 
     redis.asyncio is an optional dependency. Import this class only when
     redis-py is installed; constructing it without redis installed raises
@@ -711,7 +727,9 @@ class RedisSessionStore(SessionStore):
 
     When max_sessions is set, a sorted set at ``mcp:session-index`` scores each
     session id by its key's expiry time; get() and update() refresh the score
-    whenever they refresh the key TTL. create() prunes expired entries, counts
+    whenever they refresh the key TTL. If get()'s EXPIRE finds the key gone
+    (concurrent delete or expiry), get() removes the index and owner entries it
+    just added and returns None. create() prunes expired entries, counts
     the rest, and refuses a new session at the cap. The cap is soft: the count and
     the insert are not atomic, so concurrent creates can overshoot slightly.
 
@@ -796,7 +814,7 @@ class RedisSessionStore(SessionStore):
         return "mcp:session-index"
 
     async def _write_session(self, session: Session, *, track_owner: bool = True, enforce_limit: bool = False) -> None:
-        """Persist the session and refresh its TTL and index score in one round trip.
+        """Persist the session with its TTL and refresh its index score in one round trip.
 
         With a per-caller limit and track_owner, the same pipeline also adds the session to
         its owner set. With enforce_limit it first prunes expired owner entries and counts
@@ -811,8 +829,7 @@ class RedisSessionStore(SessionStore):
         owner_key = self._owner_key(session.owner)
         track = limit is not None and track_owner
         pipe = self._redis.pipeline()
-        pipe.set(session_key, self._serialize(session))
-        pipe.expire(session_key, self.ttl_seconds)
+        pipe.set(session_key, self._serialize(session), ex=self.ttl_seconds)
         if self.max_sessions is not None:
             pipe.zadd(self._index_key(), {session.session_id: expires_at})
         if track and enforce_limit:
@@ -915,9 +932,13 @@ class RedisSessionStore(SessionStore):
     async def get(self, session_id: str) -> Session | None:
         """Retrieve a session from Redis, returning None if absent or expired.
 
-        Updates last_activity when the session is found, refreshes the key TTL,
-        and, with max_sessions set, refreshes the session's index score. With a
-        per-caller limit it also adds the session to its owner set.
+        Never rewrites the stored value: one pipeline refreshes the key TTL with
+        EXPIRE and, with max_sessions set, the session's index score. With a
+        per-caller limit it also adds the session to its owner set. The returned
+        Session carries last_activity set to now; the stored value keeps the time of
+        the last create() or update(). If EXPIRE finds the key gone (concurrent
+        delete or expiry), the index and owner entries just added are removed and
+        None is returned.
 
         Args:
             session_id: UUID4 string identifying the session.
@@ -937,10 +958,40 @@ class RedisSessionStore(SessionStore):
         session = self._deserialize(raw if isinstance(raw, str) else raw.decode())
         session.last_activity = datetime.now(UTC)
         try:
-            await self._write_session(session)
+            if not await self._touch_session(session):
+                return None
         except Exception as e:
             raise _redis_error("updating session activity", e) from e
         return session
+
+    async def _touch_session(self, session: Session) -> bool:
+        """Refresh the key TTL, index score and owner entry without writing the session value.
+
+        Returns:
+            False when the key was gone, after removing the index and owner entries just added.
+        """
+        session_key = self._session_key(session.session_id)
+        expires_at = time.time() + self.ttl_seconds
+        owner_key = self._owner_key(session.owner)
+        track = self.max_sessions_per_caller is not None
+        pipe = self._redis.pipeline()
+        pipe.expire(session_key, self.ttl_seconds)
+        if self.max_sessions is not None:
+            pipe.zadd(self._index_key(), {session.session_id: expires_at})
+        if track:
+            pipe.zadd(owner_key, {session.session_id: expires_at})
+            pipe.expire(owner_key, self.ttl_seconds)
+        results = await pipe.execute()
+        if results[0]:
+            return True
+        cleanup = self._redis.pipeline()
+        if self.max_sessions is not None:
+            cleanup.zrem(self._index_key(), session.session_id)
+        if track:
+            cleanup.zrem(owner_key, session.session_id)
+        if self.max_sessions is not None or track:
+            await cleanup.execute()
+        return False
 
     async def peek(self, session_id: str) -> Session | None:
         """Retrieve a session from Redis without refreshing last_activity or the TTL.
@@ -1025,12 +1076,11 @@ class RedisSessionStore(SessionStore):
         """
         queue_key = self._queue_key(session_id)
         try:
-            current_len = await self._redis.llen(queue_key)
-            if current_len >= _QUEUE_MAX:
+            pushed = await self._redis.eval(
+                _CAPPED_PUSH_SCRIPT, 1, queue_key, json.dumps(message), _QUEUE_MAX, self.ttl_seconds
+            )
+            if not pushed:
                 logger.warning("Message queue full for session %s; dropping message", log_tag(session_id))
-                return
-            await self._redis.lpush(queue_key, json.dumps(message))
-            await self._redis.expire(queue_key, self.ttl_seconds)
         except Exception as e:
             raise _redis_error("enqueuing message", e) from e
 

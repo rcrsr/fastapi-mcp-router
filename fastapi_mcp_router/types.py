@@ -724,9 +724,12 @@ class StatelessConfig:
             (default 300). Tokens are signed, not encrypted, and not single-use,
             so a token can be replayed until it expires.
         max_listen_streams_per_caller: Maximum concurrently open
-            subscriptions/listen streams per caller (default 10); None means
-            unlimited. Anonymous callers share one count. Over the limit the
-            request fails with -32000 at HTTP 429. The count is per process
+            subscriptions/listen streams and legacy GET session_store streams
+            per caller, counted together (default 10); None means
+            unlimited. Anonymous callers share one count. Over the limit a
+            listen request fails with -32000 at HTTP 429 and a legacy GET
+            returns 429 too_many_streams. Callback-mode GET streams are not
+            counted. The count is per process
             (per worker), not shared across workers. Takes effect only with a
             session_store; setting it explicitly (any value, including
             the default or None) without one makes create_mcp_router raise
@@ -776,9 +779,9 @@ class TelemetryConfig:
     Attributes:
         enabled: If True (default), emits OpenTelemetry spans and metrics
             when opentelemetry-api is installed.
-        extract_trace_context: If True (default), `traceparent` and `tracestate`
-            in a tools/call `params._meta` become the parent of the tool span.
-            Client-controlled; set False when clients are untrusted.
+        extract_trace_context: If True, `traceparent` and `tracestate`
+            in a tools/call `params._meta` become the parent of the tool span
+            (default False, since trace context is client-controlled and untrusted).
         extract_baggage: If True, `baggage` in `params._meta` is extracted too
             (default False, since it propagates to downstream services).
             Requires `extract_trace_context` and `enabled`.
@@ -789,7 +792,7 @@ class TelemetryConfig:
     """
 
     enabled: bool = True
-    extract_trace_context: bool = True
+    extract_trace_context: bool = False
     extract_baggage: bool = False
 
     def __post_init__(self) -> None:

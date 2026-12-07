@@ -350,13 +350,9 @@ class _StatelessRuntime(_MethodsRuntime):
             return rejection
         state = self._listen_state(store, params, request_id, caller)
 
-        if (
-            self.stateless.max_listen_streams_per_caller is not None
-            and self.open_listen_streams.get(caller, 0) >= self.stateless.max_listen_streams_per_caller
-        ):
+        # The slot is reserved before the first await so concurrent opens cannot overshoot the cap.
+        if not self._reserve_listen_slot(caller):
             return json_rpc_error(request_id, -32000, "Too many open subscriptions/listen streams", status_code=429)
-        # Reserve the slot before the first await so concurrent opens cannot overshoot the cap.
-        self.open_listen_streams[caller] = self.open_listen_streams.get(caller, 0) + 1
         # Register before the first await so no change made while ownership is being read is missed.
         for task_id in state.requested_task_ids:
             self.task_feeds.setdefault(task_id, []).append(state.task_feed)
@@ -552,14 +548,6 @@ class _StatelessRuntime(_MethodsRuntime):
         """Remove a stream's feed from every task it requested."""
         for task_id in state.requested_task_ids:
             self._unregister_task_feed(task_id, state.task_feed)
-
-    def _release_listen_slot(self, caller: str | None) -> None:
-        """Give back the open-stream slot a listen stream reserved for its caller."""
-        remaining = self.open_listen_streams[caller] - 1
-        if remaining > 0:
-            self.open_listen_streams[caller] = remaining
-        else:
-            self.open_listen_streams.pop(caller, None)
 
     async def _abort_listen(self, state: _ListenState) -> None:
         """Undo the registration of a listen stream that failed to open."""
