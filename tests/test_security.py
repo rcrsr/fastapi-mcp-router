@@ -21,7 +21,7 @@ from fastapi.testclient import TestClient
 
 from fastapi_mcp_router import InMemorySessionStore, MCPRouter, MCPToolRegistry, auth, create_mcp_router
 from fastapi_mcp_router.telemetry import log_tag
-from fastapi_mcp_router.types import McpSessionData
+from fastapi_mcp_router.types import McpSessionData, _format_owner
 from tests.conftest import bearer_identity
 
 # Helper functions
@@ -949,6 +949,45 @@ async def test_session_creation_log_escapes_forged_identity(caplog: pytest.LogCa
     assert any(
         record.getMessage().startswith("Creating new session for")
         and log_tag(f"{prefix}:{_FORGED}") in record.getMessage()
+        for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("oauth_client_id", "connection_id", "label"),
+    [
+        (UUID(int=1), UUID(int=2), "oauth_client+connection"),
+        (UUID(int=1), None, "oauth_client"),
+        (None, UUID(int=2), "connection"),
+        ("", UUID(int=2), "connection"),
+    ],
+)
+async def test_session_creation_log_labels_owner_kind(
+    caplog: pytest.LogCaptureFixture, oauth_client_id: object, connection_id: object, label: str
+) -> None:
+    """The session-creation log labels the owner kind and tags the formatted owner."""
+
+    def fixed_identity(header: str) -> tuple[object, object]:
+        return oauth_client_id, connection_id
+
+    app, _ = _build_callback_app(identity=fixed_identity)
+    caplog.set_level(logging.INFO, logger="fastapi_mcp_router")
+    headers = {"Authorization": "Bearer test-token", "MCP-Protocol-Version": "2025-06-18"}
+    body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "clientInfo": {}, "capabilities": {}},
+    }
+
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        await client.post("/mcp", json=body, headers=headers)
+
+    expected_tag = log_tag(_format_owner(oauth_client_id, connection_id))
+    assert any(
+        record.getMessage().startswith(f"Creating new session for {label}: ") and expected_tag in record.getMessage()
         for record in caplog.records
     )
 

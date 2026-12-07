@@ -33,6 +33,7 @@ from fastapi_mcp_router import __all__ as package_all
 from fastapi_mcp_router import tasks as tasks_module
 from fastapi_mcp_router.tasks import _create_task_result, _task_detail, _TaskSupervisor
 from fastapi_mcp_router.telemetry import log_tag
+from fastapi_mcp_router.types import _format_owner
 
 _BASE_KEYS = {"resultType", "taskId", "status", "createdAt", "lastUpdatedAt", "ttlMs"}
 _REQUEST: dict[str, object] = {"method": "roots/list", "params": {}}
@@ -1524,6 +1525,31 @@ async def test_foreign_caller_cannot_see_the_task():
 
     assert _error(response)["code"] == -32602
     assert _error(response)["message"] == "Unknown task"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_task_of_one_connection_is_hidden_from_another_under_the_same_oauth_client():
+    gate = asyncio.Event()
+    store = _RecordingTaskStore()
+
+    async def validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        request.state.oauth_client_id = "app"
+        request.state.connection_id = api_key
+        return True
+
+    async with _tool_client(
+        _escalating_registry(gate), {_TASKS_KEY: {}}, auth_validator=validator, tasks=TaskConfig(store=store)
+    ) as client:
+        task_id = (await _call(client, "work", api_key="u1")).json()["result"]["taskId"]
+        foreign = await _rpc(client, "tasks/get", {"taskId": task_id}, name=task_id, api_key="u2")
+        own = await _get_task(client, task_id, api_key="u1")
+        gate.set()
+
+    assert _error(foreign)["code"] == -32602
+    assert _error(foreign)["message"] == "Unknown task"
+    assert own["status"] == "working"
+    assert store.created[0].owner == _format_owner("app", "u1")
 
 
 @pytest.mark.integration
