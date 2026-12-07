@@ -5,9 +5,12 @@ schema generation, tool listing, and tool execution across various scenarios.
 """
 
 import base64
+import functools
+import json
 import logging
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import AsyncExitStack
+from datetime import datetime
 from enum import Enum
 from inspect import Parameter, Signature
 from typing import Annotated, Literal, cast
@@ -3122,3 +3125,172 @@ async def test_call_tool_depends_value_wins_over_framework_annotation():
     result = await registry.call_tool("handler", {}, request=_make_request({}))
 
     assert result == "alice"
+
+
+class _ResultAddress(BaseModel):
+    city: str
+
+
+class _ResultPerson(BaseModel):
+    full_name: str = Field(alias="fullName")
+    address: _ResultAddress
+    born: datetime
+
+
+class _ResultOpaque(BaseModel, arbitrary_types_allowed=True):
+    thing: object
+
+
+class _ResultMeasure(BaseModel):
+    value: float
+
+
+def _build_result_person() -> _ResultPerson:
+    return _ResultPerson.model_validate(
+        {"fullName": "Ada", "address": {"city": "London"}, "born": datetime(1815, 12, 10)}
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_serializes_model_result_with_aliases_and_nested_values() -> None:
+    """A Pydantic model result becomes its JSON-mode dump in structuredContent and text."""
+    registry = MCPToolRegistry()
+    person = _build_result_person()
+
+    @registry.tool(output_schema={"type": "object"})
+    async def get_person() -> _ResultPerson:
+        return person
+
+    result = cast(dict, await registry.call_tool("get_person", {}))
+
+    expected = person.model_dump(mode="json", by_alias=True)
+    assert result["structuredContent"] == expected
+    assert json.loads(result["content"][0]["text"]) == expected
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_serializes_list_of_models_as_list_of_dicts() -> None:
+    """A list of models becomes a list of dicts in structuredContent."""
+    registry = MCPToolRegistry()
+
+    @registry.tool(output_schema={"type": "array"})
+    async def get_people() -> list[_ResultPerson]:
+        return [_build_result_person(), _build_result_person()]
+
+    result = cast(dict, await registry.call_tool("get_people", {}))
+
+    assert result["structuredContent"] == [_build_result_person().model_dump(mode="json", by_alias=True)] * 2
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_rejects_model_with_unserializable_field(caplog: pytest.LogCaptureFixture) -> None:
+    """A model holding a non-JSON value raises the fixed ToolError and logs an escaped message."""
+    registry = MCPToolRegistry()
+
+    @registry.tool(output_schema={})
+    async def get_opaque() -> object:
+        return _ResultOpaque(thing=object())
+
+    with caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.registry"), pytest.raises(ToolError) as exc:
+        await registry.call_tool("get_opaque", {})
+
+    assert str(exc.value) == "Tool result is not JSON-serializable"
+    assert exc.value.__cause__ is not None
+    assert any("not JSON-serializable" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.unit
+def test_structured_result_converts_datetime_outside_model() -> None:
+    """A datetime outside a model becomes its ISO string, as in a FastAPI route."""
+    from fastapi_mcp_router.registry import _structured_result
+
+    result = _structured_result({"when": datetime(2026, 1, 1)})
+
+    assert result["structuredContent"] == {"when": "2026-01-01T00:00:00"}
+
+
+@pytest.mark.unit
+def test_structured_result_rejects_unknown_type() -> None:
+    """A value Pydantic cannot serialize raises the fixed ToolError."""
+    from fastapi_mcp_router.registry import _structured_result
+
+    with pytest.raises(ToolError, match="Tool result is not JSON-serializable"):
+        _structured_result({"thing": object()})
+
+
+@pytest.mark.unit
+def test_structured_result_rejects_nan_in_model() -> None:
+    """A model with a NaN field raises the fixed ToolError instead of emitting a NaN token."""
+    from fastapi_mcp_router.registry import _structured_result
+
+    with pytest.raises(ToolError, match="Tool result is not JSON-serializable"):
+        _structured_result(_ResultMeasure(value=float("nan")))
+
+
+@pytest.mark.unit
+def test_structured_result_rejects_cyclic_value() -> None:
+    """A self-referential result raises the fixed ToolError, not RecursionError."""
+    from fastapi_mcp_router.registry import _structured_result
+
+    cyclic: dict[str, object] = {}
+    cyclic["self"] = cyclic
+
+    with pytest.raises(ToolError, match="Tool result is not JSON-serializable"):
+        _structured_result(cyclic)
+
+
+@pytest.mark.unit
+def test_encode_result_is_idempotent() -> None:
+    """Applying _encode_result to its own converted output returns the same value and text."""
+    from fastapi_mcp_router.registry import _encode_result
+
+    once = _encode_result({"people": [_build_result_person()], "n": 1})
+
+    assert _encode_result(once[0]) == once
+
+
+async def _gen_async_generator_annotation() -> AsyncGenerator[dict[str, object]]:
+    yield {"n": 1}
+
+
+async def _gen_async_iterator_annotation() -> AsyncIterator[dict]:
+    yield {"n": 1}
+
+
+async def _gen_no_annotation():
+    yield {"n": 1}
+
+
+def _gen_wrapped() -> Callable[..., AsyncGenerator[dict[str, object]]]:
+    async def inner() -> AsyncGenerator[dict[str, object]]:
+        yield {"n": 1}
+
+    @functools.wraps(inner)
+    async def wrapper(*args: object, **kwargs: object):
+        async for item in inner(*args, **kwargs):
+            yield item
+
+    return wrapper
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "make_tool",
+    [
+        pytest.param(lambda: _gen_async_generator_annotation, id="async_generator_annotation"),
+        pytest.param(lambda: _gen_async_iterator_annotation, id="async_iterator_annotation"),
+        pytest.param(lambda: _gen_no_annotation, id="no_annotation"),
+        pytest.param(_gen_wrapped, id="functools_wraps_wrapper"),
+    ],
+)
+async def test_call_tool_async_generator_any_annotation_collects_yields(make_tool: Callable[[], Callable]):
+    """Any async generator function is a generator tool regardless of its return annotation."""
+    registry = MCPToolRegistry()
+    registry.tool(name="gen_tool")(make_tool())
+
+    assert registry._tools["gen_tool"].is_generator is True
+    assert await registry.call_tool("gen_tool", {}) == [{"n": 1}]

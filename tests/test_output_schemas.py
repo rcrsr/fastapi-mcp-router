@@ -9,13 +9,16 @@ Covers AC-68 through AC-70:
 import json
 import logging
 from collections.abc import AsyncGenerator, Awaitable
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, cast
+from uuid import UUID
 
 import httpx2
 import pytest
 import pytest_asyncio
 from fastapi import BackgroundTasks, FastAPI, Request
+from pydantic import BaseModel, ConfigDict, Field
 
 from fastapi_mcp_router import (
     InMemorySessionStore,
@@ -399,13 +402,40 @@ _ITEMS: list[dict[str, object]] = [{"n": 1}, {"n": 2}]
 _NOT_SERIALIZABLE_PREFIX = "Tool result is not JSON-serializable"
 
 
+class _Item(BaseModel):
+    item_id: int = Field(alias="itemId")
+    when: datetime
+
+
+_ITEM_DUMP = {"itemId": 3, "when": "2026-01-01T00:00:00"}
+
+
+class _FrozenItem(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    item_id: int
+
+
+@dataclass
+class _Box:
+    item: _Item
+
+
+class _Opaque:
+    """An object Pydantic cannot serialize."""
+
+
+def _make_item() -> _Item:
+    return _Item.model_validate({"itemId": 3, "when": datetime(2026, 1, 1)})
+
+
 def _build_serialization_registry() -> MCPToolRegistry:
     registry = MCPToolRegistry()
 
     @registry.tool(output_schema={})
-    async def returns_datetime() -> object:
+    async def returns_opaque() -> object:
         """Return a value json cannot encode."""
-        return datetime(2026, 1, 1)
+        return _Opaque()
 
     @registry.tool(output_schema={})
     async def returns_nan() -> float:
@@ -421,12 +451,12 @@ def _build_serialization_registry() -> MCPToolRegistry:
     @registry.tool(output_schema={"type": "array"})
     async def gen_bad() -> AsyncGenerator[dict]:
         """Yield a dict holding a non-serializable value."""
-        yield {"when": datetime(2026, 1, 1)}
+        yield {"when": _Opaque()}
 
     @registry.tool()
-    async def plain_datetime() -> dict[str, object]:
+    async def plain_opaque() -> dict[str, object]:
         """Return a dict json cannot encode, without an output schema."""
-        return {"when": datetime(2026, 1, 1)}
+        return {"when": _Opaque()}
 
     @registry.tool()
     async def plain_nan() -> dict[str, object]:
@@ -436,18 +466,114 @@ def _build_serialization_registry() -> MCPToolRegistry:
     @registry.tool()
     async def raw_wire() -> dict[str, object]:
         """Return wire format whose structuredContent json cannot encode."""
-        return {"structuredContent": {"when": datetime(2026, 1, 1)}, "content": []}
+        return {"structuredContent": {"when": _Opaque()}, "content": []}
 
     @registry.tool()
     async def gen_plain_bad() -> AsyncGenerator[dict]:
         """Yield a non-serializable dict without an output schema."""
-        yield {"when": datetime(2026, 1, 1)}
+        yield {"when": _Opaque()}
 
     @registry.tool()
     async def gen_plain() -> AsyncGenerator[dict]:
         """Yield two dicts without an output schema."""
         for item in _ITEMS:
             yield item
+
+    @registry.tool(output_schema={"type": "object"})
+    async def returns_model() -> _Item:
+        """Return a model with an output schema."""
+        return _Item.model_validate({"itemId": 3, "when": datetime(2026, 1, 1)})
+
+    @registry.tool()
+    async def plain_model() -> _Item:
+        """Return a model without an output schema."""
+        return _Item.model_validate({"itemId": 3, "when": datetime(2026, 1, 1)})
+
+    @registry.tool()
+    async def raw_wire_model() -> dict[str, object]:
+        """Return wire format whose structuredContent is a model."""
+        return {"structuredContent": _Item.model_validate({"itemId": 3, "when": datetime(2026, 1, 1)}), "content": []}
+
+    @registry.tool()
+    async def gen_plain_model() -> AsyncGenerator[dict]:
+        """Yield a dict holding a model, without an output schema."""
+        yield {"item": _Item.model_validate({"itemId": 3, "when": datetime(2026, 1, 1)})}
+
+    @registry.tool()
+    async def raw_wire_dropped_bad() -> dict[str, object]:
+        """Return wire format with an unencodable list structuredContent and text content."""
+        return {"structuredContent": [_Opaque()], "content": [{"type": "text", "text": "x"}]}
+
+    @registry.tool()
+    async def plain_cyclic() -> object:
+        """Return a self-referential dict, without an output schema."""
+        cyclic: dict[str, object] = {}
+        cyclic["self"] = cyclic
+        return cyclic
+
+    @registry.tool(output_schema={})
+    async def schema_cyclic() -> object:
+        """Return a self-referential dict, with an output schema."""
+        cyclic: dict[str, object] = {}
+        cyclic["self"] = cyclic
+        return cyclic
+
+    @registry.tool(output_schema={"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]})
+    async def schema_mismatch() -> object:
+        """Return a value that violates its own output schema."""
+        return {"x": "a"}
+
+    @registry.tool()
+    async def plain_tuple_model() -> object:
+        """Return a tuple holding a model, without an output schema."""
+        return (_make_item(),)
+
+    @registry.tool(output_schema={"type": "array"})
+    async def schema_tuple_model() -> object:
+        """Return a tuple holding a model, with an output schema."""
+        return (_make_item(),)
+
+    @registry.tool()
+    async def plain_dict_models() -> object:
+        """Return a dict holding models, without an output schema."""
+        item = _make_item()
+        return {"item": item, "items": [item]}
+
+    @registry.tool(output_schema={"type": "object"})
+    async def schema_dict_models() -> object:
+        """Return a dict holding models, with an output schema."""
+        item = _make_item()
+        return {"item": item, "items": [item]}
+
+    @registry.tool(output_schema={"type": "object"})
+    async def schema_wire_shaped_model() -> object:
+        """Return wire format whose structuredContent is a model, with an output schema."""
+        return {"structuredContent": _make_item(), "content": []}
+
+    @registry.tool()
+    async def set_model() -> object:
+        """Return a set of hashable models."""
+        return {_FrozenItem(item_id=1)}
+
+    @registry.tool()
+    async def frozenset_model() -> object:
+        """Return a frozenset of hashable models."""
+        return frozenset({_FrozenItem(item_id=1)})
+
+    @registry.tool()
+    async def dataclass_model() -> object:
+        """Return a dataclass holding a model, without an output schema."""
+        return _Box(item=_make_item())
+
+    @registry.tool(output_schema={})
+    async def schema_dataclass_model() -> object:
+        """Return a dataclass holding a model, with an output schema."""
+        return _Box(item=_make_item())
+
+    @registry.tool()
+    async def plain_stdlib_values() -> object:
+        """Return datetime, UUID and set values outside any model."""
+        return {"when": datetime(2026, 1, 1), "id": UUID(int=1), "tags": {"a"}}
 
     return registry
 
@@ -481,7 +607,7 @@ async def _call_in_mode(client: httpx2.AsyncClient, mode: str, name: str) -> dic
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool_name", ["returns_datetime", "returns_nan", "gen_bad"])
+@pytest.mark.parametrize("tool_name", ["returns_opaque", "returns_nan", "gen_bad", "schema_cyclic"])
 @pytest.mark.parametrize("mode", _MODES)
 async def test_non_serializable_output_schema_result_is_tool_error(
     serialization_client: httpx2.AsyncClient, mode: str, tool_name: str
@@ -495,7 +621,16 @@ async def test_non_serializable_output_schema_result_is_tool_error(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool_name", ["plain_datetime", "plain_nan", "raw_wire"])
+@pytest.mark.parametrize(
+    "tool_name",
+    [
+        "plain_opaque",
+        "plain_nan",
+        "raw_wire",
+        "raw_wire_dropped_bad",
+        "plain_cyclic",
+    ],
+)
 @pytest.mark.parametrize("mode", _MODES)
 async def test_non_serializable_plain_result_is_tool_error(
     serialization_client: httpx2.AsyncClient, mode: str, tool_name: str
@@ -506,6 +641,39 @@ async def test_non_serializable_plain_result_is_tool_error(
     assert result["isError"] is True
     assert result["content"][0]["text"].startswith(_NOT_SERIALIZABLE_PREFIX)
     assert "structuredContent" not in result
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "expected"),
+    [
+        ("plain_tuple_model", [_ITEM_DUMP]),
+        ("schema_tuple_model", [_ITEM_DUMP]),
+        ("plain_dict_models", {"item": _ITEM_DUMP, "items": [_ITEM_DUMP]}),
+        ("schema_dict_models", {"item": _ITEM_DUMP, "items": [_ITEM_DUMP]}),
+        ("schema_wire_shaped_model", {"structuredContent": _ITEM_DUMP, "content": []}),
+        ("set_model", [{"item_id": 1}]),
+        ("frozenset_model", [{"item_id": 1}]),
+        ("dataclass_model", {"item": _ITEM_DUMP}),
+        ("schema_dataclass_model", {"item": _ITEM_DUMP}),
+        ("plain_stdlib_values", {"when": "2026-01-01T00:00:00", "id": str(UUID(int=1)), "tags": ["a"]}),
+    ],
+)
+@pytest.mark.parametrize("mode", _MODES)
+async def test_nested_model_result_is_converted(
+    serialization_client: httpx2.AsyncClient, mode: str, tool_name: str, expected: object
+) -> None:
+    """Models nested in a tuple or dict result are converted to JSON in text and structuredContent."""
+    result = await _call_in_mode(serialization_client, mode, tool_name)
+
+    assert "isError" not in result
+    assert len(result["content"]) == 1
+    assert json.loads(result["content"][0]["text"]) == expected
+    if not tool_name.startswith("schema_") or (mode == "legacy-json" and not isinstance(expected, dict)):
+        assert "structuredContent" not in result
+    else:
+        assert result["structuredContent"] == expected
 
 
 @pytest.mark.integration
@@ -522,6 +690,47 @@ async def test_generator_with_output_schema_returns_structured_list(
     else:
         assert result["structuredContent"] == _ITEMS
     assert result["content"] == [{"type": "text", "text": json.dumps(_ITEMS)}]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", _MODES)
+async def test_generator_yield_model_without_output_schema_is_converted(
+    serialization_client: httpx2.AsyncClient, mode: str
+) -> None:
+    """A generator yielding a model without output_schema returns one JSON text block of dumps."""
+    result = await _call_in_mode(serialization_client, mode, "gen_plain_model")
+
+    assert len(result["content"]) == 1
+    assert json.loads(result["content"][0]["text"]) == [{"item": _ITEM_DUMP}]
+    assert "structuredContent" not in result
+    assert "isError" not in result
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_session_generator_yield_model_without_output_schema_is_converted() -> None:
+    """A stateful session POST collecting a model-yielding plain generator converts the model."""
+    app = _stream_app(_build_serialization_registry(), InMemorySessionStore())
+    session_id = await _initialize(app)
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "gen_plain_model", "arguments": {}},
+            },
+            headers={**_HEADERS, "Mcp-Session-Id": session_id},
+        )
+
+    assert resp.status_code == 200
+    result = resp.json()["result"]
+    assert "isError" not in result
+    assert len(result["content"]) == 1
+    assert json.loads(result["content"][0]["text"]) == [{"item": _ITEM_DUMP}]
+    assert "structuredContent" not in result
 
 
 @pytest.mark.integration
@@ -602,7 +811,7 @@ async def test_session_sse_non_serializable_plain_result_ends_with_tool_error() 
     app = _stream_app(_build_serialization_registry(), InMemorySessionStore())
     session_id = await _initialize(app)
 
-    call = _start_call(app, session_id, _call_body("plain_datetime"))
+    call = _start_call(app, session_id, _call_body("plain_opaque"))
     await call.wait_finished()
 
     result = call.frames[-1]["result"]
@@ -610,17 +819,47 @@ async def test_session_sse_non_serializable_plain_result_ends_with_tool_error() 
     assert result["content"][0]["text"].startswith(_NOT_SERIALIZABLE_PREFIX)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["legacy", "stateless"])
-async def test_passthrough_non_object_structured_content_without_content(mode: str) -> None:
-    """A tool-returned wire dict with a list structuredContent and no content keeps its value only on 2026-07-28."""
+@pytest.mark.parametrize("negotiated_version", ["2025-03-26", "2025-06-18"])
+@pytest.mark.parametrize("content", [None, ""])
+async def test_dropped_structured_content_keeps_non_list_content_unchanged(
+    content: object, negotiated_version: str
+) -> None:
+    """A dropped structuredContent leaves a non-list content value exactly as the tool returned it."""
     registry = MCPToolRegistry()
 
     @registry.tool()
     async def raw_list() -> dict[str, object]:
-        """Return wire format with a non-object structuredContent and no content."""
-        return {"structuredContent": [1, 2]}
+        """Return wire format with a list structuredContent and a non-list content."""
+        return {"structuredContent": [1, 2], "content": content}
+
+    result = await handle_tools_call(
+        registry,
+        {"name": "raw_list", "arguments": {}},
+        request=cast(Request, None),
+        background_tasks=cast(BackgroundTasks, None),
+        negotiated_version=negotiated_version,
+    )
+
+    assert result == {"content": content}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_shape", ["missing", "empty"])
+@pytest.mark.parametrize("mode", ["legacy", "stateless"])
+async def test_passthrough_non_object_structured_content_without_content(mode: str, content_shape: str) -> None:
+    """A wire dict with a list structuredContent and no or empty content keeps its value only on 2026-07-28."""
+    registry = MCPToolRegistry()
+    wire: dict[str, object] = {"structuredContent": [1, 2]}
+    if content_shape == "empty":
+        wire["content"] = []
+
+    @registry.tool()
+    async def raw_list() -> dict[str, object]:
+        """Return wire format with a non-object structuredContent and no usable content."""
+        return wire
 
     app = FastAPI()
     app.include_router(create_mcp_router(registry), prefix="/mcp")
@@ -793,7 +1032,62 @@ async def test_non_serializable_result_message_omits_exception_text_and_logs_det
         caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.registry"),
         pytest.raises(ToolError) as exc_info,
     ):
-        await registry.call_tool("returns_datetime", {})
+        await registry.call_tool("returns_opaque", {})
 
     assert exc_info.value.message == _NOT_SERIALIZABLE_PREFIX
-    assert "datetime" in caplog.text
+    assert "PydanticSerializationError" in caplog.text
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", _MODES)
+async def test_model_result_with_output_schema_is_serialized(
+    serialization_client: httpx2.AsyncClient, mode: str
+) -> None:
+    """A model result with output_schema is structuredContent (where allowed) and text, both the dump."""
+    result = await _call_in_mode(serialization_client, mode, "returns_model")
+
+    assert "isError" not in result
+    assert result["structuredContent"] == _ITEM_DUMP
+    assert json.loads(result["content"][0]["text"]) == _ITEM_DUMP
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", _MODES)
+async def test_result_violating_output_schema_is_returned_unvalidated(
+    serialization_client: httpx2.AsyncClient, mode: str
+) -> None:
+    """A result that violates output_schema is sent as-is: results are not validated (#93)."""
+    result = await _call_in_mode(serialization_client, mode, "schema_mismatch")
+
+    assert "isError" not in result
+    assert result["structuredContent"] == {"x": "a"}
+    assert json.loads(result["content"][0]["text"]) == {"x": "a"}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", _MODES)
+async def test_model_result_without_output_schema_is_one_json_text_block(
+    serialization_client: httpx2.AsyncClient, mode: str
+) -> None:
+    """A model result without output_schema is one text block holding the dump."""
+    result = await _call_in_mode(serialization_client, mode, "plain_model")
+
+    assert len(result["content"]) == 1
+    assert json.loads(result["content"][0]["text"]) == _ITEM_DUMP
+    assert "structuredContent" not in result
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", _MODES)
+async def test_raw_wire_model_structured_content_is_converted(
+    serialization_client: httpx2.AsyncClient, mode: str
+) -> None:
+    """A tool-supplied wire dict holding a model is sent with the model's JSON dump."""
+    result = await _call_in_mode(serialization_client, mode, "raw_wire_model")
+
+    assert "isError" not in result
+    assert result["structuredContent"] == _ITEM_DUMP

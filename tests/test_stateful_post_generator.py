@@ -132,14 +132,14 @@ async def test_stateful_post_generator_three_items_collected() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-8: generator tool stateful POST 0 items → empty list
+# Generator tool stateful POST with 0 items returns one "[]" text block
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_stateful_post_generator_zero_items_returns_empty_list() -> None:
-    """AC-8: Generator yielding 0 items in stateful POST → response body content == []."""
+    """A generator yielding nothing in a stateful POST returns one text block holding the JSON array "[]"."""
     registry = MCPToolRegistry()
 
     @registry.tool()
@@ -157,7 +157,7 @@ async def test_stateful_post_generator_zero_items_returns_empty_list() -> None:
     assert "result" in body, f"Expected result key, got: {body}"
     result = body["result"]
     assert "isError" not in result, f"Unexpected isError in result: {result}"
-    assert result["content"] == []
+    assert result["content"] == [{"type": "text", "text": "[]"}]
 
 
 # ---------------------------------------------------------------------------
@@ -220,3 +220,53 @@ async def test_stateful_post_generator_raises_mid_iteration_returns_is_error() -
     error_text = result["content"][0]["text"]
     assert error_text == "Generator raised an exception"
     assert "mid-iteration crash" not in error_text
+
+
+# ---------------------------------------------------------------------------
+# Session and sessionless modes return the same result for a generator tool
+# ---------------------------------------------------------------------------
+
+_YIELD_SHAPES = [
+    pytest.param([{"a": 1}, {"b": [2, 3]}], id="plain_dicts"),
+    pytest.param([{"type": "text", "text": "first"}, {"type": "text", "text": "second"}], id="typed_text_dicts"),
+    pytest.param([], id="empty"),
+    pytest.param([{"type": "text", "text": "typed"}, {"plain": True}], id="mixed_typed_and_plain"),
+    pytest.param([{"type": "text", "text": "typed", "extra": 1}], id="typed_dict_extra_key"),
+]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("items", _YIELD_SHAPES)
+async def test_session_generator_result_equals_sessionless_result(items: list[dict]) -> None:
+    """A generator tool yields the same JSON-RPC result with and without a session."""
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def gen() -> AsyncGenerator[dict]:
+        """Yield the parametrized items."""
+        for item in items:
+            yield item
+
+    session_app = _make_stateful_app(registry)
+    sessionless_app = FastAPI()
+    sessionless_app.include_router(create_mcp_router(registry), prefix="/mcp")
+
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=session_app), base_url="http://test") as client:
+        session_id = await _initialize_session(client)
+        session_body = await _call_tool(client, session_id, "gen", {})
+
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=sessionless_app), base_url="http://test"
+    ) as client:
+        resp = await client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "gen", "arguments": {}}},
+            headers=_HEADERS,
+        )
+        assert resp.status_code == 200, f"sessionless tools/call failed: {resp.text}"
+        sessionless_body = resp.json()
+
+    assert "result" in session_body, f"Expected result key, got: {session_body}"
+    assert "result" in sessionless_body, f"Expected result key, got: {sessionless_body}"
+    assert session_body["result"] == sessionless_body["result"]

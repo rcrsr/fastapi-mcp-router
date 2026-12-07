@@ -15,12 +15,13 @@ import re
 import types
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AsyncExitStack, aclosing
-from inspect import Parameter, Signature, iscoroutinefunction
-from typing import Literal, TypeVar, cast, get_args, get_origin, get_type_hints
+from inspect import Parameter, Signature, isasyncgenfunction, iscoroutinefunction
+from typing import Literal, TypeVar, cast
 
 from fastapi import BackgroundTasks, Request
 from fastapi.dependencies.models import Dependant
 from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic_core import to_jsonable_python
 
 from fastapi_mcp_router.exceptions import MCPError, ToolError, _InvalidToolArguments
 from fastapi_mcp_router.injection import (
@@ -93,6 +94,32 @@ def _json_text(value: object) -> str:
         raise ToolError("Tool result is not JSON-serializable") from e
 
 
+def _encode_result(value: object) -> tuple[object, str]:
+    """Convert a tool result to JSON-ready data, as FastAPI does for a route, and encode it once.
+
+    Args:
+        value: The tool's return value.
+
+    Returns:
+        The value converted by `pydantic_core.to_jsonable_python` (Pydantic models
+        dumped by alias, dataclasses, `datetime`, `UUID`, `Enum`, sets and tuples
+        made JSON-ready, at any depth), and its text: the string itself, else its
+        strict JSON encoding. Converting the converted value again returns the
+        same value.
+
+    Raises:
+        ToolError: If the value holds a type Pydantic cannot serialize, is
+            self-referential, or holds NaN/Infinity.
+    """
+    try:
+        converted = to_jsonable_python(value)
+    except (TypeError, ValueError, RecursionError) as e:
+        # Model serializer errors can quote field values, so log only the type.
+        logger.error("Tool result is not JSON-serializable: %s", type(e).__name__)
+        raise ToolError("Tool result is not JSON-serializable") from e
+    return converted, _json_text(converted)
+
+
 def _structured_result(value: object) -> dict[str, object]:
     """Wrap an output_schema tool result as structuredContent plus text content.
 
@@ -100,47 +127,15 @@ def _structured_result(value: object) -> dict[str, object]:
         value: The tool's return value (or collected generator yields).
 
     Returns:
-        Dict with the value unchanged under "structuredContent" and one text
-        block under "content" (the string itself, else its JSON encoding).
+        Dict with the value, Pydantic models replaced by their JSON dumps, under
+        "structuredContent" and one text block under "content" (the string itself,
+        else its JSON encoding).
 
     Raises:
         ToolError: If the value is not JSON-serializable (including NaN/Infinity).
     """
-    return {"structuredContent": value, "content": [{"type": "text", "text": _json_text(value)}]}
-
-
-def _is_async_generator_annotation(hint: object) -> bool:
-    """Check if a type hint is AsyncGenerator[dict, None].
-
-    Accepts both collections.abc.AsyncGenerator and typing.AsyncGenerator
-    as the origin. Only returns True when the first type argument is dict.
-
-    Args:
-        hint: Return type annotation to inspect
-
-    Returns:
-        True if hint is AsyncGenerator[dict, None]
-    """
-    if hint is None:
-        return False
-
-    origin = get_origin(hint)
-    if origin is None:
-        return False
-
-    # Accept both collections.abc.AsyncGenerator and typing.AsyncGenerator
-    # origins (they differ across Python versions and import paths).
-    import typing as _typing
-
-    if origin not in (AsyncGenerator, _typing.AsyncGenerator):
-        return False
-
-    args = get_args(hint)
-    # AsyncGenerator[YieldType, SendType] — we require YieldType == dict
-    if not args:
-        return False
-
-    return args[0] is dict
+    converted, text = _encode_result(value)
+    return {"structuredContent": converted, "content": [{"type": "text", "text": text}]}
 
 
 _TASK_SUPPORT_VALUES = ("forbidden", "optional", "required")
@@ -208,7 +203,7 @@ class ToolDefinition:
         input_schema: JSON schema for tool parameters
         annotations: Optional MCP annotations for tool capabilities
         handler: Async function implementing tool logic
-        is_generator: True when handler is an AsyncGenerator[dict, None]
+        is_generator: True when the handler is an async generator function
         output_schema: Optional JSON schema describing structured tool output
         title: Optional human-readable display label, distinct from name
         icons: Optional list of icon descriptors. Each entry is validated
@@ -262,7 +257,7 @@ class ToolDefinition:
             input_schema: JSON schema for tool parameters
             handler: Async function implementing tool logic
             annotations: Optional MCP annotations for tool capabilities
-            is_generator: True when handler yields via AsyncGenerator[dict, None]
+            is_generator: True when the handler is an async generator function
             output_schema: Optional JSON schema describing structured tool output
             title: Optional human-readable display label, distinct from name
             icons: Optional list of icon descriptors, verbatim dicts
@@ -395,8 +390,10 @@ class MCPToolRegistry:
                 2025-06-18 and later) and call_tool returns
                 structuredContent alongside the backward-compatible text content.
                 The schema may describe any JSON value (object, array, string,
-                number, boolean, null), and structuredContent is the tool's
-                return value unchanged.
+                number, boolean, null). structuredContent is the return value
+                with every Pydantic model, at any depth in lists, tuples and dicts,
+                replaced by `model_dump(mode="json", by_alias=True)`; the result is
+                not validated against the schema.
             title: Human-readable display label for the tool. Distinct from name;
                 never defaults to it. Omitted from tools/list when not provided.
             icons: Optional list of icon descriptor dicts. Each entry is
@@ -478,8 +475,6 @@ class MCPToolRegistry:
         """
 
         def decorator(func: F) -> F:
-            from inspect import isasyncgenfunction
-
             # Validate function is async (coroutine or async generator)
             if not iscoroutinefunction(func) and not isasyncgenfunction(func):
                 raise TypeError(f"Tool function {func.__name__} must be async. Add 'async def' to function definition.")
@@ -509,13 +504,7 @@ class MCPToolRegistry:
                 schema = input_schema
             mcp_headers = _collect_mcp_headers(tool_name, schema)
 
-            # Detect AsyncGenerator[dict, None] return annotation
-            try:
-                hints = get_type_hints(func)
-                return_hint = hints.get("return")
-            except Exception:
-                return_hint = None
-            is_gen = _is_async_generator_annotation(return_hint)
+            is_gen = isasyncgenfunction(func)
 
             if icons is not None:
                 for icon in icons:
@@ -948,8 +937,9 @@ class MCPToolRegistry:
 
         Returns:
             Tool execution result (any JSON value). When the tool has an
-            output_schema, a dict with the return value unchanged under
-            "structuredContent" (any JSON value, including None) and its text
+            output_schema, a dict with the return value under
+            "structuredContent" (any JSON value, including None, with Pydantic
+            models at any depth replaced by their JSON-mode dump) and its text
             form under "content".
             Non-stateful generator tools return the collected list[dict]; with
             an output_schema they return a dict holding the list as
