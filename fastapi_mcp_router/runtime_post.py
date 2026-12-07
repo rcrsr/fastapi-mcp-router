@@ -1057,7 +1057,8 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         logger.info("Processing method: %.80r (id: %.80r)", method, request_id)
         if self._request_counter is not None:
             with contextlib.suppress(Exception):  # Meter failure must not break request handling
-                self._request_counter.add(1, {"rpc.method": method})
+                # Unroutable names are client-chosen; a fixed label keeps metric cardinality bounded.
+                self._request_counter.add(1, {"rpc.method": method if method in self._method_handlers else "unknown"})
 
         # 5. Session
         is_oauth_connection = bearer_token is not None
