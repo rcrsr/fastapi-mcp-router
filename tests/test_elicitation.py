@@ -9,6 +9,7 @@ Covers:
 """
 
 import asyncio
+import logging
 from typing import cast
 from unittest.mock import patch
 
@@ -18,6 +19,7 @@ from fastapi import FastAPI, Request
 
 from fastapi_mcp_router import InMemorySessionStore, MCPError, MCPToolRegistry, ToolContext, create_mcp_router
 from fastapi_mcp_router.session import ElicitationManager
+from fastapi_mcp_router.tasks import _validate_elicitation_content
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -357,18 +359,18 @@ async def test_elicitation_enum_membership_validated_for_select_variants(variant
     assert repr(bad) not in exc_info.value.message
 
 
-_MULTI_NUMBER = {"type": "array", "items": {"type": "string", "enum": [1]}}
+_MULTI_NUMBER = {"type": "array", "items": {"enum": [1]}}
 _BOOL_NUMBER_REJECTED = [
-    ({"type": "string", "enum": [1, 2]}, True),
-    ({"type": "string", "enum": [True]}, 1),
-    ({"type": "string", "enum": [0]}, False),
+    ({"enum": [1, 2]}, True),
+    ({"enum": [True]}, 1),
+    ({"enum": [0]}, False),
     (_MULTI_NUMBER, [True]),
-    ({"type": "string", "oneOf": [{"const": 1}]}, True),
+    ({"oneOf": [{"const": 1}]}, True),
 ]
 _BOOL_NUMBER_ACCEPTED = [
-    ({"type": "string", "enum": [1]}, 1.0),
-    ({"type": "string", "enum": [True, 1]}, True),
-    ({"type": "string", "enum": [True, 1]}, 1),
+    ({"type": "number", "enum": [1]}, 1.0),
+    ({"type": "boolean", "enum": [True, 1]}, True),
+    ({"type": "integer", "enum": [True, 1]}, 1),
 ]
 
 
@@ -383,6 +385,7 @@ async def test_elicitation_enum_membership_keeps_bool_and_number_distinct(prop: 
         await _elicit_with_response(schema, {"action": "accept", "content": {"choice": value}})
 
     assert exc_info.value.code == -32602
+    assert exc_info.value.message == "Elicitation content field 'choice' has a value outside the allowed values"
 
 
 @pytest.mark.unit
@@ -766,3 +769,359 @@ async def test_legacy_session_non_object_elicitation_reply_raises_invalid_params
     assert reply_statuses == [202]
     assert resp.status_code == 200
     assert resp.json()["result"]["content"][0]["text"] == "-32602:Elicitation response must be an object"
+
+
+# ---------------------------------------------------------------------------
+# Stricter answer validation: types, constraints, formats, stripping
+# ---------------------------------------------------------------------------
+
+
+def _field_schema(prop: dict) -> dict:
+    """Build an object schema with one property named ``f``."""
+    return {"type": "object", "properties": {"f": prop}}
+
+
+def _check(prop: dict, value: object) -> object:
+    """Validate ``{"f": value}`` against a one-property object schema."""
+    return _validate_elicitation_content({"f": value}, _field_schema(prop))
+
+
+_TYPE_ACCEPTED = [
+    ({"type": "string"}, "x"),
+    ({"type": "number"}, 1),
+    ({"type": "number"}, 1.5),
+    ({"type": "integer"}, 3),
+    ({"type": "integer"}, 1.0),
+    ({"type": "boolean"}, False),
+    ({"type": "array"}, [1]),
+    ({}, {"any": "thing"}),
+    ({"type": "weird"}, 5),
+]
+_TYPE_REJECTED = [
+    ({"type": "string"}, 5),
+    ({"type": "number"}, True),
+    ({"type": "number"}, "1"),
+    ({"type": "number"}, float("nan")),
+    ({"type": "number"}, float("inf")),
+    ({"type": "integer"}, True),
+    ({"type": "integer"}, 1.5),
+    ({"type": "integer"}, float("inf")),
+    ({"type": "boolean"}, 1),
+    ({"type": "array"}, "x"),
+]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("prop", "value"), _TYPE_ACCEPTED)
+def test_validate_elicitation_content_accepts_matching_types(prop: dict, value: object) -> None:
+    """A value of the declared JSON type is kept unchanged."""
+    assert _check(prop, value) == {"f": value}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("prop", "value"), _TYPE_REJECTED)
+def test_validate_elicitation_content_rejects_wrong_types(prop: dict, value: object) -> None:
+    """A value of the wrong JSON type raises -32602."""
+    with pytest.raises(MCPError) as exc_info:
+        _check(prop, value)
+
+    assert exc_info.value.code == -32602
+    assert exc_info.value.message.startswith("Elicitation content field 'f' must be ")
+
+
+_BOUNDARIES = [
+    ({"type": "string", "minLength": 3}, "abc", "ab"),
+    ({"type": "string", "maxLength": 3}, "abc", "abcd"),
+    ({"type": "string", "minLength": 2}, "éé", "é"),
+    ({"type": "string", "maxLength": 2}, "éé", "ééé"),
+    ({"type": "number", "minimum": 5}, 5, 4),
+    ({"type": "number", "maximum": 5}, 5, 6),
+    ({"type": "integer", "minimum": 5}, 6, 4),
+    ({"type": "array", "minItems": 2}, [1, 2], [1]),
+    ({"type": "array", "maxItems": 2}, [1, 2], [1, 2, 3]),
+]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("prop", "good", "bad"), _BOUNDARIES)
+def test_validate_elicitation_content_enforces_limits_inclusively(prop: dict, good: object, bad: object) -> None:
+    """A value at the limit passes and a value just outside it raises -32602."""
+    assert _check(prop, good) == {"f": good}
+    with pytest.raises(MCPError) as exc_info:
+        _check(prop, bad)
+
+    assert exc_info.value.code == -32602
+
+
+@pytest.mark.unit
+def test_validate_elicitation_content_ignores_limits_of_the_wrong_json_type() -> None:
+    """A keyword whose value is not of the right JSON type is not applied."""
+    assert _check({"type": "string", "minLength": "9"}, "a") == {"f": "a"}
+    assert _check({"type": "number", "minimum": "9"}, 1) == {"f": 1}
+
+
+@pytest.mark.unit
+def test_validate_elicitation_content_matches_pattern_unanchored() -> None:
+    """The pattern is searched, not anchored."""
+    assert _check({"type": "string", "pattern": "[0-9]+"}, "ab12cd") == {"f": "ab12cd"}
+    with pytest.raises(MCPError) as exc_info:
+        _check({"type": "string", "pattern": "^[0-9]+$"}, "ab12cd")
+
+    assert exc_info.value.code == -32602
+    assert exc_info.value.message == "Elicitation content field 'f' does not match the required pattern"
+
+
+@pytest.mark.unit
+def test_validate_elicitation_content_invalid_pattern_is_internal_error(caplog: pytest.LogCaptureFixture) -> None:
+    """An invalid regex in the schema is a server fault: -32603, logged once without the client value."""
+    sentinel = "client-secret-7f3a"
+
+    with (
+        caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.tasks"),
+        pytest.raises(MCPError) as exc_info,
+    ):
+        _check({"type": "string", "pattern": "("}, sentinel)
+
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == "Internal error"
+    records = [
+        record
+        for record in caplog.records
+        if record.name == "fastapi_mcp_router.tasks" and record.levelno == logging.ERROR
+    ]
+    assert len(records) == 1
+    message = records[0].getMessage()
+    assert "Invalid pattern in elicitation schema" in message
+    assert "'f'" in message
+    assert sentinel not in message
+    assert sentinel not in caplog.text
+
+
+_FORMATS_VALID = [
+    ("email", "a.b+c@example.com"),
+    ("uri", "https://example.com/p?q=1"),
+    ("uri", "mailto:a@b.c"),
+    ("date", "2024-02-29"),
+    ("date", "0000-02-29"),
+    ("date-time", "0000-01-01T00:00:00Z"),
+    ("date-time", "2024-01-01T10:00:00Z"),
+    ("date-time", "2024-01-01T10:00:00+02:00"),
+    ("date-time", "2024-01-01T10:00:00.123-05:30"),
+    ("date-time", "2024-01-01t10:00:00z"),
+    ("nonsense", "anything at all"),
+]
+_FORMATS_INVALID = [
+    ("email", "no-at-sign"),
+    ("email", "a@@b.com"),
+    ("email", "a b@example.com"),
+    ("uri", "no-scheme"),
+    ("uri", "https://exa mple.com"),
+    ("uri", "https://example.com/\x00"),
+    ("date", "2024-02-30"),
+    ("date", "20240101"),
+    ("date", "\u0662\u0660\u0662\u0664-\u0660\u0661-\u0660\u0661"),
+    ("date-time", "2024-01-01T10:00:00"),
+    ("date-time", "2024-01-01T23:59:60Z"),
+    ("date-time", "2024-01-01 10:00:00Z"),
+    ("date-time", "2024-01-01T10:00:00+0200"),
+    ("date-time", "\u0662\u0660\u0662\u0664-\u0660\u0661-\u0660\u0661T10:00:00Z"),
+]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("fmt", "value"), _FORMATS_VALID)
+def test_validate_elicitation_content_accepts_valid_formats(fmt: str, value: str) -> None:
+    """Valid format values pass, and unknown formats are ignored."""
+    assert _check({"type": "string", "format": fmt}, value) == {"f": value}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("fmt", "value"), _FORMATS_INVALID)
+def test_validate_elicitation_content_rejects_invalid_formats(fmt: str, value: str) -> None:
+    """Invalid format values raise -32602 naming the format."""
+    with pytest.raises(MCPError) as exc_info:
+        _check({"type": "string", "format": fmt}, value)
+
+    assert exc_info.value.code == -32602
+    assert exc_info.value.message == f"Elicitation content field 'f' is not a valid {fmt}"
+
+
+@pytest.mark.unit
+def test_validate_elicitation_content_enum_applies_to_any_declaring_property() -> None:
+    """Enum membership is checked on number properties too."""
+    assert _check({"type": "integer", "enum": [1, 2]}, 2) == {"f": 2}
+    with pytest.raises(MCPError) as exc_info:
+        _check({"type": "integer", "enum": [1, 2]}, 3)
+
+    assert exc_info.value.message == "Elicitation content field 'f' has a value outside the allowed values"
+
+
+@pytest.mark.unit
+def test_validate_elicitation_content_strips_unknown_keys_without_mutating_input() -> None:
+    """Keys outside properties and required are dropped; the input dict is untouched."""
+    schema = {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name", "flag"]}
+    content = {"name": "Ada", "flag": 1, "confirm": True}
+
+    result = _validate_elicitation_content(content, schema)
+
+    assert result == {"name": "Ada", "flag": 1}
+    assert result is not content
+    assert content == {"name": "Ada", "flag": 1, "confirm": True}
+
+
+@pytest.mark.unit
+def test_validate_elicitation_content_does_not_fill_defaults_or_coerce() -> None:
+    """Defaults are not filled in and values are not coerced."""
+    schema = {"type": "object", "properties": {"a": {"type": "string", "default": "d"}, "b": {"type": "number"}}}
+
+    assert _validate_elicitation_content({"b": 2}, schema) == {"b": 2}
+
+
+@pytest.mark.unit
+def test_validate_elicitation_content_reports_required_before_properties() -> None:
+    """A missing required field is reported before a property violation."""
+    schema = {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["b"]}
+    with pytest.raises(MCPError) as exc_info:
+        _validate_elicitation_content({"a": 1}, schema)
+
+    assert exc_info.value.message == "Elicitation content missing required field: b"
+
+
+@pytest.mark.unit
+def test_validate_elicitation_content_top_level_scalars_use_the_type_check() -> None:
+    """Top-level number rejects bool; top-level integer is checked."""
+    assert _validate_elicitation_content(2.5, {"type": "number"}) == 2.5
+    assert _validate_elicitation_content(2.0, {"type": "integer"}) == 2.0
+    for schema, value in [({"type": "number"}, True), ({"type": "integer"}, 1.5), ({"type": "integer"}, "1")]:
+        with pytest.raises(MCPError) as exc_info:
+            _validate_elicitation_content(value, schema)
+        assert exc_info.value.code == -32602
+
+
+_SECRET_CASES = [
+    ({"type": "string"}, 987654),
+    ({"type": "number"}, "SECRETVALUE"),
+    ({"type": "integer"}, 98765.5),
+    ({"type": "boolean"}, "SECRETVALUE"),
+    ({"type": "array"}, "SECRETVALUE"),
+    ({"type": "string", "minLength": 99}, "SECRETVALUE"),
+    ({"type": "string", "maxLength": 3}, "SECRETVALUE"),
+    ({"type": "string", "pattern": "^[0-9]$"}, "SECRETVALUE"),
+    ({"type": "number", "minimum": 5}, -987654),
+    ({"type": "number", "maximum": 5}, 987654),
+    ({"type": "array", "minItems": 5}, ["SECRETVALUE"]),
+    ({"type": "array", "maxItems": 1}, ["SECRETVALUE", "SECRETVALUE"]),
+    ({"type": "string", "format": "email"}, "SECRETVALUE"),
+    ({"type": "string", "format": "uri"}, "SECRETVALUE"),
+    ({"type": "string", "format": "date"}, "SECRETVALUE"),
+    ({"type": "string", "format": "date-time"}, "SECRETVALUE"),
+    ({"type": "string", "enum": ["a"]}, "SECRETVALUE"),
+]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("prop", "value"), _SECRET_CASES)
+def test_validate_elicitation_content_errors_never_echo_the_client_value(prop: dict, value: object) -> None:
+    """No error message contains the rejected client value."""
+    with pytest.raises(MCPError) as exc_info:
+        _check(prop, value)
+
+    message = exc_info.value.message
+    assert "SECRETVALUE" not in message
+    assert "987654" not in message
+    assert "98765.5" not in message
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_returns_stripped_content_for_legacy_elicitation() -> None:
+    """ElicitationManager.create returns content without keys the schema does not declare."""
+    schema = {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}
+
+    result = await _elicit_with_response(schema, {"action": "accept", "content": {"name": "Ada", "confirm": True}})
+
+    assert result == {"action": "accept", "content": {"name": "Ada"}}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_decline_with_invalid_content_is_unaffected_by_validation() -> None:
+    """A decline keeps its content untouched and is not validated."""
+    schema = {"type": "object", "properties": {"n": {"type": "integer"}}}
+
+    result = await _elicit_with_response(schema, {"action": "decline", "content": {"n": "x", "extra": 1}})
+
+    assert result == {"action": "decline", "content": {"n": "x", "extra": 1}}
+
+
+@pytest.mark.unit
+def test_validate_elicitation_content_pattern_dollar_rejects_trailing_newline() -> None:
+    """A ``$`` anchor matches only at the end, as in ECMA-262, so a trailing newline fails."""
+    assert _check({"type": "string", "pattern": "^[a-z]+$"}, "abc") == {"f": "abc"}
+    with pytest.raises(MCPError) as exc_info:
+        _check({"type": "string", "pattern": "^[a-z]+$"}, "abc\n")
+
+    assert exc_info.value.code == -32602
+
+
+@pytest.mark.unit
+def test_validate_elicitation_content_pattern_digit_class_is_ascii_only() -> None:
+    """``\\d`` matches ASCII digits only, so Arabic-Indic digits fail."""
+    assert _check({"type": "string", "pattern": r"^\d+$"}, "123") == {"f": "123"}
+    with pytest.raises(MCPError) as exc_info:
+        _check({"type": "string", "pattern": r"^\d+$"}, "١٢")
+
+    assert exc_info.value.code == -32602
+
+
+@pytest.mark.unit
+def test_validate_elicitation_content_pattern_keeps_dollar_in_class_and_escape() -> None:
+    """A ``$`` inside a character class or escaped is a literal, not an anchor."""
+    assert _check({"type": "string", "pattern": r"^[$]a\$$"}, "$a$") == {"f": "$a$"}
+
+
+@pytest.mark.unit
+def test_validate_elicitation_content_keeps_undeclared_keys_when_additional_properties_allowed() -> None:
+    """additionalProperties true or a schema keeps undeclared keys; false or absent strips them."""
+    content = {"name": "Ada", "extra": 1}
+    props = {"name": {"type": "string"}}
+
+    assert (
+        _validate_elicitation_content(content, {"type": "object", "properties": props, "additionalProperties": True})
+        == content
+    )
+    assert (
+        _validate_elicitation_content(content, {"type": "object", "properties": props, "additionalProperties": {}})
+        == content
+    )
+    assert _validate_elicitation_content(
+        content, {"type": "object", "properties": props, "additionalProperties": False}
+    ) == {"name": "Ada"}
+
+
+@pytest.mark.unit
+def test_validate_elicitation_content_checks_array_item_type() -> None:
+    """items.type is enforced on every element."""
+    prop = {"type": "array", "items": {"type": "string"}}
+
+    assert _check(prop, ["a", "b"]) == {"f": ["a", "b"]}
+    with pytest.raises(MCPError) as exc_info:
+        _check(prop, [1, 2])
+
+    assert exc_info.value.code == -32602
+    assert exc_info.value.message == "Elicitation content field 'f' has an item that is not a string"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("pattern", "good", "bad"), [("^[]$]$", "$", "x"), ("^[^]$]$", "b", "$")])
+def test_validate_elicitation_content_pattern_keeps_leading_bracket_literal_in_class(
+    pattern: str, good: str, bad: str
+) -> None:
+    """A ``]`` right after ``[`` or ``[^`` is a literal, so a following ``$`` stays inside the class."""
+    prop = {"type": "string", "pattern": pattern}
+
+    assert _check(prop, good) == {"f": good}
+    with pytest.raises(MCPError) as exc_info:
+        _check(prop, bad)
+
+    assert exc_info.value.code == -32602

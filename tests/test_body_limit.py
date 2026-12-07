@@ -170,7 +170,7 @@ async def test_tool_handler_request_body_equals_posted_bytes() -> None:
     registry = MCPToolRegistry()
     seen: list[bytes] = []
 
-    @registry.tool(input_schema={"type": "object", "properties": {}})
+    @registry.tool()
     async def echo(request: Request) -> str:
         """Capture the body."""
         seen.append(await request.body())

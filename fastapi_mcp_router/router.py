@@ -47,6 +47,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 from fastapi_mcp_router.auth import _warn_if_no_auth_validator
 from fastapi_mcp_router.prompts import PromptRegistry
@@ -818,7 +819,7 @@ class MCPRouter(APIRouter):
         self,
         name: str | None = None,
         description: str | None = None,
-        input_schema: dict[str, object] | None = None,
+        input_schema: type[BaseModel] | None = None,
         annotations: dict[str, object] | None = None,
         output_schema: dict[str, object] | None = None,
         title: str | None = None,
@@ -832,7 +833,12 @@ class MCPRouter(APIRouter):
         Args:
             name: Tool name (defaults to function name)
             description: Tool description (defaults to function docstring)
-            input_schema: JSON schema for parameters (auto-generated if not provided)
+            input_schema: Pydantic model class (BaseModel subclass) describing the
+                client-supplied parameters; generated from the handler signature
+                when not provided. The advertised inputSchema is
+                model.model_json_schema(), and call arguments are validated
+                against the model. A dict raises ValueError; see
+                MCPToolRegistry.tool for the handler rules.
             annotations: MCP annotations for tool capabilities (e.g., {"readOnlyHint": True}).
                 Validated via ToolAnnotations.model_validate() at registration
                 time; unknown/vendor keys are preserved verbatim since
@@ -876,7 +882,9 @@ class MCPRouter(APIRouter):
             TypeError: If decorated function is not async
             ValueError: If task_support is unknown, or is not "forbidden" and
                 the function has no ToolContext parameter or the tasks
-                extension is not enabled; nothing is registered
+                extension is not enabled; or if input_schema is not a
+                Pydantic model class, cannot produce a JSON schema, or
+                disagrees with the handler; nothing is registered
             pydantic.ValidationError: If an icon dict fails Icon validation
                 (e.g. src uses a disallowed scheme), or if a known annotation
                 field (e.g. readOnlyHint) fails ToolAnnotations validation

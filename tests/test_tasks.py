@@ -2850,3 +2850,39 @@ async def test_task_get_succeeds_for_owner_after_tool_filter_starts_excluding_th
 
     assert detail["status"] == "working"
     assert done["result"]["content"][0]["text"] == "done"
+
+
+_STRIP_REQUEST: dict[str, object] = {
+    "method": "elicitation/create",
+    "params": {
+        "message": "m",
+        "requestedSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+    },
+}
+
+
+@pytest.mark.unit
+def test_validate_input_returns_elicitation_content_without_undeclared_keys():
+    answer = {"action": "accept", "content": {"name": "Ada", "confirm": True}}
+
+    validated = tasks_module._validate_input(_STRIP_REQUEST, answer)
+
+    assert validated == {"action": "accept", "content": {"name": "Ada"}}
+    assert answer["content"] == {"name": "Ada", "confirm": True}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_answer_stores_and_delivers_stripped_elicitation_content(supervisor):
+    record, runner = await _start(supervisor)
+    waiter = asyncio.create_task(supervisor.await_input(record.task_id, "k", _STRIP_REQUEST))
+    await asyncio.sleep(0)
+
+    await supervisor.answer(
+        record.task_id, "a", {"k": {"action": "accept", "content": {"name": "Ada", "confirm": True}}}
+    )
+
+    stored = await supervisor.get(record.task_id, "a")
+    assert stored.input_responses["k"] == {"action": "accept", "content": {"name": "Ada"}}
+    assert await waiter == {"action": "accept", "content": {"name": "Ada"}}
+    runner.cancel()

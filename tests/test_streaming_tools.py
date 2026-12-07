@@ -168,9 +168,8 @@ async def test_generator_non_dict_yield_produces_tool_error() -> None:
     """EC-9: Generator yielding a non-dict value produces isError: true."""
     registry = MCPToolRegistry()
 
-    # Register with a broad type hint to bypass annotation check;
-    # the registry enforces non-dict at runtime during collection.
-    @registry.tool(input_schema={"type": "object", "properties": {}, "required": []})
+    # The registry enforces non-dict yields at runtime during collection.
+    @registry.tool()
     async def bad_yield_gen() -> AsyncGenerator[dict]:  # type: ignore[return]
         """Yield a string instead of a dict."""
         yield "not a dict"  # type: ignore[misc]

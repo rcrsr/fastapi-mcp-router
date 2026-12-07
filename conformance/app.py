@@ -12,10 +12,11 @@ Run suite:   bash conformance/run.sh
 import asyncio
 import base64
 import json
-from typing import Annotated
+from typing import Annotated, Literal, Self
 
 from fastapi import FastAPI, Request
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic_core import to_jsonable_python
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from fastapi_mcp_router import (
@@ -43,29 +44,50 @@ WAV_SILENT += (1).to_bytes(2, "little") + (1).to_bytes(2, "little") + (8000).to_
 WAV_SILENT += (8000).to_bytes(4, "little") + (1).to_bytes(2, "little") + (8).to_bytes(2, "little")
 WAV_SILENT += b"data" + (0).to_bytes(4, "little")
 
-JSON_SCHEMA_2020_12_FIXTURE: dict[str, object] = {
-    "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "type": "object",
-    "$defs": {
-        "address": {
-            "$anchor": "addressDef",
-            "type": "object",
-            "properties": {"street": {"type": "string"}, "city": {"type": "string"}},
-        }
-    },
-    "properties": {
-        "name": {"type": "string"},
-        "address": {"$ref": "#/$defs/address"},
-        "contactMethod": {"type": "string", "enum": ["phone", "email"]},
-        "phone": {"type": "string"},
-        "email": {"type": "string"},
-    },
-    "allOf": [{"anyOf": [{"required": ["phone"]}, {"required": ["email"]}]}],
-    "if": {"properties": {"contactMethod": {"const": "phone"}}, "required": ["contactMethod"]},
-    "then": {"required": ["phone"]},
-    "else": {"required": ["email"]},
-    "additionalProperties": False,
-}
+
+# The $anchor and the 2020-12 keywords below are advertised through json_schema_extra;
+# only the model_validator enforces the phone/email rule.
+class _Models:
+    """Namespace that keeps the nested model's $defs key at the lowercase name "address"."""
+
+    class address(BaseModel):
+        """Nested address model."""
+
+        model_config = ConfigDict(json_schema_extra={"$anchor": "addressDef"})
+
+        street: str | None = None
+        city: str | None = None
+
+
+class JsonSchema202012Args(BaseModel):
+    """Arguments of the JSON Schema 2020-12 fixture tool."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "allOf": [{"anyOf": [{"required": ["phone"]}, {"required": ["email"]}]}],
+            "if": {"properties": {"contactMethod": {"const": "phone"}}, "required": ["contactMethod"]},
+            "then": {"required": ["phone"]},
+            "else": {"required": ["email"]},
+        },
+    )
+
+    name: str | None = None
+    address: _Models.address | None = None
+    contactMethod: Literal["phone", "email"] | None = None
+    phone: str | None = None
+    email: str | None = None
+
+    @model_validator(mode="after")
+    def _require_contact(self) -> Self:
+        """Require a phone when contactMethod is phone, an email otherwise."""
+        if self.contactMethod == "phone":
+            if self.phone is None:
+                raise ValueError("phone is required when contactMethod is phone")
+        elif self.email is None:
+            raise ValueError("email is required unless contactMethod is phone")
+        return self
 
 
 # Fixed so retries verify across uvicorn restarts; a real deployment loads it
@@ -485,10 +507,10 @@ async def test_custom_header(
     return f"region={region}"
 
 
-@mcp.tool(name="json_schema_2020_12_tool", input_schema=JSON_SCHEMA_2020_12_FIXTURE)
+@mcp.tool(name="json_schema_2020_12_tool", input_schema=JsonSchema202012Args)
 async def json_schema_2020_12_tool(**kwargs: object) -> str:
     """Tool with JSON Schema 2020-12 features."""
-    return json.dumps(kwargs)
+    return json.dumps(kwargs, default=to_jsonable_python)
 
 
 @mcp.tool()

@@ -39,13 +39,7 @@ def test_tool_with_background_tasks_direct_type(registry: MCPToolRegistry, clien
         """Sample background task."""
         tasks_executed.append(task_id)
 
-    @registry.tool(
-        input_schema={
-            "type": "object",
-            "properties": {"message": {"type": "string"}},
-            "required": ["message"],
-        }
-    )
+    @registry.tool()
     async def tool_with_bg_direct(message: str, background_tasks: BackgroundTasks) -> dict[str, str]:
         """Tool with direct BackgroundTasks type annotation."""
         background_tasks.add_task(background_task, "task-1")
@@ -86,13 +80,7 @@ def test_tool_with_background_tasks_union_type(registry: MCPToolRegistry, client
         """Sample background task."""
         tasks_executed.append(task_id)
 
-    @registry.tool(
-        input_schema={
-            "type": "object",
-            "properties": {"message": {"type": "string"}},
-            "required": ["message"],
-        }
-    )
+    @registry.tool()
     async def tool_with_bg_union(message: str, background_tasks: BackgroundTasks | None = None) -> dict[str, object]:
         """Tool with BackgroundTasks | None type annotation."""
         scheduled = False
@@ -136,13 +124,7 @@ def test_tool_with_request_and_background_tasks_union(registry: MCPToolRegistry,
         """Sample background task."""
         tasks_executed.append(f"{user}:{action}")
 
-    @registry.tool(
-        input_schema={
-            "type": "object",
-            "properties": {"action": {"type": "string"}},
-            "required": ["action"],
-        }
-    )
+    @registry.tool()
     async def tool_with_both(
         request: Request,
         action: str,
@@ -191,13 +173,7 @@ def test_tool_with_request_and_background_tasks_union(registry: MCPToolRegistry,
 def test_tool_request_union_type(registry: MCPToolRegistry, client: TestClient):
     """Test that Request | None union type also works (regression test)."""
 
-    @registry.tool(
-        input_schema={
-            "type": "object",
-            "properties": {"value": {"type": "string"}},
-            "required": ["value"],
-        }
-    )
+    @registry.tool()
     async def tool_request_union(value: str, request: Request | None = None) -> dict[str, object]:
         """Tool with Request | None type annotation."""
         has_request = request is not None
@@ -307,7 +283,7 @@ def test_yield_dependency_background_tasks_run_on_every_surface(
     resources = ResourceRegistry()
     prompts = PromptRegistry()
 
-    @registry.tool(input_schema={"type": "object", "properties": {}})
+    @registry.tool()
     async def probe(value: Annotated[str, Depends(dep)]) -> dict[str, str]:
         return {"value": value}
 

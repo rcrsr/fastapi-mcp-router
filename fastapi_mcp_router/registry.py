@@ -20,7 +20,7 @@ from typing import Literal, TypeVar, cast
 
 from fastapi import BackgroundTasks, Request
 from fastapi.dependencies.models import Dependant
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, PydanticUserError, RootModel, TypeAdapter, ValidationError
 from pydantic_core import to_jsonable_python
 
 from fastapi_mcp_router.exceptions import MCPError, ToolError, _InvalidToolArguments
@@ -161,7 +161,8 @@ def _collect_mcp_headers(tool_name: str, schema: dict[str, object]) -> dict[str,
         ValueError: If a header value is not a non-empty string, is not a
             valid HTTP token (RFC 9110 tchar set), duplicates another
             header ignoring case, or annotates a property whose type is not
-            string, integer, number or boolean.
+            string, integer, number or boolean (an optional ``T | None``
+            field emits ``anyOf`` without ``type`` and is rejected).
     """
     properties = schema.get("properties")
     if not isinstance(properties, dict):
@@ -191,6 +192,71 @@ def _collect_mcp_headers(tool_name: str, schema: dict[str, object]) -> dict[str,
     return headers
 
 
+def _require_model_class(tool_name: str, input_schema: object) -> type[BaseModel]:
+    """Return input_schema when it is a plain BaseModel subclass.
+
+    Args:
+        tool_name: Tool name, used in error messages.
+        input_schema: Value passed as input_schema.
+
+    Returns:
+        The model class.
+
+    Raises:
+        ValueError: If the value is a dict, an instance, a RootModel subclass
+            or anything but a BaseModel subclass.
+    """
+    where = f"Tool {tool_name!r}"
+    if isinstance(input_schema, dict):
+        raise ValueError(
+            f"{where}: input_schema takes a Pydantic model class, not a dict. Constrain parameters with "
+            "Annotated[T, Field(...)] on the handler, or build a model with pydantic.create_model(...)"
+        )
+    if not isinstance(input_schema, type) or not issubclass(input_schema, BaseModel):
+        raise ValueError(f"{where}: input_schema must be a Pydantic model class, got {input_schema!r}")
+    if issubclass(input_schema, RootModel):
+        raise ValueError(f"{where}: input_schema must be a Pydantic model class with fields, not a RootModel")
+    return input_schema
+
+
+def _check_model_matches_handler(tool_name: str, func: Callable, model: type[BaseModel]) -> None:
+    """Reject a model that disagrees with the handler signature.
+
+    Args:
+        tool_name: Tool name, used in error messages.
+        func: Tool handler function.
+        model: Model passed as input_schema.
+
+    Raises:
+        ValueError: If a field has an alias, shares a name with an injected or
+            Depends parameter, or is no handler client parameter (and the
+            handler has no **kwargs); or if a handler client parameter is not a
+            model field, or has no default and is not a required field.
+    """
+    where = f"Tool {tool_name!r}"
+    params = _resolved_signature(func).parameters
+    client = {name for name, param in params.items() if _is_client_parameter(name, param)}
+    has_var_keyword = any(param.kind is Parameter.VAR_KEYWORD for param in params.values())
+    injected = {
+        name
+        for name, param in params.items()
+        if name not in client and param.kind not in (Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD)
+    }
+    for name, field in model.model_fields.items():
+        if field.alias not in (None, name) or field.validation_alias not in (None, name):
+            raise ValueError(f"{where}: model field {name!r} has an alias; the handler receives fields by name")
+        if name in injected:
+            raise ValueError(f"{where}: model field {name!r} shares its name with an injected or Depends parameter")
+        if name not in client and not has_var_keyword:
+            raise ValueError(f"{where}: model field {name!r} is not a handler parameter; add it or accept **kwargs")
+    for name in client:
+        field = model.model_fields.get(name)
+        if field is None:
+            raise ValueError(f"{where}: handler parameter {name!r} is not a model field; add it to the model")
+        if params[name].default is Parameter.empty and not field.is_required():
+            raise ValueError(f"{where}: handler parameter {name!r} has no default, so the model must require it")
+
+
 class ToolDefinition:
     """Internal storage for tool metadata.
 
@@ -211,10 +277,9 @@ class ToolDefinition:
             then stored here verbatim (not the validated model dump) so
             vendor-specific keys survive unmodified.
         mcp_headers: Mapping of input property name to its x-mcp-header name
-        arguments_model: Internal Pydantic model built from the handler
-            signature that call_tool validates arguments against. Non-None for
-            every generated-schema tool (including tools without parameters),
-            None for tools registered with a user-supplied input_schema.
+        arguments_model: Pydantic model that call_tool validates arguments
+            against: the model passed as input_schema, or one built from the
+            handler signature (empty for tools without parameters).
         dependant: FastAPI dependency graph of the handler's ``Depends``
             parameters, solved on every call. None when the handler has none.
     """
@@ -229,7 +294,7 @@ class ToolDefinition:
     title: str | None
     icons: list[dict[str, object]] | None
     mcp_headers: dict[str, str]
-    arguments_model: type[BaseModel] | None
+    arguments_model: type[BaseModel]
     task_support: str
     dependant: Dependant | None
 
@@ -239,13 +304,13 @@ class ToolDefinition:
         description: str,
         input_schema: dict[str, object],
         handler: Callable,
+        arguments_model: type[BaseModel],
         annotations: dict[str, object] | None = None,
         is_generator: bool = False,
         output_schema: dict[str, object] | None = None,
         title: str | None = None,
         icons: list[dict[str, object]] | None = None,
         mcp_headers: dict[str, str] | None = None,
-        arguments_model: type[BaseModel] | None = None,
         task_support: str = "forbidden",
         dependant: Dependant | None = None,
     ) -> None:
@@ -256,13 +321,13 @@ class ToolDefinition:
             description: Human-readable tool description
             input_schema: JSON schema for tool parameters
             handler: Async function implementing tool logic
+            arguments_model: Params model used to validate call arguments
             annotations: Optional MCP annotations for tool capabilities
             is_generator: True when the handler is an async generator function
             output_schema: Optional JSON schema describing structured tool output
             title: Optional human-readable display label, distinct from name
             icons: Optional list of icon descriptors, verbatim dicts
             mcp_headers: Mapping of input property name to x-mcp-header name
-            arguments_model: Internal params model used to validate call arguments
             task_support: Task augmentation support: "forbidden", "optional" or "required"
             dependant: FastAPI dependency graph of the handler's Depends parameters
         """
@@ -333,19 +398,13 @@ class MCPToolRegistry:
         >>> print(schema["properties"]["action"]["enum"])
         ['create', 'update', 'delete']
 
-    Example with FastAPI dependencies (requires explicit schema):
+    Example with FastAPI dependencies (filtered from the schema):
         >>> from fastapi import Depends
         >>>
         >>> def get_user() -> str:
         ...     return "authenticated_user"
         >>>
-        >>> @tools.tool(
-        ...     input_schema={
-        ...         "type": "object",
-        ...         "properties": {"message": {"type": "string"}},
-        ...         "required": ["message"]
-        ...     }
-        ... )
+        >>> @tools.tool()
         >>> async def send_message(
         ...     message: str,
         ...     user: str = Depends(get_user)  # Filtered from schema
@@ -364,7 +423,7 @@ class MCPToolRegistry:
         self,
         name: str | None = None,
         description: str | None = None,
-        input_schema: dict[str, object] | None = None,
+        input_schema: type[BaseModel] | None = None,
         annotations: dict[str, object] | None = None,
         output_schema: dict[str, object] | None = None,
         title: str | None = None,
@@ -374,13 +433,25 @@ class MCPToolRegistry:
         """Register function as MCP tool.
 
         Decorator for registering async functions as MCP tools. Automatically
-        generates JSON schema from function signature unless explicit schema
-        provided. Validates function is async and stores tool metadata.
+        generates JSON schema from function signature unless a Pydantic model
+        class is passed as input_schema. Validates function is async and stores
+        tool metadata.
 
         Args:
             name: Tool name (defaults to function name)
             description: Tool description (defaults to function docstring)
-            input_schema: JSON schema for parameters (auto-generated if not provided)
+            input_schema: Pydantic model class (BaseModel subclass) describing
+                the client-supplied parameters; generated from the handler
+                signature when not provided. The advertised inputSchema is
+                model.model_json_schema() and call arguments are validated
+                against the model, so Field constraints are enforced. Keys the
+                model advertises through json_schema_extra alone (allOf, if/then)
+                are advertised, not enforced; enforce them with a
+                model_validator. The handler receives only the fields the
+                client supplied (or a validator set), so its own defaults apply
+                to omitted fields; a **kwargs handler gets them absent. Unknown
+                keys are rejected unless the handler takes **kwargs and the
+                model does not set extra="forbid".
             annotations: MCP annotations for tool capabilities (e.g., {"readOnlyHint": True}).
                 Validated via ToolAnnotations.model_validate() at registration
                 time; unknown/vendor keys are preserved verbatim since
@@ -422,7 +493,13 @@ class MCPToolRegistry:
         Raises:
             TypeError: If decorated function is not async
             ValueError: If task_support is not a known value, or is not
-                "forbidden" and the function has no ToolContext parameter
+                "forbidden" and the function has no ToolContext parameter; if
+                input_schema is a dict, an instance, a RootModel subclass or
+                not a model class, or its root schema is not an object; or if
+                the model and handler disagree: a model field that is no
+                handler client parameter (without **kwargs), shares a name with
+                an injected or Depends parameter, or has an alias; or a handler
+                client parameter without default that is not a required field
             pydantic.ValidationError: If an icon dict fails Icon validation
                 (e.g. src uses a disallowed scheme), or if a known annotation
                 field (e.g. readOnlyHint) fails ToolAnnotations validation
@@ -447,14 +524,11 @@ class MCPToolRegistry:
             ...     '''Retrieve data without side effects.'''
             ...     return {"data": "value"}
 
-        Example with explicit schema (required for FastAPI dependencies):
-            >>> @tools.tool(
-            ...     input_schema={
-            ...         "type": "object",
-            ...         "properties": {"count": {"type": "integer"}},
-            ...         "required": ["count"]
-            ...     }
-            ... )
+        Example with an explicit model (FastAPI dependencies are filtered anyway):
+            >>> class CountArgs(BaseModel):
+            ...     count: int = Field(ge=1)
+            >>>
+            >>> @tools.tool(input_schema=CountArgs)
             >>> async def count_items(
             ...     count: int,
             ...     db: Database = Depends(get_db)
@@ -495,13 +569,7 @@ class MCPToolRegistry:
             tool_name = name or func.__name__
             tool_description = description or (func.__doc__ or "").strip()
 
-            # Auto-generate input schema from function signature
-            arguments_model: type[BaseModel] | None = None
-            if input_schema is None:
-                arguments_model = self._build_arguments_model(func)
-                schema = self._schema_from_model(arguments_model)
-            else:
-                schema = input_schema
+            arguments_model, schema = self._resolve_input_model(func, tool_name, input_schema)
             mcp_headers = _collect_mcp_headers(tool_name, schema)
 
             is_gen = isasyncgenfunction(func)
@@ -521,13 +589,13 @@ class MCPToolRegistry:
                 description=tool_description,
                 input_schema=schema,
                 handler=func,
+                arguments_model=arguments_model,
                 annotations=annotations,
                 is_generator=is_gen,
                 output_schema=output_schema,
                 title=title,
                 icons=icons,
                 mcp_headers=mcp_headers,
-                arguments_model=arguments_model,
                 task_support=task_support,
                 dependant=dependant,
             )
@@ -535,6 +603,41 @@ class MCPToolRegistry:
             return func
 
         return decorator
+
+    def _resolve_input_model(
+        self,
+        func: types.FunctionType,
+        tool_name: str,
+        input_schema: object,
+    ) -> tuple[type[BaseModel], dict[str, object]]:
+        """Pick the arguments model of a tool and the schema it advertises.
+
+        Args:
+            func: Tool handler function.
+            tool_name: Tool name, used in error messages.
+            input_schema: The model class passed to tool(), or None to build
+                the model from the handler signature.
+
+        Returns:
+            The arguments model and the inputSchema it produces.
+
+        Raises:
+            ValueError: If input_schema is not a plain BaseModel subclass, it
+                cannot produce a JSON schema, its root schema is not an object,
+                or it disagrees with the handler.
+        """
+        if input_schema is None:
+            model = self._build_arguments_model(func)
+            return model, self._schema_from_model(model)
+        model = _require_model_class(tool_name, input_schema)
+        _check_model_matches_handler(tool_name, func, model)
+        try:
+            schema = model.model_json_schema()
+        except PydanticUserError as e:
+            raise ValueError(f"Tool {tool_name!r}: input_schema model cannot produce a JSON schema: {e}") from e
+        if schema.get("type") != "object":
+            raise ValueError(f"Tool {tool_name!r}: input_schema model must produce a schema with type 'object'")
+        return model, schema
 
     def _generate_schema(self, func: types.FunctionType) -> dict[str, object]:
         """Generate JSON schema from function signature using Pydantic TypeAdapter.
@@ -900,11 +1003,12 @@ class MCPToolRegistry:
 
         Error Handling:
             - Tool not found → MCPError(-32602)
-            - Invalid arguments → MCPError(-32602). For generated-schema tools the
-              arguments are validated against the handler signature (Pydantic lax
-              mode) before injection and before generators start; unknown keys
-              are rejected unless the handler declares **kwargs. Tools with a
-              user-supplied input_schema are never validated.
+            - Invalid arguments → MCPError(-32602). Every tool's arguments are
+              validated against its arguments model (the input_schema model or
+              one built from the handler signature; Pydantic lax mode) before
+              injection and before generators start; unknown keys are rejected
+              unless the handler declares **kwargs and the model does not set
+              extra="forbid".
             - Final call arguments that do not bind to the handler signature
               (missing or unexpected, checked before the handler or generator
               runs) → MCPError(-32602). A **kwargs handler accepts extra keys.
@@ -974,13 +1078,7 @@ class MCPToolRegistry:
         Example with Request injection:
             >>> from fastapi import Request
             >>>
-            >>> @tools.tool(
-            ...     input_schema={
-            ...         "type": "object",
-            ...         "properties": {"message": {"type": "string"}},
-            ...         "required": ["message"]
-            ...     }
-            ... )
+            >>> @tools.tool()
             >>> async def authenticated_tool(request: Request, message: str) -> dict:
             ...     api_key = request.headers.get("x-api-key")
             ...     return {"message": message, "api_key": api_key}
@@ -1117,11 +1215,13 @@ class MCPToolRegistry:
 
         Returns a new dict holding validated values for the supplied fields
         only, so omitted optional parameters keep the handler's own defaults.
-        The caller's dict is never mutated. Tools without an arguments model
-        (user-supplied input_schema) return the arguments unchanged.
+        The caller's dict is never mutated. Fields a model validator set count
+        as supplied. Unknown keys are rejected unless the handler takes
+        **kwargs and the model does not set extra="forbid"; then they reach
+        **kwargs raw.
 
         Args:
-            tool: Tool definition holding the optional arguments model.
+            tool: Tool definition holding the arguments model.
             sig: Signature of the tool handler.
             arguments: Raw arguments dict from the MCP call.
 
@@ -1130,16 +1230,14 @@ class MCPToolRegistry:
 
         Raises:
             _InvalidToolArguments: If validation fails or an unknown key is
-                supplied to a handler without **kwargs. The message lists at
+                not accepted. The message lists at
                 most 10 problems, each cut to 200 characters, then "... and N more".
         """
         model = tool.arguments_model
-        if model is None:
-            return arguments
-
         known = {key: value for key, value in arguments.items() if key in model.model_fields}
         unknown = sorted(key for key in arguments if key not in model.model_fields)
         has_var_keyword = any(p.kind is Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        accepts_unknown = has_var_keyword and model.model_config.get("extra") != "forbid"
 
         entries: list[str] = []
         instance: BaseModel | None = None
@@ -1149,15 +1247,15 @@ class MCPToolRegistry:
             for err in e.errors(include_url=False, include_context=False, include_input=False):
                 loc = ".".join(str(part) for part in err["loc"])
                 entries.append(f"{loc}: {err['msg']}" if loc else err["msg"])
-        if not has_var_keyword:
+        if not accepts_unknown:
             entries.extend(f"{key}: Extra inputs are not permitted" for key in unknown)
         if entries:
             raise _InvalidToolArguments("Invalid arguments: " + _join_capped(entries))
 
         validated: dict[str, object] = {}
         if instance is not None:
-            validated = {key: getattr(instance, key) for key in known}
-        if has_var_keyword:
+            validated = {key: getattr(instance, key) for key in model.model_fields if key in instance.model_fields_set}
+        if accepts_unknown:
             validated.update({key: arguments[key] for key in unknown})
         return validated
 

@@ -48,7 +48,10 @@ A generated mapping produces three tools. To answer "what is going on with this 
 A hand-written tool answers the question in one call. It reuses the functions and dependencies the routes already use:
 
 ```python
+from typing import Annotated
+
 from fastapi import Depends, FastAPI
+from pydantic import Field
 
 from fastapi_mcp_router import MCPRouter, ToolError
 
@@ -65,23 +68,12 @@ async def list_orders(customer_id: str, db=Depends(get_db)) -> list[dict]:
 # New tool: one task, same service layer, same dependency.
 @mcp.tool(
     annotations={"readOnlyHint": True},
-    input_schema={
-        "type": "object",
-        "properties": {
-            "email": {
-                "type": "string",
-                "description": "The customer's email address, for example ana@example.com.",
-            },
-            "recent_limit": {
-                "type": "integer",
-                "description": "How many recent orders and open tickets to include.",
-                "default": 5,
-            },
-        },
-        "required": ["email"],
-    },
 )
-async def customer_summary(email: str, recent_limit: int = 5, db=Depends(get_db)) -> dict:
+async def customer_summary(
+    email: Annotated[str, Field(description="The customer's email address, for example ana@example.com.")],
+    recent_limit: Annotated[int, Field(description="How many recent orders and open tickets to include.")] = 5,
+    db=Depends(get_db),
+) -> dict:
     """Summarise one customer: who they are, their recent orders, and their open support tickets.
 
     Use this first for any question about a specific customer.
@@ -116,7 +108,7 @@ What changed between the endpoints and the tool:
 - **Actionable error.** `ToolError` returns `isError: true` with text that tells the model what to do next. See [Error Handling](tools.md#error-handling).
 - **Declared intent.** `readOnlyHint` tells the client the tool changes nothing. See [Tool Annotations](tools.md#tool-annotations).
 
-The explicit `input_schema` is optional: the router generates a schema from the signature and leaves `Depends()` parameters out of it. It is written out here because it is where parameter descriptions for the model belong. See [Explicit Schemas](tools.md#explicit-schemas).
+The router generates the schema from the signature and leaves `Depends()` parameters out of it. `Annotated[T, Field(description=...)]` is where parameter descriptions for the model belong. See [Explicit Schemas](tools.md#explicit-schemas).
 
 ## Checklist for a new tool
 
