@@ -961,7 +961,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         api_key, bearer_token, is_valid = await _check_authentication(request, self.auth_validator)
         if not is_valid:
             logger.warning("Unauthenticated POST request to MCP endpoint")
-            return self._unauthenticated_response(request)
+            return self._unauthenticated_response()
 
         # 2. Size limit, then parse
         parsed = await self._read_and_parse(request)

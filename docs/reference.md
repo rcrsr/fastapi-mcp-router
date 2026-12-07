@@ -60,7 +60,7 @@ All parameters are keyword-only.
 | `event_subscriber` | `EventSubscriber \| None` | `None` | SSE event source callback |
 | `tool_filter` | `ToolFilter \| None` | `None` | Per-request tool filtering |
 | `server_info` | `ServerInfo \| None` | `None` | Server metadata for initialize |
-| `base_url` | `str \| None` | `None` | Base URL for PRM discovery |
+| `base_url` | `str \| None` | `None` | Base URL for PRM discovery; required (non-empty) with `oauth_resource_metadata` |
 | `oauth_resource_metadata` | `dict \| None` | `None` | RFC 9728 PRM metadata |
 | `rate_limit_dependency` | `Callable \| None` | `None` | FastAPI rate limit dependency |
 | `sampling_enabled` | `bool` | `False` | Enable server-to-client sampling |
@@ -79,6 +79,7 @@ All parameters are keyword-only.
 - `ValueError` if both `session_store` and `session_getter` are provided
 - `ValueError` if `sampling_enabled=True` and `session_store` is `None`
 - `ValueError` if `oauth_resource_metadata` is missing `resource` or `authorization_servers`
+- `ValueError` if `oauth_resource_metadata` is set and `base_url` is `None` or empty
 - `ValueError` if `tasks` is given without the `TASKS_EXTENSION` key in `extensions`
 - `ValueError` if `stateless.max_listen_streams_per_caller` is explicitly set (any value) and `session_store` is `None`
 - `ValueError` if `extensions` is not a dict or `None`, a key is not a non-empty string, a value is not a dict, or the mapping is not JSON-serializable
@@ -1385,7 +1386,7 @@ FileResourceProvider(
 )
 ```
 
-Rejects path traversal, enforces 10 MB limit, filters by extension.
+Rejects path traversal, enforces 10 MB limit, filters by extension. URIs have the shape `file:///<relative path>`. Every rejection is `-32602`: a `..` segment raises `Path traversal not allowed: <uri>`; a file over 10 MB raises `File exceeds 10 MB limit (<n> bytes): <uri>`; a path outside the root (including a symlink escape), a missing file, a directory or other non-regular file, or a disallowed extension raises `Resource not found: <uri>`.
 
 ### Resource / ResourceTemplate / ResourceContents
 

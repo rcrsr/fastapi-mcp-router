@@ -140,7 +140,7 @@ prm = create_prm_router(
 app.include_router(prm)  # Mounts at /.well-known/oauth-protected-resource
 ```
 
-The `base_url` parameter on `MCPRouter` controls the PRM URL in `WWW-Authenticate` headers. Set it explicitly in production to prevent host header injection.
+The `base_url` parameter controls the PRM URL in `WWW-Authenticate` headers and is required with `oauth_resource_metadata`: construction raises `ValueError` without it. The `Host` header is never used.
 
 ## Rate Limiting
 

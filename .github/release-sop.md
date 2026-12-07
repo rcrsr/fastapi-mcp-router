@@ -24,7 +24,8 @@ The version lives in two files. `tests/test_version.py` fails if they differ.
 | `pyproject.toml` | `[project]` `version = "X.Y.Z"` | plain semver, quoted |
 | `fastapi_mcp_router/_version.py` | `__version__ = "X.Y.Z"` | plain semver, quoted |
 
-No `VERSION` file. No sync script. Edit both values directly; change nothing else.
+No `VERSION` file. No sync script. Edit both values directly, then run `uv lock`
+(`uv.lock` records the project version); change nothing else.
 
 Verify after bumping:
 
@@ -51,8 +52,8 @@ Single file: `CHANGELOG.md` (Keep a Changelog 1.1.0, bracketed headings).
 | Squash subject | `release: {version} (#{pr})` | `release: 0.4.0 (#13)` |
 | Tag | `v{version}`, annotated | `v0.4.0` |
 
-Commit only `pyproject.toml`, `fastapi_mcp_router/_version.py`, and
-`CHANGELOG.md`. Never `git add .`.
+Commit only `pyproject.toml`, `fastapi_mcp_router/_version.py`,
+`CHANGELOG.md`, and `uv.lock`. Never `git add .`.
 
 ## Merge gate
 

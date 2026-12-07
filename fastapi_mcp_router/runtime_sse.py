@@ -239,7 +239,7 @@ class _SseRuntime(_RuntimeBase):
         # Require authentication: either X-API-Key or Authorization Bearer token
         if not is_valid:
             logger.warning("Unauthenticated GET request to MCP endpoint")
-            return self._unauthenticated_response(request)
+            return self._unauthenticated_response()
 
         # session_store path: require Mcp-Session-Id header, resume existing session
         if self.session_store is not None:
@@ -516,11 +516,8 @@ class _SseRuntime(_RuntimeBase):
         logger.info("Session resumed: %s", log_tag(session_id_header))
         return session_data
 
-    def _no_identity_response(self, request: Request) -> JSONResponse:
+    def _no_identity_response(self) -> JSONResponse:
         """Build the 401 answer for a session request whose auth validator set no identity.
-
-        Args:
-            request: FastAPI Request object (used to derive the base URL).
 
         Returns:
             401 JSONResponse, with a resource_metadata challenge when oauth_resource_metadata is configured.
@@ -531,8 +528,7 @@ class _SseRuntime(_RuntimeBase):
         )
         headers: dict[str, str] = {}
         if self.oauth_resource_metadata is not None:
-            resource_metadata_url = f"{self._get_base_url(request)}/.well-known/oauth-protected-resource"
-            headers["WWW-Authenticate"] = f'Bearer resource_metadata="{resource_metadata_url}"'
+            headers["WWW-Authenticate"] = f'Bearer resource_metadata="{self.resource_metadata_url}"'
         return JSONResponse(
             status_code=401,
             headers=headers,
@@ -574,7 +570,7 @@ class _SseRuntime(_RuntimeBase):
         connection_id = getattr(request.state, "connection_id", None)
         identifier = _format_owner(oauth_client_id, connection_id)
         if identifier is None:
-            return self._no_identity_response(request)
+            return self._no_identity_response()
 
         auth_type = _auth_type_label(oauth_client_id, connection_id)
         logger.info("Creating new session for %s: %s%s", auth_type, log_tag(identifier), suffix)
@@ -679,7 +675,7 @@ class _SseRuntime(_RuntimeBase):
         _api_key, _bearer_token, is_valid = await _check_authentication(request, self.auth_validator)
         if not is_valid:
             logger.warning("Unauthenticated DELETE request to MCP endpoint")
-            return self._unauthenticated_response(request)
+            return self._unauthenticated_response()
         if self.session_store is None:
             return JSONResponse(status_code=404, content={"error": "session_not_found"})
         session_id_hdr = request.headers.get("Mcp-Session-Id")
