@@ -24,6 +24,7 @@ from fastapi_mcp_router.runtime_sse import _keep_session_alive, _SseRuntime
 from fastapi_mcp_router.runtime_stateless import _StatelessRuntime
 from fastapi_mcp_router.session_store import SessionStore, _check_client_params_size
 from fastapi_mcp_router.stateless import (
+    _DATE_SHAPE,
     _is_stateless_request,
     _negotiate_protocol_version,
 )
@@ -37,6 +38,21 @@ logger = logging.getLogger("fastapi_mcp_router.router")
 
 # Notifications dispatched to a handler; every other notification is ignored.
 _HANDLED_NOTIFICATIONS = frozenset({"notifications/initialized", "notifications/cancelled"})
+
+_LOWEST_LEGACY_VERSION = "2025-03-26"
+
+
+def _negotiate_initialize_version(requested: str) -> str:
+    """Negotiate `params.protocolVersion` from initialize without ever rejecting it.
+
+    A date-shaped version at or above the lowest supported version is clamped
+    by `_negotiate_protocol_version`; any other string (older or not a date)
+    gets the lowest supported version, as the spec lets a server answer with
+    a version it supports.
+    """
+    if _DATE_SHAPE.fullmatch(requested) and requested >= _LOWEST_LEGACY_VERSION:
+        return _negotiate_protocol_version(requested)
+    return _LOWEST_LEGACY_VERSION
 
 
 async def _delete_session_quietly(store: SessionStore, session_id: str) -> None:
@@ -294,7 +310,8 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
 
         For Path 1 (`session_store`) on any method after `initialize`, the
         effective protocol version is read from the session's stored
-        `protocol_version` (set once at `initialize` time via
+        `protocol_version` (negotiated at `initialize` from
+        `params.protocolVersion`, else the header, and stored via
         `SessionStore.create()`) rather than re-derived from the per-request
         `MCP-Protocol-Version` header. This prevents a session that
         negotiated a newer version at `initialize` from silently downgrading
@@ -304,13 +321,13 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         get this protection today: `McpSessionData` (the type returned by
         `session_getter`) has no `protocol_version` field, and `SessionCreator`
         has no way to receive the negotiated version to store it, so Path 2
-        always falls back to the header-derived `protocol_version` on every
+        always falls back to the re-negotiated `protocol_version` on every
         request, identical to pre-fix behavior. Closing this gap would
         require either a breaking `SessionCreator` signature change (passing
         the negotiated version to consumer code) or router-owned session
         state with its own lifecycle/eviction concerns that the router does
         not otherwise manage for Path 2; both are out of scope here. The
-        header-derived `protocol_version` is also used as-is for
+        negotiated `protocol_version` is also used as-is for
         `initialize` (nothing is stored yet) and for stateless connections
         (Path 3), where there is no session to consult.
 
@@ -320,7 +337,8 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             is_oauth_connection: True when the connection uses Bearer token auth.
             body: Parsed JSON-RPC request body.
             protocol_version: Negotiated (already clamped) MCP protocol
-                version string, derived from the request header. Used when
+                version string (from `params.protocolVersion` at initialize,
+                else the request header). Used when
                 creating a new session so the stored value matches what was
                 actually negotiated, and as the fallback effective version
                 when no session (or no stored version) is available.
@@ -387,7 +405,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             method: JSON-RPC method name, or None.
             request: FastAPI Request object.
             body: Parsed JSON-RPC request body.
-            protocol_version: Negotiated protocol version derived from the request header.
+            protocol_version: Negotiated protocol version (initialize params, else header).
             caller: Caller identity recorded as, or checked against, the session owner.
 
         Returns:
@@ -484,7 +502,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
 
         McpSessionData has no protocol_version field (unlike SessionStore's
         Session), so callback-based sessions cannot persist the negotiated
-        version; the header-derived value is always used. The active session id
+        version; the version negotiated for the current request is always used. The active session id
         is intentionally not tracked here.
 
         Args:
@@ -492,7 +510,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             session_creator: Callback creating a session for an identity.
             method: JSON-RPC method name, or None.
             request: FastAPI Request object.
-            protocol_version: Negotiated protocol version derived from the request header.
+            protocol_version: Negotiated protocol version (initialize params, else header).
             caller: Caller identity checked against the session owner.
 
         Returns:
@@ -654,23 +672,37 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
 
     def _validate_protocol_version(
         self,
-        protocol_version: str | None,
+        header_version: str | None,
+        method: str | None,
+        params: object,
     ) -> str:
-        """Normalise and negotiate the MCP-Protocol-Version header value.
+        """Negotiate the protocol version for a legacy request.
 
-        Defaults a missing header to "2025-03-26" for backward compatibility,
-        then clamps the requested version to the highest supported version at
-        or below it via `_negotiate_protocol_version`.
+        On `initialize`, a non-empty string `params.protocolVersion` wins over
+        the header and never raises (see `_negotiate_initialize_version`).
+        Otherwise a missing header defaults to "2025-03-26" for backward
+        compatibility, then the requested version is clamped to the highest
+        supported version at or below it via `_negotiate_protocol_version`.
 
         Args:
-            protocol_version: Raw header value, or None when header is absent.
+            header_version: Raw header value, or None when header is absent.
+            method: JSON-RPC method name, or None.
+            params: Parsed JSON-RPC params.
 
         Returns:
             The negotiated (possibly clamped) protocol version string.
 
         Raises:
-            MCPError: If the requested version is below all supported versions.
+            MCPError: -32602 if initialize `protocolVersion` is not a string,
+                or the header version is below all supported versions.
         """
+        if method == "initialize" and isinstance(params, dict) and "protocolVersion" in params:
+            requested = params["protocolVersion"]
+            if not isinstance(requested, str):
+                raise MCPError(code=-32602, message="Invalid params: protocolVersion must be a string")
+            if requested:
+                return _negotiate_initialize_version(requested)
+        protocol_version = header_version
         logger.debug("MCP-Protocol-Version header: %.80r", protocol_version)
         if not protocol_version:
             logger.info("Missing MCP-Protocol-Version header, assuming 2025-03-26 for backwards compatibility")
@@ -772,7 +804,9 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             - API key connections remain stateless (no session requirement)
 
         Protocol Version Validation:
-            - MCP-Protocol-Version header is negotiated on every request
+            - On "initialize" a string `params.protocolVersion` is negotiated
+              and wins over the header; a non-string value returns -32602
+            - Otherwise the MCP-Protocol-Version header is negotiated on every request
             - Missing header defaults to "2025-03-26" for backward compatibility
             - The requested version is clamped to the highest version in the
               supported whitelist ("2025-11-25", "2025-06-18", "2025-03-26")
@@ -781,8 +815,8 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
               clamped and returns JSON-RPC error -32602 naming the version
             - For `session_store`-backed stateful sessions, methods after
               "initialize" use the protocol version stored on the session at
-              initialize time rather than re-negotiating from the header on
-              every request, preventing a session from silently downgrading
+              initialize time (from `params.protocolVersion`, else the header)
+              rather than re-negotiating on every request, preventing a session from silently downgrading
               if a later request omits or lowers the header. Stateless
               connections, and callback-based (`session_getter`/
               `session_creator`) sessions, always use the header-derived
@@ -949,7 +983,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             )
 
         # 3b. Protocol version
-        protocol_version = self._validate_protocol_version(request.headers.get("MCP-Protocol-Version"))
+        protocol_version = self._validate_protocol_version(request.headers.get("MCP-Protocol-Version"), method, params)
 
         if method is None:
             return await self._handle_client_reply(request, body, api_key, bearer_token)
@@ -1005,7 +1039,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             method: JSON-RPC method.
             request_id: JSON-RPC request ID.
             params: Parsed params from the body.
-            protocol_version: Negotiated protocol version derived from the header.
+            protocol_version: Negotiated protocol version (initialize params, else header).
             api_key: Value from the X-API-Key header, or None.
             bearer_token: Bearer token from the Authorization header, or None.
 

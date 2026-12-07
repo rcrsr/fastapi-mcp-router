@@ -164,6 +164,88 @@ def test_initialize_negotiates_protocol_version(client: TestClient, requested: s
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    ("requested", "negotiated"),
+    [
+        ("2025-11-25", "2025-11-25"),
+        ("2025-06-18", "2025-06-18"),
+        ("2025-08-01", "2025-06-18"),
+        ("2026-07-28", "2025-11-25"),
+        ("2024-11-05", "2025-03-26"),
+        ("draft", "2025-03-26"),
+    ],
+    ids=["newest", "middle", "intermediate-clamps", "above-max-clamps", "below-oldest", "not-date-shaped"],
+)
+def test_initialize_negotiates_from_params_without_header(client: TestClient, requested: str, negotiated: str):
+    """Without a version header, initialize negotiates from params.protocolVersion and never errors."""
+    request = make_jsonrpc_request(method="initialize", params={"protocolVersion": requested})
+
+    response = client.post("/mcp", json=request, headers={"X-API-Key": "test-api-key"})
+
+    assert response.status_code == 200
+    assert response.json()["result"]["protocolVersion"] == negotiated
+
+
+@pytest.mark.integration
+def test_initialize_params_version_overrides_header(client: TestClient):
+    """params.protocolVersion wins over the MCP-Protocol-Version header."""
+    request = make_jsonrpc_request(method="initialize", params={"protocolVersion": "2025-11-25"})
+
+    response = post_mcp(client, request, protocol_version="2025-03-26")
+
+    assert response.status_code == 200
+    assert response.json()["result"]["protocolVersion"] == "2025-11-25"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("headers", "negotiated"),
+    [
+        ({"X-API-Key": "test-api-key", "MCP-Protocol-Version": "2025-06-18"}, "2025-06-18"),
+        ({"X-API-Key": "test-api-key"}, "2025-03-26"),
+    ],
+    ids=["header-used", "no-header-defaults-oldest"],
+)
+def test_initialize_without_params_version_uses_header(client: TestClient, headers: dict[str, str], negotiated: str):
+    """Without params.protocolVersion, initialize falls back to the header, then to 2025-03-26."""
+    request = make_jsonrpc_request(method="initialize", params={})
+
+    response = client.post("/mcp", json=request, headers=headers)
+
+    assert response.status_code == 200
+    assert response.json()["result"]["protocolVersion"] == negotiated
+
+
+@pytest.mark.integration
+def test_initialize_non_string_params_version_returns_invalid_params(client: TestClient):
+    """A non-string params.protocolVersion is rejected with -32602 at HTTP 200."""
+    request = make_jsonrpc_request(method="initialize", params={"protocolVersion": 123})
+
+    response = post_mcp(client, request)
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["id"] == 1
+    assert data["error"]["code"] == -32602
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_initialize_params_version_is_stored_on_session():
+    """The version negotiated from params without a header is the one stored on the session."""
+    store = InMemorySessionStore()
+    stateful_client = _make_stateful_client(store)
+    request = make_jsonrpc_request(method="initialize", params={"protocolVersion": "2025-11-25"})
+
+    response = stateful_client.post("/mcp", json=request, headers={"X-API-Key": "test-api-key"})
+
+    assert response.status_code == 200
+    session = await store.get(response.headers["Mcp-Session-Id"])
+    assert session is not None
+    assert session.protocol_version == "2025-11-25"
+
+
+@pytest.mark.integration
 def test_initialize_server_info(client: TestClient):
     """Test response contains serverInfo with name and version."""
     request = make_jsonrpc_request(method="initialize", params={})

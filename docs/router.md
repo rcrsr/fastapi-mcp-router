@@ -94,7 +94,7 @@ mcp = MCPRouter(
 ## Transport Summary
 
 - **Transport**: Streamable HTTP (POST with JSON or SSE response). Legacy SSE GET via `legacy_sse=True`.
-- **Header**: Send `MCP-Protocol-Version` on every POST. A request without it is treated as legacy `2025-03-26`
+- **Header**: Send `MCP-Protocol-Version` on every POST. On `initialize`, a string `params.protocolVersion` is negotiated first and the header is only the fallback; every other method uses the header alone, and a request with neither is treated as legacy `2025-03-26`; see [Legacy Negotiation](protocol.md#legacy-negotiation-2025-03-26-to-2025-11-25)
 - **Responses**: A request with a disallowed `Origin` header gets HTTP 403 (`-32000`) on every version; the check runs first inside the handler, before the handler's 405 and authentication, while a `rate_limit_dependency` and Starlette's 405 for an unregistered method run earlier; see [Origin Validation](auth.md#origin-validation). Without an `auth_validator`, a request that is not a direct loopback peer with a credential header gets 401, and a POST body over `max_body_bytes` gets HTTP 413 (`-32600`, `id` null); the order is Origin 403, then 401, then 413. Otherwise legacy versions answer all JSON-RPC responses with HTTP 200. On 2026-07-28, validation errors are HTTP 400, an unroutable method is 404, and other JSON-RPC errors stay 200; see [Error Codes](protocol.md#error-codes)
 - **Listening**: On 2026-07-28 with a `session_store`, `subscriptions/listen` streams notifications over SSE (see [Listening for notifications](sessions.md#listening-for-notifications-2026-07-28))
 - **Notifications and client responses**: Return HTTP 202 Accepted with an empty body
