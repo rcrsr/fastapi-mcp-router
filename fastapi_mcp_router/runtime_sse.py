@@ -173,16 +173,11 @@ async def _keep_session_alive(store: SessionStore, session_id: str) -> None:
             return
 
 
-_OWNER_KIND_LABELS: dict[str, str] = {
-    "oauth+conn": "oauth_client+connection",
-    "oauth": "oauth_client",
-    "conn": "connection",
-}
-
-
-def _auth_type_label(owner: str) -> str:
-    """Label the owner kind for logs, derived from the identifier `_format_owner` returned."""
-    return _OWNER_KIND_LABELS[owner.partition(":")[0]]
+def _auth_type_label(oauth_client_id: object, connection_id: object) -> str:
+    """Label the owner kind for logs from the ids, using `_format_owner`'s rule that falsy ids count as unset."""
+    if oauth_client_id and connection_id:
+        return "oauth_client+connection"
+    return "oauth_client" if oauth_client_id else "connection"
 
 
 class _SseRuntime(_RuntimeBase):
@@ -581,7 +576,7 @@ class _SseRuntime(_RuntimeBase):
         if identifier is None:
             return self._no_identity_response(request)
 
-        auth_type = _auth_type_label(identifier)
+        auth_type = _auth_type_label(oauth_client_id, connection_id)
         logger.info("Creating new session for %s: %s%s", auth_type, log_tag(identifier), suffix)
         session_id = await session_creator(oauth_client_id, connection_id)
         # A misbehaving creator may return None; log_tag hashes its text form so logging cannot crash.
