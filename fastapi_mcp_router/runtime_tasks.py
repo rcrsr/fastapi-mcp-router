@@ -392,7 +392,7 @@ class _TasksRuntime(_RuntimeBase):
             if TASKS_EXTENSION in self.extensions_snapshot
             else None
         )
-        # tool_filter depends on the connection, so it cannot be applied here: every tool already registered
+        # tool_filter depends on the request, so it cannot be applied here: every tool already registered
         # is checked, excluded or not. Tools registered later are checked on their first tools/call.
         for registered in self.registry.get_raw_tools():
             self._warn_task_support_mismatch(registered.name, registered.task_support)
@@ -817,7 +817,7 @@ class _TasksRuntime(_RuntimeBase):
             call: The routed call.
             tool_name: Tool name from the params.
             called_tool: The registered tool, or None.
-            excluded: Tool names hidden from this connection.
+            excluded: Tool names ``tool_filter`` hid for this request.
 
         Returns:
             A `_TaskRun`, or None when tasks are off, the tool is unknown or hidden, forbids tasks,

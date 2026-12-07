@@ -173,7 +173,6 @@ class _StatelessRuntime(_MethodsRuntime):
         background_tasks: BackgroundTasks,
         params: dict,
         request_id: object,
-        is_oauth_connection: bool,
         protocol_version: str,
         stream: _RequestStream | None,
         excluded_tools: Collection[str] | None,
@@ -189,7 +188,6 @@ class _StatelessRuntime(_MethodsRuntime):
             background_tasks: FastAPI BackgroundTasks for async operations.
             params: Validated tools/call params.
             request_id: JSON-RPC request ID.
-            is_oauth_connection: True when the connection uses Bearer auth.
             protocol_version: Requested stateless protocol version.
             stream: This POST's SSE stream, or None for JSON-only clients.
             excluded_tools: Tool names ``tool_filter`` hid for this request.
@@ -205,7 +203,6 @@ class _StatelessRuntime(_MethodsRuntime):
                 request_id,
                 request,
                 background_tasks,
-                is_oauth_connection,
                 None,
                 protocol_version,
                 stream,
@@ -229,7 +226,6 @@ class _StatelessRuntime(_MethodsRuntime):
         background_tasks: BackgroundTasks,
         params: dict,
         request_id: object,
-        is_oauth_connection: bool,
         protocol_version: str,
         excluded_tools: Collection[str] | None,
         caller: str | None,
@@ -250,7 +246,6 @@ class _StatelessRuntime(_MethodsRuntime):
             background_tasks: FastAPI BackgroundTasks for async operations.
             params: Validated tools/call params.
             request_id: JSON-RPC request ID.
-            is_oauth_connection: True when the connection uses Bearer auth.
             protocol_version: Requested stateless protocol version.
             excluded_tools: Tool names ``tool_filter`` hid for this request.
             caller: Identity from ``_caller_identity``, or None for anonymous.
@@ -264,7 +259,6 @@ class _StatelessRuntime(_MethodsRuntime):
                 background_tasks,
                 params,
                 request_id,
-                is_oauth_connection,
                 protocol_version,
                 None,
                 excluded_tools,
@@ -279,7 +273,6 @@ class _StatelessRuntime(_MethodsRuntime):
                 background_tasks,
                 params,
                 request_id,
-                is_oauth_connection,
                 protocol_version,
                 stream,
                 excluded_tools,
@@ -626,7 +619,6 @@ class _StatelessRuntime(_MethodsRuntime):
         method: str | None,
         request_id: object,
         params: dict,
-        is_oauth_connection: bool,
         caller: str | None,
     ) -> Response:
         """Serve one stateless (2026-07-28 and later) request.
@@ -643,7 +635,6 @@ class _StatelessRuntime(_MethodsRuntime):
             method: JSON-RPC method, or None for a client reply.
             request_id: JSON-RPC request ID, echoed in every error.
             params: Parsed params from the body.
-            is_oauth_connection: True when the connection uses Bearer auth.
             caller: Identity from ``_caller_identity``, or None for anonymous.
 
         Returns:
@@ -653,7 +644,7 @@ class _StatelessRuntime(_MethodsRuntime):
         if method is None or "id" not in body:
             return self._accepted_response()
 
-        excluded = self._stateless_excluded(method, is_oauth_connection)
+        excluded = await self._stateless_excluded(method, request)
         rejection = _stateless_rejection(
             request.headers, method, params, self.registry, excluded, tasks_enabled=self._task_supervisor is not None
         )
@@ -673,25 +664,25 @@ class _StatelessRuntime(_MethodsRuntime):
             return await self._serve_subscriptions_listen(request, params, request_id, caller)
         if method == "tools/call":
             return await self._serve_stateless_tools_call(
-                request, background_tasks, params, request_id, is_oauth_connection, stateless_version, excluded, caller
+                request, background_tasks, params, request_id, stateless_version, excluded, caller
             )
         return await self._dispatch_stateless(
-            request, background_tasks, method, request_id, params, is_oauth_connection, stateless_version, caller
+            request, background_tasks, method, request_id, params, stateless_version, caller
         )
 
-    def _stateless_excluded(self, method: str, is_oauth_connection: bool) -> Collection[str] | None:
+    async def _stateless_excluded(self, method: str, request: Request) -> Collection[str] | None:
         """Resolve ``tool_filter`` once for a stateless tools/call.
 
         Args:
             method: JSON-RPC method of the request.
-            is_oauth_connection: True when the connection uses Bearer auth.
+            request: The request passed to ``tool_filter``.
 
         Returns:
             A frozenset (which keeps "no exclusions" distinct from "not resolved"), or None when
             the method is not tools/call or there is no filter.
         """
-        if self.tool_filter and method == "tools/call":
-            return frozenset(self.tool_filter(is_oauth_connection) or ())
+        if method == "tools/call":
+            return await self._excluded_by_filter(request)
         return None
 
     def _count_stateless_request(self, method: str, routable: bool) -> None:
@@ -713,7 +704,6 @@ class _StatelessRuntime(_MethodsRuntime):
         method: str,
         request_id: object,
         params: dict,
-        is_oauth_connection: bool,
         stateless_version: str,
         caller: str | None,
     ) -> Response:
@@ -725,7 +715,6 @@ class _StatelessRuntime(_MethodsRuntime):
             method: JSON-RPC method.
             request_id: JSON-RPC request ID.
             params: Parsed params from the body.
-            is_oauth_connection: True when the connection uses Bearer auth.
             stateless_version: The request's stateless protocol version.
             caller: Identity from ``_caller_identity``, or None for anonymous.
 
@@ -739,7 +728,6 @@ class _StatelessRuntime(_MethodsRuntime):
                 request_id,
                 request,
                 background_tasks,
-                is_oauth_connection,
                 None,
                 stateless_version,
                 caller=caller,

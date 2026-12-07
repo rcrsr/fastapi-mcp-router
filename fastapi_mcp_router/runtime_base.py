@@ -209,7 +209,6 @@ class _MethodCall:
         request_id: JSON-RPC request ID.
         request: FastAPI Request object.
         background_tasks: FastAPI BackgroundTasks for async operations.
-        is_oauth_connection: True when the connection uses Bearer token auth.
         active_session_id: Current session ID, or None in stateless mode.
         protocol_version: Negotiated MCP protocol version string.
         stream: Per-request SSE stream for tools/call, or None.
@@ -222,7 +221,6 @@ class _MethodCall:
     request_id: object
     request: Request
     background_tasks: BackgroundTasks
-    is_oauth_connection: bool
     active_session_id: str | None
     protocol_version: str
     stream: "_RequestStream | None" = None

@@ -137,7 +137,7 @@ class _McpRuntime(_PostRuntime):
             base_url: Optional base URL for OAuth discovery metadata.
             session_getter: Optional session lookup callback.
             session_creator: Optional session creation callback.
-            tool_filter: Optional per-connection tool exclusion callback.
+            tool_filter: Optional per-request tool exclusion callback (sync or async).
             server_info: Optional server metadata merged into initialize.
             extensions: Optional extension settings keyed by identifier.
             event_subscriber: Optional legacy SSE event source.
@@ -318,10 +318,8 @@ def create_mcp_router(
         session_creator: Optional callback to create new session for user.
             Takes user_id (str) and returns new session_id (str). Used when
             initializing SSE streaming connection.
-        tool_filter: Optional callback to filter tools based on connection type.
-            Takes is_oauth (bool) and returns list of tool names to exclude,
-            or None to include all tools. Used to hide tools from specific
-            connection types (e.g., hide connection_info from OAuth connections).
+        tool_filter: Optional per-request callback (sync or async) receiving the Request
+            and returning tool names to exclude, or None.
             Excluded tools are hidden from tools/list and rejected on tools/call
             with -32602 "Tool not found", exactly like an unregistered tool.
         server_info: Optional server metadata for MCP initialize response.
@@ -537,7 +535,7 @@ class MCPRouter(APIRouter):
             session_getter: Optional legacy callback to retrieve session data.
             session_creator: Optional legacy callback to create a new session.
             event_subscriber: Optional SSE event source callable.
-            tool_filter: Optional per-connection tool filtering callback. Excluded
+            tool_filter: Optional per-request tool filtering callback. Excluded
                 tools are hidden from tools/list and not callable (-32602).
             server_info: Optional server metadata for MCP initialize response.
             extensions: Optional extension settings advertised as capabilities.extensions.

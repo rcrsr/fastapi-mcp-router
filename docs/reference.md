@@ -58,7 +58,7 @@ All parameters are keyword-only.
 | `session_getter` | `SessionGetter \| None` | `None` | Legacy session retrieval callback |
 | `session_creator` | `SessionCreator \| None` | `None` | Legacy session creation callback |
 | `event_subscriber` | `EventSubscriber \| None` | `None` | SSE event source callback |
-| `tool_filter` | `ToolFilter \| None` | `None` | Per-connection tool filtering |
+| `tool_filter` | `ToolFilter \| None` | `None` | Per-request tool filtering |
 | `server_info` | `ServerInfo \| None` | `None` | Server metadata for initialize |
 | `base_url` | `str \| None` | `None` | Base URL for PRM discovery |
 | `oauth_resource_metadata` | `dict \| None` | `None` | RFC 9728 PRM metadata |
@@ -1244,14 +1244,14 @@ A falsy return rejects the request with HTTP 401. A truthy return is stored at `
 from fastapi_mcp_router import ToolFilter
 ```
 
-Type alias for per-connection tool filtering:
+Type alias for per-request tool filtering:
 
 ```python
-ToolFilter = Callable[[bool], list[str] | None]
-#                     is_oauth -> excluded_tool_names or None
+ToolFilter = Callable[[Request], list[str] | Awaitable[list[str] | None] | None]
+#                     request -> excluded_tool_names or None (sync or async)
 ```
 
-The filter applies to `tools/list` and `tools/call`. An excluded tool is rejected on `tools/call` like an unknown tool (200, `-32602`). The callback may run more than once per request and must be pure.
+The filter applies to `tools/list` and `tools/call`. An excluded tool is rejected on `tools/call` like an unknown tool (200, `-32602`). The callback runs once per `tools/list` and `tools/call` request.
 
 ## EventSubscriber
 

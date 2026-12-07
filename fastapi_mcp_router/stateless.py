@@ -169,7 +169,7 @@ def _stateless_rejection(
         method: JSON-RPC method from the body.
         params: Parsed JSON-RPC params (any JSON value).
         registry: Tool registry, used to find x-mcp-header mappings.
-        excluded_tools: Tool names hidden from this connection. An excluded
+        excluded_tools: Tool names ``tool_filter`` hid for this request. An excluded
             tool is treated like an unregistered one, so its Mcp-Param-*
             headers are not checked.
         tasks_enabled: Whether the tasks extension is enabled. When False,
@@ -281,7 +281,7 @@ def _argument_rejection(
         method: JSON-RPC method from the body.
         params: Parsed params.
         registry: Tool registry, used to find x-mcp-header mappings.
-        excluded_tools: Tool names hidden from this connection.
+        excluded_tools: Tool names ``tool_filter`` hid for this request.
 
     Returns:
         None when valid, otherwise (error code, message, error data).
@@ -312,7 +312,7 @@ def _param_header_mismatch(
         headers: Request headers (case-insensitive lookup).
         params: tools/call params.
         registry: Tool registry holding the x-mcp-header mappings.
-        excluded_tools: Tool names hidden from this connection; an excluded
+        excluded_tools: Tool names ``tool_filter`` hid for this request; an excluded
             name is treated as an unregistered tool (no mismatch reported).
 
     Returns:
