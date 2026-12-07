@@ -145,6 +145,27 @@ def _parse_origin(value: str) -> tuple[str, str] | None:
     return f"{parts.scheme}://{netloc_host}", host
 
 
+def _is_valid_base_url(value: str) -> bool:
+    """Return whether ``value`` is an absolute http(s) URL with a host and no unsafe characters.
+
+    Args:
+        value: Configured base_url.
+
+    Returns:
+        False for a non-http(s) or scheme-less value, a missing host, or any whitespace,
+        quote, or control character; True otherwise.
+    """
+    if any(char.isspace() or char in "\"'" or not char.isprintable() for char in value):
+        return False
+    try:
+        parts = urlsplit(value)
+        if parts.query or parts.fragment or "?" in value or "#" in value or "@" in parts.netloc:
+            return False
+        return parts.scheme in ("http", "https") and bool(parts.hostname)
+    except ValueError:
+        return False
+
+
 def _origin_is_allowed(origin: str, allowed: frozenset[str]) -> bool:
     """Return whether ``origin`` is a loopback origin or equals a configured origin.
 
@@ -237,6 +258,7 @@ class _RuntimeBase:
     registry: MCPToolRegistry
     auth_validator: AuthValidator | None
     base_url: str | None
+    resource_metadata_url: str
     session_getter: SessionGetter | None
     session_creator: SessionCreator | None
     tool_filter: ToolFilter | None
@@ -300,12 +322,24 @@ class _RuntimeBase:
             tasks: Tasks settings as given to `create_mcp_router`.
 
         Raises:
-            ValueError: On missing metadata keys, an invalid icon, bad extensions, or tasks without its extension.
+            ValueError: On missing metadata keys, oauth_resource_metadata without base_url, an invalid icon,
+                bad extensions, or tasks without its extension.
         """
         if self.oauth_resource_metadata is not None:
             missing = [key for key in ("resource", "authorization_servers") if key not in self.oauth_resource_metadata]
             if missing:
                 raise ValueError(f"oauth_resource_metadata is missing required keys: {missing}")
+            if not self.base_url:
+                raise ValueError(
+                    "oauth_resource_metadata requires base_url; the resource_metadata URL is never taken "
+                    "from the request Host header."
+                )
+            if not _is_valid_base_url(self.base_url):
+                raise ValueError(
+                    "base_url must be an absolute http(s) URL with a host and no whitespace, quotes or "
+                    f"control characters, got {self.base_url!r}"
+                )
+            self.resource_metadata_url = f"{self.base_url.rstrip('/')}/.well-known/oauth-protected-resource"
         server_info_icons = (self.server_info or {}).get("icons")
         if server_info_icons:
             try:
@@ -356,30 +390,8 @@ class _RuntimeBase:
         # Strong references keep streaming tools/call tasks alive until they finish.
         self._running_calls = set()
 
-    def _get_base_url(self, request: Request) -> str:
-        """
-        Get base URL for OAuth discovery metadata.
-
-        Uses configured base_url if provided, otherwise falls back to
-        request.base_url for local development. This prevents host header
-        injection attacks in production.
-
-        Args:
-            request: FastAPI Request object
-
-        Returns:
-            Base URL without trailing slash (e.g., "https://api.example.com")
-        """
-        if self.base_url:
-            return self.base_url.rstrip("/")
-        # Use Starlette's built-in base_url property as fallback
-        return str(request.base_url).rstrip("/")
-
-    def _unauthenticated_response(self, request: Request) -> JSONResponse:
+    def _unauthenticated_response(self) -> JSONResponse:
         """Build the 401 response for missing or invalid credentials.
-
-        Args:
-            request: FastAPI Request object (used to derive the base URL).
 
         Returns:
             401 JSONResponse with a WWW-Authenticate challenge, pointing at the
@@ -391,9 +403,8 @@ class _RuntimeBase:
             "error_description": "Bearer token missing or invalid. Re-authenticate.",
         }
         if self.oauth_resource_metadata is not None:
-            resource_metadata_url = f"{self._get_base_url(request)}/.well-known/oauth-protected-resource"
-            headers["WWW-Authenticate"] = f'Bearer resource_metadata="{resource_metadata_url}"'
-            content["resource_metadata"] = resource_metadata_url
+            headers["WWW-Authenticate"] = f'Bearer resource_metadata="{self.resource_metadata_url}"'
+            content["resource_metadata"] = self.resource_metadata_url
         return JSONResponse(status_code=401, headers=headers, content=content)
 
     def _forbidden_origin_response(self, request: Request) -> JSONResponse | None:

@@ -1,9 +1,12 @@
 """Tests for ResourceRegistry, FileResourceProvider, and resource HTTP endpoints."""
 
+import errno
 import inspect
 import logging
+import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
+from pathlib import Path
 from typing import Annotated, cast
 
 import httpx2
@@ -377,62 +380,224 @@ async def test_resource_provider_watch_default_is_empty_async_generator() -> Non
 
 
 @pytest.mark.unit
-def test_file_resource_provider_lists_allowed_files(tmp_path) -> None:
-    """AC-28: FileResourceProvider lists files with allowed extensions within root."""
+def test_list_resources_returns_root_relative_uris(tmp_path) -> None:
+    """FileResourceProvider lists allowed files as file:/// URIs relative to root, with no absolute path."""
     (tmp_path / "readme.md").write_text("hello")
     (tmp_path / "data.json").write_text("{}")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "nested.md").write_text("nested")
     (tmp_path / "script.py").write_text("pass")  # not in default whitelist
 
-    provider = FileResourceProvider(root_path=tmp_path)
+    resources = FileResourceProvider(root_path=tmp_path).list_resources()
+
+    assert {r.uri for r in resources} == {"file:///readme.md", "file:///data.json", "file:///sub/nested.md"}
+    for resource in resources:
+        assert str(tmp_path) not in resource.uri
+        assert str(tmp_path) not in (resource.description or "")
+        assert str(tmp_path) not in (resource.name or "")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_list_resources_omits_symlinks_that_read_as_not_found(tmp_path) -> None:
+    """FileResourceProvider lists only files it can read: no symlink leaving the root or onto a blocked extension."""
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "readme.md").write_text("hello")
+    (root / "secret.env").write_text("KEY=1")
+    (tmp_path / "outside.md").write_text("outside")
+    (root / "escape.md").symlink_to(tmp_path / "outside.md")
+    (root / "alias.md").symlink_to(root / "secret.env")
+    provider = FileResourceProvider(root_path=root)
+
     resources = provider.list_resources()
 
-    uris = {r.uri for r in resources}
-    assert any("readme.md" in u for u in uris)
-    assert any("data.json" in u for u in uris)
-    assert not any("script.py" in u for u in uris)
+    assert {r.uri for r in resources} == {"file:///readme.md"}
+    for resource in resources:
+        assert (await provider.read_resource(resource.uri)).text == "hello"
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_file_resource_provider_reads_file_within_root(tmp_path) -> None:
-    """AC-28: FileResourceProvider successfully reads a file within the root directory."""
+@pytest.mark.parametrize("uri", ["file:///note.txt", "file://note.txt", "note.txt", "file:///sub/nested.md"])
+async def test_read_resource_reads_root_relative_uri(tmp_path, uri: str) -> None:
+    """FileResourceProvider reads root-relative URIs with or without the file scheme and leading slashes."""
+    (tmp_path / "note.txt").write_text("hello world")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "nested.md").write_text("nested body")
+
+    contents = await FileResourceProvider(root_path=tmp_path).read_resource(uri)
+
+    assert contents.text == ("nested body" if uri.endswith("nested.md") else "hello world")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_read_resource_rejects_absolute_path_uri(tmp_path) -> None:
+    """The old absolute-path URI shape is no longer accepted."""
     target = tmp_path / "note.txt"
     target.write_text("hello world")
+    uri = f"file://{target}"
 
-    provider = FileResourceProvider(root_path=tmp_path)
-    contents = await provider.read_resource(f"file://{target}")
+    with pytest.raises(MCPError) as exc_info:
+        await FileResourceProvider(root_path=tmp_path).read_resource(uri)
 
-    assert contents.text == "hello world"
+    assert exc_info.value.code == -32602
+    assert exc_info.value.message == f"Resource not found: {uri}"
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_file_resource_provider_rejects_file_outside_root(tmp_path) -> None:
-    """AC-28: FileResourceProvider rejects URIs pointing outside the root directory."""
-    outside = tmp_path.parent / "secret.txt"
+@pytest.mark.parametrize(
+    "name",
+    [
+        "secret.env",
+        "absent.env",
+        "absent.md",
+        "sub",
+        "d.md",
+        "link.txt",
+        pytest.param("a\x00.md", id="nul-byte"),
+        pytest.param("a" * 300 + ".md", id="name-too-long"),
+        pytest.param("loop.md", id="symlink-loop"),
+    ],
+)
+async def test_read_resource_unreadable_target_gives_identical_not_found(tmp_path, name: str) -> None:
+    """Disallowed, missing, directory, symlink-escape and unresolvable targets all give one not-found error."""
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "secret.env").write_text("sensitive")
+    (root / "sub").mkdir()
+    (root / "d.md").mkdir()
+    outside = tmp_path / "outside.txt"
     outside.write_text("sensitive")
-
-    provider = FileResourceProvider(root_path=tmp_path)
+    (root / "link.txt").symlink_to(outside)
+    (root / "loop.md").symlink_to(root / "loop.md")
+    uri = f"file:///{name}"
 
     with pytest.raises(MCPError) as exc_info:
-        await provider.read_resource(f"file://{outside}")
+        await FileResourceProvider(root_path=root).read_resource(uri)
 
     assert exc_info.value.code == -32602
+    assert exc_info.value.message == f"Resource not found: {uri}"
+    assert exc_info.value.data == {"uri": uri}
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_file_resource_provider_rejects_disallowed_extension(tmp_path) -> None:
-    """AC-28: FileResourceProvider rejects files with extensions not in the whitelist."""
-    target = tmp_path / "script.py"
-    target.write_text("pass")
-
+async def test_read_resource_unresolvable_path_chains_os_error(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An ENAMETOOLONG from resolve maps to not-found and keeps the OSError as the cause."""
     provider = FileResourceProvider(root_path=tmp_path)
+    uri = "file:///a.md"
+
+    def raise_name_too_long(self: Path, strict: bool = False) -> Path:
+        raise OSError(errno.ENAMETOOLONG, "File name too long")
+
+    monkeypatch.setattr(Path, "resolve", raise_name_too_long)
 
     with pytest.raises(MCPError) as exc_info:
-        await provider.read_resource(f"file://{target}")
+        await provider.read_resource(uri)
 
     assert exc_info.value.code == -32602
+    assert exc_info.value.message == f"Resource not found: {uri}"
+    assert isinstance(exc_info.value.__cause__, OSError)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_read_resource_permission_error_propagates_unmapped(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A PermissionError from the file probe is not mapped to not-found; the registry returns -32603."""
+    (tmp_path / "a.md").write_text("hello")
+    provider = FileResourceProvider(root_path=tmp_path)
+    registry = ResourceRegistry()
+    registry.register_provider("file:///", provider)
+
+    def raise_permission_error(self: Path) -> bool:
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(Path, "is_file", raise_permission_error)
+
+    with pytest.raises(PermissionError):
+        await provider.read_resource("file:///a.md")
+    with pytest.raises(MCPError) as exc_info:
+        await registry.read_resource("file:///a.md")
+
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == "Resource read failed"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_read_resource_checks_extension_on_resolved_symlink_target(tmp_path) -> None:
+    """A symlink with an allowed name pointing at a disallowed file inside root is not readable."""
+    (tmp_path / "secret.env").write_text("sensitive")
+    (tmp_path / "a.md").symlink_to(tmp_path / "secret.env")
+    uri = "file:///a.md"
+
+    with pytest.raises(MCPError) as exc_info:
+        await FileResourceProvider(root_path=tmp_path).read_resource(uri)
+
+    assert exc_info.value.message == f"Resource not found: {uri}"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_read_resource_reads_bytes_off_event_loop_thread(tmp_path, monkeypatch) -> None:
+    """FileResourceProvider reads file bytes in a worker thread, not on the event loop thread."""
+    (tmp_path / "note.txt").write_text("hello")
+    original = Path.read_bytes
+    seen: list[int] = []
+
+    def recording_read_bytes(self: Path) -> bytes:
+        seen.append(threading.get_ident())
+        return original(self)
+
+    monkeypatch.setattr(Path, "read_bytes", recording_read_bytes)
+
+    await FileResourceProvider(root_path=tmp_path).read_resource("file:///note.txt")
+
+    assert len(seen) == 1
+    assert seen[0] != threading.get_ident()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_list_resources_round_trips_through_registry(tmp_path) -> None:
+    """Every URI listed by a provider registered under file:/// reads back through the registry."""
+    (tmp_path / "readme.md").write_text("hello")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "nested.md").write_text("nested")
+    provider = FileResourceProvider(root_path=tmp_path)
+    registry = ResourceRegistry()
+    registry.register_provider("file:///", provider)
+
+    resources = provider.list_resources()
+
+    assert len(resources) == 2
+    for resource in resources:
+        contents = await registry.read_resource(resource.uri)
+        assert contents.uri == resource.uri
+        assert contents.text
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_list_resources_round_trips_over_http(tmp_path) -> None:
+    """resources/list then resources/read succeeds for each listed file URI over HTTP."""
+    (tmp_path / "readme.md").write_text("hello")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "nested.md").write_text("nested")
+    registry = ResourceRegistry()
+    registry.register_provider("file:///", FileResourceProvider(root_path=tmp_path))
+    app = _make_app_with_resource_registry(registry)
+
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        listed = await client.post("/mcp", json=_rpc("resources/list"), headers=_MCP_HEADERS)
+        uris = [r["uri"] for r in listed.json()["result"]["resources"]]
+        assert sorted(uris) == ["file:///readme.md", "file:///sub/nested.md"]
+        for uri in uris:
+            read = await client.post("/mcp", json=_rpc("resources/read", {"uri": uri}), headers=_MCP_HEADERS)
+            assert read.json()["result"]["contents"][0]["uri"] == uri
 
 
 # ---------------------------------------------------------------------------
@@ -467,7 +632,7 @@ async def test_file_resource_provider_accepts_file_at_exactly_10mb(tmp_path) -> 
     exact_file.write_bytes(b"x" * _10_MB)
 
     provider = FileResourceProvider(root_path=tmp_path)
-    contents = await provider.read_resource(f"file://{exact_file}")
+    contents = await provider.read_resource("file:///exact.txt")
     assert contents.text is not None
     assert len(contents.text) == _10_MB
 
@@ -482,7 +647,7 @@ async def test_file_resource_provider_rejects_file_at_10mb_plus_one(tmp_path) ->
     provider = FileResourceProvider(root_path=tmp_path)
 
     with pytest.raises(MCPError) as exc_info:
-        await provider.read_resource(f"file://{over_file}")
+        await provider.read_resource("file:///over.txt")
 
     assert exc_info.value.code == -32602
 
@@ -1841,3 +2006,66 @@ async def test_read_resource_handler_error_swallowed_by_yield_dependency_is_inte
     assert exc_info.value.code == -32603
     assert exc_info.value.message == "Resource handler failed"
     assert swallowed == ["boom"]
+
+
+@pytest.mark.unit
+def test_list_resources_skips_entries_that_raise_os_error(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """One entry whose resolution raises OSError is skipped instead of aborting the listing."""
+    (tmp_path / "good.md").write_text("ok")
+    (tmp_path / "bad.md").write_text("no")
+    real_resolve = Path.resolve
+
+    def fake_resolve(self: Path, strict: bool = False) -> Path:
+        if self.name == "bad.md":
+            raise PermissionError(errno.EACCES, "denied")
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+
+    resources = FileResourceProvider(root_path=tmp_path).list_resources()
+
+    assert {r.uri for r in resources} == {"file:///good.md"}
+
+
+@pytest.mark.unit
+def test_list_resources_skips_directories_and_disallowed_extensions_without_resolving(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Entries with a disallowed suffix are skipped before any path resolution."""
+    (tmp_path / "a.md").write_text("ok")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "x.env").write_text("k")
+    resolved: list[str] = []
+    real_resolve = Path.resolve
+
+    def spy_resolve(self: Path, strict: bool = False) -> Path:
+        resolved.append(self.name)
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", spy_resolve)
+
+    FileResourceProvider(root_path=tmp_path).list_resources()
+
+    assert "sub" not in resolved
+    assert "x.env" not in resolved
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("prefix", ["file:///data", "mem://", ""])
+def test_register_provider_rejects_file_provider_under_other_prefix(tmp_path, prefix: str) -> None:
+    """A FileResourceProvider under a prefix that cannot route its file:/// URIs raises ValueError."""
+    registry = ResourceRegistry()
+
+    with pytest.raises(ValueError, match="FileResourceProvider must be registered under"):
+        registry.register_provider(prefix, FileResourceProvider(root_path=tmp_path))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("prefix", ["file://", "file:///"])
+def test_register_provider_accepts_file_provider_under_file_prefix(tmp_path, prefix: str) -> None:
+    """A FileResourceProvider registers under file:// and file:///."""
+    registry = ResourceRegistry()
+
+    registry.register_provider(prefix, FileResourceProvider(root_path=tmp_path))
+
+    assert registry.has_resources()

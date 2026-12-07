@@ -9,6 +9,7 @@ TypeError/ValueError guards on create_prm_router() and create_mcp_router().
 import httpx2
 import pytest
 from fastapi import FastAPI, Request
+from fastapi.testclient import TestClient
 
 from fastapi_mcp_router import InMemorySessionStore, MCPRouter, MCPToolRegistry, create_mcp_router, create_prm_router
 
@@ -62,6 +63,19 @@ async def test_prm_fields_match_configured_metadata() -> None:
     assert body["resource"] == "https://api.example.io/mcp"
     assert body["authorization_servers"] == ["https://auth.example.io"]
     assert body["scopes_supported"] == ["mcp:read", "mcp:evaluate"]
+
+
+@pytest.mark.unit
+def test_create_prm_router_normalizes_trailing_slash_in_base_url() -> None:
+    """create_prm_router(mcp=...) derives resource without a doubled slash from a trailing-slash base_url."""
+    prm_doc: dict[str, object] = {"resource": "https://api.example.io/mcp", "authorization_servers": ["https://a.io"]}
+    mcp = MCPRouter(oauth_resource_metadata=prm_doc, base_url="https://api.example.io/")
+
+    app = FastAPI()
+    app.include_router(create_prm_router(mcp=mcp))
+    response = TestClient(app).get("/.well-known/oauth-protected-resource")
+
+    assert response.json()["resource"] == "https://api.example.io/mcp"
 
 
 # ---------------------------------------------------------------------------

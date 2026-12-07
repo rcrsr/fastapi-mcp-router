@@ -14,7 +14,9 @@ Classes:
     ResourceRegistry: Registry for MCP resource registration and execution
 """
 
+import asyncio
 import base64
+import errno
 import json
 import logging
 import re
@@ -314,8 +316,15 @@ class FileResourceProvider(ResourceProvider):
     to files with allowed extensions and enforces a 10 MB file size limit. Path
     traversal attempts using ".." segments are rejected.
 
-    URIs accepted by read_resource follow the format:
-        "file://<absolute-path>" or "<absolute-path>"
+    URIs are always relative to root_path: list_resources returns
+    "file:///<path relative to root_path>" and no part of the absolute root
+    appears in any Resource field. read_resource strips an optional "file://"
+    prefix and all leading "/", so "file:///a.md", "file://a.md" and "a.md" are
+    equal. Absolute filesystem paths are not accepted.
+
+    Register one provider per URI prefix (for example "file:///"): dispatch is
+    first match wins, so several FileResourceProviders with different roots
+    under the same prefix are unsupported.
 
     Attributes:
         root_path: Resolved absolute root directory for all file access
@@ -324,7 +333,7 @@ class FileResourceProvider(ResourceProvider):
     Example:
         >>> provider = FileResourceProvider(root_path="/data/docs")
         >>> resources = provider.list_resources()
-        >>> contents = await provider.read_resource("file:///data/docs/readme.md")
+        >>> contents = await provider.read_resource("file:///readme.md")
         >>> print(contents.text)
     """
 
@@ -345,10 +354,15 @@ class FileResourceProvider(ResourceProvider):
         )
 
     def list_resources(self) -> list[Resource]:
-        """List all files under root_path with allowed extensions.
+        """List every file under root_path that read_resource accepts.
+
+        A symlink that leaves the root or points to a disallowed extension is skipped. The entry's own
+        suffix is checked too, so a symlink without an allowed suffix (e.g. ``latest`` -> ``v1.md``)
+        is not listed.
 
         Returns:
-            List of Resource objects for each accessible file
+            List of Resource objects for each accessible file, each with a
+            "file:///" URI relative to root_path
 
         Example:
             >>> provider = FileResourceProvider("/docs")
@@ -359,17 +373,24 @@ class FileResourceProvider(ResourceProvider):
             return resources
 
         for file_path in self.root_path.rglob("*"):
-            if not file_path.is_file():
-                continue
+            # The entry's own suffix decides: a symlink without an allowed suffix is not listed.
+            # A symlink with an allowed suffix is still resolved below so a disallowed target is caught
             if file_path.suffix not in self.allowed_extensions:
                 continue
-            uri = f"file://{file_path}"
+            relative = file_path.relative_to(self.root_path)
+            uri = f"file:///{relative.as_posix()}"
+            # List only what read_resource accepts: a symlink leaving the root or onto a
+            # disallowed extension would otherwise be listed yet read as not found
+            try:
+                _resolve_file_uri(uri, self.root_path, self.allowed_extensions)
+            except (MCPError, OSError):
+                continue
             mime_type = _guess_mime_type(file_path.suffix)
             resources.append(
                 Resource(
                     uri=uri,
                     name=file_path.name,
-                    description=f"File: {file_path.relative_to(self.root_path)}",
+                    description=f"File: {relative.as_posix()}",
                     mime_type=mime_type,
                 )
             )
@@ -379,24 +400,31 @@ class FileResourceProvider(ResourceProvider):
         """Read a file by URI with sandbox and size validation.
 
         Args:
-            uri: File URI in format "file://<path>" or "<path>"
+            uri: Root-relative file URI: "file:///<path>", "file://<path>" or "<path>"
+                (equivalent for direct calls; over MCP the registered prefix routes the URI)
 
         Returns:
             ResourceContents with text content for text files, blob for binary
 
         Raises:
-            MCPError: -32602 if URI outside root, path traversal, unsupported
-                extension, or file exceeds 10 MB
+            MCPError: -32602 "Path traversal not allowed: <uri>" if the URI has a
+                ".." segment; -32602 "Resource not found: <uri>" if the resolved path
+                is outside root (including a symlink escape), is missing or not a
+                regular file, has an extension not allowed, or cannot be resolved
+                (embedded NUL, over-long name, symlink loop); -32602
+                "File exceeds 10 MB limit (<n> bytes): <uri>" if the file exceeds 10 MB
+            OSError: Other filesystem errors (e.g. PermissionError) propagate;
+                ResourceRegistry maps them to -32603 "Resource read failed"
 
         Example:
             >>> contents = await provider.read_resource("file:///docs/readme.md")
             >>> print(contents.text)
         """
-        file_path = _resolve_file_uri(uri, self.root_path)
-        _validate_file_access(file_path, uri, self.allowed_extensions)
+        file_path = _resolve_file_uri(uri, self.root_path, self.allowed_extensions)
+        _validate_file_size(file_path, uri)
         mime_type = _guess_mime_type(file_path.suffix)
 
-        raw_bytes = file_path.read_bytes()
+        raw_bytes = await asyncio.to_thread(file_path.read_bytes)
         # Determine whether to return text or blob based on MIME type
         if mime_type and mime_type.startswith("text/"):
             return ResourceContents(
@@ -441,72 +469,70 @@ class FileResourceProvider(ResourceProvider):
         return False
 
 
-def _resolve_file_uri(uri: str, root_path: Path) -> Path:
-    """Resolve a file URI to a validated absolute Path within root_path.
+def _resolve_file_uri(uri: str, root_path: Path, allowed_extensions: set[str]) -> Path:
+    """Resolve a root-relative file URI to a validated regular file under root_path.
 
-    Strips the "file://" scheme prefix if present, then resolves the path
-    relative to root_path. Validates path traversal and sandbox containment.
-    Extension and size checks are done separately by _validate_file_access.
+    Strips an optional "file://" prefix and all leading "/", then resolves the
+    remainder under root_path. Absolute filesystem paths are never honoured.
+    Every failure except a ".." segment raises the same "Resource not found"
+    error, so callers cannot probe which paths exist outside the sandbox.
 
     Args:
         uri: File URI (with or without "file://" prefix)
         root_path: Sandboxed root directory
+        allowed_extensions: Set of permitted file extensions
 
     Returns:
-        Validated absolute Path
+        Resolved absolute Path of a regular file inside root_path
 
     Raises:
-        MCPError: -32602 if path contains "..", is outside root, or does not exist
+        MCPError: -32602 if the path contains "..", resolves outside root, has a
+            resolved extension that is not allowed, is not a regular file, or
+            cannot be resolved (embedded NUL, over-long name, symlink loop).
+            Any other OSError (e.g. PermissionError) propagates unchanged.
     """
-    raw = uri
-    if raw.startswith("file://"):
-        raw = raw[len("file://") :]
+    raw = uri.removeprefix("file://").lstrip("/")
 
     # Reject path traversal before any resolution
     path_obj = Path(raw)
-    for part in path_obj.parts:
-        if part == "..":
-            raise MCPError(code=-32602, message=f"Path traversal not allowed: {uri}")
+    if ".." in path_obj.parts:
+        raise MCPError(code=-32602, message=f"Path traversal not allowed: {uri}")
 
-    # Resolve absolute path (handle both absolute and relative inputs)
-    if path_obj.is_absolute():
-        candidate = path_obj.resolve()
-    else:
-        candidate = (root_path / path_obj).resolve()
+    not_found = MCPError(code=-32602, message=f"Resource not found: {uri}", data={"uri": uri})
 
-    # Sandbox check: resolved path must be inside root_path
     try:
-        candidate.relative_to(root_path)
-    except ValueError as exc:
-        raise MCPError(code=-32602, message=f"URI outside allowed root: {uri}") from exc
-
-    if not candidate.exists():
-        raise MCPError(code=-32602, message=f"Resource not found: {uri}", data={"uri": uri})
+        candidate = (root_path / path_obj).resolve()
+        # Sandbox check: resolved path must be inside root_path
+        if not candidate.is_relative_to(root_path):
+            raise not_found
+        # Extension is checked on the resolved path so a symlink cannot expose a disallowed file
+        if candidate.suffix not in allowed_extensions:
+            raise not_found
+        if not candidate.is_file():
+            raise not_found
+    except MCPError:
+        raise
+    except (ValueError, RuntimeError) as e:
+        # Embedded NUL, or a symlink loop on Python 3.11/3.12
+        raise not_found from e
+    except OSError as e:
+        if e.errno in (errno.ENAMETOOLONG, errno.ELOOP):
+            raise not_found from e
+        raise
 
     return candidate
 
 
-def _validate_file_access(
-    candidate: Path,
-    uri: str,
-    allowed_extensions: set[str],
-) -> None:
-    """Validate extension and file size for a resolved file path.
+def _validate_file_size(candidate: Path, uri: str) -> None:
+    """Reject a resolved file larger than the 10 MB limit.
 
     Args:
         candidate: Resolved absolute file path
         uri: Original URI (for error messages)
-        allowed_extensions: Set of permitted file extensions
 
     Raises:
-        MCPError: -32602 if extension is not allowed or file exceeds 10 MB
+        MCPError: -32602 if the file exceeds 10 MB
     """
-    if candidate.suffix not in allowed_extensions:
-        raise MCPError(
-            code=-32602,
-            message=f"File extension not allowed: {candidate.suffix}",
-        )
-
     file_size = candidate.stat().st_size
     if file_size > _FILE_SIZE_LIMIT:
         raise MCPError(
@@ -656,13 +682,25 @@ class ResourceRegistry:
 
         Args:
             uri_prefix: URI prefix string; any URI starting with this value is
-                dispatched to the provider
+                dispatched to the provider. The first matching prefix wins, so
+                multiple FileResourceProviders with different roots under one
+                prefix are unsupported. Register a FileResourceProvider under
+                "file:///" or "file://" to receive every URI it lists.
             provider: ResourceProvider instance to handle matching URIs
+
+        Raises:
+            ValueError: If a FileResourceProvider is registered under a prefix other than
+                "file://" or "file:///"; it lists root-relative "file:///" URIs that another
+                prefix would never route to it.
 
         Example:
             >>> provider = FileResourceProvider("/data/docs")
-            >>> registry.register_provider("file:///data/docs", provider)
+            >>> registry.register_provider("file:///", provider)
         """
+        if isinstance(provider, FileResourceProvider) and uri_prefix not in ("file://", "file:///"):
+            raise ValueError(
+                f'FileResourceProvider must be registered under "file://" or "file:///", got {uri_prefix!r}'
+            )
         self._providers.append((uri_prefix, provider))
 
     def has_resources(self) -> bool:

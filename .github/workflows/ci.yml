@@ -24,8 +24,11 @@ jobs:
         with:
           python-version: '3.13'
 
+      - name: Lock file is current
+        run: uv lock --check
+
       - name: Install dependencies
-        run: uv sync --extra dev
+        run: uv sync --extra dev --upgrade
 
       - name: Ruff lint
         run: uv run ruff check .
@@ -60,7 +63,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: uv sync --extra dev
+        run: uv sync --extra dev --upgrade
 
       - name: Run tests
         run: uv run pytest
@@ -80,7 +83,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install lowest supported dependency versions
-        run: uv sync --extra dev --resolution lowest-direct
+        run: uv sync --extra dev --resolution lowest-direct --upgrade
 
       - name: Run tests
         # Starlette < 1.2 TestClient imports httpx, not httpx2.
@@ -117,7 +120,7 @@ jobs:
           node-version: '22'
 
       - name: Install dependencies
-        run: uv sync --extra dev
+        run: uv sync --extra dev --upgrade
 
       - name: MCP conformance suite (${{ matrix.name }})
         run: bash conformance/run.sh

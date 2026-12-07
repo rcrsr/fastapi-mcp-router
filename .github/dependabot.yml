@@ -10,7 +10,7 @@ updates:
       github-actions:
         patterns: ["*"]
 
-  - package-ecosystem: "pip"
+  - package-ecosystem: "uv"
     directory: "/"
     schedule:
       interval: "weekly"
@@ -18,5 +18,4 @@ updates:
       prefix: "chore"
     groups:
       dev-dependencies:
-        dependency-type: "development"
         patterns: ["*"]

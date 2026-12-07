@@ -129,7 +129,9 @@ def test_delete_without_credentials_matches_post_401(registry: MCPToolRegistry, 
         else None
     )
     app = FastAPI()
-    mcp_router = create_mcp_router(registry, oauth_resource_metadata=metadata)
+    mcp_router = create_mcp_router(
+        registry, oauth_resource_metadata=metadata, base_url="https://api.example.com" if with_metadata else None
+    )
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
 
@@ -280,22 +282,106 @@ def test_base_url_uses_configured_parameter(registry: MCPToolRegistry):
     assert "testserver" not in www_auth  # TestClient uses testserver as host
 
 
+_PRM_DOC: dict[str, object] = {
+    "resource": "https://api.example.com/mcp",
+    "authorization_servers": ["https://auth.example.com"],
+}
+_PRM_URL = "https://api.example.com/.well-known/oauth-protected-resource"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("entry_point", [create_mcp_router, MCPRouter], ids=["create_mcp_router", "MCPRouter"])
+@pytest.mark.parametrize("base_url", [None, ""])
+def test_oauth_resource_metadata_without_base_url_raises_value_error(
+    entry_point: Callable[..., object], base_url: str | None
+) -> None:
+    """oauth_resource_metadata with a missing or empty base_url is rejected at construction."""
+    registry = MCPToolRegistry()
+
+    with pytest.raises(ValueError, match="oauth_resource_metadata requires base_url"):
+        if entry_point is MCPRouter:
+            MCPRouter(oauth_resource_metadata=_PRM_DOC, base_url=base_url)
+        else:
+            entry_point(registry, oauth_resource_metadata=_PRM_DOC, base_url=base_url)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "   ",
+        "example.com",
+        "ftp://example.com",
+        "https://",
+        'https://a.com/"x',
+        "https://a.com/\nx",
+        "https://a .com",
+        "https://a.com?x",
+        "https://a.com#f",
+        "https://u:p@a.com",
+    ],
+)
+def test_oauth_resource_metadata_with_malformed_base_url_raises_value_error(base_url: str) -> None:
+    """A whitespace-only, scheme-less, hostless or quote/control-character base_url is rejected."""
+    with pytest.raises(ValueError, match="base_url must be an absolute http"):
+        MCPRouter(oauth_resource_metadata=_PRM_DOC, base_url=base_url)
+
+
 @pytest.mark.integration
-def test_base_url_falls_back_to_request_when_not_configured(registry: MCPToolRegistry):
-    """Test base URL falls back to request.base_url when base_url not configured."""
-    prm = {"resource": "http://testserver/mcp", "authorization_servers": ["https://auth.example.com"]}
+def test_host_header_never_reaches_www_authenticate(registry: MCPToolRegistry):
+    """A forged Host header does not change the resource_metadata URL on POST or legacy GET 401s."""
     app = FastAPI()
-    mcp_router = create_mcp_router(registry, oauth_resource_metadata=prm, legacy_sse=True)  # No base_url parameter
+    mcp_router = create_mcp_router(
+        registry, base_url="https://api.example.com", oauth_resource_metadata=_PRM_DOC, legacy_sse=True
+    )
+    app.include_router(mcp_router, prefix="/mcp")
+    client = TestClient(app)
+    headers = {"Host": "evil.example"}
+
+    post_response = client.post("/mcp", json=make_jsonrpc_request("ping"), headers=headers)
+    get_response = client.get("/mcp", headers=headers)
+
+    for response in (post_response, get_response):
+        assert response.status_code == 401
+        assert _PRM_URL in response.headers["WWW-Authenticate"]
+        assert "evil.example" not in response.headers["WWW-Authenticate"]
+    assert post_response.json()["resource_metadata"] == _PRM_URL
+
+
+@pytest.mark.integration
+def test_no_identity_response_uses_configured_base_url():
+    """The no-identity 401 carries the configured resource_metadata URL, not the Host header."""
+
+    async def accept_all(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        """Accept every bearer token without binding an identity."""
+        return bearer_token is not None
+
+    async def session_getter(session_id: str) -> McpSessionData | None:
+        """Return no session."""
+        return None
+
+    async def session_creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
+        """Never reached: no identity is set."""
+        return str(uuid4())
+
+    app = FastAPI()
+    mcp_router = create_mcp_router(
+        MCPToolRegistry(),
+        auth_validator=accept_all,
+        session_getter=session_getter,
+        session_creator=session_creator,
+        base_url="https://api.example.com",
+        oauth_resource_metadata=_PRM_DOC,
+        legacy_sse=True,
+    )
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
 
-    # Request without auth to get WWW-Authenticate header
-    response = client.get("/mcp")
+    response = client.get("/mcp", headers={"Authorization": "Bearer t", "Host": "evil.example"})
 
     assert response.status_code == 401
-    www_auth = response.headers["WWW-Authenticate"]
-    # Should fall back to request.base_url
-    assert "http://testserver/.well-known/oauth-protected-resource" in www_auth
+    assert response.json()["error"] == "unauthorized"
+    assert response.headers["WWW-Authenticate"] == f'Bearer resource_metadata="{_PRM_URL}"'
 
 
 @pytest.mark.integration
