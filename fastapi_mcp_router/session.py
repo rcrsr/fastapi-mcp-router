@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from fastapi_mcp_router.exceptions import MCPError
+from fastapi_mcp_router.session_store import _DEFAULT_MAX_SESSIONS
 from fastapi_mcp_router.session_store import InMemorySessionStore as InMemorySessionStore
 from fastapi_mcp_router.session_store import RedisSessionStore as RedisSessionStore
 from fastapi_mcp_router.session_store import Session as Session
@@ -613,9 +614,13 @@ class MCPLoggingHandler:
     Log levels in ascending priority: debug, info, notice, warning, error,
     critical, alert, emergency. Default minimum level is info.
 
+    Levels are kept for at most ``_max_levels`` sessions; evicting a session's
+    entry resets its minimum level to the default until the client sets it again.
+
     Attributes:
         _session_store: SessionStore used to enqueue log notifications.
-        _levels: Per-session minimum log level strings.
+        _levels: Per-session minimum log level strings, least recently used first.
+        _max_levels: Most entries kept; the least recently used entry is evicted past it.
 
     Example::
 
@@ -644,6 +649,19 @@ class MCPLoggingHandler:
             )
         self._session_store = session_store
         self._levels: dict[str, str] = {}
+        store_cap = getattr(session_store, "max_sessions", None)
+        self._max_levels = store_cap if isinstance(store_cap, int) and store_cap > 0 else _DEFAULT_MAX_SESSIONS
+
+    def forget(self, session_id: str) -> None:
+        """Drop the stored log level for a session; does nothing when none is stored.
+
+        Args:
+            session_id: UUID4 string identifying the ended session.
+
+        Returns:
+            None
+        """
+        self._levels.pop(session_id, None)
 
     def set_level(self, session_id: str, level: str) -> None:
         """Set the minimum log level for a session.
@@ -660,7 +678,12 @@ class MCPLoggingHandler:
             MCPError: -32602 if level is not a recognised log level string.
         """
         normalised = _normalise_log_level(level)
+        self._levels.pop(session_id, None)
         self._levels[session_id] = normalised
+        while len(self._levels) > self._max_levels:
+            evicted = next(iter(self._levels))
+            del self._levels[evicted]
+            logger.debug("Evicted log level, session reverts to default: %s", log_tag(evicted))
 
     async def log_message(
         self,
@@ -691,7 +714,11 @@ class MCPLoggingHandler:
             MCPError: -32602 if level is not a recognised log level string.
         """
         normalised = _normalise_log_level(level)
-        min_level = self._levels.get(session_id, self._DEFAULT_LEVEL)
+        min_level = self._levels.get(session_id)
+        if min_level is None:
+            min_level = self._DEFAULT_LEVEL
+        else:
+            self._levels[session_id] = self._levels.pop(session_id)
         if not _log_level_enabled(normalised, min_level):
             return
         notification = _build_log_notification(normalised, logger, data)

@@ -289,7 +289,7 @@ def test_config_defaults_match_documented_values() -> None:
 
     assert (stateless.request_state_secret, stateless.request_state_ttl_seconds) == (None, 300)
     assert stateless.max_listen_streams_per_caller == 10
-    assert (telemetry.enabled, telemetry.extract_trace_context, telemetry.extract_baggage) == (True, True, False)
+    assert (telemetry.enabled, telemetry.extract_trace_context, telemetry.extract_baggage) == (True, False, False)
 
 
 @pytest.mark.unit
@@ -422,6 +422,14 @@ def test_telemetry_config_rejects_baggage_without_prerequisites(enabled: bool, e
 
 
 @pytest.mark.unit
+def test_telemetry_config_rejects_baggage_with_default_trace_context() -> None:
+    """Test TelemetryConfig raises ValueError for baggage alone, since trace context defaults off."""
+    message = "TelemetryConfig.extract_baggage=True requires extract_trace_context=True and enabled=True."
+    with pytest.raises(ValueError, match=re.escape(message)):
+        TelemetryConfig(extract_baggage=True)
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -429,7 +437,8 @@ def test_telemetry_config_rejects_baggage_without_prerequisites(enabled: bool, e
         {"enabled": False},
         {"extract_trace_context": False},
         {"enabled": False, "extract_trace_context": False},
-        {"extract_baggage": True},
+        {"extract_trace_context": True},
+        {"extract_trace_context": True, "extract_baggage": True},
     ],
 )
 def test_telemetry_config_accepts_consistent_settings(kwargs: dict[str, bool]) -> None:
@@ -437,7 +446,7 @@ def test_telemetry_config_accepts_consistent_settings(kwargs: dict[str, bool]) -
     config = TelemetryConfig(**kwargs)
 
     assert config.enabled is kwargs.get("enabled", True)
-    assert config.extract_trace_context is kwargs.get("extract_trace_context", True)
+    assert config.extract_trace_context is kwargs.get("extract_trace_context", False)
     assert config.extract_baggage is kwargs.get("extract_baggage", False)
 
 

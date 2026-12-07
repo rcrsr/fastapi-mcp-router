@@ -36,7 +36,22 @@ The router rejects a POST body over `max_body_bytes` (default 4 MiB) with HTTP 4
 
 Without an `auth_validator`, the router accepts only direct loopback peers, and any request with a `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, `X-Client-IP`, `Via`, `CF-Connecting-IP`, or `True-Client-IP` header counts as remote and gets 401. A proxy on the same host connects from loopback and a proxy that sends none of those headers looks local, so behind any proxy pass an `auth_validator` (see [Authentication](auth.md#auth-validator)).
 
-Both session stores also cap live sessions at 10,000 by default (`max_sessions`); size it for your traffic. `RedisSessionStore` enforces it with sorted-set commands (`ZADD`, `ZCARD`, `ZREMRANGEBYSCORE`, `ZREM`): allow them for the Redis ACL user, or pass `max_sessions=None` and `max_sessions_per_caller=None` (the store sends these commands when either is not `None`); otherwise every `initialize` returns `-32603`. Both stores also limit each caller to `max(1, max_sessions // 10)` live sessions by default (1,000 at the default; `max_sessions_per_caller=None` opts out). An explicit `max_sessions_per_caller` that is not below `max_sessions` (default 10,000) raises `ValueError` at construction in both stores. With `RedisSessionStore` the per-caller limit keeps one sorted set per owner under `mcp:session-owner:*`, so an ACL that restricts key patterns must allow `mcp:session-owner:*` as well. Rolling deploy: while old and new workers share one Redis, old workers do not write owner sets, so the new workers may over-count or under-count a caller for at most one TTL. On downgrade the owner keys are orphaned and expire within one TTL.
+Both session stores also cap live sessions at 10,000 by default (`max_sessions`); size it for your traffic. `RedisSessionStore` enforces it with sorted-set commands; see [Redis ACL](#redis-acl) for the commands to allow, or pass `max_sessions=None` and `max_sessions_per_caller=None`. Both stores also limit each caller to `max(1, max_sessions // 10)` live sessions by default (1,000 at the default; `max_sessions_per_caller=None` opts out). An explicit `max_sessions_per_caller` that is not below `max_sessions` (default 10,000) raises `ValueError` at construction in both stores. Rolling deploy: while old and new workers share one Redis, old workers do not write owner sets, so the new workers may over-count or under-count a caller for at most one TTL. On downgrade the owner keys are orphaned and expire within one TTL.
+
+## Redis ACL
+
+`RedisSessionStore` uses these keys; an ACL that restricts key patterns must allow each:
+
+- `mcp:session:*`: session records.
+- `mcp:queue:*`: message queues.
+- `mcp:session-index`: sorted set of live sessions, used when `max_sessions` is not `None`.
+- `mcp:session-owner:*`: one sorted set per owner, used when `max_sessions_per_caller` is not `None`.
+
+It sends these commands: `GET`, `SET` (with `EX`), `EXPIRE`, `DEL`, `LRANGE`, `MGET`, `SCAN`, `MULTI`/`EXEC`, and `EVAL` (the `@scripting` category). When `max_sessions` or `max_sessions_per_caller` is not `None`, it also sends `ZADD`, `ZCARD`, `ZREMRANGEBYSCORE`, and `ZREM`; an ACL that blocks them needs both set to `None`.
+
+Redis checks the commands a script runs against the user's ACL. The queue script runs `LLEN`, `LPUSH`, and `EXPIRE` only, on its one key `mcp:queue:{id}`.
+
+A denied command raises `MCPError(-32603)` from the store method. `initialize` fails when `create()` or `update()` is denied, and `enqueue_message` fails without `EVAL`.
 
 ## Graceful Shutdown
 
@@ -89,9 +104,9 @@ The library emits one span per `tools/call` invocation and increments a `mcp.ser
 | `mcp.tool.name` | Tool name if registered and at most 128 characters, otherwise `unknown`; the span name `mcp tools/call <name>` follows the same rule |
 | `error.type` | Exception class name (on error only) |
 
-A `tools/call` request that carries `traceparent` or `tracestate` string values in `params._meta` has that trace context extracted and used as the parent of the tool span, so client traces continue through the server. Missing or non-string values are ignored. Extraction is a no-op when `TelemetryConfig(enabled=False)` or `opentelemetry-api` is not installed.
+With `TelemetryConfig(extract_trace_context=True)`, a `tools/call` request that carries `traceparent` or `tracestate` string values in `params._meta` has that trace context extracted and used as the parent of the tool span, so client traces continue through the server. Missing or non-string values are ignored. Extraction is a no-op when `TelemetryConfig(enabled=False)` or `opentelemetry-api` is not installed.
 
-These values come from the client and are trusted by default: a client can choose the trace id and sampling flag of your spans. Pass `telemetry=TelemetryConfig(extract_trace_context=False)` to ignore them for untrusted clients. `baggage` is not extracted unless you also set `extract_baggage=True` in `TelemetryConfig`, because it propagates to downstream services. `TelemetryConfig` raises `ValueError` if `extract_baggage=True` is combined with `extract_trace_context=False` or `enabled=False`.
+These values come from the client, so extraction is off by default: with the default, a client cannot choose the trace id or sampling flag of your spans. Pass `telemetry=TelemetryConfig(extract_trace_context=True)` to continue client traces for trusted clients. `baggage` is not extracted unless you also set `extract_baggage=True` in `TelemetryConfig`, because it propagates to downstream services. `TelemetryConfig` raises `ValueError` if `extract_baggage=True` is combined with `extract_trace_context=False` (the default) or `enabled=False`.
 
 When `opentelemetry-instrumentation-fastapi` creates an HTTP span, MCP spans nest under it automatically via OTel context propagation.
 

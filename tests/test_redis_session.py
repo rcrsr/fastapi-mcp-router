@@ -10,15 +10,17 @@ import hashlib
 import json
 import logging
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
+import fakeredis
 import httpx2
 import pytest
 from fastapi import FastAPI
 
 from fastapi_mcp_router import MCPRouter
 from fastapi_mcp_router.exceptions import MCPError
-from fastapi_mcp_router.session_store import _UNSET, RedisSessionStore, Session
+from fastapi_mcp_router.session_store import _QUEUE_MAX, _UNSET, RedisSessionStore, Session
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -28,10 +30,14 @@ from fastapi_mcp_router.session_store import _UNSET, RedisSessionStore, Session
 def _make_redis_mock() -> MagicMock:
     """Build a MagicMock that mimics the redis.asyncio.Redis interface.
 
-    All awaitable methods (set, get, expire, delete, llen, lpush, lrange)
-    are AsyncMock instances. The pipeline() method returns a synchronous
-    MagicMock with lrange/delete as regular mocks (they add to a pipeline,
-    not awaited) and execute as an AsyncMock.
+    Three groups of mocks:
+    - Awaited client methods the store calls: get, delete, eval, mget, zcard,
+      zremrangebyscore, zrem.
+    - Pipeline methods: pipeline() returns a synchronous MagicMock whose
+      methods only queue commands (not awaited); execute is the AsyncMock.
+    - Guard-only AsyncMocks: set, expire, llen, lpush. The store must not call
+      them; tests assert they stay uncalled as provenance checks that the store
+      sends no direct SET/EXPIRE and no old LLEN/LPUSH path.
     """
     redis = MagicMock()
     redis.set = AsyncMock(return_value=True)
@@ -40,9 +46,8 @@ def _make_redis_mock() -> MagicMock:
     redis.delete = AsyncMock(return_value=1)
     redis.llen = AsyncMock(return_value=0)
     redis.lpush = AsyncMock(return_value=1)
-    redis.lrange = AsyncMock(return_value=[])
+    redis.eval = AsyncMock(return_value=1)
     redis.mget = AsyncMock(return_value=[])
-    redis.zadd = AsyncMock(return_value=1)
     redis.zcard = AsyncMock(return_value=0)
     redis.zremrangebyscore = AsyncMock(return_value=0)
     redis.zrem = AsyncMock(return_value=1)
@@ -56,7 +61,7 @@ def _make_redis_mock() -> MagicMock:
     pipe.zremrangebyscore = MagicMock()
     pipe.zcard = MagicMock()
     pipe.zrem = MagicMock()
-    pipe.execute = AsyncMock(return_value=[[], 0])
+    pipe.execute = AsyncMock(return_value=[True, 1, True, 1, True])
     redis.pipeline = MagicMock(return_value=pipe)
 
     return redis
@@ -155,7 +160,8 @@ async def test_create_stores_session_in_redis():
     pipe = _pipe(redis_mock)
     pipe.set.assert_called_once()
     assert pipe.set.call_args[0][0] == expected_key
-    pipe.expire.assert_called_once_with(expected_key, 7200)
+    assert pipe.set.call_args.kwargs == {"ex": 7200}
+    assert not call_args_has(pipe.expire.call_args_list, (expected_key, 7200))
     pipe.execute.assert_awaited_once()
     redis_mock.set.assert_not_awaited()
 
@@ -209,18 +215,40 @@ async def test_get_returns_none_when_key_absent():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_get_refreshes_last_activity_in_redis():
-    """get() re-persists the session with updated last_activity (AC-71)."""
+async def test_get_never_rewrites_session():
+    """get() refreshes the TTL with EXPIRE and never rewrites the stored value."""
     store, redis_mock = _make_store(max_sessions_per_caller=None)
     session = _make_session()
     redis_mock.get = AsyncMock(return_value=_serialize_session(store, session).encode())
 
-    await store.get(session.session_id)
+    result = await store.get(session.session_id)
 
     pipe = _pipe(redis_mock)
-    assert pipe.set.call_count == 1
-    assert pipe.expire.call_count == 1
+    pipe.set.assert_not_called()
+    pipe.expire.assert_called_once_with(f"mcp:session:{session.session_id}", 7200)
     assert pipe.execute.await_count == 1
+    assert result is not None
+    assert abs((datetime.now(UTC) - result.last_activity).total_seconds()) < 5
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_after_concurrent_delete_returns_none_without_resurrecting():
+    """When EXPIRE reports the key gone, get() removes index and owner entries and returns None."""
+    store, redis_mock = _make_store()
+    session = _owned_session("alice", "sid-gone")
+    redis_mock.get = AsyncMock(return_value=store._serialize(session).encode())
+    pipe = _pipe(redis_mock)
+    pipe.execute.side_effect = [[0, 1, 1, True], [1, 1]]
+
+    result = await store.get("sid-gone")
+
+    assert result is None
+    pipe.set.assert_not_called()
+    redis_mock.set.assert_not_awaited()
+    zrems = {c.args for c in pipe.zrem.call_args_list}
+    assert (store._index_key(), "sid-gone") in zrems
+    assert (_owner_key("alice"), "sid-gone") in zrems
 
 
 # ---------------------------------------------------------------------------
@@ -230,8 +258,8 @@ async def test_get_refreshes_last_activity_in_redis():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_update_calls_set_and_expire():
-    """update() persists the session JSON and refreshes the TTL (AC-71)."""
+async def test_update_calls_set_with_ex():
+    """update() persists the session JSON with the TTL in one SET."""
     store, redis_mock = _make_store(max_sessions_per_caller=None)
     session = _make_session()
 
@@ -241,7 +269,8 @@ async def test_update_calls_set_and_expire():
     pipe = _pipe(redis_mock)
     pipe.set.assert_called_once()
     assert pipe.set.call_args[0][0] == expected_key
-    pipe.expire.assert_called_once_with(expected_key, 7200)
+    assert pipe.set.call_args.kwargs == {"ex": 7200}
+    assert not call_args_has(pipe.expire.call_args_list, (expected_key, 7200))
 
 
 @pytest.mark.unit
@@ -286,41 +315,88 @@ async def test_delete_calls_redis_delete_with_both_keys():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_enqueue_message_calls_lpush_when_queue_not_full():
-    """enqueue_message() calls lpush when queue length is below 1000 (AC-71)."""
+async def test_enqueue_message_runs_one_capped_push_script():
+    """enqueue_message() issues one EVAL on the queue key and no separate commands."""
     store, redis_mock = _make_store()
-    redis_mock.llen = AsyncMock(return_value=0)
 
     message = {"method": "ping"}
     await store.enqueue_message("sess-1", message)
 
-    redis_mock.lpush.assert_called_once_with("mcp:queue:sess-1", json.dumps(message))
-    redis_mock.expire.assert_called_once_with("mcp:queue:sess-1", 7200)
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_enqueue_message_drops_when_queue_at_1000():
-    """enqueue_message() silently drops the message when queue holds 1000 items (AC-71)."""
-    store, redis_mock = _make_store()
-    redis_mock.llen = AsyncMock(return_value=1000)
-
-    await store.enqueue_message("sess-1", {"method": "ping"})
-
+    redis_mock.eval.assert_awaited_once()
+    args = redis_mock.eval.await_args.args
+    assert isinstance(args[0], str)
+    assert args[1:] == (1, "mcp:queue:sess-1", json.dumps(message), 1000, 7200)
+    redis_mock.llen.assert_not_called()
     redis_mock.lpush.assert_not_called()
+    redis_mock.expire.assert_not_called()
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_enqueue_message_checks_length_before_push():
-    """enqueue_message() reads llen before deciding to lpush (AC-71)."""
+async def test_enqueue_message_script_caps_queue_in_redis_semantics(caplog: pytest.LogCaptureFixture):
+    """Running the capped-push script on a Lua-capable Redis keeps 1,000 messages and reports the drop."""
+    redis_client = fakeredis.FakeAsyncRedis(decode_responses=True)
+    with patch("fastapi_mcp_router.session_store._aioredis_runtime", new=object()):
+        store = RedisSessionStore(redis_client=redis_client, ttl_seconds=7200)
+
+    for index in range(_QUEUE_MAX):
+        await store.enqueue_message("sess-1", {"n": index})
+    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.session"):
+        await store.enqueue_message("sess-1", {"n": _QUEUE_MAX})
+
+    assert await redis_client.llen("mcp:queue:sess-1") == _QUEUE_MAX
+    assert "Message queue full" in caplog.text
+    assert 0 < await redis_client.ttl("mcp:queue:sess-1") <= 7200
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_enqueue_message_script_guards_push_and_expire_with_call_argv():
+    """The capped-push script text is pinned together with the eval argument order.
+
+    Exact line equality pins: strict ``<`` against the cap, ARGV indexes bound
+    to the call's argument order (message, cap, ttl), EXPIRE inside the guard,
+    LPUSH only inside the guard, 1 returned when pushed and 0 when dropped, and
+    only key KEYS[1] touched.
+    """
     store, redis_mock = _make_store()
-    redis_mock.llen = AsyncMock(return_value=999)
+    message = {"method": "ping"}
 
-    await store.enqueue_message("sess-1", {"method": "ping"})
+    await store.enqueue_message("sess-1", message)
 
-    redis_mock.llen.assert_called_once_with("mcp:queue:sess-1")
-    redis_mock.lpush.assert_called_once()
+    script, numkeys, *rest = redis_mock.eval.await_args.args
+    assert numkeys == 1
+    assert rest[:1] == ["mcp:queue:sess-1"]
+    argv = rest[1:]
+    assert len(set(argv)) == len(argv)
+    msg_arg = f"ARGV[{argv.index(json.dumps(message)) + 1}]"
+    cap_arg = f"ARGV[{argv.index(_QUEUE_MAX) + 1}]"
+    ttl_arg = f"ARGV[{argv.index(7200) + 1}]"
+    lines = [" ".join(line.split()) for line in script.splitlines() if line.strip()]
+    assert lines == [
+        f"if redis.call('LLEN', KEYS[1]) < tonumber({cap_arg}) then",
+        f"redis.call('LPUSH', KEYS[1], {msg_arg})",
+        f"redis.call('EXPIRE', KEYS[1], tonumber({ttl_arg}))",
+        "return 1",
+        "end",
+        "return 0",
+    ]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_enqueue_message_logs_drop_when_script_refuses(caplog: pytest.LogCaptureFixture):
+    """enqueue_message() logs the drop and issues nothing further when the script returns 0."""
+    store, redis_mock = _make_store()
+    redis_mock.eval = AsyncMock(return_value=0)
+
+    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.session"):
+        await store.enqueue_message("sess-1", {"method": "ping"})
+
+    assert "Message queue full for session" in caplog.text
+    redis_mock.eval.assert_awaited_once()
+    redis_mock.lpush.assert_not_called()
+    redis_mock.expire.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -626,7 +702,7 @@ def _arrange_failure(
             redis_mock.delete = AsyncMock(side_effect=failure)
             return (lambda: store.delete("sess-1")), failure
         case "enqueue":
-            redis_mock.llen = AsyncMock(side_effect=failure)
+            redis_mock.eval = AsyncMock(side_effect=failure)
             return (lambda: store.enqueue_message("sess-1", {"method": "ping"})), failure
         case "dequeue_exhausted":
             redis_mock.pipeline.return_value.execute = AsyncMock(side_effect=failure)
@@ -723,8 +799,8 @@ def test_deserialize_record_without_owner_gives_none():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_get_resaves_session_with_owner_kept():
-    """get() re-persists the session without erasing its owner."""
+async def test_get_keeps_owner_and_writes_nothing():
+    """get() returns the owner and writes no session value."""
     store, redis_mock = _make_store()
     session = _make_session()
     session.owner = "x"
@@ -734,7 +810,7 @@ async def test_get_resaves_session_with_owner_kept():
 
     assert loaded is not None
     assert loaded.owner == "x"
-    assert json.loads(_pipe(redis_mock).set.call_args[0][1])["owner"] == "x"
+    _pipe(redis_mock).set.assert_not_called()
 
 
 @pytest.mark.unit
@@ -776,7 +852,7 @@ async def test_create_below_cap_prunes_counts_sets_then_indexes_with_ttl_score()
     store, redis_mock = _make_store(ttl_seconds=100, max_sessions=2)
     order: list[str] = []
     redis_mock.zremrangebyscore.side_effect = lambda *a, **k: order.append("zremrangebyscore")
-    for name in ("set", "expire", "zadd"):
+    for name in ("set", "zadd"):
         getattr(_pipe(redis_mock), name).side_effect = lambda *a, _n=name, **k: order.append(_n)
     _pipe(redis_mock).execute.side_effect = lambda *a, **k: order.append("execute")
 
@@ -789,7 +865,7 @@ async def test_create_below_cap_prunes_counts_sets_then_indexes_with_ttl_score()
     with patch("fastapi_mcp_router.session_store.time.time", return_value=1000.0):
         session = await store.create("2025-06-18", {}, {})
 
-    assert order == ["zremrangebyscore", "zcard", "set", "expire", "zadd", "execute"]
+    assert order == ["zremrangebyscore", "zcard", "set", "zadd", "execute"]
     index_key = _pipe(redis_mock).zadd.call_args.args[0]
     assert redis_mock.zremrangebyscore.await_args.args == (index_key, "-inf", 1000.0)
     assert _pipe(redis_mock).zadd.call_args.args == (index_key, {session.session_id: 1100.0})
@@ -829,6 +905,7 @@ async def test_get_rescores_index_after_expire_at_patched_time():
     session, serialized = _make_old_serialized_session(store)
     redis_mock.get.return_value = serialized
     order = _record_call_order(redis_mock, ("set", "expire", "zadd"))
+    _pipe(redis_mock).execute.return_value = [True, 1]
 
     with patch("fastapi_mcp_router.session_store.time.time", return_value=2000.0):
         await store.get(session.session_id)
@@ -849,7 +926,7 @@ async def test_update_rescores_index_after_expire_at_patched_time():
         await store.update(session)
 
     _pipe(redis_mock).zadd.assert_called_once_with(store._index_key(), {session.session_id: 2100.0})
-    assert order.index("expire") < order.index("zadd")
+    assert order.index("set") < order.index("zadd")
 
 
 @pytest.mark.unit
@@ -950,8 +1027,8 @@ def _owner_calls(mock_calls: list) -> list:
 
 
 def _bind_results(added: int, count: int) -> list[object]:
-    """Pipeline results for update() with the default index: set, expire, index zadd, then owner commands."""
-    return [True, True, 1, 0, added, count, True]
+    """Pipeline results for update() with the default index: set, index zadd, then owner commands."""
+    return [True, 1, 0, added, count, True]
 
 
 @pytest.mark.unit
@@ -1053,7 +1130,7 @@ async def test_update_binding_pipelines_are_transactional():
     assert redis_mock.pipeline.call_args_list == [call(), call()]
     names = [c[0] for c in pipe.mock_calls]
     bind = names[: names.index("execute")]
-    assert bind == ["set", "expire", "zadd", "zremrangebyscore", "zadd", "zcard", "expire"]
+    assert bind == ["set", "zadd", "zremrangebyscore", "zadd", "zcard", "expire"]
 
 
 @pytest.mark.unit
@@ -1075,7 +1152,7 @@ async def test_update_refuses_over_limit_without_max_sessions():
     """Without the index, the shorter pipeline still refuses and cleanup skips the index."""
     store, redis_mock = _make_store(max_sessions=None, max_sessions_per_caller=3)
     pipe = _pipe(redis_mock)
-    pipe.execute.side_effect = [[True, True, 0, 1, 4, True], [1, 1]]
+    pipe.execute.side_effect = [[True, 0, 1, 4, True], [1, 1]]
 
     with pytest.raises(MCPError) as excinfo:
         await store.update(_owned_session("alice", "sid-5"))
@@ -1090,7 +1167,7 @@ async def test_update_accepts_at_limit_without_max_sessions():
     """Without the index, a binding at exactly the limit is accepted."""
     store, redis_mock = _make_store(max_sessions=None, max_sessions_per_caller=3)
     pipe = _pipe(redis_mock)
-    pipe.execute.return_value = [True, True, 0, 1, 3, True]
+    pipe.execute.return_value = [True, 0, 1, 3, True]
 
     await store.update(_owned_session("alice"))
 

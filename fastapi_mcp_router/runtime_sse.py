@@ -19,6 +19,7 @@ from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.runtime_base import _RuntimeBase
 from fastapi_mcp_router.session_store import SessionStore, _session_refresh_seconds
 from fastapi_mcp_router.stateless import _SUPPORTED_PROTOCOL_VERSIONS, _is_stateless_request
+from fastapi_mcp_router.streams import _CleanupStreamingResponse
 from fastapi_mcp_router.telemetry import log_tag
 from fastapi_mcp_router.types import McpSessionData, SessionCreator, SessionGetter, _format_owner
 
@@ -327,15 +328,33 @@ class _SseRuntime(_RuntimeBase):
                     "error_description": "Mcp-Session-Id header required. Call POST initialize first.",
                 },
             )
+        caller = _caller_identity(request, api_key, bearer_token)
         store_session = await store.peek(session_id_hdr)
-        if store_session is not None and _session_owner_mismatch(
-            store_session, _caller_identity(request, api_key, bearer_token)
-        ):
+        if store_session is not None and _session_owner_mismatch(store_session, caller):
             logger.warning("Session owner mismatch on GET: %s", log_tag(session_id_hdr))
             store_session = None
+        reserved = False
         if store_session is not None:
-            store_session = await store.get(session_id_hdr)
+            # Refuse before store.get so a refused request does not extend the session.
+            # No await between the check and the reservation, so concurrent opens cannot overshoot.
+            if not self._reserve_listen_slot(caller):
+                logger.warning("Too many open streams for caller on GET: %s", log_tag(session_id_hdr))
+                return JSONResponse(
+                    status_code=429,
+                    content={
+                        "error": "too_many_streams",
+                        "error_description": "Too many open streams for this caller",
+                    },
+                )
+            reserved = True
+            try:
+                store_session = await store.get(session_id_hdr)
+            except BaseException:
+                self._release_listen_slot(caller)
+                raise
         if store_session is None:
+            if reserved:
+                self._release_listen_slot(caller)
             logger.warning("Session not found in store: %s", log_tag(session_id_hdr))
             return JSONResponse(
                 status_code=404,
@@ -347,9 +366,9 @@ class _SseRuntime(_RuntimeBase):
             )
         store_sid = store_session.session_id
         last_event_id = _parse_last_event_id(request.headers.get("Last-Event-ID"))
-        return StreamingResponse(
+        return _CleanupStreamingResponse(
             self._store_event_stream(store, store_sid, last_event_id),
-            media_type="text/event-stream",
+            on_close=lambda: self._release_listen_slot(caller),
             headers={
                 "Mcp-Session-Id": store_sid,
                 "Cache-Control": "no-cache",
@@ -688,5 +707,7 @@ class _SseRuntime(_RuntimeBase):
         if found is None:
             return JSONResponse(status_code=404, content={"error": "session_not_found"})
         await self.session_store.delete(session_id_hdr)
+        if self._logging_handler is not None:
+            self._logging_handler.forget(session_id_hdr)
         logger.info("Session deleted: %s", log_tag(session_id_hdr))
         return Response(status_code=204)
