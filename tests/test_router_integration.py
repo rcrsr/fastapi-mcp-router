@@ -246,6 +246,34 @@ async def test_initialize_params_version_is_stored_on_session():
 
 
 @pytest.mark.integration
+def test_tools_list_after_params_version_initialize_keeps_output_schema():
+    """A header-less tools/list on a session negotiated from params keeps 2025-11-25 output, such as outputSchema."""
+    registry = MCPToolRegistry()
+
+    @registry.tool(output_schema={"type": "object", "properties": {"score": {"type": "number"}}})
+    async def score() -> dict:
+        """Return a score."""
+        return {"score": 1.0}
+
+    app = FastAPI()
+    app.include_router(create_mcp_router(registry, session_store=InMemorySessionStore()), prefix="/mcp")
+    stateful_client = TestClient(app)
+    init = make_jsonrpc_request(method="initialize", params={"protocolVersion": "2025-11-25"})
+    init_response = stateful_client.post("/mcp", json=init, headers={"X-API-Key": "test-api-key"})
+    session_id = init_response.headers["Mcp-Session-Id"]
+
+    response = stateful_client.post(
+        "/mcp",
+        json=make_jsonrpc_request(method="tools/list", params={}, request_id=2),
+        headers={"X-API-Key": "test-api-key", "Mcp-Session-Id": session_id},
+    )
+
+    assert response.status_code == 200
+    tools = response.json()["result"]["tools"]
+    assert tools[0]["outputSchema"] == {"type": "object", "properties": {"score": {"type": "number"}}}
+
+
+@pytest.mark.integration
 def test_initialize_server_info(client: TestClient):
     """Test response contains serverInfo with name and version."""
     request = make_jsonrpc_request(method="initialize", params={})
