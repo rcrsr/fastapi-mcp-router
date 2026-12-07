@@ -13,8 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **BREAKING: owner combines OAuth client id and connection id:** When a caller has both a non-empty `oauth_client_id` and `connection_id`, the owner is now `oauth+conn:{n}:{oauth_client_id}:{connection_id}` (`{n}` is the length of `oauth_client_id` in code points) instead of `oauth:{oauth_client_id}`, so users of one OAuth client no longer share sessions, tasks, or limits. A caller with one id keeps `oauth:{id}` or `conn:{id}`; a caller with neither stays anonymous. Migration: affects only validators or middleware that set both ids. Built-in stores: sessions created before the upgrade get 404 on POST, GET, and DELETE, tasks get `-32602` "Unknown task", and in-flight `requestState` retries get `-32602` within the request-state TTL; clients re-initialize or re-call. Callback sessions keep working because the owner is derived from the stored ids, provided `session_creator` persists both ids; a creator that stores only `oauth_client_id` now fails closed with 500 on creation. `RedisSessionStore`: `mcp:session-owner:{sha256(old owner)}` sets and old `mcp:session:*` records are orphaned and expire after `ttl_seconds`; per-pair counts start at zero. Custom `SessionStore` and `TaskStore` classes that persist the owner have the same stale records, and a fixed-width owner column must hold the longer string (87 characters for two UUIDs, unbounded for app-chosen ids). Each pair now has its own `max_sessions_per_caller`, `TaskConfig.max_per_caller`, and listen-stream count. A `connection_id` that changes per token now loses the session on refresh: make it a stable per-user value or leave it unset. During a rolling deploy, workers that share a store disagree on the owner until all are upgraded. The "Creating new session for ..." log line now labels these callers `oauth_client+connection` and carries a new tag. ([#95](https://github.com/rcrsr/fastapi-mcp-router/issues/95), [#97](https://github.com/rcrsr/fastapi-mcp-router/pull/97))
+- **BREAKING: combined owner for OAuth callers:** A caller with both `oauth_client_id` and `connection_id` now has owner `oauth+conn:{n}:{oauth_client_id}:{connection_id}` instead of `oauth:{oauth_client_id}`. Existing sessions return 404 and tasks return `-32602`, so clients re-initialize. Migration: make `connection_id` a stable per-user value or leave it unset, and have `session_creator` persist both ids. ([#95](https://github.com/rcrsr/fastapi-mcp-router/issues/95), [#97](https://github.com/rcrsr/fastapi-mcp-router/pull/97))
 - **Development tooling:** CI now also tests daily and per PR against the newest FastAPI and Starlette. ([#90](https://github.com/rcrsr/fastapi-mcp-router/pull/90))
+
+### Fixed
+
+- **`initialize` negotiates from `params.protocolVersion`:** On the legacy path, a non-empty string `params.protocolVersion` now wins over the `MCP-Protocol-Version` header and is clamped to a supported version, so clients that send it only in the body get the version they asked for. A non-string value returns `-32602`. Such clients now see newer-version output, such as `outputSchema`. ([#91](https://github.com/rcrsr/fastapi-mcp-router/issues/91), [#98](https://github.com/rcrsr/fastapi-mcp-router/pull/98))
 
 ## [0.7.0] - 2026-12-06
 
@@ -69,6 +73,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **BREAKING: `max_sessions_per_caller` defaults to `max(1, max_sessions // 10)`:** `InMemorySessionStore` and `RedisSessionStore` now reject a caller's session binding with `-32000` ("Too many active sessions for this caller") after 1,000 live sessions per owner with the default `max_sessions` (`None` when `max_sessions` is `None`). Anonymous callers share one bucket, and all users of one OAuth client share one limit, because the owner is `oauth:{id}`. `RedisSessionStore` keeps the per-owner sets in `mcp:session-owner:*` keys; a Redis ACL that restricts key patterns must allow `mcp:session-owner:*`, and the sorted-set commands must be allowed, or every request returns `-32603` until you allow them or pass `max_sessions=None` (the per-caller default then becomes `None`; an explicit `max_sessions_per_caller` must also be `None`). Migration: pass `max_sessions_per_caller=<larger>` or `max_sessions_per_caller=None` for the previous behavior. ([#74](https://github.com/rcrsr/fastapi-mcp-router/pull/74))
 - **Test suite audit:** Removes 261 redundant test functions (1939 to 1727 collected tests) and fixes 9 that could not fail; coverage stays at 96.04%. ([#71](https://github.com/rcrsr/fastapi-mcp-router/pull/71))
 
+### Fixed
+
+- **Non-owner requests no longer refresh another caller's session:** GET, POST, DELETE, and client replies now look the session up with `peek()` and refresh it only after the owner check passes, so a different caller can no longer keep a session alive while receiving 404. ([#68](https://github.com/rcrsr/fastapi-mcp-router/pull/68))
+- **Empty port in Origin:** An `Origin` or `allowed_origins` entry ending in `:` (for example `http://localhost:`) is now rejected as malformed instead of being treated as the default port, and the rejection log truncates the value. ([#68](https://github.com/rcrsr/fastapi-mcp-router/pull/68))
+- **Open legacy stream keeps its session alive:** An open legacy GET stream now refreshes its session at least every `min(30 s, ttl_seconds/2)`, for both stores, so the `create()` sweep or Redis key TTL no longer expires an idle-but-connected session. The stream ends when its session is gone. A streamed `tools/call` POST refreshes its session the same way while it runs. ([#68](https://github.com/rcrsr/fastapi-mcp-router/pull/68))
+- **Expired sessions in `InMemorySessionStore`:** The store no longer keeps expired sessions that are never read again; `create()` sweeps them at most once per `ttl_seconds`. ([#68](https://github.com/rcrsr/fastapi-mcp-router/pull/68))
+
 ### Security
 
 - **ReDoS in resource URI templates:** A `{name}` placeholder now matches one path segment and URIs are capped at 2,048 characters, closing quadratic regex backtracking on crafted URIs. ([#72](https://github.com/rcrsr/fastapi-mcp-router/pull/72))
@@ -77,13 +88,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Session stores unbounded by default:** Both stores cap live sessions at 10,000, and `clientInfo` plus `capabilities` are capped at 16,384 bytes, so unauthenticated `initialize` floods can no longer grow memory or Redis without limit. ([#73](https://github.com/rcrsr/fastapi-mcp-router/pull/73))
 - **Presence-only authentication without `auth_validator`:** Any non-empty `X-API-Key` or Bearer header no longer authenticates a remote client; only direct loopback clients are accepted until `auth_validator` is set. ([#73](https://github.com/rcrsr/fastapi-mcp-router/pull/73))
 - **Callback sessions failed open without an owner:** A callback-created session that is not bound to its creator is now refused with HTTP 500, an unbound session serves only anonymous callers, and `McpSessionData.owner` is derived from the ids so it cannot be forgotten. ([#73](https://github.com/rcrsr/fastapi-mcp-router/pull/73))
-
-### Fixed
-
-- **Non-owner requests no longer refresh another caller's session:** GET, POST, DELETE, and client replies now look the session up with `peek()` and refresh it only after the owner check passes, so a different caller can no longer keep a session alive while receiving 404. ([#68](https://github.com/rcrsr/fastapi-mcp-router/pull/68))
-- **Empty port in Origin:** An `Origin` or `allowed_origins` entry ending in `:` (for example `http://localhost:`) is now rejected as malformed instead of being treated as the default port, and the rejection log truncates the value. ([#68](https://github.com/rcrsr/fastapi-mcp-router/pull/68))
-- **Open legacy stream keeps its session alive:** An open legacy GET stream now refreshes its session at least every `min(30 s, ttl_seconds/2)`, for both stores, so the `create()` sweep or Redis key TTL no longer expires an idle-but-connected session. The stream ends when its session is gone. A streamed `tools/call` POST refreshes its session the same way while it runs. ([#68](https://github.com/rcrsr/fastapi-mcp-router/pull/68))
-- **Expired sessions in `InMemorySessionStore`:** The store no longer keeps expired sessions that are never read again; `create()` sweeps them at most once per `ttl_seconds`. ([#68](https://github.com/rcrsr/fastapi-mcp-router/pull/68))
 
 ## [0.5.0] - 2026-12-03
 
@@ -151,6 +155,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **BREAKING: expired tasks no longer send `cancelled`:** A task that reaches the end of its lifetime while running is dropped from the store and its handler cancelled, but no `notifications/tasks` `cancelled` update is sent for it. ([#45](https://github.com/rcrsr/fastapi-mcp-router/pull/45))
 - **`AuthValidator` result type:** Validator results are typed `object` instead of `Any`; indexing them needs a cast. ([#59](https://github.com/rcrsr/fastapi-mcp-router/pull/59))
 
+### Removed
+
+- **BREAKING: `stateful` removed from `create_mcp_router()` and `MCPRouter`:** Passing `session_store` selects stateful mode. Migration: delete `stateful=True` from the call. ([#54](https://github.com/rcrsr/fastapi-mcp-router/pull/54))
+- **BREAKING: Client-to-server `elicitation/create` branch and `SamplingRequest`, `SamplingResponse`, `ElicitationRequest`, `ElicitationResponse`:** The inbound `elicitation/create` dispatch and these four types in `fastapi_mcp_router.types` are removed. Submodule imports of them break. ([#33](https://github.com/rcrsr/fastapi-mcp-router/pull/33))
+- **BREAKING (submodule imports only):** `LogLevel`, `CompletionRef`, `CompletionArgument`, `CompletionResult` removed from `fastapi_mcp_router.types`. They were never exported or used; `completion/complete` handlers return plain dicts. ([#33](https://github.com/rcrsr/fastapi-mcp-router/pull/33))
+
 ### Fixed
 
 - **Quickstart 401:** The quickstart curl requests and MCP Inspector setup send an `X-API-Key` header. Without an `auth_validator` the router requires an `X-API-Key` or Bearer header, which the quickstart omitted. ([#61](https://github.com/rcrsr/fastapi-mcp-router/pull/61))
@@ -171,12 +181,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`progressToken` keeps its type:** An explicit `progressToken` is echoed in progress notifications with its original JSON type (string or integer). ([#33](https://github.com/rcrsr/fastapi-mcp-router/pull/33))
 - **`shutdown_event` across event loops:** A caller-supplied `shutdown_event` is no longer bound to the event loop of the first request. ([#45](https://github.com/rcrsr/fastapi-mcp-router/pull/45))
 
-### Removed
-
-- **BREAKING: `stateful` removed from `create_mcp_router()` and `MCPRouter`:** Passing `session_store` selects stateful mode. Migration: delete `stateful=True` from the call. ([#54](https://github.com/rcrsr/fastapi-mcp-router/pull/54))
-- **BREAKING: Client-to-server `elicitation/create` branch and `SamplingRequest`, `SamplingResponse`, `ElicitationRequest`, `ElicitationResponse`:** The inbound `elicitation/create` dispatch and these four types in `fastapi_mcp_router.types` are removed. Submodule imports of them break. ([#33](https://github.com/rcrsr/fastapi-mcp-router/pull/33))
-- **BREAKING (submodule imports only):** `LogLevel`, `CompletionRef`, `CompletionArgument`, `CompletionResult` removed from `fastapi_mcp_router.types`. They were never exported or used; `completion/complete` handlers return plain dicts. ([#33](https://github.com/rcrsr/fastapi-mcp-router/pull/33))
-
 ## [0.4.0] - 2026-09-08
 
 ### Added
@@ -195,10 +199,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`Icon` on all four carriers:** The `@tool`, `@resource`, and `@prompt` decorators accept `icons=[{"src": ..., "mimeType": ...}]`, and resource templates carry them too. Icons are validated at registration time against an HTTPS/`data:` scheme allowlist and an image MIME allowlist, and SVG sources are scanned for executable content across raw, percent-encoded, and base64 representations. This is a best-effort blocklist, not a sanitizer — apply CSP `script-src 'none'` or DOMPurify when rendering icons in a browser. ([#12](https://github.com/rcrsr/fastapi-mcp-router/pull/12))
 - **Release SOP:** Release procedures for version management, changelog, branching, and PyPI publishing. ([#13](https://github.com/rcrsr/fastapi-mcp-router/pull/13))
 
-### Fixed
-
-- **Prompt text content on the wire:** `prompts/get` now wraps a handler's `str` content as a `{"type": "text", "text": ...}` block as the spec requires, instead of forwarding a bare string that spec-strict clients rejected. Dict content blocks are forwarded unchanged. Surfaced by the `prompts-get-simple` conformance scenario. ([#14](https://github.com/rcrsr/fastapi-mcp-router/pull/14))
-
 ### Changed
 
 - **BREAKING:** Pagination on `tools/list`, `resources/list`, `prompts/list`, and `resources/templates/list` caps each page at 100 items regardless of the negotiated protocol version. Existing 0.3.1 clients that negotiate `2025-03-26` or `2025-06-18` and don't send `cursor` now silently receive only the first 100 items instead of the full list, because those revisions predate `nextCursor`; such clients must be updated to follow `nextCursor` to retrieve items beyond the first page. ([#12](https://github.com/rcrsr/fastapi-mcp-router/pull/12))
@@ -210,6 +210,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   This ships as a `0.4.0` minor release rather than a major version because the project is still in SemVer's `0.x` initial-development phase, where the public API is explicitly unstable and a disclosed breaking change may ship in a minor release. ([#12](https://github.com/rcrsr/fastapi-mcp-router/pull/12))
 - **Dependency and CI maintenance:** Lowered fastapi and pydantic minimums, added lowest-direct CI job, SHA-pinned GitHub Actions, and added a PR area labeler with a label taxonomy. ([#15](https://github.com/rcrsr/fastapi-mcp-router/pull/15))
+
+### Fixed
+
+- **Prompt text content on the wire:** `prompts/get` now wraps a handler's `str` content as a `{"type": "text", "text": ...}` block as the spec requires, instead of forwarding a bare string that spec-strict clients rejected. Dict content blocks are forwarded unchanged. Surfaced by the `prompts-get-simple` conformance scenario. ([#14](https://github.com/rcrsr/fastapi-mcp-router/pull/14))
 
 ## [0.3.1] - 2026-04-07
 

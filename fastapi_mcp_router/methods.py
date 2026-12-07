@@ -344,11 +344,16 @@ def handle_initialize(
     are needed, uncomment the sessionId field and implement session management.
 
     Args:
-        params: Initialize request parameters. Expected to contain
-            protocolVersion field, though this implementation doesn't
-            validate it (validation happens in router via header check).
-        protocol_version: Negotiated protocol version, already clamped to the
-            supported whitelist by the router before this call.
+        params: Initialize request parameters. This handler does not read
+            them; the router negotiates the version before calling it.
+            A non-empty string protocolVersion wins over the
+            MCP-Protocol-Version header and is clamped to the highest
+            supported legacy version (2025-11-25, 2025-06-18, 2025-03-26;
+            unsupported or non-date values answer 2025-03-26). A non-string
+            value is rejected with -32602. Otherwise the header decides,
+            and a missing header means 2025-03-26.
+        protocol_version: The already-negotiated version, echoed back as
+            protocolVersion.
         server_info: Optional custom server metadata to merge with defaults.
             Supports fields like name, version, title, description, icons,
             and websiteUrl for Claude Custom Connectors branding.

@@ -38,15 +38,17 @@ The requested version is the trimmed `MCP-Protocol-Version` header, else `params
 - the version is date-shaped (`YYYY-MM-DD`) and `>= 2026-07-28`, or
 - the version is not date-shaped and `params._meta` carries the `io.modelcontextprotocol/protocolVersion` key.
 
-Anything else is legacy and runs the 2025 negotiation described below, unchanged. A request that names no version at all is legacy and defaults to `2025-03-26`.
+Anything else is legacy and runs the 2025 negotiation described below, unchanged. A request that names no version at all is legacy and defaults to `2025-03-26`, except that `initialize` can name its version in the body (see below).
 
 ### Legacy Negotiation (2025-03-26 to 2025-11-25)
 
-Negotiation is driven by the `MCP-Protocol-Version` HTTP header (`_validate_protocol_version`). The router does not reject unknown or future-looking values outright. It **clamps** the requested version to the highest version in its legacy whitelist that is `<=` the requested version, using ISO-date lexicographic comparison (`_negotiate_protocol_version`, whitelist in `_SUPPORTED_PROTOCOL_VERSIONS`).
+Negotiation is driven by the `MCP-Protocol-Version` HTTP header on every request, and by `params.protocolVersion` first on `initialize` (`_validate_protocol_version`). The router does not reject unknown or future-looking values outright. It **clamps** the requested version to the highest version in its legacy whitelist that is `<=` the requested version, using ISO-date lexicographic comparison (`_negotiate_protocol_version`, whitelist in `_SUPPORTED_PROTOCOL_VERSIONS`).
 
-The `protocolVersion` field inside the `initialize` request params is accepted but never read. The response's `protocolVersion` is always the header-negotiated value, which may differ from whatever the client placed in `params.protocolVersion`.
+On `initialize`, a non-empty string `params.protocolVersion` wins over the header. A date-shaped value `>= 2025-03-26` is clamped to the highest whitelist version `<=` it (`_negotiate_initialize_version`). Any other string (below `2025-03-26`, or not date-shaped such as `draft`) negotiates `2025-03-26` and never errors. A non-string value (number, null, object, list, bool) returns `-32602` "Invalid params: protocolVersion must be a string" at HTTP 200. An empty string or a missing key falls back to the header, then to `2025-03-26`. All other methods read the header only. The negotiated version is stored on a `session_store` session, so later requests without the header keep it; the `session_creator` callback path still derives later requests from the header.
 
 Legacy whitelist (highest to lowest): `2025-11-25`, `2025-06-18`, `2025-03-26`.
+
+Header negotiation applies to every request, and to `initialize` without a body version:
 
 | `MCP-Protocol-Version` header | Negotiated version | Why |
 |---|---|---|
@@ -56,6 +58,19 @@ Legacy whitelist (highest to lowest): `2025-11-25`, `2025-06-18`, `2025-03-26`.
 | `2025-08-01` (unknown, between supported versions) | `2025-06-18` | Highest supported version `<=` requested |
 | `2025-03-26` | `2025-03-26` | Exact match, lowest supported version |
 | `2024-01-01` (below all supported versions) | *(rejected)* | Raises `MCPError(-32602, "Unsupported protocol version: ...")` with `data.supported` listing the whitelist |
+
+For `initialize`, the body version is applied first:
+
+| `params.protocolVersion` | Header | Negotiated version |
+|---|---|---|
+| `2025-11-25` | *(absent)* | `2025-11-25` |
+| `2025-11-25` | `2025-03-26` | `2025-11-25` (body wins) |
+| `2025-08-01` | *(any)* | `2025-06-18` |
+| `2026-07-28` | *(none; no `_meta` key)* | `2025-11-25` |
+| `2024-11-05` | *(any)* | `2025-03-26` |
+| `draft` | *(any)* | `2025-03-26` |
+| *(absent or empty)* | `2025-06-18` | `2025-06-18` |
+| `123` | *(any)* | *(rejected)*: `-32602` |
 
 The negotiated version is never the raw client string unless it exactly matches a supported version. Content blocks gated to `2025-11-25` (`image`, `audio`, `resource_link`) are included only when the negotiated version is `2025-11-25` or later.
 
