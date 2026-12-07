@@ -359,7 +359,8 @@ def _installed_stack(scope: MutableMapping[str, object], stack: AsyncExitStack) 
 
     Mutates the shared scope so dependencies and the handler see the same Request
     object, as in a FastAPI route. This assumes one solve per request at a time:
-    JSON-RPC batches run sequentially, and task runs solve before detaching.
+    each HTTP request carries one JSON-RPC message (batches are not supported),
+    and task runs solve before detaching.
     """
     absent = object()
     previous = {key: scope.get(key, absent) for key in _STACK_SCOPE_KEYS}

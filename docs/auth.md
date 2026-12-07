@@ -58,7 +58,7 @@ When no `auth_validator` is configured, the router accepts a request only when t
 
 The router logs a warning once per process when it is built without an `auth_validator`, and a second warning once per process on the first rejected remote or proxied request.
 
-**Same-host proxy caveat:** A reverse proxy on the same host connects from loopback. The router can reject it only when the proxy adds one of the three forwarded headers, so a proxy that strips them or never sets them makes every remote request look local. Do not rely on the loopback rule behind a proxy; pass an `auth_validator`.
+**Same-host proxy caveat:** A reverse proxy on the same host connects from loopback. The router can reject it only when the proxy adds one of the forwarded headers listed above, so a proxy that strips them or never sets them makes every remote request look local. Do not rely on the loopback rule behind a proxy; pass an `auth_validator`.
 
 **Gateway-authenticated deployments:** When a gateway or sidecar already authenticates callers, pass a validator that accepts every request the gateway lets through:
 
@@ -158,4 +158,4 @@ async def rate_limit():
 mcp = MCPRouter(rate_limit_dependency=rate_limit)
 ```
 
-The dependency runs before every GET and POST request.
+The dependency runs before every request to the router: POST, DELETE, and GET with `legacy_sse=True`.
