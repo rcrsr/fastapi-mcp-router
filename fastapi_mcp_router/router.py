@@ -40,6 +40,7 @@ Key features:
 """
 
 import asyncio
+import inspect
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Literal
@@ -78,6 +79,28 @@ from fastapi_mcp_router.types import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _reject_legacy_tool_filter(tool_filter: ToolFilter | None) -> None:
+    """Raise when ``tool_filter`` still has the removed ``(is_oauth: bool)`` signature.
+
+    A ``Request`` is always truthy, so an unmigrated filter would silently treat every caller as OAuth.
+    Callables without an inspectable signature are accepted.
+
+    Args:
+        tool_filter: The callback passed to the router, or None.
+
+    Raises:
+        ValueError: When the first parameter is annotated ``bool`` or named ``is_oauth``.
+    """
+    if tool_filter is None:
+        return
+    try:
+        parameters = list(inspect.signature(tool_filter).parameters.values())
+    except (TypeError, ValueError):
+        return
+    if parameters and (parameters[0].name == "is_oauth" or parameters[0].annotation in (bool, "bool")):
+        raise ValueError("tool_filter now receives the Request: change `(is_oauth: bool)` to `(request: Request)`")
 
 
 # Upper bound on concurrent enqueue_message() calls during a notification
@@ -163,6 +186,7 @@ class _McpRuntime(_PostRuntime):
         self.base_url = base_url
         self.session_getter = session_getter
         self.session_creator = session_creator
+        _reject_legacy_tool_filter(tool_filter)
         self.tool_filter = tool_filter
         self.server_info = server_info
         self.event_subscriber = event_subscriber
@@ -395,6 +419,8 @@ def create_mcp_router(
             that is not exactly scheme://host[:port], a "*" inside a host, or
             "*" combined with other entries.
         ValueError: If both session_store and session_getter are provided.
+        ValueError: If tool_filter's first parameter is annotated ``bool`` or named
+            ``is_oauth``.
         ValueError: If sampling_enabled=True and session_store is None.
         ValueError: If oauth_resource_metadata is missing "resource" or
             "authorization_servers" keys.

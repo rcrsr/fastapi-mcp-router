@@ -1,9 +1,10 @@
 """Tests that tool_filter also guards tools/call, not just tools/list."""
 
+import asyncio
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import httpx2
 import pytest
@@ -11,7 +12,14 @@ import pytest_asyncio
 from fastapi import FastAPI, Request
 from pydantic import Field
 
-from fastapi_mcp_router import InMemorySessionStore, MCPError, MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router import (
+    InMemorySessionStore,
+    MCPError,
+    MCPToolRegistry,
+    ProgressCallback,
+    ToolFilter,
+    create_mcp_router,
+)
 from fastapi_mcp_router.methods import handle_tools_call
 
 BEARER = {"Authorization": "Bearer tok"}
@@ -337,7 +345,9 @@ async def test_tools_call_runs_tool_filter_once_per_request(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_tool_filter_reads_auth_context(counter: _Fixture) -> None:
+@pytest.mark.parametrize("method", ["tools/list", "tools/call"])
+@pytest.mark.parametrize("transport", TRANSPORTS, ids=lambda t: t.name)
+async def test_tool_filter_reads_auth_context(transport: _Transport, method: str, counter: _Fixture) -> None:
     """An async tool_filter can branch on the auth_context the validator stored on request.state."""
 
     async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> dict[str, str] | None:
@@ -350,19 +360,209 @@ async def test_tool_filter_reads_auth_context(counter: _Fixture) -> None:
 
     app = FastAPI()
     app.include_router(
-        create_mcp_router(counter.registry, auth_validator=auth_validator, tool_filter=tool_filter), prefix="/mcp"
+        create_mcp_router(
+            counter.registry,
+            auth_validator=auth_validator,
+            tool_filter=tool_filter,
+            session_store=InMemorySessionStore() if transport.store else None,
+        ),
+        prefix="/mcp",
     )
-    transport = TRANSPORTS[0]
+    name = "hidden" if method == "tools/call" else None
+    arguments = {"region": "eu"} if method == "tools/call" else None
+    region = "eu" if transport.stateless and method == "tools/call" else None
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
-        viewer_status, viewer = await _call(client, transport, {"X-API-Key": "viewer-key"}, "hidden", {})
+        viewer_status, viewer = await _call(
+            client, transport, {"X-API-Key": "viewer-key"}, name, arguments, region, method=method
+        )
         assert counter.calls == []
-        admin_status, admin = await _call(client, transport, {"X-API-Key": "admin-key"}, "hidden", {})
+        admin_status, admin = await _call(
+            client, transport, {"X-API-Key": "admin-key"}, name, arguments, region, method=method
+        )
 
     assert viewer_status == 200
-    assert viewer["error"] == {"code": -32602, "message": "Tool not found: hidden"}
     assert admin_status == 200
-    assert "error" not in admin
-    assert counter.calls == [""]
+    if method == "tools/list":
+        assert "hidden" not in [t["name"] for t in viewer["result"]["tools"]]
+        assert "hidden" in [t["name"] for t in admin["result"]["tools"]]
+    else:
+        assert viewer["error"] == {"code": -32602, "message": "Tool not found: hidden"}
+        assert "error" not in admin
+        assert counter.calls == ["eu"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_tool_filter_is_not_called_for_other_methods_or_rejected_requests(counter: _Fixture) -> None:
+    """The filter never runs for initialize, ping, tasks/get, or a request the auth_validator rejects."""
+    filter_calls: list[object] = []
+
+    def tool_filter(request: Request) -> list[str] | None:
+        filter_calls.append(request)
+        return None
+
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        return api_key == "key"
+
+    app = FastAPI()
+    app.include_router(
+        create_mcp_router(
+            counter.registry,
+            auth_validator=auth_validator,
+            tool_filter=tool_filter,
+            extensions={"io.modelcontextprotocol/tasks": {}},
+        ),
+        prefix="/mcp",
+    )
+    stateless_meta = {META_VERSION: STATELESS_VERSION, META_CAPS: {"extensions": {"io.modelcontextprotocol/tasks": {}}}}
+    stateless_headers = {
+        **API_KEY,
+        "MCP-Protocol-Version": STATELESS_VERSION,
+        "Mcp-Method": "tasks/get",
+        "Mcp-Name": "t",
+    }
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        initialize = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+        initialized = await client.post("/mcp", json=initialize, headers=API_KEY)
+        pinged = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "ping"}, headers=API_KEY)
+        task = await client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 3, "method": "tasks/get", "params": {"taskId": "t", "_meta": stateless_meta}},
+            headers=stateless_headers,
+        )
+        rejected = await client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 4, "method": "tools/list"},
+            headers={"X-API-Key": "wrong"},
+        )
+        calls_before_control = len(filter_calls)
+        control = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 5, "method": "tools/list"}, headers=API_KEY)
+
+    assert initialized.status_code == 200
+    assert "result" in initialized.json()
+    assert pinged.status_code == 200
+    assert "result" in pinged.json()
+    assert task.status_code == 200
+    assert task.json()["error"]["code"] == -32602
+    assert task.json()["error"]["message"] == "Unknown task"
+    assert rejected.status_code == 401
+    assert calls_before_control == 0
+    assert control.status_code == 200
+    assert len(filter_calls) == 1
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_tool_filter_cancelled_while_running_stops_the_tools_call() -> None:
+    """A cancel that arrives while an async tool_filter is still running is honoured by the tool."""
+    registry = MCPToolRegistry()
+    finished: list[str] = []
+
+    @registry.tool()
+    async def slow(progress: ProgressCallback) -> str:
+        """Report progress, which raises once the request is cancelled."""
+        await progress(1, 2, None)
+        finished.append("slow")
+        return "slow"
+
+    filter_started = asyncio.Event()
+    filter_release = asyncio.Event()
+
+    async def tool_filter(request: Request) -> list[str] | None:
+        filter_started.set()
+        await filter_release.wait()
+        return None
+
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        return True
+
+    app = FastAPI()
+    app.include_router(
+        create_mcp_router(
+            registry,
+            auth_validator=auth_validator,
+            tool_filter=tool_filter,
+            session_store=InMemorySessionStore(),
+        ),
+        prefix="/mcp",
+    )
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+        init_response = await client.post("/mcp", json=init, headers={**BEARER, "Accept": "application/json"})
+        headers = {**BEARER, "Mcp-Session-Id": init_response.headers["Mcp-Session-Id"]}
+        call = asyncio.create_task(
+            client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "slow", "arguments": {}}},
+                headers=headers,
+            )
+        )
+        await asyncio.wait_for(filter_started.wait(), timeout=5)
+        cancel = await client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 5}},
+            headers=headers,
+        )
+        filter_release.set()
+        response = await call
+
+    assert cancel.status_code == 202
+    assert response.status_code == 202
+    assert finished == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "result", ["hidden", b"hidden", [1], ["hidden", None], 5], ids=["str", "bytes", "int_item", "mixed", "non_iterable"]
+)
+@pytest.mark.parametrize("method", ["tools/call", "tools/list"])
+async def test_tool_filter_returning_malformed_result_returns_internal_error(
+    method: str, result: object, counter: _Fixture
+) -> None:
+    """A filter result that is not a list of tool names fails the request instead of hiding the wrong tools."""
+
+    def tool_filter(request: Request) -> list[str] | None:
+        return cast("list[str] | None", result)
+
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        return True
+
+    app = FastAPI()
+    app.include_router(
+        create_mcp_router(counter.registry, auth_validator=auth_validator, tool_filter=tool_filter), prefix="/mcp"
+    )
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        name = "hidden" if method == "tools/call" else None
+        status, body = await _call(client, TRANSPORTS[0], BEARER, name, {} if name else None, method=method)
+
+    assert status == 200
+    assert body["error"] == {"code": -32603, "message": "Internal error"}
+    assert counter.calls == []
+
+
+def _legacy_is_oauth_filter(is_oauth: bool) -> list[str] | None:
+    return None if is_oauth else ["hidden"]
+
+
+def _legacy_named_filter(is_oauth) -> list[str] | None:
+    return None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("tool_filter", [_legacy_is_oauth_filter, _legacy_named_filter], ids=["annotated", "named"])
+def test_create_mcp_router_rejects_legacy_is_oauth_tool_filter(
+    tool_filter: Callable[..., object], counter: _Fixture
+) -> None:
+    """A filter written for the removed (is_oauth: bool) signature fails at construction, not open at runtime."""
+    with pytest.raises(ValueError, match="tool_filter"):
+        create_mcp_router(counter.registry, tool_filter=cast("ToolFilter", tool_filter))
+
+
+@pytest.mark.unit
+def test_create_mcp_router_accepts_tool_filter_without_inspectable_signature(counter: _Fixture) -> None:
+    """Callables whose signature cannot be inspected are not rejected."""
+    create_mcp_router(counter.registry, tool_filter=cast("ToolFilter", dict.fromkeys))
 
 
 async def _call_with_raising_filter(
@@ -423,3 +623,26 @@ async def test_tool_filter_mcp_error_keeps_code(
     assert body["error"]["message"] == "Filter refused"
     if method == "tools/call":
         assert counter.calls == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_tool_filter_returning_generator_still_hides_the_tool(counter: _Fixture) -> None:
+    """A filter that returns a generator hides its tools; validation must not consume it."""
+
+    def tool_filter(request: Request) -> list[str] | None:
+        return cast("list[str] | None", (name for name in ["hidden"]))
+
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        return True
+
+    app = FastAPI()
+    app.include_router(
+        create_mcp_router(counter.registry, auth_validator=auth_validator, tool_filter=tool_filter), prefix="/mcp"
+    )
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        status, body = await _call(client, TRANSPORTS[0], BEARER, "hidden", {})
+
+    assert status == 200
+    assert body["error"] == {"code": -32602, "message": "Tool not found: hidden"}
+    assert counter.calls == []

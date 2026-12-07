@@ -14,7 +14,7 @@ from typing import Any, Literal, cast
 
 import httpx2
 import pytest
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
 
 from fastapi_mcp_router import (
     TASKS_EXTENSION,
@@ -2804,3 +2804,23 @@ async def test_remote_answer_is_reported_when_it_wakes_no_local_wait(monkeypatch
     assert [event[0] for event in first_events] == ["input_required", "working"]
     waiter.cancel()
     runner.cancel()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_task_get_succeeds_for_owner_after_tool_filter_starts_excluding_the_tool():
+    gate = asyncio.Event()
+    excluding: list[str] = []
+
+    def tool_filter(request: Request) -> list[str]:
+        return excluding
+
+    async with _tool_client(_escalating_registry(gate), {_TASKS_KEY: {}}, tool_filter=tool_filter) as client:
+        task_id = (await _call(client, "work")).json()["result"]["taskId"]
+        excluding.append("work")
+        detail = await _get_task(client, task_id)
+        gate.set()
+        done = await _wait_for_status(client, task_id, "completed")
+
+    assert detail["status"] == "working"
+    assert done["result"]["content"][0]["text"] == "done"

@@ -313,24 +313,35 @@ class _MethodsRuntime(_TasksRuntime):
         result = self.tool_filter(request)
         if inspect.isawaitable(result):
             result = await result
-        return frozenset(result or ())
+        if result is None:
+            return frozenset()
+        if isinstance(result, str | bytes):
+            raise TypeError("tool_filter must return a list of tool name strings or None")
+        names = list(result)  # materialize once: a generator would be consumed by the validation
+        if not all(isinstance(name, str) for name in names):
+            raise TypeError("tool_filter must return a list of tool name strings or None")
+        return frozenset(names)
 
     async def _handle_tools_call_method(self, call: _MethodCall) -> dict | Response:
         """Run tools/call inside its trace context and span, tracking cancellation in stateful mode."""
         logger.info("Handling tools/call request: %.80r", call.params.get("name"))
         tool_name = call.params.get("name") if call.params else None
-        excluded = (
-            call.excluded_tools if call.excluded_tools is not None else await self._excluded_by_filter(call.request)
-        )
         with self._tools_call_telemetry(call.params, tool_name):
             cancel_key: str | None = None
             try:
+                if call.protocol_version not in _STATELESS_PROTOCOL_VERSIONS:
+                    # Track before the filter runs so a cancel that arrives during a slow filter is honoured.
+                    cancel_key = self._track_cancellation(call)
+                excluded = (
+                    call.excluded_tools
+                    if call.excluded_tools is not None
+                    else await self._excluded_by_filter(call.request)
+                )
                 called_tool = self.registry.get_tool(tool_name) if isinstance(tool_name, str) else None
                 if called_tool is not None and tool_name not in (excluded or ()):
                     self._warn_task_support_mismatch(called_tool.name, called_tool.task_support)
                 if call.protocol_version in _STATELESS_PROTOCOL_VERSIONS:
                     return await self._call_tool_stateless(call, tool_name, called_tool, excluded)
-                cancel_key = self._track_cancellation(call)
                 return await self._call_tool_stateful(call, tool_name, excluded, cancel_key)
             finally:
                 if self._progress_tracker is not None and cancel_key is not None:

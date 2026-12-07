@@ -44,6 +44,7 @@ A handler becomes a task only by calling `await ctx.start_task()`. A handler tha
 - **`tasks/update`** takes `inputResponses` keyed like `inputRequests`. Unknown or already-answered keys are ignored; a partial answer keeps the task in `input_required` until every key is answered. An answer that fails validation for its request (for example an elicitation action that is not `accept`, `decline`, or `cancel`) is rejected with `-32602`, and every request stays pending so the client can answer again.
 - **`tasks/cancel`** cancels the handler. On a finished task both calls succeed and change nothing. Both return `{"resultType": "complete"}`.
 - **Outcomes:** `MCPError` from the handler fails the task with that error. `ToolError`, invalid arguments, or a result that is not strict JSON complete the task with `result.isError` true. Any other exception is logged and fails the task with `-32603` "Internal error". The log line names the exception type and a short hash of the task id, and the exception is logged with its traceback. The first terminal write wins: whichever of completion, failure, or cancellation is recorded first is the final state.
+- **`tool_filter`:** The filter runs only at `tools/call`. Tasks stay bound to their creating caller, so `tasks/get`, `tasks/update`, and `tasks/cancel` still work for that caller after the filter starts hiding the tool. See [Tool Filtering](auth.md#tool-filtering).
 - **Headers:** `tasks/get`, `tasks/update`, and `tasks/cancel` need `Mcp-Name` equal to `taskId`, otherwise `-32020` (HTTP 400).
 
 ## Limits
