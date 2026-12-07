@@ -500,6 +500,25 @@ def _build_serialization_registry() -> MCPToolRegistry:
         return {"structuredContent": [datetime(2026, 1, 1)], "content": [{"type": "text", "text": "x"}]}
 
     @registry.tool()
+    async def plain_cyclic() -> object:
+        """Return a self-referential dict, without an output schema."""
+        cyclic: dict[str, object] = {}
+        cyclic["self"] = cyclic
+        return cyclic
+
+    @registry.tool(output_schema={})
+    async def schema_cyclic() -> object:
+        """Return a self-referential dict, with an output schema."""
+        cyclic: dict[str, object] = {}
+        cyclic["self"] = cyclic
+        return cyclic
+
+    @registry.tool(output_schema={"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]})
+    async def schema_mismatch() -> object:
+        """Return a value that violates its own output schema."""
+        return {"x": "a"}
+
+    @registry.tool()
     async def plain_tuple_model() -> object:
         """Return a tuple holding a model, without an output schema."""
         return (_make_item(),)
@@ -578,7 +597,9 @@ async def _call_in_mode(client: httpx2.AsyncClient, mode: str, name: str) -> dic
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool_name", ["returns_datetime", "returns_nan", "gen_bad", "schema_dataclass_model"])
+@pytest.mark.parametrize(
+    "tool_name", ["returns_datetime", "returns_nan", "gen_bad", "schema_dataclass_model", "schema_cyclic"]
+)
 @pytest.mark.parametrize("mode", _MODES)
 async def test_non_serializable_output_schema_result_is_tool_error(
     serialization_client: httpx2.AsyncClient, mode: str, tool_name: str
@@ -602,6 +623,7 @@ async def test_non_serializable_output_schema_result_is_tool_error(
         "set_model",
         "frozenset_model",
         "dataclass_model",
+        "plain_cyclic",
     ],
 )
 @pytest.mark.parametrize("mode", _MODES)
@@ -1016,9 +1038,22 @@ async def test_model_result_with_output_schema_is_serialized(
     result = await _call_in_mode(serialization_client, mode, "returns_model")
 
     assert "isError" not in result
-    if mode != "legacy-json":
-        assert result["structuredContent"] == _ITEM_DUMP
+    assert result["structuredContent"] == _ITEM_DUMP
     assert json.loads(result["content"][0]["text"]) == _ITEM_DUMP
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", _MODES)
+async def test_result_violating_output_schema_is_returned_unvalidated(
+    serialization_client: httpx2.AsyncClient, mode: str
+) -> None:
+    """A result that violates output_schema is sent as-is: results are not validated (#93)."""
+    result = await _call_in_mode(serialization_client, mode, "schema_mismatch")
+
+    assert "isError" not in result
+    assert result["structuredContent"] == {"x": "a"}
+    assert json.loads(result["content"][0]["text"]) == {"x": "a"}
 
 
 @pytest.mark.integration

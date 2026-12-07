@@ -212,7 +212,7 @@ async def process_batch(items: list[str]) -> AsyncGenerator[dict, None]:
 
 In every mode the router collects all yields into one result and handles it like a returned list; yields are not streamed as individual SSE events. When every yield is a content-block dict, the yields are the `content`. Otherwise the list (including an empty list) becomes one JSON text block, so the example above gives one JSON text block in every mode. With `output_schema` set, `structuredContent` is the array of yielded items.
 
-Non-dict yields produce a `ToolError` with `isError: true`. A generator that raises produces an `isError: true` result with the fixed message `Generator raised an exception`; the details go to the server log. Raise `ToolError` to show text to the client.
+Every yield must be a dict: any other yield, including a Pydantic model or content-block instance yielded directly, produces a `ToolError` with `isError: true`. Models inside a yielded dict are converted as for a returned value. A generator that raises produces an `isError: true` result with the fixed message `Generator raised an exception`; the details go to the server log. Raise `ToolError` to show text to the client.
 
 ## Explicit Schemas
 

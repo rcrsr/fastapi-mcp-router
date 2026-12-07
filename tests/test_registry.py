@@ -3212,30 +3212,34 @@ def test_structured_result_rejects_non_json_value_outside_model() -> None:
 
 
 @pytest.mark.unit
-def test_structured_result_never_emits_nan_token_for_model() -> None:
-    """A model with a NaN field raises ToolError or yields text without NaN/Infinity tokens."""
+def test_structured_result_rejects_nan_in_model() -> None:
+    """A model with a NaN field raises the fixed ToolError instead of emitting a NaN token."""
     from fastapi_mcp_router.registry import _structured_result
 
-    def reject(token: str) -> None:
-        raise ValueError(token)
-
-    try:
-        result = _structured_result(_ResultMeasure(value=float("nan")))
-    except ToolError:
-        return
-
-    text = result["content"][0]["text"]  # type: ignore[index]
-    json.loads(cast(str, text), parse_constant=reject)
+    with pytest.raises(ToolError, match="Tool result is not JSON-serializable"):
+        _structured_result(_ResultMeasure(value=float("nan")))
 
 
 @pytest.mark.unit
-def test_jsonable_is_idempotent() -> None:
-    """Applying _jsonable to its own output returns the same value."""
-    from fastapi_mcp_router.registry import _jsonable
+def test_structured_result_rejects_cyclic_value() -> None:
+    """A self-referential result raises the fixed ToolError, not RecursionError."""
+    from fastapi_mcp_router.registry import _structured_result
 
-    once = _jsonable({"people": [_build_result_person()], "n": 1})
+    cyclic: dict[str, object] = {}
+    cyclic["self"] = cyclic
 
-    assert _jsonable(once) == once
+    with pytest.raises(ToolError, match="Tool result is not JSON-serializable"):
+        _structured_result(cyclic)
+
+
+@pytest.mark.unit
+def test_encode_result_is_idempotent() -> None:
+    """Applying _encode_result to its own converted output returns the same value and text."""
+    from fastapi_mcp_router.registry import _encode_result
+
+    once = _encode_result({"people": [_build_result_person()], "n": 1})
+
+    assert _encode_result(once[0]) == once
 
 
 async def _gen_async_generator_annotation() -> AsyncGenerator[dict[str, object]]:

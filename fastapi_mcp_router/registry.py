@@ -106,28 +106,30 @@ def _replace_models(value: object) -> object:
     return value
 
 
-def _jsonable(value: object) -> object:
-    """Convert Pydantic models inside a tool result to JSON-ready dicts.
+def _encode_result(value: object) -> tuple[object, str]:
+    """Convert Pydantic models inside a tool result and encode it once.
 
     Args:
         value: The tool's return value.
 
     Returns:
         The value with every BaseModel (at any depth) replaced by
-        `model_dump(mode="json", by_alias=True)`. Applying it to its own output
-        returns the same value.
+        `model_dump(mode="json", by_alias=True)`, and its text: the string
+        itself, else its strict JSON encoding. Converting the converted value
+        again returns the same value.
 
     Raises:
-        ToolError: If the converted value is not strict JSON (NaN/Infinity, or a
-            non-JSON type outside a model).
+        ToolError: If a model cannot be dumped, the value is self-referential, or
+            the converted value is not strict JSON (NaN/Infinity, or a non-JSON
+            type outside a model).
     """
     try:
         converted = _replace_models(value)
-        json.dumps(converted, allow_nan=False)
-    except (TypeError, ValueError) as e:
-        logger.error("Tool result is not JSON-serializable: %.80r", e)
+    except (TypeError, ValueError, RecursionError) as e:
+        # Model serializer errors can quote field values, so log only the type.
+        logger.error("Tool result is not JSON-serializable: %s", type(e).__name__)
         raise ToolError("Tool result is not JSON-serializable") from e
-    return converted
+    return converted, _json_text(converted)
 
 
 def _structured_result(value: object) -> dict[str, object]:
@@ -144,8 +146,8 @@ def _structured_result(value: object) -> dict[str, object]:
     Raises:
         ToolError: If the value is not JSON-serializable (including NaN/Infinity).
     """
-    converted = _jsonable(value)
-    return {"structuredContent": converted, "content": [{"type": "text", "text": _json_text(converted)}]}
+    converted, text = _encode_result(value)
+    return {"structuredContent": converted, "content": [{"type": "text", "text": text}]}
 
 
 _TASK_SUPPORT_VALUES = ("forbidden", "optional", "required")

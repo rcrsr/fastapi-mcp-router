@@ -19,8 +19,8 @@ from fastapi_mcp_router.exceptions import MCPError, ToolError, _InvalidToolArgum
 from fastapi_mcp_router.protocol import paginate
 from fastapi_mcp_router.registry import (
     MCPToolRegistry,
+    _encode_result,
     _json_text,
-    _jsonable,
     _structured_result,
     _unknown_tool_error,
 )
@@ -589,7 +589,7 @@ async def _tool_result_wire(
         return blocks_result
 
     # Wrap successful result in MCP format; dict/list results become a JSON string, strings stay as-is
-    return {"content": [{"type": "text", "text": _json_text(_jsonable(result))}]}
+    return {"content": [{"type": "text", "text": _encode_result(result)[1]}]}
 
 
 async def handle_tools_call(
@@ -613,8 +613,8 @@ async def handle_tools_call(
 
     For stateful mode with a generator tool (is_generator=True) and an active
     session_store + session_id: the registry returns the raw AsyncGenerator.
-    The router collects all yielded items synchronously and builds the result
-    exactly as for a returned value: content blocks when every yield is one,
+    The router collects all yielded items synchronously (each must be a dict)
+    and builds the result as for a returned list: content blocks when every yield is one,
     else a JSON text of the collected list. If the generator raises mid-iteration
     the response contains isError: true with the error message. When the tool
     has an output_schema, the collected list is returned as structuredContent
