@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Design decisions page:** [docs/design-decisions.md](docs/design-decisions.md) lists deliberate behavior, such as rejected plain dependency parameters and no bare `Request` on resource handlers, with the reason for each and a link to the full rules. ([#90](https://github.com/rcrsr/fastapi-mcp-router/pull/90))
+
+### Changed
+
+- **Development tooling:** CI now also tests daily and per PR against the newest FastAPI and Starlette. ([#90](https://github.com/rcrsr/fastapi-mcp-router/pull/90))
+
 ## [0.7.0] - 2026-12-06
 
 ### Changed
