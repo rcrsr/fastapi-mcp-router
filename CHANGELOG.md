@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-08
+
 ### Added
 
 - **Resource provider exports:** `ResourceProvider`, `FileResourceProvider`, `Resource`, and `ResourceContents` import from `fastapi_mcp_router`. The `fastapi_mcp_router.resources` path still works. ([#108](https://github.com/rcrsr/fastapi-mcp-router/pull/108))
