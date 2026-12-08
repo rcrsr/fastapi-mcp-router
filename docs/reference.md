@@ -415,7 +415,7 @@ Frozen positional dataclass grouping the callbacks for callback-based session pe
 - Without a `deleter`: 405 with `Allow: GET, POST` when `legacy_sse=True`, else `Allow: POST`.
 - Exceptions from `getter` or `deleter` on DELETE propagate as HTTP 500.
 
-**Refusal cleanup:** when creation is refused because the session `getter` returns is not bound to the creating caller (HTTP 500, "Failed to create session"), the router calls `deleter` with the created ID and logs a deleter failure. Without a `deleter` the refused session stays in your storage. A `getter` that returns `None` does not trigger the deleter.
+**Refusal cleanup:** when creation is refused because the session `getter` returns is not bound to the creating caller (HTTP 500, "Failed to create session"), the router calls `deleter` with the created ID and logs a deleter failure. `creator` must therefore return the ID of a newly created session: the router cannot tell whether the ID is new, so an existing session's ID returned by `creator` is deleted on refusal. A `getter` that raises after `creator` succeeded also triggers the deleter before the error propagates. A non-string ID from `creator` is never passed to the deleter. Without a `deleter` the refused session stays in your storage. A `getter` that returns `None` does not trigger the deleter.
 
 **Raises** at construction:
 - `ValueError` ("SessionCallbacks.<field> must be callable.") if `getter`, `creator`, or a set `deleter` is not callable

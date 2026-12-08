@@ -580,7 +580,9 @@ class _SseRuntime(_RuntimeBase):
         The creator is not called when both ids are unset or empty. The creator
         must bind the ids it receives to the session. A session that the getter returns bound to another
         caller is refused after creation and rolled back through the deleter when one is set; without a deleter
-        it stays in the user's store. A session the getter cannot read back is not deleted.
+        it stays in the user's store. The creator must return a newly created session id, since the rollback
+        deletes it. A getter that raises also rolls the created session back before the error propagates. A
+        non-string id is never passed to the deleter. A session the getter cannot read back is not deleted.
 
         Args:
             callbacks: Session callbacks of the router.
@@ -607,7 +609,12 @@ class _SseRuntime(_RuntimeBase):
         session_tag = log_tag(session_id)
 
         # Fetch newly created session data
-        session_data = await callbacks.getter(session_id)
+        try:
+            session_data = await callbacks.getter(session_id)
+        except BaseException:
+            if callbacks.deleter is not None and isinstance(session_id, str):
+                await _delete_session_quietly(callbacks.deleter, session_id)
+            raise
         if session_data is None:
             logger.error("Failed to retrieve newly created session: %s", session_tag)
             return JSONResponse(
@@ -619,7 +626,7 @@ class _SseRuntime(_RuntimeBase):
             )
         if _session_owner_mismatch(session_data, caller):
             logger.error("Created session %s is not bound to its creator; refusing to serve it", session_tag)
-            if callbacks.deleter is not None:
+            if callbacks.deleter is not None and isinstance(session_id, str):
                 await _delete_session_quietly(callbacks.deleter, session_id)
             return JSONResponse(
                 status_code=500,

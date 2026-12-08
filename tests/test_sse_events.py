@@ -1,7 +1,7 @@
 """SSE event delivery tests for the MCP router.
 
 Tests the event_subscriber integration in the SSE GET /mcp endpoint.
-Covers AC-1 through AC-6, AC-87, AC-95, AC-96, and EC-11.
+Covers AC-1 through AC-6, AC-87, AC-95, AC-96.
 
 Each test verifies one acceptance criterion. Integration tests use
 SseCapture middleware (ASGI wrapping) to intercept streaming responses
@@ -519,7 +519,7 @@ async def test_sse_empty_generator_closes_cleanly() -> None:
 
 
 # ---------------------------------------------------------------------------
-# EC-11: session_store + session_callbacks -> ValueError at creation
+# session_store + session_callbacks -> ValueError at creation
 # ---------------------------------------------------------------------------
 
 

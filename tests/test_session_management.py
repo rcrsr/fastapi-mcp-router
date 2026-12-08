@@ -153,7 +153,7 @@ def test_oauth_session_callbacks_path_does_not_persist_negotiated_protocol_versi
     """Documents a known limitation: unlike session_store, the callback-based
     session_callbacks path has no way to persist the protocol
     version negotiated at initialize (McpSessionData has no protocol_version
-    field, and SessionCreator is not passed one). A later request that omits
+    field, and SessionCallbacks.creator is not passed one). A later request that omits
     the header re-negotiates from scratch and defaults to 2025-03-26, so
     icons gated on 2025-11-25 are omitted even though the session originally
     negotiated 2025-11-25. See _resolve_session's docstring in router.py."""

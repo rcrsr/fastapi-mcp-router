@@ -820,7 +820,8 @@ class SessionCallbacks:
 
     Attributes:
         getter: Returns the session data for a session id, or None when unknown.
-        creator: Creates a session for the identity and returns its id.
+        creator: Creates a session for the identity and returns its id. The id must belong to a newly
+            created session, because the router passes it to deleter when it refuses the session.
         deleter: Deletes a session by id. When set, the router calls it to roll back a
             refused session and to serve DELETE; when None, DELETE answers 405.
     """

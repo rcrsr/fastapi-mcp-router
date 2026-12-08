@@ -403,7 +403,7 @@ async def test_sse_keepalive_comment_sent(session_client: StatefulSession) -> No
 
 
 # ---------------------------------------------------------------------------
-# EC-5 (SSE path): getter returns None after the creator succeeds
+# SSE path: getter returns None after the creator succeeds
 # ---------------------------------------------------------------------------
 
 

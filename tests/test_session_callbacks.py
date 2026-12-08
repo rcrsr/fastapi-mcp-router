@@ -290,6 +290,87 @@ async def test_create_callback_session_refused_swallows_deleter_error(caplog: py
     )
 
 
+def _build_custom_app(
+    getter: Callable[[str], Awaitable[McpSessionData | None]],
+    creator: Callable[[UUID | None, UUID | None], Awaitable[str]],
+    deleter: Callable[[str], Awaitable[object]],
+) -> FastAPI:
+    """Build a callback-session app around caller-supplied callbacks."""
+
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        """Accept tok-a."""
+        return bearer_token == "tok-a"
+
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def set_client(request: Request, call_next):
+        """Give every request the same OAuth client id."""
+        request.state.oauth_client_id = UUID(int=1)
+        return await call_next(request)
+
+    app.include_router(
+        create_mcp_router(
+            MCPToolRegistry(),
+            auth_validator=auth_validator,
+            session_callbacks=SessionCallbacks(getter, creator, deleter=deleter),
+        ),
+        prefix="/mcp",
+    )
+    return app
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_create_callback_session_getter_error_rolls_back_created_session() -> None:
+    """A getter that raises after the creator succeeded triggers the deleter, and the error propagates."""
+    deleter = AsyncMock()
+
+    async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
+        """Create a session id."""
+        return "s-new"
+
+    async def getter(session_id: str) -> McpSessionData | None:
+        """Fail on read-back."""
+        raise RuntimeError("getter down")
+
+    app = _build_custom_app(getter, creator, deleter)
+    async with _client(app, raise_app_exceptions=False) as client:
+        resp = await client.post("/mcp", json=_INIT_BODY, headers=_TOK_A)
+
+    assert resp.json()["error"]["code"] == -32603
+    deleter.assert_awaited_once_with("s-new")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_create_callback_session_refused_skips_deleter_for_non_str_id() -> None:
+    """A creator that returns a non-string id is refused without calling the deleter."""
+    deleter = AsyncMock()
+
+    async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
+        """Return no id."""
+        return None  # ty: ignore[invalid-explicit-return]
+
+    async def getter(session_id: str) -> McpSessionData | None:
+        """Return a session bound to another caller."""
+        return McpSessionData(
+            session_id="other",
+            oauth_client_id=UUID(int=2),
+            connection_id=None,
+            last_event_id=0,
+            created_at=datetime.now(),
+        )
+
+    app = _build_custom_app(getter, creator, deleter)
+    async with _client(app) as client:
+        resp = await client.post("/mcp", json=_INIT_BODY, headers=_TOK_A)
+
+    assert resp.status_code == 500
+    assert resp.json() == _FAILED_CREATE_BODY
+    deleter.assert_not_awaited()
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_delete_callback_session_with_deleter_returns_204() -> None:
