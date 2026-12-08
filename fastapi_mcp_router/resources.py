@@ -362,7 +362,12 @@ class FileResourceProvider(ResourceProvider):
         Raises:
             ValueError: If list_cache_ttl is not a positive, finite number
         """
-        if list_cache_ttl is not None and not (math.isfinite(list_cache_ttl) and list_cache_ttl > 0):
+        if list_cache_ttl is not None and not (
+            isinstance(list_cache_ttl, int | float)
+            and not isinstance(list_cache_ttl, bool)
+            and math.isfinite(list_cache_ttl)
+            and list_cache_ttl > 0
+        ):
             raise ValueError(
                 f"list_cache_ttl must be a positive, finite number of seconds or None, got {list_cache_ttl!r}"
             )

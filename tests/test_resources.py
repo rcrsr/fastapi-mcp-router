@@ -692,11 +692,11 @@ async def test_list_resources_shares_one_walk_across_concurrent_callers(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("ttl", [0, 0.0, -1.0, float("inf"), float("nan")])
-def test_file_resource_provider_rejects_invalid_list_cache_ttl(tmp_path, ttl: float) -> None:
+@pytest.mark.parametrize("ttl", [0, 0.0, -1.0, float("inf"), float("nan"), True, "60"])
+def test_file_resource_provider_rejects_invalid_list_cache_ttl(tmp_path, ttl: object) -> None:
     """FileResourceProvider raises ValueError for a list_cache_ttl that is not a positive finite number."""
     with pytest.raises(ValueError, match="list_cache_ttl"):
-        FileResourceProvider(root_path=tmp_path, list_cache_ttl=ttl)
+        FileResourceProvider(root_path=tmp_path, list_cache_ttl=ttl)  # ty: ignore[invalid-argument-type]
 
 
 @pytest.mark.unit
