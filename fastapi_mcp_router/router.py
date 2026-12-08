@@ -1010,6 +1010,11 @@ class MCPRouter(APIRouter):
                 dispatched to the given provider
             provider: ResourceProvider instance to handle matching URIs
 
+        Raises:
+            TypeError: If the provider's list_resources is not async
+            ValueError: If a FileResourceProvider is registered under a prefix other than
+                "file://" or "file:///"
+
         Example:
             >>> from fastapi_mcp_router.resources import FileResourceProvider
             >>> mcp.add_resource_provider("file:///", FileResourceProvider("/data/docs"))

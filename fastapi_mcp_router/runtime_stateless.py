@@ -133,21 +133,43 @@ def _listen_notifications_rejection(request_id: object, notifications: dict) -> 
     """
     for key in _LISTEN_LIST_CHANGED_KEYS:
         if key in notifications and not isinstance(notifications[key], bool):
-            return json_rpc_error(request_id, -32602, f"Invalid params: {key} must be a boolean")
+            return json_rpc_error(request_id, -32602, f"Invalid params: {key} must be a boolean", status_code=400)
     if "resourceSubscriptions" not in notifications:
         return None
     uris = notifications["resourceSubscriptions"]
     if not isinstance(uris, list) or not all(isinstance(uri, str) for uri in uris):
-        return json_rpc_error(request_id, -32602, "Invalid params: resourceSubscriptions must be an array of strings")
+        return json_rpc_error(
+            request_id, -32602, "Invalid params: resourceSubscriptions must be an array of strings", status_code=400
+        )
     if len(uris) > session_store_module._SUBSCRIPTIONS_MAX:
         return json_rpc_error(
-            request_id, -32602, f"Subscription limit exceeded (max {session_store_module._SUBSCRIPTIONS_MAX})"
+            request_id,
+            -32602,
+            f"Subscription limit exceeded (max {session_store_module._SUBSCRIPTIONS_MAX})",
+            status_code=400,
         )
     try:
         for uri in uris:
             _check_uri_length(uri)
     except MCPError as e:
-        return json_rpc_error(request_id, e.code, e.message)
+        return json_rpc_error(request_id, e.code, e.message, status_code=400)
+    return None
+
+
+def _listen_client_params_rejection(request_id: object, meta: dict) -> Response | None:
+    """Reject a subscriptions/listen request whose clientInfo and capabilities are too large to store.
+
+    Args:
+        request_id: JSON-RPC request ID.
+        meta: The ``_meta`` object of the params.
+
+    Returns:
+        The JSON-RPC error response when the size cap is exceeded, or None when within it.
+    """
+    try:
+        _check_client_params_size(meta.get(f"{_META_PREFIX}clientInfo"), meta[_META_CLIENT_CAPABILITIES])
+    except MCPError as e:
+        return json_rpc_error(request_id, e.code, e.message, status_code=400)
     return None
 
 
@@ -392,7 +414,9 @@ class _StatelessRuntime(_MethodsRuntime):
             return json_rpc_error(None, -32600, "Invalid request: id must be a string or integer", status_code=400)
         notifications = params.get("notifications")
         if not isinstance(notifications, dict):
-            return json_rpc_error(request_id, -32602, "Invalid params: notifications must be an object")
+            return json_rpc_error(
+                request_id, -32602, "Invalid params: notifications must be an object", status_code=400
+            )
         rejection = _listen_notifications_rejection(request_id, notifications)
         if rejection is None:
             rejection = self._listen_task_ids_rejection(params, request_id, notifications)
@@ -400,6 +424,8 @@ class _StatelessRuntime(_MethodsRuntime):
             rejection = json_rpc_error(
                 request_id, -32600, "subscriptions/listen requires Accept: text/event-stream", status_code=400
             )
+        if rejection is None:
+            rejection = _listen_client_params_rejection(request_id, params["_meta"])
         return rejection
 
     def _listen_task_ids_rejection(self, params: dict, request_id: object, notifications: dict) -> Response | None:
@@ -421,10 +447,15 @@ class _StatelessRuntime(_MethodsRuntime):
             return json_rpc_error(request_id, e.code, e.message, e.data, status_code=400)
         raw_task_ids = notifications["taskIds"]
         if not isinstance(raw_task_ids, list) or not all(isinstance(task_id, str) for task_id in raw_task_ids):
-            return json_rpc_error(request_id, -32602, "Invalid params: taskIds must be an array of strings")
+            return json_rpc_error(
+                request_id, -32602, "Invalid params: taskIds must be an array of strings", status_code=400
+            )
         if len(raw_task_ids) > session_store_module._SUBSCRIPTIONS_MAX:
             return json_rpc_error(
-                request_id, -32602, f"Subscription limit exceeded (max {session_store_module._SUBSCRIPTIONS_MAX})"
+                request_id,
+                -32602,
+                f"Subscription limit exceeded (max {session_store_module._SUBSCRIPTIONS_MAX})",
+                status_code=400,
             )
         return None
 
@@ -474,7 +505,6 @@ class _StatelessRuntime(_MethodsRuntime):
         """
         meta = params["_meta"]
         client_info = meta.get(f"{_META_PREFIX}clientInfo")
-        _check_client_params_size(client_info, meta[_META_CLIENT_CAPABILITIES])
         listen_session = await state.store.create(
             protocol_version=request.headers["MCP-Protocol-Version"].strip(),
             client_info=client_info if isinstance(client_info, dict) else {},

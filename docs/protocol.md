@@ -26,7 +26,7 @@ The router dispatches the inbound methods below. On legacy stateful sessions it 
 | `notifications/initialized` | Notification | Post-init acknowledgment (returns 202) |
 | `notifications/cancelled` | Notification | Request cancellation |
 | `server/discover` | Request | Capabilities and versions (`2026-07-28` only) |
-| `subscriptions/listen` | Request | Notification stream (`2026-07-28`, needs `session_store`); `_meta` `clientInfo` plus `clientCapabilities` over 16,384 bytes get `-32602` |
+| `subscriptions/listen` | Request | Notification stream (`2026-07-28`, needs `session_store`); `_meta` `clientInfo` plus `clientCapabilities` over 16,384 bytes get `-32602` at HTTP 400 |
 | `tasks/get`, `tasks/update`, `tasks/cancel` | Request | Task polling and control (`2026-07-28`, tasks enabled) |
 
 ## Protocol Version Negotiation
@@ -148,7 +148,7 @@ The [Origin check](auth.md#origin-validation) runs first inside the handler (a `
 | 10 | `_meta["io.modelcontextprotocol/logLevel"]` present but not a valid level | 400 | `-32602` |
 | 11 | Method not routable (unknown, `initialize`, `ping`, `logging/setLevel`, or a feature that is not configured) | 404 | `-32601` |
 | 12 | Tool needs a client capability that `clientCapabilities` did not declare (raised by `ctx.sample()` / `ctx.elicit()` / `ctx.elicit_url()`, or a `tasks/*` call or `required`-task tool call without the tasks extension declared) | 400 if no SSE frame has been sent yet, otherwise carried in the SSE stream | `-32021`, `data.requiredCapabilities` (`{"elicitation": {"form": {}}}` for `ctx.elicit()` when the client declared only `url`; `{"elicitation": {"url": {}}}` for `ctx.elicit_url()` without `url`) |
-| 13 | Any other JSON-RPC error (unknown tool name `-32602`, invalid params, `ToolError`, internal error) | 200 | as raised |
+| 13 | Any other JSON-RPC error (unknown tool name `-32602`, invalid params except `subscriptions/listen` params (HTTP 400), `ToolError`, internal error) | 200 | as raised |
 
 Every error response in this table is a JSON-RPC envelope echoing the request `id`.
 
@@ -192,12 +192,12 @@ Available on `2026-07-28` only when a `session_store` is configured (otherwise `
 
 | Condition | HTTP | Code |
 |---|---|---|
-| Invalid `notifications` params, or more than 100 URIs (unlike other stateless validation errors, which return 400) | 200 | `-32602` |
+| Invalid `notifications` params: `notifications` not an object, a list-changed flag not a boolean, `resourceSubscriptions` not an array of strings, more than 100 URIs, or a URI over 2,048 characters | 400 | `-32602` |
 | Tasks extension enabled, and a `taskIds` key (even `[]`) from a client that did not declare the extension | 400 | `-32021` |
-| `taskIds` is not an array of strings, or has more than 100 ids | 200 | `-32602` |
+| `taskIds` is not an array of strings, or has more than 100 ids | 400 | `-32602` |
 | Request `id` is neither a string nor an integer | 400 | `-32600` |
 | Caller is over `StatelessConfig.max_listen_streams_per_caller` open streams (listen and legacy GET streams share the count) | 429 | `-32000` |
-| `_meta` `clientInfo` plus `clientCapabilities` exceed 16,384 bytes of compact JSON | 200 | `-32602` |
+| `_meta` `clientInfo` plus `clientCapabilities` exceed 16,384 bytes of compact JSON (checked before a stream slot is taken, so it returns 400 even for a caller at the stream cap) | 400 | `-32602` |
 | The session store cannot create the listen session (for example `max_sessions` or `max_sessions_per_caller` of `InMemorySessionStore` or `RedisSessionStore`, reached; unlike the stream cap above, which returns 429) | 200 | `-32000` |
 
 Without the tasks extension, `taskIds` is ignored like any unknown key.
@@ -271,7 +271,7 @@ Standard JSON-RPC codes plus the codes this library defines:
 | `-32700` | Parse error (invalid JSON) | Any request |
 | `-32600` | Invalid request | Any request; a POST body over `max_body_bytes` (HTTP 413, `id` null) |
 | `-32601` | Method not found | Unknown or unroutable method; a `ToolContext` operation that is unavailable in the request mode |
-| `-32602` | Invalid params | `clientInfo` plus `capabilities` over 16,384 bytes on `initialize`, unknown tool, invalid arguments on versions before `2025-11-25`, bad cursor, bad `requestState`, unknown task |
+| `-32602` | Invalid params | `clientInfo` plus `capabilities` over 16,384 bytes on `initialize`, `subscriptions/listen` params (HTTP 400), unknown tool, invalid arguments on versions before `2025-11-25`, bad cursor, bad `requestState`, unknown task |
 | `-32603` | Internal error | Unexpected handler or store failure |
 | `-32000` | Limit reached, or Origin not allowed | Too many active tasks (`ctx.start_task()`), too many listen streams (HTTP 429; a legacy `GET /mcp` over the same limit returns 429 with `too_many_streams`, not a JSON-RPC error), or too many sessions (`max_sessions` or `max_sessions_per_caller` of `InMemorySessionStore` or `RedisSessionStore`; HTTP 200, on `initialize` and on `subscriptions/listen`); a disallowed `Origin` header on any request, with `id` null (HTTP 403, see [Origin Validation](auth.md#origin-validation)) |
 | `-32020` | Header mismatch | A `2026-07-28` routing header is missing or disagrees with the body (HTTP 400) |

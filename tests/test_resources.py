@@ -349,6 +349,7 @@ def test_resource_provider_has_four_abstract_methods() -> None:
         static_method = inspect.getattr_static(ResourceProvider, method_name)
         is_abstract = getattr(static_method, "__isabstractmethod__", False)
         assert is_abstract, f"ResourceProvider.{method_name} must be abstract"
+    assert inspect.iscoroutinefunction(ResourceProvider.list_resources)
 
 
 @pytest.mark.unit
@@ -357,7 +358,7 @@ async def test_resource_provider_watch_default_is_empty_async_generator() -> Non
     """AC-27: ResourceProvider.watch() default implementation yields nothing."""
 
     class MinimalProvider(ResourceProvider):
-        def list_resources(self) -> list:
+        async def list_resources(self) -> list:
             return []
 
         async def read_resource(self, uri: str) -> ResourceContents:
@@ -380,7 +381,8 @@ async def test_resource_provider_watch_default_is_empty_async_generator() -> Non
 
 
 @pytest.mark.unit
-def test_list_resources_returns_root_relative_uris(tmp_path) -> None:
+@pytest.mark.asyncio
+async def test_list_resources_returns_root_relative_uris(tmp_path) -> None:
     """FileResourceProvider lists allowed files as file:/// URIs relative to root, with no absolute path."""
     (tmp_path / "readme.md").write_text("hello")
     (tmp_path / "data.json").write_text("{}")
@@ -388,7 +390,7 @@ def test_list_resources_returns_root_relative_uris(tmp_path) -> None:
     (tmp_path / "sub" / "nested.md").write_text("nested")
     (tmp_path / "script.py").write_text("pass")  # not in default whitelist
 
-    resources = FileResourceProvider(root_path=tmp_path).list_resources()
+    resources = await FileResourceProvider(root_path=tmp_path).list_resources()
 
     assert {r.uri for r in resources} == {"file:///readme.md", "file:///data.json", "file:///sub/nested.md"}
     for resource in resources:
@@ -410,7 +412,7 @@ async def test_list_resources_omits_symlinks_that_read_as_not_found(tmp_path) ->
     (root / "alias.md").symlink_to(root / "secret.env")
     provider = FileResourceProvider(root_path=root)
 
-    resources = provider.list_resources()
+    resources = await provider.list_resources()
 
     assert {r.uri for r in resources} == {"file:///readme.md"}
     for resource in resources:
@@ -562,6 +564,36 @@ async def test_read_resource_reads_bytes_off_event_loop_thread(tmp_path, monkeyp
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_list_resources_walks_tree_off_event_loop_thread(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """FileResourceProvider walks and resolves the tree in a worker thread, not on the event loop thread."""
+    (tmp_path / "a.md").write_text("ok")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "b.md").write_text("ok")
+    provider = FileResourceProvider(root_path=tmp_path)
+    seen: list[int] = []
+    real_resolve = Path.resolve
+    real_exists = Path.exists
+
+    def spy_resolve(self: Path, strict: bool = False) -> Path:
+        seen.append(threading.get_ident())
+        return real_resolve(self, strict=strict)
+
+    def spy_exists(self: Path, **kwargs: bool) -> bool:
+        seen.append(threading.get_ident())
+        return real_exists(self, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", spy_resolve)
+    monkeypatch.setattr(Path, "exists", spy_exists)
+
+    resources = await provider.list_resources()
+
+    assert len(resources) == 2
+    assert len(seen) >= 1
+    assert all(ident != threading.get_ident() for ident in seen)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_list_resources_round_trips_through_registry(tmp_path) -> None:
     """Every URI listed by a provider registered under file:/// reads back through the registry."""
     (tmp_path / "readme.md").write_text("hello")
@@ -571,7 +603,7 @@ async def test_list_resources_round_trips_through_registry(tmp_path) -> None:
     registry = ResourceRegistry()
     registry.register_provider("file:///", provider)
 
-    resources = provider.list_resources()
+    resources = await provider.list_resources()
 
     assert len(resources) == 2
     for resource in resources:
@@ -724,12 +756,13 @@ async def test_read_resource_unsupported_return_type_raises_32603() -> None:
 
 
 @pytest.mark.unit
-def test_list_resources_raises_32601_when_empty() -> None:
+@pytest.mark.asyncio
+async def test_list_resources_raises_32601_when_empty() -> None:
     """EC-4: Calling list_resources() on an empty ResourceRegistry raises MCPError -32601."""
     registry = ResourceRegistry()
 
     with pytest.raises(MCPError) as exc_info:
-        registry.list_resources()
+        await registry.list_resources()
 
     assert exc_info.value.code == -32601
 
@@ -1466,7 +1499,8 @@ def test_resource_multiple_simple_placeholders_register_and_list() -> None:
 
 
 @pytest.mark.unit
-def test_list_resources_and_templates_split_static_templated_and_provider() -> None:
+@pytest.mark.asyncio
+async def test_list_resources_and_templates_split_static_templated_and_provider() -> None:
     """Templated handlers appear only in list_templates; static and provider items only in list_resources."""
     registry = ResourceRegistry()
 
@@ -1481,7 +1515,7 @@ def test_list_resources_and_templates_split_static_templated_and_provider() -> N
         return id
 
     class _StubProvider(ResourceProvider):
-        def list_resources(self) -> list[Resource]:
+        async def list_resources(self) -> list[Resource]:
             return [
                 Resource(uri="p://one", name="ProviderOne", description="Provider item", mime_type=None, icons=None)
             ]
@@ -1497,7 +1531,7 @@ def test_list_resources_and_templates_split_static_templated_and_provider() -> N
 
     registry.register_provider("p://", _StubProvider())
 
-    uris = [r.uri for r in registry.list_resources()]
+    uris = [r.uri for r in await registry.list_resources()]
     template_uris = [t.uri_template for t in registry.list_templates()]
 
     assert not any("{" in u for u in uris)
@@ -1710,7 +1744,7 @@ _SECRET_ERROR = "connect to postgres://admin:hunter2@10.0.0.5/db failed"
 
 
 class _FailingProvider(ResourceProvider):
-    def list_resources(self) -> list[Resource]:
+    async def list_resources(self) -> list[Resource]:
         raise RuntimeError(_SECRET_ERROR)
 
     async def read_resource(self, uri: str) -> ResourceContents:
@@ -2009,7 +2043,8 @@ async def test_read_resource_handler_error_swallowed_by_yield_dependency_is_inte
 
 
 @pytest.mark.unit
-def test_list_resources_skips_entries_that_raise_os_error(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.asyncio
+async def test_list_resources_skips_entries_that_raise_os_error(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     """One entry whose resolution raises OSError is skipped instead of aborting the listing."""
     (tmp_path / "good.md").write_text("ok")
     (tmp_path / "bad.md").write_text("no")
@@ -2022,13 +2057,14 @@ def test_list_resources_skips_entries_that_raise_os_error(tmp_path, monkeypatch:
 
     monkeypatch.setattr(Path, "resolve", fake_resolve)
 
-    resources = FileResourceProvider(root_path=tmp_path).list_resources()
+    resources = await FileResourceProvider(root_path=tmp_path).list_resources()
 
     assert {r.uri for r in resources} == {"file:///good.md"}
 
 
 @pytest.mark.unit
-def test_list_resources_skips_directories_and_disallowed_extensions_without_resolving(
+@pytest.mark.asyncio
+async def test_list_resources_skips_directories_and_disallowed_extensions_without_resolving(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Entries with a disallowed suffix are skipped before any path resolution."""
@@ -2044,10 +2080,33 @@ def test_list_resources_skips_directories_and_disallowed_extensions_without_reso
 
     monkeypatch.setattr(Path, "resolve", spy_resolve)
 
-    FileResourceProvider(root_path=tmp_path).list_resources()
+    await FileResourceProvider(root_path=tmp_path).list_resources()
 
     assert "sub" not in resolved
     assert "x.env" not in resolved
+
+
+@pytest.mark.unit
+def test_register_provider_rejects_sync_list_resources() -> None:
+    """A provider whose list_resources is not async is rejected at registration."""
+
+    class _SyncProvider(ResourceProvider):
+        def list_resources(self) -> list[Resource]:  # ty: ignore[incompatible-method-override]
+            return []
+
+        async def read_resource(self, uri: str) -> ResourceContents:
+            return ResourceContents(uri=uri, text="")
+
+        def subscribe(self, uri: str) -> bool:
+            return False
+
+        def unsubscribe(self, uri: str) -> bool:
+            return False
+
+    with pytest.raises(TypeError, match="must be async"):
+        ResourceRegistry().register_provider("sync://", _SyncProvider())
+    with pytest.raises(TypeError, match="must be async"):
+        MCPRouter().add_resource_provider("sync://", _SyncProvider())
 
 
 @pytest.mark.unit
@@ -2069,3 +2128,13 @@ def test_register_provider_accepts_file_provider_under_file_prefix(tmp_path, pre
     registry.register_provider(prefix, FileResourceProvider(root_path=tmp_path))
 
     assert registry.has_resources()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", ["ResourceProvider", "FileResourceProvider", "Resource", "ResourceContents"])
+def test_package_exports_resource_provider_types(name: str) -> None:
+    import fastapi_mcp_router
+    from fastapi_mcp_router import resources
+
+    assert name in fastapi_mcp_router.__all__
+    assert getattr(fastapi_mcp_router, name) is getattr(resources, name)

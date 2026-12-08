@@ -126,7 +126,7 @@ class ResourceProvider(ABC):
 
     Example:
         >>> class MyProvider(ResourceProvider):
-        ...     def list_resources(self) -> list[Resource]:
+        ...     async def list_resources(self) -> list[Resource]:
         ...         return [Resource(uri="my://item", name="item", description="An item")]
         ...
         ...     async def read_resource(self, uri: str) -> ResourceContents:
@@ -142,7 +142,7 @@ class ResourceProvider(ABC):
     """
 
     @abstractmethod
-    def list_resources(self) -> list[Resource]:
+    async def list_resources(self) -> list[Resource]:
         """Enumerate all resources available from this provider.
 
         Returns:
@@ -332,7 +332,7 @@ class FileResourceProvider(ResourceProvider):
 
     Example:
         >>> provider = FileResourceProvider(root_path="/data/docs")
-        >>> resources = provider.list_resources()
+        >>> resources = await provider.list_resources()
         >>> contents = await provider.read_resource("file:///readme.md")
         >>> print(contents.text)
     """
@@ -353,8 +353,10 @@ class FileResourceProvider(ResourceProvider):
             allowed_extensions if allowed_extensions is not None else set(_DEFAULT_ALLOWED_EXTENSIONS)
         )
 
-    def list_resources(self) -> list[Resource]:
+    async def list_resources(self) -> list[Resource]:
         """List every file under root_path that read_resource accepts.
+
+        The whole directory walk runs in one worker thread so it never blocks the event loop.
 
         A symlink that leaves the root or points to a disallowed extension is skipped. The entry's own
         suffix is checked too, so a symlink without an allowed suffix (e.g. ``latest`` -> ``v1.md``)
@@ -366,8 +368,12 @@ class FileResourceProvider(ResourceProvider):
 
         Example:
             >>> provider = FileResourceProvider("/docs")
-            >>> resources = provider.list_resources()
+            >>> resources = await provider.list_resources()
         """
+        return await asyncio.to_thread(self._list_resources_sync)
+
+    def _list_resources_sync(self) -> list[Resource]:
+        """Walk root_path and build the resource list; blocking, so call it in a worker thread."""
         resources: list[Resource] = []
         if not self.root_path.exists():
             return resources
@@ -689,6 +695,7 @@ class ResourceRegistry:
             provider: ResourceProvider instance to handle matching URIs
 
         Raises:
+            TypeError: If the provider's list_resources is not async
             ValueError: If a FileResourceProvider is registered under a prefix other than
                 "file://" or "file:///"; it lists root-relative "file:///" URIs that another
                 prefix would never route to it.
@@ -697,6 +704,11 @@ class ResourceRegistry:
             >>> provider = FileResourceProvider("/data/docs")
             >>> registry.register_provider("file:///", provider)
         """
+        if not iscoroutinefunction(provider.list_resources):
+            raise TypeError(
+                f"Resource provider {type(provider).__name__}.list_resources must be async. "
+                "Add 'async def' to function definition."
+            )
         if isinstance(provider, FileResourceProvider) and uri_prefix not in ("file://", "file:///"):
             raise ValueError(
                 f'FileResourceProvider must be registered under "file://" or "file:///", got {uri_prefix!r}'
@@ -719,14 +731,14 @@ class ResourceRegistry:
         """
         return bool(self._handlers) or bool(self._providers)
 
-    def list_resources(self) -> list[Resource]:
+    async def list_resources(self) -> list[Resource]:
         """Return all resources from function-based handlers and providers.
 
         Function-based handlers contribute a Resource only when their URI has
         no ``{param}`` placeholders (static URIs). Templated handlers are
         listed by ``list_templates()`` instead, so no returned ``uri`` contains
         a placeholder. Provider-based resources are enumerated by calling each provider's
-        ``list_resources()`` method.
+        ``list_resources()`` method, awaited one provider at a time in registration order.
 
         Returns:
             Combined list of Resource objects from all sources
@@ -735,7 +747,7 @@ class ResourceRegistry:
             MCPError: -32601 if no resources are registered
 
         Example:
-            >>> resources = registry.list_resources()
+            >>> resources = await registry.list_resources()
             >>> for r in resources:
             ...     print(r.uri, r.name)
         """
@@ -759,7 +771,7 @@ class ResourceRegistry:
 
         for prefix, provider in self._providers:
             try:
-                result.extend(provider.list_resources())
+                result.extend(await provider.list_resources())
             except MCPError:
                 raise
             except Exception as e:

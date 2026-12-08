@@ -239,7 +239,7 @@ async def test_mcp_prompt_decorator_callable_via_http() -> None:
 class _StubProvider(ResourceProvider):
     """Minimal ResourceProvider stub returning one fixed resource."""
 
-    def list_resources(self) -> list[Resource]:
+    async def list_resources(self) -> list[Resource]:
         """Return one stub resource."""
         return [Resource(uri="stub://item1", name="Item1", description="A stub item")]
 

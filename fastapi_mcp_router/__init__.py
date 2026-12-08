@@ -13,7 +13,13 @@ from fastapi_mcp_router.exceptions import MCPError, TaskExistsError, ToolError
 from fastapi_mcp_router.prompts import PromptRegistry
 from fastapi_mcp_router.protocol import encode_cursor, paginate
 from fastapi_mcp_router.registry import MCPToolRegistry
-from fastapi_mcp_router.resources import ResourceRegistry
+from fastapi_mcp_router.resources import (
+    FileResourceProvider,
+    Resource,
+    ResourceContents,
+    ResourceProvider,
+    ResourceRegistry,
+)
 from fastapi_mcp_router.router import MCPRouter, create_mcp_router, create_prm_router
 from fastapi_mcp_router.session import ToolContext
 from fastapi_mcp_router.session_store import InMemorySessionStore, SessionStore
@@ -43,6 +49,7 @@ __all__ = [
     "AuthValidator",
     "EmbeddedResource",
     "EventSubscriber",
+    "FileResourceProvider",
     "Icon",
     "ImageContent",
     "InMemorySessionStore",
@@ -52,7 +59,10 @@ __all__ = [
     "MCPToolRegistry",
     "ProgressCallback",
     "PromptRegistry",
+    "Resource",
+    "ResourceContents",
     "ResourceLinkContent",
+    "ResourceProvider",
     "ResourceRegistry",
     "ServerIcon",
     "ServerInfo",

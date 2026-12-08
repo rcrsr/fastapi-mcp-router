@@ -567,7 +567,7 @@ async def test_invalid_notifications_are_rejected_without_creating_a_session(not
 
     response = await _post_listen(app, notifications)
 
-    assert response.status_code == 200
+    assert response.status_code == 400
     assert response.json()["error"]["code"] == -32602
     assert await store.list_sessions() == []
 
@@ -606,14 +606,14 @@ async def test_101_resource_subscriptions_are_rejected() -> None:
 
     response = await _post_listen(app, {"resourceSubscriptions": uris})
 
-    assert response.status_code == 200
+    assert response.status_code == 400
     assert response.json()["error"]["code"] == -32602
     assert await store.list_sessions() == []
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_oversized_listen_client_info_is_rejected_and_releases_the_slot() -> None:
+async def test_oversized_listen_client_info_is_rejected_and_takes_no_slot() -> None:
     mcp, app, store = _build(max_streams=1)
     assert store is not None
     oversized = {**_meta(), "io.modelcontextprotocol/clientInfo": {"x": "A" * 16_385}}
@@ -622,12 +622,30 @@ async def test_oversized_listen_client_info_is_rejected_and_releases_the_slot() 
 
     async with _client(app) as client:
         rejected = await client.post("/mcp", json=body, headers=_headers("subscriptions/listen", Accept=SSE_ACCEPT))
-    assert rejected.status_code == 200
+    assert rejected.status_code == 400
     assert rejected.json()["error"]["code"] == -32602
     assert await store.list_sessions() == []
 
     async with _listening(mcp, app, {"toolsListChanged": True}) as stream:
         assert stream.frames[0]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_oversized_listen_client_info_at_the_stream_cap_returns_400_not_429() -> None:
+    mcp, app, store = _build(max_streams=1)
+    assert store is not None
+    oversized = {**_meta(), "io.modelcontextprotocol/clientInfo": {"x": "A" * 16_385}}
+    body = _listen_body({"toolsListChanged": True})
+    cast(dict[str, object], body["params"])["_meta"] = oversized
+
+    async with _listening(mcp, app, {"toolsListChanged": True}):
+        async with _client(app) as client:
+            rejected = await client.post("/mcp", json=body, headers=_headers("subscriptions/listen", Accept=SSE_ACCEPT))
+
+        assert rejected.status_code == 400
+        assert rejected.json()["error"]["code"] == -32602
+        assert len(await store.list_sessions()) == 1
 
 
 @pytest.mark.integration
@@ -1397,7 +1415,7 @@ async def test_malformed_task_ids_are_invalid_params(task_ids: object) -> None:
 
     response = await _post_listen(app, {"taskIds": task_ids}, caps=DECLARED_CAPS)
 
-    assert response.status_code == 200
+    assert response.status_code == 400
     assert response.json()["error"]["code"] == -32602
     assert await store.list_sessions() == []
 
@@ -1410,7 +1428,7 @@ async def test_101_task_ids_are_rejected() -> None:
 
     response = await _post_listen(app, {"taskIds": [f"t-{i}" for i in range(101)]}, caps=DECLARED_CAPS)
 
-    assert response.status_code == 200
+    assert response.status_code == 400
     error = response.json()["error"]
     assert error["code"] == -32602
     assert error["message"] == "Subscription limit exceeded (max 100)"
@@ -1505,7 +1523,7 @@ async def test_listen_oversized_resource_uri_is_rejected_without_echo() -> None:
 
     response = await _post_listen(app, {"resourceSubscriptions": ["file:///" + "Z" * 3000]})
 
-    assert response.status_code == 200
+    assert response.status_code == 400
     error = response.json()["error"]
     assert error["code"] == -32602
     assert "ZZZZZZZZ" not in response.text
