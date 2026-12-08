@@ -389,7 +389,7 @@ class FileResourceProvider(ResourceProvider):
         self._list_cache: list[Resource] | None = None
         self._list_cached_at = 0.0
         self._list_lock = asyncio.Lock()
-        self._inflight_walk: asyncio.Task[list[Resource]] | None = None
+        self._inflight_walks: dict[asyncio.AbstractEventLoop, asyncio.Task[list[Resource]]] = {}
 
     async def list_resources(self) -> list[Resource]:
         """List every file under root_path that read_resource accepts.
@@ -397,7 +397,8 @@ class FileResourceProvider(ResourceProvider):
         The whole directory walk runs in one worker thread so it never blocks the event loop.
         With ``list_cache_ttl`` set, the listing is reused until the TTL expires and concurrent
         callers share one walk. Without a TTL, concurrent callers on the same event loop
-        also share one in-flight walk, while a call starting after it finishes walks again.
+        also share one in-flight walk, while a call starting after it finishes walks again. A call
+        that joins a running walk can get a listing that predates the call by up to one walk.
 
         A symlink that leaves the root or points to a disallowed extension is skipped. The entry's own
         suffix is checked too, so a symlink without an allowed suffix (e.g. ``latest`` -> ``v1.md``)
@@ -431,17 +432,29 @@ class FileResourceProvider(ResourceProvider):
     def _shared_walk(self) -> asyncio.Task[list[Resource]]:
         """Return the in-flight walk task on this loop, starting one when none is running.
 
-        A task from another event loop is never joined; this call starts its own walk.
+        Each event loop has its own slot, so a task from another loop is never joined or replaced.
+        The slot is cleared when the walk finishes, so no listing is retained between calls.
         """
         loop = asyncio.get_running_loop()
-        task = self._inflight_walk
-        if task is not None and not task.done() and task.get_loop() is loop:
+        task = self._inflight_walks.get(loop)
+        if task is not None and not task.done():
             return task
         task = loop.create_task(asyncio.to_thread(self._list_resources_sync))
-        # Consume the exception so a failed walk whose callers were all cancelled is not logged as unretrieved
-        task.add_done_callback(lambda done: done.cancelled() or done.exception())
-        self._inflight_walk = task
+        task.add_done_callback(self._finish_walk)
+        self._inflight_walks[loop] = task
         return task
+
+    def _finish_walk(self, done: asyncio.Task[list[Resource]]) -> None:
+        """Clear the loop's walk slot and consume the walk's exception.
+
+        Consuming the exception keeps a failed walk whose callers were all cancelled from being
+        logged as unretrieved.
+        """
+        loop = done.get_loop()
+        if self._inflight_walks.get(loop) is done:
+            del self._inflight_walks[loop]
+        if not done.cancelled():
+            done.exception()
 
     def _fresh_list_cache(self) -> list[Resource] | None:
         """Return the cached listing while it is younger than list_cache_ttl, else None."""

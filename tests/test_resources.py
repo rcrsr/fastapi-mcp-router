@@ -744,6 +744,21 @@ def _spy_on_walk(provider: FileResourceProvider, monkeypatch: pytest.MonkeyPatch
     return calls
 
 
+def _block_walk(provider: FileResourceProvider, monkeypatch: pytest.MonkeyPatch) -> tuple[list[int], threading.Event]:
+    """Count walks and hold each one open until the returned event is set."""
+    calls: list[int] = []
+    release = threading.Event()
+    real_walk = provider._list_resources_sync
+
+    def blocking_walk() -> list[Resource]:
+        calls.append(1)
+        release.wait(timeout=5)
+        return real_walk()
+
+    monkeypatch.setattr(provider, "_list_resources_sync", blocking_walk)
+    return calls, release
+
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_list_resources_serves_cache_within_ttl(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -872,17 +887,36 @@ async def test_list_resources_walk_survives_cancelled_caller_without_ttl(
     """Cancelling one joined caller mid-walk neither cancels the walk nor fails the other caller."""
     (tmp_path / "a.md").write_text("ok")
     provider = FileResourceProvider(root_path=tmp_path)
-    walks = _spy_on_walk(provider, monkeypatch)
-    first = asyncio.create_task(provider.list_resources())
-    second = asyncio.create_task(provider.list_resources())
-    await asyncio.sleep(0.005)
+    walks, release = _block_walk(provider, monkeypatch)
+    try:
+        async with asyncio.timeout(5):
+            first = asyncio.create_task(provider.list_resources())
+            second = asyncio.create_task(provider.list_resources())
+            while not walks:
+                await asyncio.sleep(0.005)
 
-    first.cancel()
-    result = await second
+            first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
+            release.set()
+            result = await second
+    finally:
+        release.set()
 
-    assert first.cancelled() or first.done()
+    assert first.cancelled()
     assert len(walks) == 1
     assert [r.name for r in result] == ["a.md"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_list_resources_releases_finished_walk_without_ttl(tmp_path) -> None:
+    """Without list_cache_ttl, the provider drops its walk task once the walk finishes."""
+    (tmp_path / "a.md").write_text("ok")
+    provider = FileResourceProvider(root_path=tmp_path)
+
+    await provider.list_resources()
+
+    assert provider._inflight_walks == {}
 
 
 @pytest.mark.unit
@@ -916,16 +950,7 @@ async def test_list_resources_walks_separately_on_another_event_loop(tmp_path, m
     """A call on a different running loop walks on its own and never awaits another loop's walk."""
     (tmp_path / "a.md").write_text("ok")
     provider = FileResourceProvider(root_path=tmp_path)
-    real_walk = provider._list_resources_sync
-    release = threading.Event()
-    walks: list[int] = []
-
-    def blocking_walk() -> list[Resource]:
-        walks.append(1)
-        release.wait(timeout=5)
-        return real_walk()
-
-    monkeypatch.setattr(provider, "_list_resources_sync", blocking_walk)
+    walks, release = _block_walk(provider, monkeypatch)
     outcome: dict[str, list[Resource] | BaseException] = {}
 
     def other_loop() -> None:
@@ -934,16 +959,21 @@ async def test_list_resources_walks_separately_on_another_event_loop(tmp_path, m
         except BaseException as e:
             outcome["result"] = e
 
-    first = asyncio.create_task(provider.list_resources())
-    while len(walks) < 1:
-        await asyncio.sleep(0.005)
     thread = threading.Thread(target=other_loop)
-    thread.start()
-    while len(walks) < 2:
-        await asyncio.sleep(0.005)
-    release.set()
-    first_result = await first
-    await asyncio.to_thread(thread.join, 5)
+    try:
+        async with asyncio.timeout(5):
+            first = asyncio.create_task(provider.list_resources())
+            while len(walks) < 1:
+                await asyncio.sleep(0.005)
+            thread.start()
+            while len(walks) < 2:
+                await asyncio.sleep(0.005)
+            release.set()
+            first_result = await first
+    finally:
+        release.set()
+        if thread.is_alive():
+            await asyncio.to_thread(thread.join, 5)
 
     assert len(walks) == 2
     assert [r.name for r in first_result] == ["a.md"]

@@ -1112,7 +1112,7 @@ FileResourceProvider(
 
 **Raises:** `ValueError` if `list_cache_ttl` is not a positive, finite number or `None` (`bool` is rejected).
 
-With `list_cache_ttl` set, files added or removed meanwhile show up only after the TTL expires, so staleness is bounded by the TTL. Concurrent `list_resources` calls share one directory walk, with or without a TTL; without one, sharing is per event loop and a call that starts after the walk finishes walks again. A failed walk is not cached.
+With `list_cache_ttl` set, files added or removed meanwhile show up only after the TTL expires, so staleness is bounded by the TTL. Concurrent `list_resources` calls share one directory walk, with or without a TTL; without one, sharing is per event loop, a call that joins a running walk can get a listing that predates it by up to one walk, and a call that starts after the walk finishes walks again. A failed walk is not cached.
 
 Rejects path traversal, enforces 10 MB limit, filters by extension. URIs have the shape `file:///<relative path>`. Every rejection is `-32602`: a `..` segment raises `Path traversal not allowed: <uri>`; a file over 10 MB raises `File exceeds 10 MB limit (<n> bytes): <uri>`, or `File exceeds 10 MB limit: <uri>` if it grows past 10 MB after that check; a path outside the root (including a symlink escape), a missing file, a directory or other non-regular file, or a disallowed extension raises `Resource not found: <uri>`.
 
