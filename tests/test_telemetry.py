@@ -20,8 +20,8 @@ import pytest_asyncio
 from fastapi import FastAPI
 from opentelemetry import baggage, context, trace
 
-from fastapi_mcp_router import MCPToolRegistry, TelemetryConfig, create_mcp_router
-from fastapi_mcp_router.telemetry import log_tag, trace_context_from_meta
+from fastapi_mcp_router import MCPToolRegistry, TelemetryConfig, ToolError, create_mcp_router
+from fastapi_mcp_router.telemetry import log_tag, record_span_error, trace_context_from_meta
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -897,3 +897,164 @@ def test_log_tag_accepts_none() -> None:
 def test_log_tag_matches_documented_formula(value: str) -> None:
     """The tag is the first 8 hex characters of the SHA-256 of the identifier encoded with surrogatepass."""
     assert log_tag(value) == hashlib.sha256(value.encode(errors="surrogatepass")).hexdigest()[:8]
+
+
+async def _post_tools_call_with_real_use_span(registry: MCPToolRegistry, tool_name: str, args: dict) -> tuple:
+    """Post a tools/call whose span is driven by the real OTel use_span; return (response, span)."""
+    span = MagicMock(spec=trace.Span)
+    tracer = MagicMock()
+    tracer.start_as_current_span = MagicMock(side_effect=lambda name: trace.use_span(span, end_on_exit=True))
+
+    with patch("fastapi_mcp_router.router.get_tracer", return_value=tracer):
+        fastapi_app = FastAPI()
+        fastapi_app.include_router(
+            create_mcp_router(registry, telemetry=TelemetryConfig(enabled=True)),
+            prefix="/mcp",
+        )
+        transport = httpx2.ASGITransport(app=fastapi_app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                "/mcp",
+                json=_tools_call_body(tool_name, args),
+                headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"},
+            )
+    return response, span
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_tools_call_span_omits_exception_text_on_failure() -> None:
+    """A failing tool marks the span ERROR without a description, event or exception text."""
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def boom() -> str:
+        """Raise an internal error."""
+        raise RuntimeError("secret-token-123")
+
+    response, span = await _post_tools_call_with_real_use_span(registry, "boom", {})
+
+    assert response.status_code == 200
+    assert response.json()["error"]["code"] == -32603
+    span.record_exception.assert_not_called()
+    span.add_event.assert_not_called()
+    span.set_status.assert_called_once()
+    status = span.set_status.call_args.args[0]
+    assert status.status_code == trace.StatusCode.ERROR
+    assert status.description is None
+    span.set_attribute.assert_any_call("error.type", "MCPError")
+    assert "secret-token-123" not in repr(span.set_attribute.call_args_list)
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_tools_call_span_records_no_error_on_success(telemetry_registry: MCPToolRegistry) -> None:
+    """A successful tool call sets no status and records no exception."""
+    response, span = await _post_tools_call_with_real_use_span(telemetry_registry, "echo", {"message": "hi"})
+
+    assert "result" in response.json()
+    span.set_status.assert_not_called()
+    span.record_exception.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_tools_call_span_reports_type_error_for_bad_tool_filter_result(
+    telemetry_registry: MCPToolRegistry,
+) -> None:
+    """A tool_filter that returns a non-list marks the span ERROR with error.type TypeError."""
+    span = MagicMock(spec=trace.Span)
+    tracer = MagicMock()
+    tracer.start_as_current_span = MagicMock(side_effect=lambda name: trace.use_span(span, end_on_exit=True))
+
+    with patch("fastapi_mcp_router.router.get_tracer", return_value=tracer):
+        app = FastAPI()
+        app.include_router(
+            create_mcp_router(
+                telemetry_registry,
+                telemetry=TelemetryConfig(enabled=True),
+                tool_filter=lambda request: "echo",  # ty: ignore[invalid-argument-type]
+            ),
+            prefix="/mcp",
+        )
+        transport = httpx2.ASGITransport(app=app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+            await client.post(
+                "/mcp",
+                json=_tools_call_body("echo", {"message": "hi"}),
+                headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"},
+            )
+
+    span.set_attribute.assert_any_call("error.type", "TypeError")
+    span.set_status.assert_called_once()
+    assert span.set_status.call_args.args[0].status_code == trace.StatusCode.ERROR
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_tools_call_span_leaves_status_unset_for_tool_error() -> None:
+    """A ToolError is an isError result, not a failed span: status stays unset."""
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def refuse() -> str:
+        """Raise a recoverable tool error."""
+        raise ToolError("nope")
+
+    response, span = await _post_tools_call_with_real_use_span(registry, "refuse", {})
+
+    assert response.json()["result"]["isError"] is True
+    span.set_status.assert_not_called()
+    span.record_exception.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_tools_call_span_marks_error_on_stateless_failure() -> None:
+    """A 2026-07-28 tool failure marks the span ERROR with the wrapped error class name."""
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def boom() -> str:
+        """Raise an internal error."""
+        raise RuntimeError("secret-token-123")
+
+    span = MagicMock(spec=trace.Span)
+    tracer = MagicMock()
+    tracer.start_as_current_span = MagicMock(side_effect=lambda name: trace.use_span(span, end_on_exit=True))
+    body = _tools_call_body("boom", {})
+    body["params"]["_meta"] = {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }
+    headers = {
+        "MCP-Protocol-Version": "2026-07-28",
+        "X-API-Key": "test-key",
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": "boom",
+    }
+
+    with patch("fastapi_mcp_router.router.get_tracer", return_value=tracer):
+        app = FastAPI()
+        app.include_router(create_mcp_router(registry, telemetry=TelemetryConfig(enabled=True)), prefix="/mcp")
+        transport = httpx2.ASGITransport(app=app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+            await client.post("/mcp", json=body, headers=headers)
+
+    span.set_attribute.assert_any_call("error.type", "MCPError")
+    span.set_status.assert_called_once()
+    assert span.set_status.call_args.args[0].status_code == trace.StatusCode.ERROR
+    assert "secret-token-123" not in repr(span.set_attribute.call_args_list)
+
+
+@pytest.mark.unit
+def test_record_span_error_sets_error_status_when_set_attribute_raises() -> None:
+    """The ERROR status is set before the attribute, so a failing set_attribute cannot skip it."""
+    span = MagicMock(spec=trace.Span)
+    span.set_attribute.side_effect = RuntimeError("tracer broke")
+
+    with pytest.raises(RuntimeError):
+        record_span_error(span, ValueError("x"))
+
+    span.set_status.assert_called_once()
+    assert span.set_status.call_args.args[0].status_code == trace.StatusCode.ERROR

@@ -20,7 +20,9 @@ import errno
 import json
 import logging
 import math
+import os
 import re
+import stat
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack
@@ -316,7 +318,12 @@ class FileResourceProvider(ResourceProvider):
 
     Provides read access to files under a root directory. Access is restricted
     to files with allowed extensions and enforces a 10 MB file size limit. Path
-    traversal attempts using ".." segments are rejected.
+    traversal attempts using ".." segments are rejected. The size limit is
+    enforced on the bytes actually read.
+
+    Trust boundary: root_path must not be writable by untrusted parties. A
+    symlink or file swapped in between the checks and the open is followed, and
+    a hard link to a file outside the root cannot be detected.
 
     URIs are always relative to root_path: list_resources returns
     "file:///<path relative to root_path>" and no part of the absolute root
@@ -470,6 +477,8 @@ class FileResourceProvider(ResourceProvider):
                 regular file, has an extension not allowed, or cannot be resolved
                 (embedded NUL, over-long name, symlink loop); -32602
                 "File exceeds 10 MB limit (<n> bytes): <uri>" if the file exceeds 10 MB
+                when checked; -32602 "File exceeds 10 MB limit: <uri>" if it grows past
+                10 MB after that check
             OSError: Other filesystem errors (e.g. PermissionError) propagate;
                 ResourceRegistry maps them to -32603 "Resource read failed"
 
@@ -477,11 +486,8 @@ class FileResourceProvider(ResourceProvider):
             >>> contents = await provider.read_resource("file:///docs/readme.md")
             >>> print(contents.text)
         """
-        file_path = _resolve_file_uri(uri, self.root_path, self.allowed_extensions)
-        _validate_file_size(file_path, uri)
+        file_path, raw_bytes = await asyncio.to_thread(self._read_resource_sync, uri)
         mime_type = _guess_mime_type(file_path.suffix)
-
-        raw_bytes = await asyncio.to_thread(file_path.read_bytes)
         # Determine whether to return text or blob based on MIME type
         if mime_type and mime_type.startswith("text/"):
             return ResourceContents(
@@ -502,6 +508,11 @@ class FileResourceProvider(ResourceProvider):
             mime_type=mime_type or "application/octet-stream",
             blob=base64.b64encode(raw_bytes).decode("ascii"),
         )
+
+    def _read_resource_sync(self, uri: str) -> tuple[Path, bytes]:
+        """Resolve, validate and read a file; blocking, so call it in a worker thread."""
+        file_path = _resolve_file_uri(uri, self.root_path, self.allowed_extensions)
+        return file_path, _read_file_within_limit(file_path, uri)
 
     def subscribe(self, uri: str) -> bool:
         """Return False; FileResourceProvider does not support subscriptions.
@@ -580,22 +591,49 @@ def _resolve_file_uri(uri: str, root_path: Path, allowed_extensions: set[str]) -
     return candidate
 
 
-def _validate_file_size(candidate: Path, uri: str) -> None:
-    """Reject a resolved file larger than the 10 MB limit.
+def _validate_file_size(file_size: int, uri: str) -> None:
+    """Reject a file size above the 10 MB limit.
 
     Args:
-        candidate: Resolved absolute file path
+        file_size: Size in bytes of the opened file
         uri: Original URI (for error messages)
 
     Raises:
-        MCPError: -32602 if the file exceeds 10 MB
+        MCPError: -32602 if the size exceeds 10 MB
     """
-    file_size = candidate.stat().st_size
     if file_size > _FILE_SIZE_LIMIT:
         raise MCPError(
             code=-32602,
             message=f"File exceeds 10 MB limit ({file_size} bytes): {uri}",
         )
+
+
+def _read_file_within_limit(candidate: Path, uri: str) -> bytes:
+    """Read a resolved file, enforcing the 10 MB limit on the bytes actually read.
+
+    Args:
+        candidate: Resolved absolute file path
+        uri: Original URI (for error messages)
+
+    Returns:
+        The file content, at most 10 MB
+
+    Raises:
+        MCPError: -32602 if the opened file is not a regular file, is over 10 MB, or grows past it while being read
+        OSError: Any filesystem error (e.g. PermissionError, file deleted before open)
+    """
+    # O_NONBLOCK keeps the open from blocking on a FIFO swapped in after the is_file check;
+    # Windows has no FIFOs and no O_NONBLOCK.
+    fd = os.open(candidate, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(fd, "rb") as handle:
+        file_stat = os.fstat(handle.fileno())
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise MCPError(code=-32602, message=f"Resource not found: {uri}", data={"uri": uri})
+        _validate_file_size(file_stat.st_size, uri)
+        data = handle.read(_FILE_SIZE_LIMIT + 1)
+    if len(data) > _FILE_SIZE_LIMIT:
+        raise MCPError(code=-32602, message=f"File exceeds 10 MB limit: {uri}")
+    return data
 
 
 def _guess_mime_type(suffix: str) -> str | None:
