@@ -154,6 +154,7 @@ depends_on = [
   "fastapi_mcp_router.prompts",
   "fastapi_mcp_router.registry",
   "fastapi_mcp_router.resources",
+  "fastapi_mcp_router.runtime_base",
   "fastapi_mcp_router.runtime_post",
   "fastapi_mcp_router.session",
   "fastapi_mcp_router.session_store",

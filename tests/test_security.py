@@ -285,7 +285,7 @@ def test_base_url_uses_configured_parameter(registry: MCPToolRegistry):
     assert response.status_code == 401
     www_auth = response.headers["WWW-Authenticate"]
     # Should use configured base_url, not request host
-    assert "https://api.example.com/.well-known/oauth-protected-resource" in www_auth
+    assert www_auth == f'Bearer resource_metadata="{_PRM_URL}"'
     assert "testserver" not in www_auth  # TestClient uses testserver as host
 
 
@@ -293,7 +293,7 @@ _PRM_DOC: dict[str, object] = {
     "resource": "https://api.example.com/mcp",
     "authorization_servers": ["https://auth.example.com"],
 }
-_PRM_URL = "https://api.example.com/.well-known/oauth-protected-resource"
+_PRM_URL = "https://api.example.com/.well-known/oauth-protected-resource/mcp"
 
 
 @pytest.mark.unit
@@ -350,7 +350,7 @@ def test_host_header_never_reaches_www_authenticate(registry: MCPToolRegistry):
 
     for response in (post_response, get_response):
         assert response.status_code == 401
-        assert _PRM_URL in response.headers["WWW-Authenticate"]
+        assert response.headers["WWW-Authenticate"] == f'Bearer resource_metadata="{_PRM_URL}"'
         assert "evil.example" not in response.headers["WWW-Authenticate"]
     assert post_response.json()["resource_metadata"] == _PRM_URL
 
@@ -410,8 +410,105 @@ def test_base_url_strips_trailing_slash(registry: MCPToolRegistry):
     assert response.status_code == 401
     www_auth = response.headers["WWW-Authenticate"]
     # Should not have double slash
-    assert "https://api.example.com/.well-known/oauth-protected-resource" in www_auth
+    assert www_auth == f'Bearer resource_metadata="{_PRM_URL}"'
     assert "https://api.example.com//.well-known" not in www_auth
+
+
+_WELL_KNOWN = "/.well-known/oauth-protected-resource"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("resource", "expected"),
+    [
+        ("https://api.example.com/mcp", f"https://api.example.com{_WELL_KNOWN}/mcp"),
+        ("https://api.example.com/v2/mcp", f"https://api.example.com{_WELL_KNOWN}/v2/mcp"),
+        ("https://api.example.com:8443/mcp", f"https://api.example.com{_WELL_KNOWN}/mcp"),
+        ("https://api.example.com", f"https://api.example.com{_WELL_KNOWN}"),
+        ("https://api.example.com/", f"https://api.example.com{_WELL_KNOWN}"),
+    ],
+    ids=["mcp", "v2-mcp", "port-8443", "empty-path", "slash-path"],
+)
+def test_unauthenticated_post_names_path_inserted_metadata_url(resource: str, expected: str) -> None:
+    """The 401 challenge URL inserts the resource path after the well-known suffix."""
+    prm: dict[str, object] = {"resource": resource, "authorization_servers": ["https://auth.example.com"]}
+    app = FastAPI()
+    app.include_router(
+        create_mcp_router(MCPToolRegistry(), base_url="https://api.example.com", oauth_resource_metadata=prm),
+        prefix="/mcp",
+    )
+    client = TestClient(app)
+
+    response = client.post("/mcp", json=make_jsonrpc_request("ping"))
+
+    assert response.status_code == 401
+    assert response.headers["WWW-Authenticate"] == f'Bearer resource_metadata="{expected}"'
+    assert response.json()["resource_metadata"] == expected
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("base_url", "resource", "expected"),
+    [
+        ("https://h.example/base", "https://api.example.com", f"https://h.example/base{_WELL_KNOWN}"),
+        ("https://auth.example.com", "https://api.example.com/mcp", f"https://auth.example.com{_WELL_KNOWN}/mcp"),
+    ],
+    ids=["base-path-kept", "origin-differs"],
+)
+def test_challenge_url_keeps_base_url_path_and_origin(base_url: str, resource: str, expected: str) -> None:
+    """The challenge URL keeps base_url's origin and path and never compares it to the resource."""
+    prm: dict[str, object] = {"resource": resource, "authorization_servers": ["https://auth.example.com"]}
+
+    app = FastAPI()
+    app.include_router(
+        create_mcp_router(MCPToolRegistry(), base_url=base_url, oauth_resource_metadata=prm), prefix="/mcp"
+    )
+
+    response = TestClient(app).post("/mcp", json=make_jsonrpc_request("ping"))
+
+    assert response.status_code == 401
+    assert response.headers["WWW-Authenticate"] == f'Bearer resource_metadata="{expected}"'
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("entry_point", [create_mcp_router, MCPRouter], ids=["create_mcp_router", "MCPRouter"])
+@pytest.mark.parametrize(
+    "resource",
+    [
+        123,
+        None,
+        "api.example.com/mcp",
+        "ftp://api.example.com/mcp",
+        "https://",
+        "https://u:p@api.example.com/mcp",
+        "https://api.example.com/mcp?x=1",
+        "https://api.example.com/mcp#f",
+        "https://api.example.com/m cp",
+        'https://api.example.com/m"cp',
+        "https://api.example.com/m'cp",
+        "https://api.example.com/m\\cp",
+        "https://api.example.com/{id}",
+        "https://api.example.com/m%2Fcp",
+        "https://api.example.com/m\u00e9",
+        "https://api.example.com:notaport/mcp",
+        "https://api.example.com:99999/mcp",
+    ],
+)
+def test_oauth_resource_metadata_with_invalid_resource_raises_value_error(
+    entry_point: Callable[..., object], resource: object
+) -> None:
+    """A resource that cannot name a safe metadata path is rejected at construction."""
+    prm: dict[str, object] = {"resource": resource, "authorization_servers": ["https://auth.example.com"]}
+    pattern = r"oauth_resource_metadata\['resource'\] must be"
+
+    with pytest.raises(ValueError, match=pattern) as excinfo:
+        if entry_point is MCPRouter:
+            MCPRouter(oauth_resource_metadata=prm, base_url="https://api.example.com")
+        else:
+            entry_point(MCPToolRegistry(), oauth_resource_metadata=prm, base_url="https://api.example.com")
+
+    assert "base_url must be an absolute http" not in str(excinfo.value)
+    assert str(excinfo.value).endswith(f"got {resource!r}")
 
 
 # Combined security features tests

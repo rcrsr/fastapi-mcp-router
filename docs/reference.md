@@ -58,7 +58,7 @@ All parameters are keyword-only.
 | `event_subscriber` | `EventSubscriber \| None` | `None` | SSE event source callback |
 | `tool_filter` | `ToolFilter \| None` | `None` | Per-request tool filtering |
 | `server_info` | `ServerInfo \| None` | `None` | Server metadata for initialize |
-| `base_url` | `str \| None` | `None` | Base URL for PRM discovery; required (non-empty) with `oauth_resource_metadata` |
+| `base_url` | `str \| None` | `None` | Public URL that serves the PRM document; required (non-empty) with `oauth_resource_metadata`. The 401 challenge names `{base_url}/.well-known/oauth-protected-resource{resource path}` |
 | `oauth_resource_metadata` | `dict \| None` | `None` | RFC 9728 PRM metadata |
 | `rate_limit_dependency` | `Callable \| None` | `None` | FastAPI rate limit dependency |
 | `sampling_enabled` | `bool` | `False` | Enable server-to-client sampling |
@@ -78,6 +78,7 @@ All parameters are keyword-only.
 - `ValueError` if `sampling_enabled=True` and `session_store` is `None`
 - `ValueError` if `oauth_resource_metadata` is missing `resource` or `authorization_servers`
 - `ValueError` if `oauth_resource_metadata` is set and `base_url` is not an absolute http(s) URL with a host and no userinfo, query, fragment, whitespace, quotes or control characters
+- `ValueError` if `oauth_resource_metadata["resource"]` is not an absolute http(s) URL with a host, or has userinfo, query, fragment, unsafe or non-ASCII characters, or a bad port
 - `ValueError` if `tasks` is given without the `TASKS_EXTENSION` key in `extensions`
 - `ValueError` if `stateless.max_listen_streams_per_caller` is explicitly set (any value) and `session_store` is `None`
 - `ValueError` if `extensions` is not a dict or `None`, a key is not a non-empty string, a value is not a dict, or the mapping is not JSON-serializable
@@ -295,21 +296,22 @@ Creates a root-level router for the OAuth Protected Resource Metadata endpoint (
 
 ```python
 def create_prm_router(
-    mcp: MCPRouter | None = None,
     oauth_resource_metadata: dict[str, object] | None = None,
+    *,
+    mcp: MCPRouter | None = None,
 ) -> APIRouter
 ```
 
-Registers `GET /.well-known/oauth-protected-resource`. Mount with no prefix.
+Registers one route, `GET /.well-known/oauth-protected-resource` followed by the path of `resource`. A resource without a path is served at the bare well-known URL; a resource with a path gets no root route. Mount with no prefix.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `mcp` | `MCPRouter \| None` | `None` | Derives PRM from an `MCPRouter` instance. Sets `resource` to `mcp.base_url + "/mcp"` and `authorization_servers` from `mcp.oauth_resource_metadata`. |
 | `oauth_resource_metadata` | `dict[str, object] \| None` | `None` | Explicit RFC 9728 PRM fields. Must include `resource` and `authorization_servers`. |
+| `mcp` | `MCPRouter \| None` | `None` | Keyword-only. Serves a copy of `mcp.oauth_resource_metadata` as configured, including its `resource`. The mount path is not used. |
 
 Exactly one of `mcp` or `oauth_resource_metadata` must be provided.
 
-**Example — derive from MCPRouter:**
+**Example: from an MCPRouter:**
 
 ```python
 mcp = MCPRouter(
@@ -319,11 +321,11 @@ mcp = MCPRouter(
         "authorization_servers": ["https://auth.example.com"],
     },
 )
-app.include_router(mcp)
-app.include_router(create_prm_router(mcp=mcp))
+app.include_router(mcp, prefix="/mcp")
+app.include_router(create_prm_router(mcp=mcp))  # serves /.well-known/oauth-protected-resource/mcp
 ```
 
-**Example — explicit metadata (backward-compatible):**
+**Example: explicit metadata:**
 
 ```python
 app.include_router(
@@ -340,6 +342,7 @@ app.include_router(
 - `TypeError("mcp and oauth_resource_metadata are mutually exclusive")` if both are provided
 - `TypeError("one of mcp or oauth_resource_metadata is required")` if neither is provided
 - `ValueError` if `resource` or `authorization_servers` keys are missing from the resolved metadata
+- `ValueError` if `resource` is not an absolute http(s) URL with a host, or has userinfo, query, fragment, unsafe or non-ASCII characters, or a bad port
 
 ## StatelessConfig
 

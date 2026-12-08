@@ -130,23 +130,87 @@ Expose an RFC 9728 PRM endpoint for OAuth 2.1 discovery:
 ```python
 from fastapi_mcp_router import create_prm_router
 
-prm = create_prm_router(
-    {
-        "resource": "https://api.example.com/mcp",
-        "authorization_servers": ["https://auth.example.com"],
-        "scopes_supported": ["mcp:read", "mcp:evaluate"],
-    }
-)
-app.include_router(prm)  # Mounts at /.well-known/oauth-protected-resource
+prm_doc = {
+    "resource": "https://api.example.com/mcp",
+    "authorization_servers": ["https://auth.example.com"],
+    "scopes_supported": ["mcp:read", "mcp:evaluate"],
+}
+prm = create_prm_router(prm_doc)
+app.include_router(prm)  # Serves /.well-known/oauth-protected-resource/mcp
 ```
 
-Pass the same document and the public origin to the router so 401 responses point at the PRM URL:
+`create_prm_router` registers one route: `/.well-known/oauth-protected-resource` followed by the path of `resource`. A resource without a path, such as `https://api.example.com`, is served at the bare `/.well-known/oauth-protected-resource`. A resource with a path gets no root route.
+
+Pass the same document and the public URL to the router so 401 responses point at the PRM URL:
 
 ```python
 mcp_router = create_mcp_router(registry, base_url="https://api.example.com", oauth_resource_metadata=prm_doc)
+app.include_router(mcp_router, prefix="/mcp")
 ```
 
-The `base_url` parameter controls the PRM URL in `WWW-Authenticate` headers and is required with `oauth_resource_metadata`: construction raises `ValueError` without it. The `Host` header is never used.
+The 401 `WWW-Authenticate` header names `{base_url}/.well-known/oauth-protected-resource{resource path}`, the same URL `create_prm_router` serves. For the document above it is `https://api.example.com/.well-known/oauth-protected-resource/mcp`.
+
+- `resource` must be the public URL clients call, including the mount prefix (`https://api.example.com/mcp` for a router mounted at `/mcp`). The library takes it from `oauth_resource_metadata` and never derives it from the mount path.
+- `base_url` is the public URL that serves the metadata document. It is required with `oauth_resource_metadata`: construction raises `ValueError` without it. The `Host` header is never used.
+- Both factories raise `ValueError` for a `resource` that is not an absolute http(s) URL with a host. Userinfo, query, fragment, whitespace, quotes, backslash, braces, `%`, non-ASCII or non-printable characters, and an unparsable port are rejected too.
+
+## Using fastapi-oauth-server
+
+[`fastapi-oauth-server`](https://github.com/rcrsr/fastapi-oauth-server) issues and verifies the tokens, and this library challenges and hands the token to `auth_validator`. Neither package imports the other. The adapter has three arguments and returns the verified claims, or `None` when the request has no bearer token:
+
+```python
+import os
+
+from fastapi import FastAPI, Request
+from fastapi_oauth_server import OAuthServer
+
+from fastapi_mcp_router import MCPToolRegistry, create_mcp_router
+
+ISSUER = "https://api.example.com"
+RESOURCE = "https://api.example.com/mcp"
+
+app = FastAPI()
+registry = MCPToolRegistry()
+
+oauth = OAuthServer(
+    issuer=ISSUER,
+    resources=[RESOURCE],
+    # HS256 secret of at least 32 bytes.
+    signing_key=os.environ["OAUTH_SIGNING_KEY"],
+    protected_resource_metadata=True,
+    # In production also pass client_store and grant_store, because the
+    # in-memory stores warn. Configure clients and scopes as in the linked guide.
+)
+
+
+async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> dict | None:
+    if bearer_token is None:
+        return None
+    return await oauth.verify_access_token(bearer_token, resource=RESOURCE)
+
+
+mcp_router = create_mcp_router(
+    registry,
+    auth_validator=auth_validator,
+    base_url="https://api.example.com",
+    oauth_resource_metadata={
+        "resource": RESOURCE,
+        "authorization_servers": [ISSUER],
+    },
+)
+
+app.include_router(oauth.router)  # serves /.well-known/oauth-protected-resource/mcp
+app.include_router(mcp_router, prefix="/mcp")
+```
+
+See the [router wiring guide](https://github.com/rcrsr/fastapi-oauth-server/blob/main/docs/guide.md#router-wiring) for the full setup.
+
+- **One resource constant:** Share one `RESOURCE` between `OAuthServer(resources=[...])` and `oauth_resource_metadata["resource"]`, and one `ISSUER` between `OAuthServer(issuer=...)` and `authorization_servers`. It may have a path such as `/mcp`.
+- **Serve the document once:** `OAuthServer(protected_resource_metadata=True)` serves the metadata document. Do not also mount `create_prm_router`: both register the same path and Starlette silently uses the first.
+- **Check the audience:** A resource server MUST check that the token audience is its own resource (MCP spec). `verify_access_token(..., resource=RESOURCE)` does. A hand-written `auth_validator` must check `aud` too.
+- **Omit `offline_access`:** Leave `offline_access` out of `scopes_supported`; the MCP `2026-07-28` spec says servers SHOULD NOT advertise it.
+- **Let a verifier outage propagate:** When `JwksVerifier` cannot reach its keys it raises `OAuthError` (503). Do not catch it and return `None`: a 401 sends the client back through authorization. On POST the exception becomes HTTP 200 with JSON-RPC `-32603` (`runtime_post.py:848-873`). On DELETE and legacy GET it is uncaught (`runtime_sse.py:254`, `runtime_sse.py:713`), so the ASGI server answers 500. Both fail closed.
+- **Keep sessions across token refresh:** Set `request.state.connection_id` from the claims, for example `f"{claims['sub_type']}:{claims['sub']}"`. Otherwise the caller identity is the token digest (`auth.py:47-48`), and a refreshed token loses its sessions and tasks.
 
 ## Rate Limiting
 

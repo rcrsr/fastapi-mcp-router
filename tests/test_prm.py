@@ -6,6 +6,8 @@ Covers PRM endpoint correctness, WWW-Authenticate header injection, and
 TypeError/ValueError guards on create_prm_router() and create_mcp_router().
 """
 
+from urllib.parse import urlsplit
+
 import httpx2
 import pytest
 from fastapi import FastAPI, Request
@@ -62,7 +64,7 @@ async def test_prm_fields_match_configured_metadata() -> None:
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.get("/.well-known/oauth-protected-resource")
+        response = await client.get("/.well-known/oauth-protected-resource/mcp")
 
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("application/json")
@@ -73,15 +75,124 @@ async def test_prm_fields_match_configured_metadata() -> None:
 
 
 @pytest.mark.unit
-def test_create_prm_router_normalizes_trailing_slash_in_base_url() -> None:
-    """create_prm_router(mcp=...) derives resource without a doubled slash from a trailing-slash base_url."""
+def test_create_prm_router_keeps_metadata_resource_with_trailing_slash_base_url() -> None:
+    """create_prm_router(mcp=...) serves the configured resource even when base_url has a trailing slash."""
     prm_doc: dict[str, object] = {"resource": "https://api.example.io/mcp", "authorization_servers": ["https://a.io"]}
     mcp = MCPRouter(oauth_resource_metadata=prm_doc, base_url="https://api.example.io/")
 
     app = FastAPI()
     app.include_router(create_prm_router(mcp=mcp))
-    response = TestClient(app).get("/.well-known/oauth-protected-resource")
+    response = TestClient(app).get("/.well-known/oauth-protected-resource/mcp")
 
+    assert response.json()["resource"] == "https://api.example.io/mcp"
+
+
+@pytest.mark.integration
+def test_create_prm_router_from_mcp_takes_resource_from_metadata() -> None:
+    """The served resource is the configured one, at the path-inserted URL only."""
+    mcp = MCPRouter(
+        base_url="https://api.example.com",
+        oauth_resource_metadata={
+            "resource": "https://api.example.com/v2/mcp",
+            "authorization_servers": ["https://auth.example.com"],
+        },
+    )
+    app = FastAPI()
+    app.include_router(create_prm_router(mcp=mcp))
+    client = TestClient(app)
+
+    inserted = client.get("/.well-known/oauth-protected-resource/v2/mcp")
+    root = client.get("/.well-known/oauth-protected-resource")
+
+    assert inserted.status_code == 200
+    assert inserted.json()["resource"] == "https://api.example.com/v2/mcp"
+    assert root.status_code == 404
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("prefix", ["", "/mcp", "/v2/mcp"])
+def test_challenge_url_resolves_to_served_metadata(prefix: str) -> None:
+    """The URL in the 401 challenge resolves to the metadata served by create_prm_router."""
+    resource = f"https://api.example.com{prefix}"
+
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        """Reject all requests to force 401."""
+        return False
+
+    mcp = MCPRouter(
+        auth_validator=auth_validator,
+        base_url="https://api.example.com",
+        oauth_resource_metadata={"resource": resource, "authorization_servers": ["https://auth.example.com"]},
+    )
+    app = FastAPI()
+    mount_prefix = prefix or "/mcp"
+    app.include_router(mcp, prefix=mount_prefix)
+    app.include_router(create_prm_router(mcp=mcp))
+    client = TestClient(app)
+
+    challenge = client.post(
+        mount_prefix,
+        json={"jsonrpc": "2.0", "method": "ping", "id": 1},
+        headers={"MCP-Protocol-Version": "2025-06-18"},
+    )
+    url = challenge.headers["www-authenticate"].split('resource_metadata="')[1].rstrip('"')
+    response = client.get(urlsplit(url).path)
+
+    assert challenge.status_code == 401
+    assert response.status_code == 200
+    assert response.json()["resource"] == resource
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("resource", "served_path", "missing_path"),
+    [
+        (
+            "https://api.example.io/mcp",
+            "/.well-known/oauth-protected-resource/mcp",
+            "/.well-known/oauth-protected-resource",
+        ),
+        ("https://api.example.io", "/.well-known/oauth-protected-resource", None),
+    ],
+)
+def test_create_prm_router_dict_form_registers_single_route(
+    resource: str, served_path: str, missing_path: str | None
+) -> None:
+    """The dict form serves the path-inserted URL for a resource with a path, the root URL otherwise."""
+    app = FastAPI()
+    app.include_router(create_prm_router({"resource": resource, "authorization_servers": ["https://a.io"]}))
+    client = TestClient(app)
+
+    served = client.get(served_path)
+
+    assert served.status_code == 200
+    assert served.json()["resource"] == resource
+    if missing_path is not None:
+        assert client.get(missing_path).status_code == 404
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("resource", ["not a url", "ftp://api.example.io/mcp", "https://api.example.io/mcp?x=1", 5])
+def test_create_prm_router_dict_form_rejects_invalid_resource(resource: object) -> None:
+    """The dict form raises ValueError for an invalid resource."""
+    with pytest.raises(ValueError, match="resource"):
+        create_prm_router({"resource": resource, "authorization_servers": ["https://a.io"]})
+
+
+@pytest.mark.unit
+def test_create_prm_router_snapshots_metadata() -> None:
+    """Mutating the dict after creation does not change the served body or path."""
+    metadata: dict[str, object] = {
+        "resource": "https://api.example.io/mcp",
+        "authorization_servers": ["https://a.io"],
+    }
+    app = FastAPI()
+    app.include_router(create_prm_router(metadata))
+    metadata["resource"] = "https://api.example.io/other"
+
+    response = TestClient(app).get("/.well-known/oauth-protected-resource/mcp")
+
+    assert response.status_code == 200
     assert response.json()["resource"] == "https://api.example.io/mcp"
 
 
@@ -124,7 +235,7 @@ async def test_401_includes_www_authenticate_with_prm_url(registry: MCPToolRegis
     www_auth = response.headers.get("www-authenticate", "")
     assert "Bearer" in www_auth
     assert "resource_metadata=" in www_auth
-    assert "/.well-known/oauth-protected-resource" in www_auth
+    assert www_auth.endswith('/.well-known/oauth-protected-resource/mcp"')
 
 
 # ---------------------------------------------------------------------------
@@ -201,7 +312,7 @@ async def test_create_prm_router_from_mcp_router_endpoint_returns_correct_metada
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.get("/.well-known/oauth-protected-resource")
+        response = await client.get("/.well-known/oauth-protected-resource/mcp")
 
     assert response.status_code == 200
     body = response.json()
@@ -230,7 +341,7 @@ async def test_create_prm_router_keyword_metadata_arg_returns_correct_endpoint()
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.get("/.well-known/oauth-protected-resource")
+        response = await client.get("/.well-known/oauth-protected-resource/mcp")
 
     assert response.status_code == 200
     body = response.json()

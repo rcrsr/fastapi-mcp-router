@@ -55,6 +55,7 @@ from fastapi_mcp_router.registry import (
     MCPToolRegistry,
 )
 from fastapi_mcp_router.resources import ResourceProvider, ResourceRegistry
+from fastapi_mcp_router.runtime_base import _resource_metadata_path
 from fastapi_mcp_router.runtime_post import _PostRuntime
 from fastapi_mcp_router.session import (
     ElicitationManager,
@@ -156,9 +157,10 @@ class _McpRuntime(_PostRuntime):
             registry: Tool registry served by tools/list and tools/call.
             rate_limit_dependency: Optional dependency applied to every route.
             auth_validator: Optional credential validator.
-            base_url: Base URL for the resource_metadata URL; required with oauth_resource_metadata, as an absolute
-                http(s) URL with a host and no whitespace, quotes, control characters, userinfo, query or
-                fragment.
+            base_url: Public URL that serves the metadata document; required with oauth_resource_metadata, as an
+                absolute http(s) URL with a host and no whitespace, quotes, control characters, userinfo, query or
+                fragment. The challenge path follows the resource: the resource URL path is inserted after
+                /.well-known/oauth-protected-resource.
             session_callbacks: Optional callback-managed sessions (getter, creator, optional deleter).
             tool_filter: Optional per-request tool exclusion callback (sync or async).
             server_info: Optional server metadata merged into initialize.
@@ -331,9 +333,11 @@ def create_mcp_router(
             only checks credential presence without validation, and only for direct
             loopback clients: remote or proxied requests get 401. Should use
             constant-time comparison for tokens to prevent timing attacks.
-        base_url: Base URL for OAuth discovery metadata. Required (non-empty) when
+        base_url: Public URL that serves the metadata document. Required (non-empty) when
             oauth_resource_metadata is set; it forms the resource_metadata URL in the
-            WWW-Authenticate header. The request Host header is never used.
+            WWW-Authenticate header, where the challenge path follows the resource (its URL
+            path is inserted after /.well-known/oauth-protected-resource). The request Host
+            header is never used.
         session_callbacks: Optional SessionCallbacks bundling the session getter (session ID to
             session data or None), creator (oauth_client_id, connection_id to new session ID), and
             optional deleter (session ID). Used for SSE streaming and legacy sessions. With a deleter,
@@ -362,9 +366,8 @@ def create_mcp_router(
             Takes (session_id, last_event_id) and returns AsyncGenerator. If
             None, SSE endpoint streams keepalives only (no regression).
         oauth_resource_metadata: Optional RFC 9728 Protected Resource Metadata
-            dict. Must contain "resource" and "authorization_servers" keys. If
-            None, no PRM endpoint is registered. Raises ValueError if provided
-            without required keys.
+            dict. Must contain "resource" and "authorization_servers" keys. Raises
+            ValueError if provided without required keys.
         session_store: Optional SessionStore. On legacy (2025-*) requests, passing one
             selects stateful mode and provides session lifecycle (create/get/delete)
             and message queuing for streaming tool results. On 2026-07-28 requests it
@@ -423,6 +426,9 @@ def create_mcp_router(
             "authorization_servers" keys.
         ValueError: If oauth_resource_metadata is set and base_url is None, empty, or not an absolute
             http(s) URL with a host and no whitespace, quotes, control characters, userinfo, query or fragment.
+        ValueError: If oauth_resource_metadata["resource"] is not a str holding an absolute http(s) URL with a
+            host and no userinfo, query, fragment, whitespace, quote, backslash, brace, percent sign, non-ASCII
+            character or unparsable port.
         ValueError: If tasks is given without the tasks extension.
         ValueError: If extensions is not a dict or None, a key is not a
             non-empty string, a value is not a dict, or the mapping is not
@@ -500,9 +506,9 @@ class MCPRouter(APIRouter):
     Use ``app.include_router(mcp, prefix="/mcp")`` to mount endpoints.
 
     Attributes:
-        base_url: Base URL passed at construction; None or empty only when oauth_resource_metadata is None;
-            otherwise an absolute http(s) URL with a host and no whitespace, quotes,
-            control characters, userinfo, query or fragment.
+        base_url: Public URL that serves the metadata document, passed at construction; None or empty only when
+            oauth_resource_metadata is None; otherwise an absolute http(s) URL with a host and no whitespace,
+            quotes, control characters, userinfo, query or fragment. The challenge path follows the resource.
         oauth_resource_metadata: RFC 9728 PRM fields passed at construction (may be None).
         _tool_registry: Internal MCPToolRegistry for tool registration
         _resource_registry: Internal ResourceRegistry for resource registration
@@ -563,9 +569,10 @@ class MCPRouter(APIRouter):
                 tools are hidden from tools/list and not callable (-32602).
             server_info: Optional server metadata for MCP initialize response.
             extensions: Optional extension settings advertised as capabilities.extensions.
-            base_url: Base URL for the resource_metadata URL; required with oauth_resource_metadata, as an absolute
-                http(s) URL with a host and no whitespace, quotes, control characters, userinfo, query or
-                fragment.
+            base_url: Public URL that serves the metadata document; required with oauth_resource_metadata, as an
+                absolute http(s) URL with a host and no whitespace, quotes, control characters, userinfo, query or
+                fragment. The challenge path follows the resource: the resource URL path is inserted after
+                /.well-known/oauth-protected-resource.
             oauth_resource_metadata: Optional RFC 9728 PRM fields.
             rate_limit_dependency: Optional rate limiting dependency.
             sampling_enabled: If True, enables sampling. Requires session_store.
@@ -1021,29 +1028,32 @@ def create_prm_router(
     """
     Create a root-level FastAPI router for the OAuth PRM endpoint.
 
-    Registers GET /.well-known/oauth-protected-resource per RFC 9728. Mount
-    this router on the main FastAPI app with no prefix so the path is absolute.
+    Registers exactly one route, GET ``/.well-known/oauth-protected-resource``
+    followed by the path of the ``resource`` URL (RFC 9728 path insertion); a
+    resource without a path is served at the bare well-known URL. Mount this
+    router on the main FastAPI app with no prefix so the path is absolute.
 
     Exactly one of ``mcp`` or ``oauth_resource_metadata`` must be provided.
-    When ``mcp`` is provided, the metadata is derived from the router's
-    ``base_url`` and ``oauth_resource_metadata`` attributes.
+    The metadata is copied when this function is called, so later changes to the
+    source dict do not alter the served body or the registered path.
 
     Args:
-        mcp: MCPRouter instance. Derives ``resource`` from ``mcp.base_url + "/mcp"``
-            and ``authorization_servers`` from ``mcp.oauth_resource_metadata``.
+        mcp: MCPRouter instance. Serves a copy of ``mcp.oauth_resource_metadata``
+            as configured, including its ``resource``.
             Mutually exclusive with ``oauth_resource_metadata``.
         oauth_resource_metadata: RFC 9728 Protected Resource Metadata dict.
             Must contain "resource" and "authorization_servers" keys.
             Mutually exclusive with ``mcp``.
 
     Returns:
-        APIRouter with GET /.well-known/oauth-protected-resource registered.
+        APIRouter with the single path-inserted PRM route registered.
 
     Raises:
         TypeError: If both ``mcp`` and ``oauth_resource_metadata`` are provided.
         TypeError: If neither ``mcp`` nor ``oauth_resource_metadata`` is provided.
         ValueError: If the resolved metadata is missing "resource" or
-            "authorization_servers" keys.
+            "authorization_servers" keys, or "resource" is not a valid absolute
+            http(s) URL.
 
     Example:
         >>> from fastapi import FastAPI
@@ -1057,10 +1067,11 @@ def create_prm_router(
         ...         "authorization_servers": ["https://auth.example.io"],
         ...     },
         ... )
+        >>> app.include_router(mcp, prefix="/mcp")
         >>> prm_router = create_prm_router(mcp=mcp)
-        >>> app.include_router(prm_router)  # No prefix — path is absolute
+        >>> app.include_router(prm_router)  # No prefix; serves /.well-known/oauth-protected-resource/mcp
         >>>
-        >>> # Legacy call pattern still works:
+        >>> # Equivalent dict form:
         >>> prm_router = create_prm_router(oauth_resource_metadata={
         ...     "resource": "https://api.example.io/mcp",
         ...     "authorization_servers": ["https://auth.example.io"],
@@ -1073,20 +1084,18 @@ def create_prm_router(
         raise TypeError("one of mcp or oauth_resource_metadata is required")
 
     if mcp is not None:
-        resource = f"{mcp.base_url.rstrip('/')}/mcp" if mcp.base_url is not None else None
-        mcp_metadata = mcp.oauth_resource_metadata or {}
-        oauth_resource_metadata = dict(mcp_metadata)
-        if resource is not None:
-            oauth_resource_metadata["resource"] = resource
-
-    assert oauth_resource_metadata is not None  # narrowing for type checker
-    missing = [key for key in ("resource", "authorization_servers") if key not in oauth_resource_metadata]
+        metadata = dict(mcp.oauth_resource_metadata or {})
+    else:
+        assert oauth_resource_metadata is not None  # narrowing for type checker
+        metadata = dict(oauth_resource_metadata)
+    missing = [key for key in ("resource", "authorization_servers") if key not in metadata]
     if missing:
         raise ValueError(f"oauth_resource_metadata is missing required keys: {missing}")
+    path = _resource_metadata_path(metadata["resource"])
 
     prm_router = APIRouter()
 
-    @prm_router.get("/.well-known/oauth-protected-resource", include_in_schema=False)
+    @prm_router.get(path, include_in_schema=False)
     async def get_prm() -> JSONResponse:
         """
         Return OAuth Protected Resource Metadata per RFC 9728.
@@ -1097,7 +1106,7 @@ def create_prm_router(
         """
         return JSONResponse(
             status_code=200,
-            content=oauth_resource_metadata,
+            content=metadata,
         )
 
     return prm_router
