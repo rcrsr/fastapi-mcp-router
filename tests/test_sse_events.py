@@ -1,9 +1,8 @@
 """SSE event delivery tests for the MCP router.
 
 Tests the event_subscriber integration in the SSE GET /mcp endpoint.
-Covers AC-1 through AC-6, AC-87, AC-95, AC-96.
 
-Each test verifies one acceptance criterion. Integration tests use
+Each test verifies one behaviour. Integration tests use
 SseCapture middleware (ASGI wrapping) to intercept streaming responses
 without blocking on the infinite keepalive loop.
 """
@@ -168,7 +167,7 @@ async def _run_sse_capture(
 
 
 # ---------------------------------------------------------------------------
-# AC-1: event_subscriber events delivered in SSE stream
+# event_subscriber events delivered in SSE stream
 # ---------------------------------------------------------------------------
 
 
@@ -218,7 +217,7 @@ async def test_sse_delivers_subscriber_events() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-2: event formatted as id: N\nevent: message\ndata: {...}\n\n
+# event formatted as id: N\nevent: message\ndata: {...}\n\n
 # ---------------------------------------------------------------------------
 
 
@@ -270,7 +269,7 @@ async def test_sse_event_format() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-3: Last-Event-ID header value passed to subscriber on reconnect
+# Last-Event-ID header value passed to subscriber on reconnect
 # ---------------------------------------------------------------------------
 
 
@@ -310,7 +309,7 @@ async def test_sse_last_event_id_passed_to_subscriber(header: str | None, expect
 
 
 # ---------------------------------------------------------------------------
-# AC-4: keepalive fires every 30s between events (mock asyncio.sleep)
+# keepalive fires every 30s between events (mock asyncio.sleep)
 # ---------------------------------------------------------------------------
 
 
@@ -398,7 +397,7 @@ async def test_sse_keepalive_at_30s_interval(monkeypatch: pytest.MonkeyPatch) ->
 
 
 # ---------------------------------------------------------------------------
-# AC-5: client disconnect handled with logging, no server crash
+# client disconnect handled with logging, no server crash
 # ---------------------------------------------------------------------------
 
 
@@ -440,7 +439,7 @@ async def test_sse_client_disconnect_logged(caplog: Any) -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-6: event_subscriber=None → keepalive-only stream
+# event_subscriber=None → keepalive-only stream
 # ---------------------------------------------------------------------------
 
 
@@ -477,7 +476,7 @@ async def test_sse_keepalive_only_when_no_subscriber() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-87: empty generator closes stream cleanly
+# empty generator closes stream cleanly
 # ---------------------------------------------------------------------------
 
 

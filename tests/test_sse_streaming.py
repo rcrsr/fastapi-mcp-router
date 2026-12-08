@@ -229,7 +229,7 @@ async def test_sse_expired_session_returns_404(session_client: StatefulSession) 
 
 
 # ---------------------------------------------------------------------------
-# IR-8 (EC-2): API key in stateful mode returns HTTP 405
+# API key in stateful mode returns HTTP 405
 # ---------------------------------------------------------------------------
 
 
@@ -285,7 +285,7 @@ async def test_sse_api_key_returns_405_in_stateful_mode() -> None:
 
 
 # ---------------------------------------------------------------------------
-# IR-10 (AC-10): invalid Last-Event-ID falls back to session default, no 400
+# invalid Last-Event-ID falls back to session default, no 400
 # ---------------------------------------------------------------------------
 
 
@@ -316,7 +316,7 @@ async def test_sse_invalid_last_event_id_uses_session_default(session_client: St
 
 
 # ---------------------------------------------------------------------------
-# IR-12: new session created from Bearer token
+# new session created from Bearer token
 # ---------------------------------------------------------------------------
 
 
@@ -341,7 +341,7 @@ async def test_sse_new_session_created_from_bearer_token(session_client: Statefu
 
 
 # ---------------------------------------------------------------------------
-# IR-13: SSE response includes Mcp-Session-Id header
+# SSE response includes Mcp-Session-Id header
 # ---------------------------------------------------------------------------
 
 
@@ -369,7 +369,7 @@ async def test_sse_response_includes_mcp_session_id_header(session_client: State
 
 
 # ---------------------------------------------------------------------------
-# IR-14: keepalive comment sent in SSE stream
+# keepalive comment sent in SSE stream
 # ---------------------------------------------------------------------------
 
 
