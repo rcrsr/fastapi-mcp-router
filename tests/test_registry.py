@@ -12,7 +12,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import AsyncExitStack
 from datetime import datetime
 from enum import Enum
-from inspect import Parameter, Signature
+from inspect import Parameter, Signature, iscoroutinefunction
 from typing import Annotated, Literal, cast
 
 import pytest
@@ -816,9 +816,7 @@ async def test_call_tool_injects_noop_progress_callback_when_none():
     assert result == "done"
     assert len(received) == 1
     # No-op must be async callable (awaitable)
-    import asyncio
-
-    assert asyncio.iscoroutinefunction(received[0])
+    assert iscoroutinefunction(received[0])
 
 
 @pytest.mark.unit
