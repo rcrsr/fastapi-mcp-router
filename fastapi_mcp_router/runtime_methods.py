@@ -642,7 +642,7 @@ class _MethodsRuntime(_TasksRuntime):
     async def _handle_resources_list(self, call: _MethodCall) -> dict | Response:
         """Answer resources/list with one page of resources."""
         logger.info("Handling resources/list request")
-        resources = self._require_resources(call.method).list_resources()
+        resources = await self._require_resources(call.method).list_resources()
         page_raw, next_cursor = _paginate_or_raise(resources, _cursor_param(call.params))
         result: dict[str, object] = {"resources": [_shape_resource(r, call.protocol_version) for r in page_raw]}
         if next_cursor is not None:

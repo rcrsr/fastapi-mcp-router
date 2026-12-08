@@ -168,6 +168,8 @@ MCPRouter.add_resource_provider(uri_prefix: str, provider: ResourceProvider) -> 
 
 Registers a `ResourceProvider` for all URIs starting with `uri_prefix`.
 
+**Raises:** `TypeError` if the provider's `list_resources` is not async.
+
 #### shutdown()
 
 ```python
@@ -644,12 +646,12 @@ ResourceRegistry.register_provider(uri_prefix: str, provider: ResourceProvider) 
 
 Registers a `ResourceProvider` for all URIs matching `uri_prefix`.
 
-**Raises:** `ValueError` if a `FileResourceProvider` is registered under a prefix other than `file://` or `file:///`.
+**Raises:** `TypeError` if the provider's `list_resources` is not async. `ValueError` if a `FileResourceProvider` is registered under a prefix other than `file://` or `file:///`.
 
 #### list_resources()
 
 ```python
-ResourceRegistry.list_resources() -> list[Resource]
+async ResourceRegistry.list_resources() -> list[Resource]
 ```
 
 Returns provider resources and function-based resources with static URIs. Handlers whose URI contains `{param}` placeholders are not included; they are returned by `list_templates()` as `ResourceTemplate` objects.
@@ -1056,6 +1058,58 @@ from fastapi_mcp_router import TaskExistsError
 
 `ValueError` subclass. Raise it from `TaskStore.create` when the `task_id` already exists. The router re-raises it untouched; it treats any other exception from `create` as a possibly partial write and cancels the record.
 
+## ResourceProvider
+
+```python
+from fastapi_mcp_router import ResourceProvider
+```
+
+ABC for resource providers. Implement async `list_resources` and `read_resource`, plus `subscribe` and `unsubscribe`; `watch` is optional. Register one with [`add_resource_provider()`](#add_resource_provider).
+
+## FileResourceProvider
+
+```python
+from fastapi_mcp_router import FileResourceProvider
+```
+
+Sandboxed local filesystem provider.
+
+```python
+FileResourceProvider(
+    root_path: str | Path,
+    allowed_extensions: set[str] = {".txt", ".md", ".json", ".yaml"},
+    list_cache_ttl: float | None = None,
+)
+```
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `root_path` | required | Root directory for sandboxed file access |
+| `allowed_extensions` | `{".txt", ".md", ".json", ".yaml"}` | Permitted file extensions |
+| `list_cache_ttl` | `None` | Seconds to reuse a listing; `None` walks the tree on every `list_resources` call |
+
+**Raises:** `ValueError` if `list_cache_ttl` is not a positive, finite number or `None` (`bool` is rejected).
+
+With `list_cache_ttl` set, files added or removed meanwhile show up only after the TTL expires, so staleness is bounded by the TTL. Concurrent `list_resources` calls share one directory walk. A failed walk is not cached.
+
+Rejects path traversal, enforces 10 MB limit, filters by extension. URIs have the shape `file:///<relative path>`. Every rejection is `-32602`: a `..` segment raises `Path traversal not allowed: <uri>`; a file over 10 MB raises `File exceeds 10 MB limit (<n> bytes): <uri>`; a path outside the root (including a symlink escape), a missing file, a directory or other non-regular file, or a disallowed extension raises `Resource not found: <uri>`.
+
+## Resource
+
+```python
+from fastapi_mcp_router import Resource
+```
+
+Dataclass for resource metadata: `uri`, `name`, `description`, optional `mime_type` and `icons`. A provider's `list_resources` returns a list of them.
+
+## ResourceContents
+
+```python
+from fastapi_mcp_router import ResourceContents
+```
+
+Dataclass for resource content: `uri`, optional `mime_type`, and mutually exclusive `text` and `blob` (base64) fields. A provider's `read_resource` returns one.
+
 ## SessionStore
 
 ```python
@@ -1365,38 +1419,13 @@ from fastapi_mcp_router.session import MCPLoggingHandler
 
 Sends log messages to connected clients via SSE.
 
-### ResourceProvider
+### ResourceTemplate
 
 ```python
-from fastapi_mcp_router.resources import ResourceProvider
+from fastapi_mcp_router.resources import ResourceTemplate
 ```
 
-ABC for resource providers. Implement `list_resources`, `read_resource`, `subscribe`, `unsubscribe`, `watch`.
-
-### FileResourceProvider
-
-```python
-from fastapi_mcp_router.resources import FileResourceProvider
-```
-
-Sandboxed local filesystem provider.
-
-```python
-FileResourceProvider(
-    root_path: str | Path,
-    allowed_extensions: set[str] = {".txt", ".md", ".json", ".yaml"},
-)
-```
-
-Rejects path traversal, enforces 10 MB limit, filters by extension. URIs have the shape `file:///<relative path>`. Every rejection is `-32602`: a `..` segment raises `Path traversal not allowed: <uri>`; a file over 10 MB raises `File exceeds 10 MB limit (<n> bytes): <uri>`; a path outside the root (including a symlink escape), a missing file, a directory or other non-regular file, or a disallowed extension raises `Resource not found: <uri>`.
-
-### Resource / ResourceTemplate / ResourceContents
-
-```python
-from fastapi_mcp_router.resources import Resource, ResourceTemplate, ResourceContents
-```
-
-Dataclasses for resource metadata and content. `ResourceContents` uses mutually exclusive `text` and `blob` fields.
+Dataclass for resource template metadata, built by the `resource()` decorator.
 
 ### McpSessionData
 

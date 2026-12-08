@@ -12,7 +12,7 @@ This page lists behavior that is deliberate, not a bug or a gap. Each entry give
 
 ## Errors and HTTP status
 
-- **JSON-RPC errors return HTTP 200.** The exceptions are a disallowed Origin (403), an oversized body (413), and some `2026-07-28` validation failures. Notifications and client responses return 202. See [Protocol Reference](protocol.md#stateless-request-validation-and-errors).
+- **JSON-RPC errors return HTTP 200.** The exceptions are a disallowed Origin (403) and an oversized body (413). On `2026-07-28`, failed request validation, a missing client capability, and failed `subscriptions/listen` checks return 400; an unroutable method returns 404; and a caller over the listen stream cap gets 429. Notifications and client responses return 202. See [Protocol Reference](protocol.md#stateless-request-validation-and-errors) and [subscriptions/listen](protocol.md#subscriptionslisten).
 - **Invalid tool arguments are `-32602`.** On `2025-11-25` and later they are an `isError` result the model can read; on earlier versions a JSON-RPC error. See [Error Handling](tools.md#error-handling).
 - **JSON-RPC batches are not supported.** MCP removed batching in `2025-06-18`.
 

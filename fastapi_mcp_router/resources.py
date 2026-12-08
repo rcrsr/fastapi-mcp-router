@@ -19,6 +19,7 @@ import base64
 import errno
 import json
 import logging
+import math
 import re
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Callable
@@ -26,6 +27,7 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from inspect import iscoroutinefunction
 from pathlib import Path
+from time import monotonic
 from typing import cast
 
 from fastapi import BackgroundTasks, Request
@@ -126,7 +128,7 @@ class ResourceProvider(ABC):
 
     Example:
         >>> class MyProvider(ResourceProvider):
-        ...     def list_resources(self) -> list[Resource]:
+        ...     async def list_resources(self) -> list[Resource]:
         ...         return [Resource(uri="my://item", name="item", description="An item")]
         ...
         ...     async def read_resource(self, uri: str) -> ResourceContents:
@@ -142,7 +144,7 @@ class ResourceProvider(ABC):
     """
 
     @abstractmethod
-    def list_resources(self) -> list[Resource]:
+    async def list_resources(self) -> list[Resource]:
         """Enumerate all resources available from this provider.
 
         Returns:
@@ -326,13 +328,19 @@ class FileResourceProvider(ResourceProvider):
     first match wins, so several FileResourceProviders with different roots
     under the same prefix are unsupported.
 
+    By default every list_resources call walks the tree. Pass ``list_cache_ttl`` to reuse
+    one walk for that many seconds; files added or removed meanwhile show up only after
+    the TTL expires, so staleness is bounded by the TTL. With a TTL set, the provider's lock binds
+    to the first event loop that contends on it, so do not share one instance across event loops.
+
     Attributes:
         root_path: Resolved absolute root directory for all file access
         allowed_extensions: Set of permitted file extensions (with leading dot)
+        list_cache_ttl: Seconds a listing is reused, or None when listings are never cached
 
     Example:
         >>> provider = FileResourceProvider(root_path="/data/docs")
-        >>> resources = provider.list_resources()
+        >>> resources = await provider.list_resources()
         >>> contents = await provider.read_resource("file:///readme.md")
         >>> print(contents.text)
     """
@@ -341,20 +349,43 @@ class FileResourceProvider(ResourceProvider):
         self,
         root_path: str | Path,
         allowed_extensions: set[str] | None = None,
+        list_cache_ttl: float | None = None,
     ) -> None:
         """Initialize FileResourceProvider.
 
         Args:
             root_path: Root directory for sandboxed file access
             allowed_extensions: Permitted file extensions (default: {".txt", ".md", ".json", ".yaml"})
+            list_cache_ttl: Seconds to reuse a directory listing. None (default) walks the tree on
+                every call. Listing staleness is bounded by this TTL.
+
+        Raises:
+            ValueError: If list_cache_ttl is not a positive, finite number
         """
+        if list_cache_ttl is not None and not (
+            isinstance(list_cache_ttl, int | float)
+            and not isinstance(list_cache_ttl, bool)
+            and math.isfinite(list_cache_ttl)
+            and list_cache_ttl > 0
+        ):
+            raise ValueError(
+                f"list_cache_ttl must be a positive, finite number of seconds or None, got {list_cache_ttl!r}"
+            )
         self.root_path = Path(root_path).resolve()
         self.allowed_extensions: set[str] = (
             allowed_extensions if allowed_extensions is not None else set(_DEFAULT_ALLOWED_EXTENSIONS)
         )
+        self.list_cache_ttl = list_cache_ttl
+        self._list_cache: list[Resource] | None = None
+        self._list_cached_at = 0.0
+        self._list_lock = asyncio.Lock()
 
-    def list_resources(self) -> list[Resource]:
+    async def list_resources(self) -> list[Resource]:
         """List every file under root_path that read_resource accepts.
+
+        The whole directory walk runs in one worker thread so it never blocks the event loop.
+        With ``list_cache_ttl`` set, the listing is reused until the TTL expires and concurrent
+        callers share one walk.
 
         A symlink that leaves the root or points to a disallowed extension is skipped. The entry's own
         suffix is checked too, so a symlink without an allowed suffix (e.g. ``latest`` -> ``v1.md``)
@@ -362,12 +393,38 @@ class FileResourceProvider(ResourceProvider):
 
         Returns:
             List of Resource objects for each accessible file, each with a
-            "file:///" URI relative to root_path
+            "file:///" URI relative to root_path. With ``list_cache_ttl`` set, the list is a
+            fresh copy but its Resource objects are shared across calls, so treat them as read-only
 
         Example:
             >>> provider = FileResourceProvider("/docs")
-            >>> resources = provider.list_resources()
+            >>> resources = await provider.list_resources()
         """
+        if self.list_cache_ttl is None:
+            return await asyncio.to_thread(self._list_resources_sync)
+        cached = self._fresh_list_cache()
+        if cached is None:
+            async with self._list_lock:
+                # Another caller may have refreshed the cache while this one waited for the lock
+                cached = self._fresh_list_cache()
+                if cached is None:
+                    # Stamp before the walk so staleness is bounded by the TTL, not TTL plus walk time
+                    started = monotonic()
+                    cached = await asyncio.to_thread(self._list_resources_sync)
+                    self._list_cache = cached
+                    self._list_cached_at = started
+        return list(cached)
+
+    def _fresh_list_cache(self) -> list[Resource] | None:
+        """Return the cached listing while it is younger than list_cache_ttl, else None."""
+        if self._list_cache is None or self.list_cache_ttl is None:
+            return None
+        if monotonic() - self._list_cached_at < self.list_cache_ttl:
+            return self._list_cache
+        return None
+
+    def _list_resources_sync(self) -> list[Resource]:
+        """Walk root_path and build the resource list; blocking, so call it in a worker thread."""
         resources: list[Resource] = []
         if not self.root_path.exists():
             return resources
@@ -689,6 +746,7 @@ class ResourceRegistry:
             provider: ResourceProvider instance to handle matching URIs
 
         Raises:
+            TypeError: If the provider's list_resources is not async
             ValueError: If a FileResourceProvider is registered under a prefix other than
                 "file://" or "file:///"; it lists root-relative "file:///" URIs that another
                 prefix would never route to it.
@@ -697,6 +755,11 @@ class ResourceRegistry:
             >>> provider = FileResourceProvider("/data/docs")
             >>> registry.register_provider("file:///", provider)
         """
+        if not iscoroutinefunction(provider.list_resources):
+            raise TypeError(
+                f"Resource provider {type(provider).__name__}.list_resources must be async. "
+                "Add 'async def' to function definition."
+            )
         if isinstance(provider, FileResourceProvider) and uri_prefix not in ("file://", "file:///"):
             raise ValueError(
                 f'FileResourceProvider must be registered under "file://" or "file:///", got {uri_prefix!r}'
@@ -719,14 +782,14 @@ class ResourceRegistry:
         """
         return bool(self._handlers) or bool(self._providers)
 
-    def list_resources(self) -> list[Resource]:
+    async def list_resources(self) -> list[Resource]:
         """Return all resources from function-based handlers and providers.
 
         Function-based handlers contribute a Resource only when their URI has
         no ``{param}`` placeholders (static URIs). Templated handlers are
         listed by ``list_templates()`` instead, so no returned ``uri`` contains
         a placeholder. Provider-based resources are enumerated by calling each provider's
-        ``list_resources()`` method.
+        ``list_resources()`` method, awaited one provider at a time in registration order.
 
         Returns:
             Combined list of Resource objects from all sources
@@ -735,7 +798,7 @@ class ResourceRegistry:
             MCPError: -32601 if no resources are registered
 
         Example:
-            >>> resources = registry.list_resources()
+            >>> resources = await registry.list_resources()
             >>> for r in resources:
             ...     print(r.uri, r.name)
         """
@@ -759,7 +822,7 @@ class ResourceRegistry:
 
         for prefix, provider in self._providers:
             try:
-                result.extend(provider.list_resources())
+                result.extend(await provider.list_resources())
             except MCPError:
                 raise
             except Exception as e:
