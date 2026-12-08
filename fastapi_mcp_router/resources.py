@@ -22,6 +22,7 @@ import logging
 import math
 import os
 import re
+import stat
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack
@@ -618,11 +619,17 @@ def _read_file_within_limit(candidate: Path, uri: str) -> bytes:
         The file content, at most 10 MB
 
     Raises:
-        MCPError: -32602 if the opened file is over 10 MB, or grows past it while being read
+        MCPError: -32602 if the opened file is not a regular file, is over 10 MB, or grows past it while being read
         OSError: Any filesystem error (e.g. PermissionError, file deleted before open)
     """
-    with candidate.open("rb") as handle:
-        _validate_file_size(os.fstat(handle.fileno()).st_size, uri)
+    # O_NONBLOCK keeps the open from blocking on a FIFO swapped in after the is_file check;
+    # Windows has no FIFOs and no O_NONBLOCK.
+    fd = os.open(candidate, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(fd, "rb") as handle:
+        file_stat = os.fstat(handle.fileno())
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise MCPError(code=-32602, message=f"Resource not found: {uri}", data={"uri": uri})
+        _validate_file_size(file_stat.st_size, uri)
         data = handle.read(_FILE_SIZE_LIMIT + 1)
     if len(data) > _FILE_SIZE_LIMIT:
         raise MCPError(code=-32602, message=f"File exceeds 10 MB limit: {uri}")

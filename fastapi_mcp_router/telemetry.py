@@ -132,9 +132,10 @@ def record_span_error(span: SpanLike, exc: Exception) -> None:
         exc: The exception leaving the tools/call block; only its class name reaches the span. The registry wraps
             an unexpected tool exception as ``MCPError``, so such a failure reports ``MCPError``.
     """
-    span.set_attribute("error.type", type(exc).__name__)
+    # Status first: a tracer whose set_attribute raises must not leave the span without ERROR.
     if _otel_trace is not None:
         span.set_status(_otel_trace.Status(_otel_trace.StatusCode.ERROR))
+    span.set_attribute("error.type", type(exc).__name__)
 
 
 def _get_otel_provider(enable: bool, module: object, factory: str) -> object:
