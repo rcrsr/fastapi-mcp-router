@@ -18,13 +18,15 @@ from fastapi_mcp_router import (
     InMemorySessionStore,
     MCPRouter,
     MCPToolRegistry,
+    Resource,
+    ResourceContents,
+    ResourceProvider,
     StatelessConfig,
     TaskConfig,
     TelemetryConfig,
     ToolContext,
     create_mcp_router,
 )
-from fastapi_mcp_router.resources import Resource, ResourceContents, ResourceProvider
 
 # ---------------------------------------------------------------------------
 # Shared helpers

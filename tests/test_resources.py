@@ -13,17 +13,19 @@ import httpx2
 import pytest
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, Request
 
-from fastapi_mcp_router import MCPRouter, MCPToolRegistry, ResourceRegistry, create_mcp_router
-from fastapi_mcp_router.exceptions import MCPError, ToolError
-from fastapi_mcp_router.methods import _shape_resource, _shape_resource_template
-from fastapi_mcp_router.resources import (
+from fastapi_mcp_router import (
     FileResourceProvider,
+    MCPRouter,
+    MCPToolRegistry,
     Resource,
     ResourceContents,
     ResourceProvider,
-    ResourceTemplate,
-    _compile_uri_template,
+    ResourceRegistry,
+    create_mcp_router,
 )
+from fastapi_mcp_router.exceptions import MCPError, ToolError
+from fastapi_mcp_router.methods import _shape_resource, _shape_resource_template
+from fastapi_mcp_router.resources import ResourceTemplate, _compile_uri_template
 from fastapi_mcp_router.types import Icon
 
 # ---------------------------------------------------------------------------
