@@ -1088,7 +1088,7 @@ FileResourceProvider(
 | `allowed_extensions` | `{".txt", ".md", ".json", ".yaml"}` | Permitted file extensions |
 | `list_cache_ttl` | `None` | Seconds to reuse a listing; `None` walks the tree on every `list_resources` call |
 
-**Raises:** `ValueError` if `list_cache_ttl` is not a positive, finite number or `None`.
+**Raises:** `ValueError` if `list_cache_ttl` is not a positive, finite number or `None` (`bool` is rejected).
 
 With `list_cache_ttl` set, files added or removed meanwhile show up only after the TTL expires, so staleness is bounded by the TTL. Concurrent `list_resources` calls share one directory walk. A failed walk is not cached.
 

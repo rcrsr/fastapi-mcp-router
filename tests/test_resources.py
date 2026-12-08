@@ -742,7 +742,7 @@ async def test_list_resources_round_trips_through_registry(tmp_path) -> None:
     registry = ResourceRegistry()
     registry.register_provider("file:///", provider)
 
-    resources = await provider.list_resources()
+    resources = await registry.list_resources()
 
     assert len(resources) == 2
     for resource in resources:

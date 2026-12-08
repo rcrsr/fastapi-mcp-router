@@ -393,7 +393,8 @@ class FileResourceProvider(ResourceProvider):
 
         Returns:
             List of Resource objects for each accessible file, each with a
-            "file:///" URI relative to root_path
+            "file:///" URI relative to root_path. With ``list_cache_ttl`` set, the list is a
+            fresh copy but its Resource objects are shared across calls, so treat them as read-only
 
         Example:
             >>> provider = FileResourceProvider("/docs")
