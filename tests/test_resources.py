@@ -1,6 +1,7 @@
 """Tests for ResourceRegistry, FileResourceProvider, and resource HTTP endpoints."""
 
 import asyncio
+import base64
 import errno
 import inspect
 import logging
@@ -583,6 +584,47 @@ async def test_read_resource_checks_and_reads_off_event_loop_thread(tmp_path, mo
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("filename", "payload", "mime_type", "is_text"),
+    [
+        ("note.txt", b"hello \xff world", "text/plain", True),
+        ("data.json", b'{"k": 1}', "application/json", True),
+        ("img.png", b"\x89PNG\x00\x01", "image/png", False),
+    ],
+)
+async def test_read_resource_builds_contents_off_event_loop_thread(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, filename: str, payload: bytes, mime_type: str, is_text: bool
+) -> None:
+    """FileResourceProvider builds ResourceContents (decode or base64) in a worker thread."""
+    (tmp_path / filename).write_bytes(payload)
+    provider = FileResourceProvider(root_path=tmp_path, allowed_extensions={".txt", ".json", ".png"})
+    idents: list[int] = []
+    real_contents = resources_module.ResourceContents
+
+    def recording_contents(**kwargs: str) -> ResourceContents:
+        idents.append(threading.get_ident())
+        return real_contents(**kwargs)
+
+    monkeypatch.setattr(resources_module, "ResourceContents", recording_contents)
+    uri = f"file:///{filename}"
+
+    contents = await provider.read_resource(uri)
+
+    assert len(idents) == 1
+    assert idents[0] != threading.get_ident()
+    assert contents.uri == uri
+    assert contents.mime_type == mime_type
+    if is_text:
+        assert contents.text == payload.decode("utf-8", errors="replace")
+        assert contents.blob is None
+    else:
+        assert contents.blob is not None
+        assert base64.b64decode(contents.blob) == payload
+        assert contents.text is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_read_resource_rejects_file_grown_after_size_check(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A file that grows past 10 MB after the size check is rejected after reading only limit + 1 bytes."""
     limit = 10 * 1024 * 1024
@@ -702,6 +744,21 @@ def _spy_on_walk(provider: FileResourceProvider, monkeypatch: pytest.MonkeyPatch
     return calls
 
 
+def _block_walk(provider: FileResourceProvider, monkeypatch: pytest.MonkeyPatch) -> tuple[list[int], threading.Event]:
+    """Count walks and hold each one open until the returned event is set."""
+    calls: list[int] = []
+    release = threading.Event()
+    real_walk = provider._list_resources_sync
+
+    def blocking_walk() -> list[Resource]:
+        calls.append(1)
+        release.wait(timeout=5)
+        return real_walk()
+
+    monkeypatch.setattr(provider, "_list_resources_sync", blocking_walk)
+    return calls, release
+
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_list_resources_serves_cache_within_ttl(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -806,6 +863,123 @@ async def test_list_resources_never_caches_by_default(tmp_path, monkeypatch: pyt
 
     assert len(walks) == 2
     assert sorted(r.name for r in second) == ["a.md", "b.md"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_list_resources_shares_one_walk_without_ttl(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without list_cache_ttl, concurrent calls on one loop share a single directory walk."""
+    (tmp_path / "a.md").write_text("ok")
+    provider = FileResourceProvider(root_path=tmp_path)
+    walks = _spy_on_walk(provider, monkeypatch)
+
+    results = await asyncio.gather(*(provider.list_resources() for _ in range(8)))
+
+    assert len(walks) == 1
+    assert all([r.name for r in result] == ["a.md"] for result in results)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_list_resources_walk_survives_cancelled_caller_without_ttl(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling one joined caller mid-walk neither cancels the walk nor fails the other caller."""
+    (tmp_path / "a.md").write_text("ok")
+    provider = FileResourceProvider(root_path=tmp_path)
+    walks, release = _block_walk(provider, monkeypatch)
+    try:
+        async with asyncio.timeout(5):
+            first = asyncio.create_task(provider.list_resources())
+            second = asyncio.create_task(provider.list_resources())
+            while not walks:
+                await asyncio.sleep(0.005)
+
+            first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
+            release.set()
+            result = await second
+    finally:
+        release.set()
+
+    assert first.cancelled()
+    assert len(walks) == 1
+    assert [r.name for r in result] == ["a.md"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_list_resources_releases_finished_walk_without_ttl(tmp_path) -> None:
+    """Without list_cache_ttl, the provider drops its walk task once the walk finishes."""
+    (tmp_path / "a.md").write_text("ok")
+    provider = FileResourceProvider(root_path=tmp_path)
+
+    await provider.list_resources()
+
+    assert provider._inflight_walks == {}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_list_resources_retries_walk_after_failure_without_ttl(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without list_cache_ttl, a failed walk is not reused: the next call walks again and succeeds."""
+    (tmp_path / "a.md").write_text("ok")
+    provider = FileResourceProvider(root_path=tmp_path)
+    real_walk = provider._list_resources_sync
+    calls: list[int] = []
+
+    def flaky_walk() -> list[Resource]:
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("transient walk failure")
+        return real_walk()
+
+    monkeypatch.setattr(provider, "_list_resources_sync", flaky_walk)
+
+    with pytest.raises(OSError, match="transient"):
+        await provider.list_resources()
+    retried = await provider.list_resources()
+
+    assert len(calls) == 2
+    assert [r.name for r in retried] == ["a.md"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_list_resources_walks_separately_on_another_event_loop(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A call on a different running loop walks on its own and never awaits another loop's walk."""
+    (tmp_path / "a.md").write_text("ok")
+    provider = FileResourceProvider(root_path=tmp_path)
+    walks, release = _block_walk(provider, monkeypatch)
+    outcome: dict[str, list[Resource] | BaseException] = {}
+
+    def other_loop() -> None:
+        try:
+            outcome["result"] = asyncio.run(provider.list_resources())
+        except BaseException as e:
+            outcome["result"] = e
+
+    thread = threading.Thread(target=other_loop)
+    try:
+        async with asyncio.timeout(5):
+            first = asyncio.create_task(provider.list_resources())
+            while len(walks) < 1:
+                await asyncio.sleep(0.005)
+            thread.start()
+            while len(walks) < 2:
+                await asyncio.sleep(0.005)
+            release.set()
+            first_result = await first
+    finally:
+        release.set()
+        if thread.is_alive():
+            await asyncio.to_thread(thread.join, 5)
+
+    assert len(walks) == 2
+    assert [r.name for r in first_result] == ["a.md"]
+    other = outcome["result"]
+    assert not isinstance(other, BaseException)
+    assert [r.name for r in other] == ["a.md"]
 
 
 @pytest.mark.unit
