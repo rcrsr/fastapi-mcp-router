@@ -811,6 +811,37 @@ AuthValidator = Callable[[Request, str | None, str | None], Awaitable[object]]
 # Type aliases for session management callbacks
 SessionGetter = Callable[[str], Awaitable[McpSessionData | None]]
 SessionCreator = Callable[[UUID | None, UUID | None], Awaitable[str]]
+SessionDeleter = Callable[[str], Awaitable[object]]
+
+
+@dataclass(frozen=True)
+class SessionCallbacks:
+    """Callback-managed sessions: lookup, creation, and optional deletion.
+
+    Attributes:
+        getter: Returns the session data for a session id, or None when unknown.
+        creator: Creates a session for the identity and returns its id.
+        deleter: Deletes a session by id. When set, the router calls it to roll back a
+            refused session and to serve DELETE; when None, DELETE answers 405.
+    """
+
+    getter: SessionGetter
+    creator: SessionCreator
+    deleter: SessionDeleter | None = None
+
+    def __post_init__(self) -> None:
+        """Reject callbacks that are not callable.
+
+        Raises:
+            ValueError: When getter, creator, or a set deleter is not callable.
+        """
+        for name in ("getter", "creator"):
+            if not callable(getattr(self, name)):
+                raise ValueError(f"SessionCallbacks.{name} must be callable.")
+        if self.deleter is not None and not callable(self.deleter):
+            raise ValueError("SessionCallbacks.deleter must be callable.")
+
+
 # Type alias for tool filtering callback
 # (request) -> excluded_tool_names or None; sync or async
 ToolFilter = Callable[[Request], list[str] | Awaitable[list[str] | None] | None]

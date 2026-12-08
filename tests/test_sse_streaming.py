@@ -3,7 +3,7 @@
 Tests the GET /mcp endpoint that handles SSE streaming for OAuth (Bearer token)
 connections. Covers session creation, session resumption, error cases (expired
 session, API key in stateful mode), keepalive comment delivery, and
-session_getter failure after session_creator.
+getter miss after callback session creation.
 
 Each test that uses session_client receives a StatefulSession bundling the
 stateful FastAPI app and an AsyncClient for it.
@@ -29,7 +29,13 @@ import pytest_asyncio
 from fastapi import FastAPI, Request
 from starlette.requests import ClientDisconnect
 
-from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, StatelessConfig, create_mcp_router
+from fastapi_mcp_router import (
+    InMemorySessionStore,
+    MCPToolRegistry,
+    SessionCallbacks,
+    StatelessConfig,
+    create_mcp_router,
+)
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.session_store import Session
 from fastapi_mcp_router.streams import _CleanupStreamingResponse
@@ -71,7 +77,7 @@ async def session_client_fixture() -> AsyncGenerator[StatefulSession]:
         """Accept all Bearer token requests."""
         return bearer_token is not None
 
-    async def session_getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> McpSessionData | None:
         """Return session data or None when absent from store.
 
         Args:
@@ -82,7 +88,7 @@ async def session_client_fixture() -> AsyncGenerator[StatefulSession]:
         """
         return session_store.get(session_id)
 
-    async def session_creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
+    async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
         """Generate a UUID v4 session ID and store McpSessionData.
 
         Args:
@@ -116,8 +122,7 @@ async def session_client_fixture() -> AsyncGenerator[StatefulSession]:
     mcp_router = create_mcp_router(
         MCPToolRegistry(),
         auth_validator=auth_validator,
-        session_getter=session_getter,
-        session_creator=session_creator,
+        session_callbacks=SessionCallbacks(getter, creator),
         legacy_sse=True,
     )
     fastapi_app.include_router(mcp_router, prefix="/mcp")
@@ -242,11 +247,11 @@ async def test_sse_api_key_returns_405_in_stateful_mode() -> None:
         """Accept both API key and Bearer token connections."""
         return api_key == "test-key" or bearer_token is not None
 
-    async def session_getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> McpSessionData | None:
         """Return session from in-memory store."""
         return session_store.get(session_id)
 
-    async def session_creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
+    async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
         """Create and store a new session."""
         session_id = str(uuid4())
         session_store[session_id] = McpSessionData(
@@ -262,8 +267,7 @@ async def test_sse_api_key_returns_405_in_stateful_mode() -> None:
     mcp_router = create_mcp_router(
         MCPToolRegistry(),
         auth_validator=auth_validator,
-        session_getter=session_getter,
-        session_creator=session_creator,
+        session_callbacks=SessionCallbacks(getter, creator),
         legacy_sse=True,
     )
     fastapi_app.include_router(mcp_router, prefix="/mcp")
@@ -322,7 +326,7 @@ async def test_sse_new_session_created_from_bearer_token(session_client: Statefu
     """GET with Bearer token and valid connection_id creates a new session.
 
     The fixture middleware sets oauth_client_id and connection_id on request.state
-    for Bearer token requests, enabling session_creator to associate the session.
+    for Bearer token requests, enabling the creator callback to associate the session.
 
     Args:
         session_client: Stateful fixture bundle with app and AsyncClient.
@@ -399,26 +403,25 @@ async def test_sse_keepalive_comment_sent(session_client: StatefulSession) -> No
 
 
 # ---------------------------------------------------------------------------
-# EC-5 (SSE path): session_getter returns None after session_creator succeeds
-# Covers router.py lines 374-375
+# EC-5 (SSE path): getter returns None after the creator succeeds
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_sse_session_getter_returns_none_after_create_returns_500() -> None:
-    """GET with Bearer token returns HTTP 500 when session_getter returns None after session_creator.
+async def test_sse_getter_returns_none_after_create_returns_500() -> None:
+    """GET with Bearer token returns HTTP 500 when the getter returns None after the creator.
 
-    session_creator stores a session ID, but session_getter always returns None.
-    The router calls session_getter to verify the newly created session (line 372)
-    and hits the error branch at lines 374-375 when it returns None.
+    The creator stores a session ID, but the getter always returns None.
+    The router calls the getter to verify the newly created session
+    and hits the error branch when it returns None.
     """
 
     async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept all Bearer token requests."""
         return bearer_token is not None
 
-    async def broken_session_getter(session_id: str) -> McpSessionData | None:
+    async def broken_getter(session_id: str) -> McpSessionData | None:
         """Always return None, simulating a retrieval failure after creation.
 
         Args:
@@ -429,7 +432,7 @@ async def test_sse_session_getter_returns_none_after_create_returns_500() -> Non
         """
         return None
 
-    async def session_creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
+    async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
         """Return a session ID without storing anything, so getter always misses.
 
         Args:
@@ -437,7 +440,7 @@ async def test_sse_session_getter_returns_none_after_create_returns_500() -> Non
             connection_id: UUID of the connection, or None.
 
         Returns:
-            A UUID string that broken_session_getter will not find.
+            A UUID string that broken_getter will not find.
         """
         return str(uuid4())
 
@@ -455,8 +458,7 @@ async def test_sse_session_getter_returns_none_after_create_returns_500() -> Non
     mcp_router = create_mcp_router(
         MCPToolRegistry(),
         auth_validator=auth_validator,
-        session_getter=broken_session_getter,
-        session_creator=session_creator,
+        session_callbacks=SessionCallbacks(broken_getter, creator),
         legacy_sse=True,
     )
     fastapi_app.include_router(mcp_router, prefix="/mcp")

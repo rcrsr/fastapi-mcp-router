@@ -44,7 +44,7 @@ Anything else is legacy and runs the 2025 negotiation described below, unchanged
 
 Negotiation is driven by the `MCP-Protocol-Version` HTTP header on every request, and by `params.protocolVersion` first on `initialize` (`_validate_protocol_version`). The router does not reject unknown or future-looking values outright. It **clamps** the requested version to the highest version in its legacy whitelist that is `<=` the requested version, using ISO-date lexicographic comparison (`_negotiate_protocol_version`, whitelist in `_SUPPORTED_PROTOCOL_VERSIONS`).
 
-On `initialize`, a non-empty string `params.protocolVersion` wins over the header. A date-shaped value `>= 2025-03-26` is clamped to the highest whitelist version `<=` it (`_negotiate_initialize_version`). Any other string (below `2025-03-26`, or not date-shaped such as `draft`) negotiates `2025-03-26` and never errors. A non-string value (number, null, object, list, bool) returns `-32602` "Invalid params: protocolVersion must be a string" at HTTP 200. An empty string or a missing key falls back to the header, then to `2025-03-26`. All other methods read the header only. The negotiated version is stored on a `session_store` session, so later requests without the header keep it; the `session_creator` callback path still derives later requests from the header.
+On `initialize`, a non-empty string `params.protocolVersion` wins over the header. A date-shaped value `>= 2025-03-26` is clamped to the highest whitelist version `<=` it (`_negotiate_initialize_version`). Any other string (below `2025-03-26`, or not date-shaped such as `draft`) negotiates `2025-03-26` and never errors. A non-string value (number, null, object, list, bool) returns `-32602` "Invalid params: protocolVersion must be a string" at HTTP 200. An empty string or a missing key falls back to the header, then to `2025-03-26`. All other methods read the header only. The negotiated version is stored on a `session_store` session, so later requests without the header keep it; the `SessionCallbacks` path still derives later requests from the header.
 
 Legacy whitelist (highest to lowest): `2025-11-25`, `2025-06-18`, `2025-03-26`.
 
@@ -84,7 +84,7 @@ There is no `initialize` handshake and no `Mcp-Session-Id`. The version, client 
 - **Not routable:** `initialize`, `ping`, `logging/setLevel`, `resources/subscribe`, and `resources/unsubscribe`. `subscriptions/listen` replaces the subscribe methods.
 - **Origin check:** The [Origin check](auth.md#origin-validation) runs first inside the handler, before everything below, and returns 403 for a disallowed Origin. A `rate_limit_dependency` and Starlette's 405 for an unregistered method run earlier.
 - **GET and DELETE:** With a stateless `MCP-Protocol-Version` header they return HTTP 405 with `Allow: POST`, without authenticating.
-- **Legacy DELETE:** It does authenticate. Missing or invalid credentials return 401, and a session owned by a different caller returns 404.
+- **Legacy DELETE:** It does authenticate. Missing or invalid credentials return 401, and a session owned by a different caller returns 404. With callback sessions and no `SessionCallbacks.deleter`, DELETE returns 405 after authentication, with `Allow: GET, POST` when `legacy_sse=True`, else `Allow: POST`.
 - **POST:** Authentication runs after the Origin check, exactly as for legacy requests.
 
 ## Pagination

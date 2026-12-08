@@ -49,8 +49,7 @@ from fastapi_mcp_router.types import (
     AuthValidator,
     EventSubscriber,
     ServerInfo,
-    SessionCreator,
-    SessionGetter,
+    SessionCallbacks,
     StatelessConfig,
     TelemetryConfig,
     ToolFilter,
@@ -259,8 +258,8 @@ class _RuntimeBase:
     auth_validator: AuthValidator | None
     base_url: str | None
     resource_metadata_url: str
-    session_getter: SessionGetter | None
-    session_creator: SessionCreator | None
+    session_callbacks: SessionCallbacks | None
+    legacy_sse: bool
     tool_filter: ToolFilter | None
     server_info: ServerInfo | None
     event_subscriber: EventSubscriber | None
@@ -300,9 +299,9 @@ class _RuntimeBase:
         Raises:
             ValueError: On a conflicting or unsupported combination.
         """
-        if self.session_store is not None and self.session_getter is not None:
+        if self.session_store is not None and self.session_callbacks is not None:
             raise ValueError(
-                "session_store and session_getter are mutually exclusive. Provide one or the other, not both."
+                "session_store and session_callbacks are mutually exclusive. Provide one or the other, not both."
             )
         if sampling_enabled and self.session_store is None:
             raise ValueError("sampling_enabled=True requires session_store to be provided.")

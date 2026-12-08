@@ -11,7 +11,14 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
-from fastapi_mcp_router import InMemorySessionStore, MCPRouter, MCPToolRegistry, create_mcp_router, create_prm_router
+from fastapi_mcp_router import (
+    InMemorySessionStore,
+    MCPRouter,
+    MCPToolRegistry,
+    SessionCallbacks,
+    create_mcp_router,
+    create_prm_router,
+)
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -257,22 +264,26 @@ def test_both_mcp_router_and_metadata_raises_type_error() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-74 / EC-11: Both session_store and session_getter raises ValueError
+# Both session_store and session_callbacks raises ValueError
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
-def test_both_session_store_and_getter_raises_value_error() -> None:
-    """AC-74 / EC-11: create_mcp_router raises ValueError when both session_store and session_getter are given."""
+def test_both_session_store_and_callbacks_raises_value_error() -> None:
+    """create_mcp_router raises ValueError when both session_store and session_callbacks are given."""
     registry = MCPToolRegistry()
 
-    async def session_getter(session_id: str) -> None:
+    async def getter(session_id: str) -> None:
         """Stub session getter."""
         return None
+
+    async def creator(oauth_client_id: object, connection_id: object) -> str:
+        """Stub session creator."""
+        return "session"
 
     with pytest.raises(ValueError, match="session_store"):
         create_mcp_router(
             registry,
             session_store=InMemorySessionStore(),
-            session_getter=session_getter,
+            session_callbacks=SessionCallbacks(getter, creator),
         )

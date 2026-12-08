@@ -21,6 +21,7 @@ from fastapi_mcp_router import (
     Resource,
     ResourceContents,
     ResourceProvider,
+    SessionCallbacks,
     StatelessConfig,
     TaskConfig,
     TelemetryConfig,
@@ -398,11 +399,18 @@ def test_listen_stream_cap_without_session_store_raises_value_error(cap: int | N
 
 
 @pytest.mark.unit
-def test_listen_stream_cap_with_session_getter_only_raises_value_error() -> None:
-    """A session_getter is not a session store, so an explicit cap still raises."""
+def test_listen_stream_cap_with_session_callbacks_only_raises_value_error() -> None:
+    """Session callbacks are not a session store, so an explicit cap still raises."""
+
+    async def stub_getter(session_id: str) -> None:
+        return None
+
+    async def stub_creator(oauth_client_id: object, connection_id: object) -> str:
+        return "session"
+
     with pytest.raises(ValueError, match="max_listen_streams_per_caller requires session_store"):
         MCPRouter(
-            session_getter=lambda: None,  # ty: ignore[invalid-argument-type]
+            session_callbacks=SessionCallbacks(stub_getter, stub_creator),
             stateless=StatelessConfig(max_listen_streams_per_caller=1),
         )
 

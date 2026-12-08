@@ -19,7 +19,7 @@ Stateful mode adds HTTP endpoints at the mounted prefix:
 | Method | Path | Purpose |
 |--------|------|---------|
 | POST | `/mcp` | Streamable HTTP: JSON or SSE response based on `Accept` header |
-| DELETE | `/mcp` | Session termination (204 on success; requires authentication) |
+| DELETE | `/mcp` | Session termination (204 on success; requires authentication; 405 with callback sessions that have no `deleter`) |
 | GET | `/mcp` | Legacy SSE stream (only when `legacy_sse=True`); with a `session_store`, counts toward `StatelessConfig.max_listen_streams_per_caller` (HTTP 429 `too_many_streams` over the limit) |
 
 The `Mcp-Session-Id` header tracks sessions across requests. Clients requesting `Accept: text/event-stream` on POST receive a `StreamingResponse` with the JSON-RPC result as an SSE data event. Without that header (or with `Accept: application/json`), POST returns a standard `JSONResponse`.
@@ -55,6 +55,7 @@ Keys follow the pattern `mcp:session:{id}` (JSON) and `mcp:queue:{id}` (list). R
 5. With `legacy_sse=True`: client may also open GET SSE stream for server-push events
 6. Client sends an authenticated DELETE to terminate, or session expires after TTL
 7. A request with a terminated, expired, or unknown session ID returns HTTP 404; the client re-initializes to get a new session
+8. With callback sessions and no `SessionCallbacks.deleter`, DELETE returns 405, so clients cannot end the session and it lasts until your storage drops it
 
 ## Session Ownership
 
@@ -70,7 +71,7 @@ The identity is the first available of:
 
 - **No raw credentials:** The router stores only the digest. It is unsalted SHA-256, so API keys must be high-entropy.
 - **Per-user identity:** `oauth_client_id` names the client application, not the end user. With only `oauth_client_id` set, all users of that client share one owner, so they can use each other's sessions and tasks given the id, and share one `max_sessions_per_caller` count (1,000 by default). To separate users, set a per-user `connection_id` (for example the token's `sub` claim) in the `auth_validator` alongside it (see below); the owner is then the pair, which separates sessions, tasks, and per-caller counts. Otherwise accept the shared identity and size `max_sessions_per_caller` for the client's whole user base, or pass `None`.
-- **Empty values:** Empty-string `oauth_client_id` and `connection_id` count as unset, here and for the identifier passed to `session_creator`.
+- **Empty values:** Empty-string `oauth_client_id` and `connection_id` count as unset, here and for the identifier passed to `SessionCallbacks.creator`.
 - **Anonymous sessions:** A session has no owner when the validator accepts a request with no Bearer token or `X-API-Key` and sets neither identifier. Only an anonymous caller can use it; an authenticated caller gets 404, the same as for another caller's session.
 - **Per-caller limits:** `max_sessions_per_caller` (derived default `max(1, max_sessions // 10)`) counts each identity separately in both stores. Without an `auth_validator`, every distinct `X-API-Key` or Bearer value is a new caller, so the limit is a fairness control, not an abuse boundary.
 
@@ -95,7 +96,14 @@ Set `connection_id` only from a credential the validator has verified. An unveri
 
 A `session_store` must return `Session.owner` from `get()` after `update()`. If the owner does not round-trip, the router deletes the new session and `initialize` fails with `-32603`. JSON-RPC replies from a different caller than the session owner (`session_store` or callback sessions) are ignored (the response is still 202).
 
-With `session_getter`/`session_creator` callbacks, your `session_creator` builds `McpSessionData`. `McpSessionData.owner` is a read-only property derived from `oauth_client_id` and `connection_id` (`oauth+conn:{n}:{oauth_client_id}:{connection_id}` when both are set, else `oauth:{oauth_client_id}`, else `conn:{connection_id}`, else `None`); there is no `owner=` argument. Persist both ids in `session_creator` and return them from `session_getter`. GET and POST with a session ID from a different caller then get 404. Creation fails closed: when the session that `session_getter` returns is not bound to the creating caller, the router logs an error, refuses the session, and the request gets HTTP 500 (`internal_error`, "Failed to create session"). The refused session stays in your store because the router has no delete hook, so the creator must bind the ids it receives. `session_creator` is not called when both ids are unset or empty; the request gets 401.
+With `session_callbacks=SessionCallbacks(getter, creator, deleter=None)`, your `creator` builds `McpSessionData`. `McpSessionData.owner` is a read-only property derived from `oauth_client_id` and `connection_id` (`oauth+conn:{n}:{oauth_client_id}:{connection_id}` when both are set, else `oauth:{oauth_client_id}`, else `conn:{connection_id}`, else `None`); there is no `owner=` argument. Persist both ids in `creator` and return them from `getter`. GET and POST with a session ID from a different caller then get 404. Creation fails closed: when the session that `getter` returns is not bound to the creating caller, the router logs an error, refuses the session, and the request gets HTTP 500 (`internal_error`, "Failed to create session"). When a `deleter` is set, the router deletes the refused session (a failing `deleter` is logged) and the client still gets the 500; without one the refused session stays in your store, so the creator must bind the ids it receives. A `getter` that returns `None` does not trigger the `deleter`. DELETE with a session ID calls the `deleter` for the owner and returns 204; without a `deleter` it returns 405. `creator` is not called when both ids are unset or empty; the request gets 401.
+
+```python
+router = MCPRouter(
+    registry,
+    session_callbacks=SessionCallbacks(get_session, create_session, deleter=delete_session),
+)
+```
 
 ## Message Queue
 

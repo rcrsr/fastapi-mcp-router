@@ -6,7 +6,8 @@ header validation, and JSON-RPC error handling.
 """
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
+from typing import cast
 from unittest.mock import patch
 from uuid import UUID
 
@@ -19,6 +20,7 @@ from fastapi_mcp_router import (
     InMemorySessionStore,
     MCPError,
     MCPToolRegistry,
+    SessionCallbacks,
     ToolError,
     __version__,
     create_mcp_router,
@@ -1043,16 +1045,16 @@ async def test_tool_raises_unexpected_exception_returns_32603(
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_session_creation_failure_returns_500() -> None:
-    """Test session_creator returning None causes HTTP 500 with internal_error JSON."""
+    """A creator returning None causes HTTP 500 with internal_error JSON."""
     registry = MCPToolRegistry()
 
     async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         return bearer_token is not None
 
-    async def session_getter(session_id: str | None) -> McpSessionData | None:
+    async def getter(session_id: str | None) -> McpSessionData | None:
         return None
 
-    async def broken_session_creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str | None:
+    async def broken_creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str | None:
         return None
 
     fastapi_app = FastAPI()
@@ -1068,8 +1070,10 @@ async def test_session_creation_failure_returns_500() -> None:
     mcp_router = create_mcp_router(
         registry,
         auth_validator=auth_validator,
-        session_getter=session_getter,
-        session_creator=broken_session_creator,
+        session_callbacks=SessionCallbacks(
+            getter,
+            cast("Callable[[UUID | None, UUID | None], Awaitable[str]]", broken_creator),
+        ),
     )
     fastapi_app.include_router(mcp_router, prefix="/mcp")
 

@@ -82,7 +82,7 @@ app = FastAPI(lifespan=lifespan)
 All loggers live under `fastapi_mcp_router.*`, so one handler or level on that name controls the library.
 
 - **Client values:** Values a client controls (the method, the tool name, error messages that embed them) appear as quoted reprs cut to 80 characters, so a newline cannot forge a log line.
-- **Session and task IDs:** IDs in log messages appear as 8-hex tags, not in full. Compute a tag with `hashlib.sha256(id.encode(errors="surrogatepass")).hexdigest()[:8]` to correlate lines. A low-entropy ID from `session_creator` can still be guessed from its tag.
+- **Session and task IDs:** IDs in log messages appear as 8-hex tags, not in full. Compute a tag with `hashlib.sha256(id.encode(errors="surrogatepass")).hexdigest()[:8]` to correlate lines. A low-entropy ID from `SessionCallbacks.creator` can still be guessed from its tag.
 - **DEBUG:** `fastapi_mcp_router.router` at DEBUG logs each full request body as one escaped repr, uncut, so a newline in the body cannot forge a line; it may hold tool arguments with secrets. Request headers are logged too: `Authorization`, `Proxy-Authorization`, `X-API-Key`, `X-Auth-Token`, `X-Access-Token`, `Cookie`, `X-CSRF-Token`, and `Mcp-Param-*` are redacted, and `Mcp-Session-Id` is shown as its 8-hex tag. Do not enable DEBUG in production, or send it only to a restricted sink.
 - **Exceptions:** An exception logged without a traceback appears as its repr cut to 80 characters, so a newline in its message cannot forge a line. An exception logged with a traceback shows only its type name in the message line; the traceback itself is not escaped. Use a JSON formatter if your handlers put client input in exception messages.
 

@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 
 from fastapi import BackgroundTasks, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -21,7 +21,7 @@ from fastapi_mcp_router.session_store import SessionStore, _session_refresh_seco
 from fastapi_mcp_router.stateless import _SUPPORTED_PROTOCOL_VERSIONS, _is_stateless_request
 from fastapi_mcp_router.streams import _CleanupStreamingResponse
 from fastapi_mcp_router.telemetry import log_tag
-from fastapi_mcp_router.types import McpSessionData, SessionCreator, SessionGetter, _format_owner
+from fastapi_mcp_router.types import McpSessionData, SessionCallbacks, SessionGetter, _format_owner
 
 # Keep the router logger name: caplog tests and operators filter on it.
 logger = logging.getLogger("fastapi_mcp_router.router")
@@ -181,18 +181,34 @@ def _auth_type_label(oauth_client_id: object, connection_id: object) -> str:
     return "oauth_client" if oauth_client_id else "connection"
 
 
+async def _delete_session_quietly(delete: Callable[[str], Awaitable[object]], session_id: str) -> None:
+    """Delete a half-created session without masking the error being handled.
+
+    Args:
+        delete: Coroutine function deleting a session by id.
+        session_id: ID of the session to roll back.
+    """
+    try:
+        await delete(session_id)
+    except Exception:
+        logger.exception("Failed to roll back session: %s", log_tag(session_id))
+
+
 class _SseRuntime(_RuntimeBase):
     """Legacy SSE GET endpoint and session DELETE, inherited by the router runtime."""
 
-    def _method_not_allowed(self) -> JSONResponse:
-        """Build the 405 answer to GET/DELETE on a stateless protocol version.
+    def _method_not_allowed(self, allow: str = "POST") -> JSONResponse:
+        """Build the 405 answer to an unsupported GET/DELETE.
+
+        Args:
+            allow: Value of the ``Allow`` header.
 
         Returns:
-            JSONResponse with status 405 and ``Allow: POST``.
+            JSONResponse with status 405 and the ``Allow`` header.
         """
         return JSONResponse(
             status_code=405,
-            headers={"Allow": "POST"},
+            headers={"Allow": allow},
             content={"error": "method_not_allowed"},
         )
 
@@ -208,7 +224,7 @@ class _SseRuntime(_RuntimeBase):
         This can be used to open an SSE stream, allowing the server to
         communicate to the client."
 
-        When session_getter/session_creator callbacks or session_store are
+        When session_callbacks or session_store are
         provided, this endpoint returns an SSE stream for Streamable HTTP
         transport. Otherwise, returns server information for stateless mode.
 
@@ -247,7 +263,7 @@ class _SseRuntime(_RuntimeBase):
             return await self._open_store_stream(self.session_store, request, api_key, bearer_token)
 
         # Check if callback-based session mode is active
-        if self.session_getter is None or self.session_creator is None:
+        if self.session_callbacks is None:
             return self._stateless_info_response()
 
         # API key connections are stateless - SSE only available for OAuth
@@ -262,9 +278,7 @@ class _SseRuntime(_RuntimeBase):
                 },
             )
 
-        return await self._open_callback_stream(
-            self.session_getter, self.session_creator, request, api_key, bearer_token
-        )
+        return await self._open_callback_stream(self.session_callbacks, request, api_key, bearer_token)
 
     def _stateless_info_response(self) -> JSONResponse:
         """Build the GET answer of a server without session support.
@@ -460,8 +474,7 @@ class _SseRuntime(_RuntimeBase):
 
     async def _open_callback_stream(
         self,
-        session_getter: SessionGetter,
-        session_creator: SessionCreator,
+        callbacks: SessionCallbacks,
         request: Request,
         api_key: str | None,
         bearer_token: str,
@@ -469,8 +482,7 @@ class _SseRuntime(_RuntimeBase):
         """Resume or create a callback-managed session for an OAuth caller and stream its events.
 
         Args:
-            session_getter: Callback returning session data by id.
-            session_creator: Callback creating a session for an identity.
+            callbacks: Session callbacks of the router.
             request: FastAPI Request object.
             api_key: Value from the X-API-Key header, or None.
             bearer_token: Bearer token from the Authorization header.
@@ -482,11 +494,9 @@ class _SseRuntime(_RuntimeBase):
         caller = _caller_identity(request, api_key, bearer_token)
         session_id_header = request.headers.get("Mcp-Session-Id")
         if session_id_header:
-            outcome = await self._resume_callback_session(session_getter, session_id_header, caller)
+            outcome = await self._resume_callback_session(callbacks.getter, session_id_header, caller)
         else:
-            created = await self._create_callback_session(
-                session_getter, session_creator, request, caller, via_initialize=False
-            )
+            created = await self._create_callback_session(callbacks, request, caller, via_initialize=False)
             outcome = created if isinstance(created, JSONResponse) else created[1]
         if isinstance(outcome, JSONResponse):
             return outcome
@@ -503,14 +513,14 @@ class _SseRuntime(_RuntimeBase):
 
     async def _resume_callback_session(
         self,
-        session_getter: SessionGetter,
+        getter: SessionGetter,
         session_id_header: str,
         caller: str | None,
     ) -> McpSessionData | JSONResponse:
         """Look up the session a GET resumes.
 
         Args:
-            session_getter: Callback returning session data by id.
+            getter: Callback returning session data by id.
             session_id_header: Mcp-Session-Id header value.
             caller: Caller identity checked against the session owner.
 
@@ -518,7 +528,7 @@ class _SseRuntime(_RuntimeBase):
             The session data, or a 404 JSONResponse when it is unknown, expired, or owned by another caller.
         """
         logger.info("Attempting to resume session: %s", log_tag(session_id_header))
-        session_data = await session_getter(session_id_header)
+        session_data = await getter(session_id_header)
         if session_data is not None and _session_owner_mismatch(session_data, caller):
             logger.warning("Session owner mismatch on GET: %s", log_tag(session_id_header))
             session_data = None
@@ -559,8 +569,7 @@ class _SseRuntime(_RuntimeBase):
 
     async def _create_callback_session(
         self,
-        session_getter: SessionGetter,
-        session_creator: SessionCreator,
+        callbacks: SessionCallbacks,
         request: Request,
         caller: str | None,
         *,
@@ -569,12 +578,12 @@ class _SseRuntime(_RuntimeBase):
         """Create a session for the identity the auth validator set on request.state.
 
         The creator is not called when both ids are unset or empty. The creator
-        must bind the ids it receives to the session, because a session that ``session_getter`` returns unbound
-        is refused after creation and stays in the user's store: there is no delete hook.
+        must bind the ids it receives to the session. A session that the getter returns bound to another
+        caller is refused after creation and rolled back through the deleter when one is set; without a deleter
+        it stays in the user's store. A session the getter cannot read back is not deleted.
 
         Args:
-            session_getter: Callback returning session data by id.
-            session_creator: Callback creating a session for an identity.
+            callbacks: Session callbacks of the router.
             request: FastAPI Request object.
             caller: Caller identity the created session must be bound to.
             via_initialize: Whether an initialize request (not a GET) triggers the creation; only changes log text.
@@ -593,12 +602,12 @@ class _SseRuntime(_RuntimeBase):
 
         auth_type = _auth_type_label(oauth_client_id, connection_id)
         logger.info("Creating new session for %s: %s%s", auth_type, log_tag(identifier), suffix)
-        session_id = await session_creator(oauth_client_id, connection_id)
+        session_id = await callbacks.creator(oauth_client_id, connection_id)
         # A misbehaving creator may return None; log_tag hashes its text form so logging cannot crash.
         session_tag = log_tag(session_id)
 
         # Fetch newly created session data
-        session_data = await session_getter(session_id)
+        session_data = await callbacks.getter(session_id)
         if session_data is None:
             logger.error("Failed to retrieve newly created session: %s", session_tag)
             return JSONResponse(
@@ -610,6 +619,8 @@ class _SseRuntime(_RuntimeBase):
             )
         if _session_owner_mismatch(session_data, caller):
             logger.error("Created session %s is not bound to its creator; refusing to serve it", session_tag)
+            if callbacks.deleter is not None:
+                await _delete_session_quietly(callbacks.deleter, session_id)
             return JSONResponse(
                 status_code=500,
                 content={
@@ -681,8 +692,9 @@ class _SseRuntime(_RuntimeBase):
 
         Returns:
             204 No Content on successful deletion.
-            404 Not Found when session_store absent or session not found.
-            405 Method Not Allowed (Allow: POST) on a stateless protocol version.
+            404 Not Found when no session mechanism is configured or the session is not found.
+            405 Method Not Allowed on a stateless protocol version (Allow: POST), or when session_callbacks
+            has no deleter (Allow: GET, POST with legacy_sse, else POST).
             403 Forbidden when the Origin header is not allowed (see allowed_origins).
             401 Unauthorized when authentication is missing or invalid.
         """
@@ -691,23 +703,68 @@ class _SseRuntime(_RuntimeBase):
             rejection = self._method_not_allowed()
         if rejection is not None:
             return rejection
-        _api_key, _bearer_token, is_valid = await _check_authentication(request, self.auth_validator)
+        api_key, bearer_token, is_valid = await _check_authentication(request, self.auth_validator)
         if not is_valid:
             logger.warning("Unauthenticated DELETE request to MCP endpoint")
             return self._unauthenticated_response()
-        if self.session_store is None:
-            return JSONResponse(status_code=404, content={"error": "session_not_found"})
+        caller = _caller_identity(request, api_key, bearer_token)
+        if self.session_store is not None:
+            return await self._delete_store_session(self.session_store, request, caller)
+        if self.session_callbacks is not None:
+            return await self._delete_callback_session(self.session_callbacks, request, caller)
+        return JSONResponse(status_code=404, content={"error": "session_not_found"})
+
+    async def _delete_store_session(self, store: SessionStore, request: Request, caller: str | None) -> Response:
+        """Delete the caller's session from the session store.
+
+        Args:
+            store: Session store holding the session.
+            request: FastAPI Request object containing the Mcp-Session-Id header.
+            caller: Caller identity checked against the session owner.
+
+        Returns:
+            204 on deletion, 404 when the header is missing or the session is unknown or owned by another caller.
+        """
         session_id_hdr = request.headers.get("Mcp-Session-Id")
         if not session_id_hdr:
             return JSONResponse(status_code=404, content={"error": "session_not_found"})
-        found = await self.session_store.peek(session_id_hdr)
-        if found is not None and _session_owner_mismatch(found, _caller_identity(request, _api_key, _bearer_token)):
+        found = await store.peek(session_id_hdr)
+        if found is not None and _session_owner_mismatch(found, caller):
             logger.warning("Session owner mismatch on DELETE: %s", log_tag(session_id_hdr))
             found = None
         if found is None:
             return JSONResponse(status_code=404, content={"error": "session_not_found"})
-        await self.session_store.delete(session_id_hdr)
+        await store.delete(session_id_hdr)
         if self._logging_handler is not None:
             self._logging_handler.forget(session_id_hdr)
+        logger.info("Session deleted: %s", log_tag(session_id_hdr))
+        return Response(status_code=204)
+
+    async def _delete_callback_session(
+        self, callbacks: SessionCallbacks, request: Request, caller: str | None
+    ) -> Response:
+        """Delete the caller's session through the deleter callback.
+
+        Args:
+            callbacks: Session callbacks of the router.
+            request: FastAPI Request object containing the Mcp-Session-Id header.
+            caller: Caller identity checked against the session owner.
+
+        Returns:
+            204 on deletion, 405 when no deleter is set, 404 when the header is missing or the session is
+            unknown or owned by another caller. Getter and deleter errors propagate.
+        """
+        if callbacks.deleter is None:
+            return self._method_not_allowed("GET, POST" if self.legacy_sse else "POST")
+        session_id_hdr = request.headers.get("Mcp-Session-Id")
+        if not session_id_hdr:
+            return JSONResponse(status_code=404, content={"error": "session_not_found"})
+        found = await callbacks.getter(session_id_hdr)
+        if found is not None and _session_owner_mismatch(found, caller):
+            logger.warning("Session owner mismatch on DELETE: %s", log_tag(session_id_hdr))
+            found = None
+        if found is None:
+            return JSONResponse(status_code=404, content={"error": "session_not_found"})
+        await callbacks.deleter(session_id_hdr)
         logger.info("Session deleted: %s", log_tag(session_id_hdr))
         return Response(status_code=204)

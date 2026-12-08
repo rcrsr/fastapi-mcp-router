@@ -30,8 +30,7 @@ MCPRouter(
     *,
     auth_validator: AuthValidator | None = None,
     session_store: SessionStore | None = None,
-    session_getter: SessionGetter | None = None,
-    session_creator: SessionCreator | None = None,
+    session_callbacks: SessionCallbacks | None = None,
     event_subscriber: EventSubscriber | None = None,
     tool_filter: ToolFilter | None = None,
     server_info: ServerInfo | None = None,
@@ -55,8 +54,7 @@ All parameters are keyword-only.
 |-----------|------|---------|-------------|
 | `auth_validator` | `AuthValidator \| None` | `None` | Callback `(request, api_key, bearer_token) -> Any`. Falsy return (e.g. `None`, `False`) → 401 with `WWW-Authenticate: Bearer` header. Truthy return → stored at `request.state.auth_context`. `None` accepts only direct loopback requests (no `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, `X-Client-IP`, `Via`, `CF-Connecting-IP`, or `True-Client-IP` header) that carry `X-API-Key` or a Bearer token, and returns 401 otherwise; see [Authentication](auth.md#auth-validator). |
 | `session_store` | `SessionStore \| None` | `None` | Session persistence backend |
-| `session_getter` | `SessionGetter \| None` | `None` | Legacy session retrieval callback |
-| `session_creator` | `SessionCreator \| None` | `None` | Legacy session creation callback |
+| `session_callbacks` | `SessionCallbacks \| None` | `None` | Callback-based session persistence; see [SessionCallbacks](#sessioncallbacks). Mutually exclusive with `session_store` |
 | `event_subscriber` | `EventSubscriber \| None` | `None` | SSE event source callback |
 | `tool_filter` | `ToolFilter \| None` | `None` | Per-request tool filtering |
 | `server_info` | `ServerInfo \| None` | `None` | Server metadata for initialize |
@@ -76,7 +74,7 @@ All parameters are keyword-only.
 **Raises:**
 - `ValueError` if `allowed_origins` is a bare string other than `"*"`, not a sequence, or holds an empty or non-string entry, `"null"`, an entry that is not exactly `scheme://host[:port]`, a `"*"` inside a host, or `"*"` combined with other entries
 - `ValueError` if `max_body_bytes` is a `bool`, not an `int`, or not positive
-- `ValueError` if both `session_store` and `session_getter` are provided
+- `ValueError` if both `session_store` and `session_callbacks` are provided ("session_store and session_callbacks are mutually exclusive")
 - `ValueError` if `sampling_enabled=True` and `session_store` is `None`
 - `ValueError` if `oauth_resource_metadata` is missing `resource` or `authorization_servers`
 - `ValueError` if `oauth_resource_metadata` is set and `base_url` is not an absolute http(s) URL with a host and no userinfo, query, fragment, whitespace, quotes or control characters
@@ -250,8 +248,7 @@ create_mcp_router(
     rate_limit_dependency: Callable | None = None,
     auth_validator: AuthValidator | None = None,
     base_url: str | None = None,
-    session_getter: SessionGetter | None = None,
-    session_creator: SessionCreator | None = None,
+    session_callbacks: SessionCallbacks | None = None,
     tool_filter: ToolFilter | None = None,
     server_info: ServerInfo | None = None,
     event_subscriber: EventSubscriber | None = None,
@@ -397,6 +394,31 @@ Frozen keyword-only dataclass grouping OpenTelemetry settings. Pass it as `telem
 **Raises** at construction:
 - `ValueError` if `enabled`, `extract_trace_context`, or `extract_baggage` is not a `bool`
 - `ValueError` if `extract_baggage` is true while `extract_trace_context` or `enabled` is false
+
+## SessionCallbacks
+
+```python
+from fastapi_mcp_router import SessionCallbacks
+```
+
+Frozen positional dataclass grouping the callbacks for callback-based session persistence. Pass it as `session_callbacks=` to `MCPRouter` or `create_mcp_router()`.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `getter` | `SessionGetter` | required | Async callback returning the `McpSessionData` for a session ID, or `None` |
+| `creator` | `SessionCreator` | required | Async callback that persists a new session, including `oauth_client_id` and `connection_id` |
+| `deleter` | `SessionDeleter \| None` | `None` | Async callback `(session_id) -> object` that deletes a session. Without it, clients cannot end sessions |
+
+**DELETE behavior** (after the Origin check, the stateless 405, and authentication):
+- With a `deleter`: the owner's DELETE calls `deleter(session_id)` and returns 204.
+- A missing `Mcp-Session-Id` header, an unknown session, or a session owned by another caller returns 404.
+- Without a `deleter`: 405 with `Allow: GET, POST` when `legacy_sse=True`, else `Allow: POST`.
+- Exceptions from `getter` or `deleter` on DELETE propagate as HTTP 500.
+
+**Refusal cleanup:** when creation is refused because the session `getter` returns is not bound to the creating caller (HTTP 500, "Failed to create session"), the router calls `deleter` with the created ID and logs a deleter failure. Without a `deleter` the refused session stays in your storage. A `getter` that returns `None` does not trigger the deleter.
+
+**Raises** at construction:
+- `ValueError` ("SessionCallbacks.<field> must be callable.") if `getter`, `creator`, or a set `deleter` is not callable
 
 ## ServerInfo
 

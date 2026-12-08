@@ -33,7 +33,7 @@ uv run lefthook install
 - Spec-mandated security checks default on, e.g. Origin validation (see docs/auth.md#origin-validation).
 - JSON-RPC errors return HTTP 200, except the Origin 403, the body 413, and `2026-07-28` request validation, missing capability, and `subscriptions/listen` checks (400), unroutable methods (404), and the listen stream cap (429) (see docs/protocol.md#stateless-request-validation-and-errors); client responses and notifications return 202.
 - Invalid tool arguments are `-32602`: an `isError` result on 2025-11-25+, a JSON-RPC error earlier.
-- Sessions and tasks are bound to the creating caller; another caller gets 404 for a session and `-32602` "Unknown task" for a task; legacy DELETE without auth gets 401.
+- Sessions and tasks are bound to the creating caller; another caller gets 404 for a session and `-32602` "Unknown task" for a task; legacy DELETE without auth gets 401; callback-mode DELETE without a `SessionCallbacks.deleter` gets 405.
 - Without `auth_validator`, only direct loopback peers with no proxy-forwarding header and a credential header are accepted; others get 401.
 - Resource limits (`max_body_bytes`, `max_sessions`, `max_sessions_per_caller`) default on for both session stores; `None` opts out.
 - A setting of a multi-setting feature goes in its config object.

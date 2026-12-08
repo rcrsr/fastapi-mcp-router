@@ -16,7 +16,7 @@ import pytest_asyncio
 from fastapi import FastAPI, Request
 
 import fastapi_mcp_router
-from fastapi_mcp_router import MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router import MCPToolRegistry, SessionCallbacks, create_mcp_router
 from fastapi_mcp_router.types import McpSessionData
 from tests.conftest import bearer_identity
 
@@ -218,7 +218,7 @@ async def test_mcptoolregistry_create_mcp_router_tools_list_unchanged(
 async def session_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
     """Create a stateful app using the legacy MCPToolRegistry + create_mcp_router() API.
 
-    Bearer auth plus session_getter/session_creator callbacks exercise the
+    Bearer auth plus SessionCallbacks exercise the
     stateful mode. Caller identity is set in FastAPI middleware, the
     secondary path described in docs/sessions.md.
 
@@ -238,7 +238,7 @@ async def session_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
         """Accept all Bearer token requests."""
         return bearer_token is not None
 
-    async def session_getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> McpSessionData | None:
         """Return session data or None when absent.
 
         Args:
@@ -249,7 +249,7 @@ async def session_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
         """
         return session_store.get(session_id)
 
-    async def session_creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
+    async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
         """Generate a UUID v4 session ID and store McpSessionData.
 
         Args:
@@ -283,8 +283,7 @@ async def session_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
     mcp_router = create_mcp_router(
         registry,
         auth_validator=auth_validator,
-        session_getter=session_getter,
-        session_creator=session_creator,
+        session_callbacks=SessionCallbacks(getter, creator),
     )
     fastapi_app.include_router(mcp_router, prefix="/mcp")
 
@@ -357,7 +356,7 @@ async def test_session_client_fixture_pattern_tool_call_succeeds(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("name", ["StatelessConfig", "TelemetryConfig", "TaskConfig"])
+@pytest.mark.parametrize("name", ["StatelessConfig", "TelemetryConfig", "TaskConfig", "SessionCallbacks"])
 def test_config_export_present_and_importable(name: str) -> None:
     """Test each config class is in __all__ and importable from the top-level package."""
     assert name in fastapi_mcp_router.__all__

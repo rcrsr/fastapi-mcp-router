@@ -21,7 +21,7 @@ import httpx2
 import pytest
 from fastapi import FastAPI, Request
 
-from fastapi_mcp_router import MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, SessionCallbacks, create_mcp_router
 from fastapi_mcp_router.telemetry import log_tag
 from fastapi_mcp_router.types import EventSubscriber, McpSessionData
 from tests.conftest import SseCapture, bearer_identity
@@ -44,7 +44,7 @@ def _build_stateful_app(
         """Accept all Bearer token requests."""
         return bearer_token is not None
 
-    async def session_getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> McpSessionData | None:
         """Return session data or None when absent from store.
 
         Args:
@@ -55,7 +55,7 @@ def _build_stateful_app(
         """
         return session_store.get(session_id)
 
-    async def session_creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
+    async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
         """Generate a UUID v4 session ID and store McpSessionData.
 
         Args:
@@ -88,8 +88,7 @@ def _build_stateful_app(
     mcp_router = create_mcp_router(
         MCPToolRegistry(),
         auth_validator=auth_validator,
-        session_getter=session_getter,
-        session_creator=session_creator,
+        session_callbacks=SessionCallbacks(getter, creator),
         event_subscriber=event_subscriber,
         legacy_sse=True,
     )
@@ -294,7 +293,7 @@ async def test_sse_last_event_id_passed_to_subscriber(header: str | None, expect
         """
         captured_last_event_id.append(last_event_id)
         return
-        yield  # make this an async generator
+        yield 0, {}  # unreachable; makes this an async generator
 
     fastapi_app, _ = _build_stateful_app(event_subscriber=event_subscriber)
     transport = httpx2.ASGITransport(app=fastapi_app)
@@ -374,7 +373,7 @@ async def test_sse_keepalive_at_30s_interval(monkeypatch: pytest.MonkeyPatch) ->
         """
         # Never yields; every poll tick times out.
         await asyncio.Event().wait()
-        yield  # make this an async generator
+        yield 0, {}  # unreachable; makes this an async generator
 
     fastapi_app, _ = _build_stateful_app(event_subscriber=event_subscriber)
     transport = httpx2.ASGITransport(app=fastapi_app)
@@ -503,7 +502,7 @@ async def test_sse_empty_generator_closes_cleanly() -> None:
             last_event_id: Last-Event-ID value from header, or None.
         """
         return
-        yield  # make this an async generator
+        yield 0, {}  # unreachable; makes this an async generator
 
     fastapi_app, _ = _build_stateful_app(event_subscriber=empty_subscriber)
     transport = httpx2.ASGITransport(app=fastapi_app)
@@ -520,20 +519,20 @@ async def test_sse_empty_generator_closes_cleanly() -> None:
 
 
 # ---------------------------------------------------------------------------
-# EC-11: session_store + session_getter → ValueError at creation
+# EC-11: session_store + session_callbacks -> ValueError at creation
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
-def test_create_mcp_router_raises_when_both_session_store_and_getter() -> None:
-    """create_mcp_router raises ValueError when both session_store and session_getter are provided.
+def test_create_mcp_router_raises_when_both_session_store_and_callbacks() -> None:
+    """create_mcp_router raises ValueError when both session_store and session_callbacks are provided.
 
-    session_store and session_getter are mutually exclusive. Passing both
+    session_store and session_callbacks are mutually exclusive. Passing both
     must raise ValueError at router construction time, before any request
     is handled.
     """
 
-    async def dummy_session_getter(session_id: str) -> McpSessionData | None:
+    async def dummy_getter(session_id: str) -> McpSessionData | None:
         """Stub session getter that always returns None.
 
         Args:
@@ -544,9 +543,21 @@ def test_create_mcp_router_raises_when_both_session_store_and_getter() -> None:
         """
         return None
 
+    async def dummy_creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
+        """Stub session creator.
+
+        Args:
+            oauth_client_id: Unused.
+            connection_id: Unused.
+
+        Returns:
+            A fixed session id.
+        """
+        return "dummy"
+
     with pytest.raises(ValueError, match="mutually exclusive"):
         create_mcp_router(
             MCPToolRegistry(),
-            session_getter=dummy_session_getter,
-            session_store=object(),
+            session_callbacks=SessionCallbacks(dummy_getter, dummy_creator),
+            session_store=InMemorySessionStore(),
         )
