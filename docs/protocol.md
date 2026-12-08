@@ -196,7 +196,7 @@ Available on `2026-07-28` only when a `session_store` is configured (otherwise `
 | Tasks extension enabled, and a `taskIds` key (even `[]`) from a client that did not declare the extension | 400 | `-32021` |
 | `taskIds` is not an array of strings, or has more than 100 ids | 400 | `-32602` |
 | Request `id` is neither a string nor an integer | 400 | `-32600` |
-| Caller is over `StatelessConfig.max_listen_streams_per_caller` open streams (listen and legacy GET streams share the count) | 429 | `-32000` |
+| Caller is over `StatelessConfig.max_listen_streams_per_caller` open streams (listen and legacy GET store streams share the count) | 429 | `-32000` |
 | `_meta` `clientInfo` plus `clientCapabilities` exceed 16,384 bytes of compact JSON (checked before a stream slot is taken, so it returns 400 even for a caller at the stream cap) | 400 | `-32602` |
 | The session store cannot create the listen session (for example `max_sessions` or `max_sessions_per_caller` of `InMemorySessionStore` or `RedisSessionStore`, reached; unlike the stream cap above, which returns 429) | 200 | `-32000` |
 

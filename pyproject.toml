@@ -127,10 +127,3 @@ exclude_lines = [
     "if TYPE_CHECKING:",
     "@abstractmethod",
 ]
-
-
-[tool.uv]
-# opentelemetry-api 1.46.0 changed get_logger(); FastAPI's built-in telemetry
-# (fastapi/telemetry/_asgi.py) still calls the old signature and every request
-# returns 500. Dev and CI only; drop this once FastAPI supports 1.46.
-constraint-dependencies = ["opentelemetry-api<1.46"]

@@ -49,9 +49,9 @@ mcp.add_resource_provider(
 - Extension allowlist (default: `.txt`, `.md`, `.json`, `.yaml`), checked on the resolved path
 - Root-relative URIs: listing returns `file:///<path relative to root_path>`, never the absolute root, and lists only files a read accepts (no symlink that leaves the root or points to a disallowed extension); calling the provider directly accepts `file:///a.md`, `file://a.md` and `a.md` alike (over MCP the registered prefix routes the URI), and absolute filesystem paths are not accepted
 - One not-found error: a path outside the root (including a symlink escape), a missing file, a directory, or a disallowed extension all return `-32602` `Resource not found: <uri>`
-- Threaded reads: path resolution, the size check and the read run in one worker thread, off the event loop, and listing walks the tree in a worker thread
-- Trust boundary: the root must not be writable by untrusted parties; a symlink or file swapped in between the checks and the open is followed; a hard link to a file outside the root cannot be detected
-- Optional listing cache: pass `list_cache_ttl=<seconds>` to reuse one directory walk; it is off by default, staleness is bounded by the TTL, and concurrent `resources/list` calls share one walk; anything but a positive, finite number or `None` (including `bool`) raises `ValueError`; listed `Resource` objects are shared across cached calls, so treat them as read-only
+- Threaded reads: path resolution, the size check, the read, and the decoding or base64 encoding run in one worker thread, off the event loop, and listing walks the tree in a worker thread
+- Trust boundary: the root must not be writable by untrusted parties; a symlink or file swapped in between the checks and the open is followed; a hard link to a file outside the root is not rejected
+- Optional listing cache: pass `list_cache_ttl=<seconds>` to reuse one directory walk; it is off by default, staleness is bounded by the TTL, and concurrent `resources/list` calls share one walk, with or without a TTL; anything but a positive, finite number or `None` (including `bool`) raises `ValueError`; listed `Resource` objects are shared across cached and concurrent calls, so treat them as read-only
 - Prefix: registering a `FileResourceProvider` under any prefix other than `file://` or `file:///` raises `ValueError`
 - One root per prefix: register a provider under `file:///` (or `file://`) to receive every URI it lists; several `FileResourceProvider` roots under one prefix are unsupported because the first matching prefix wins
 

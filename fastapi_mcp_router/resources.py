@@ -323,7 +323,7 @@ class FileResourceProvider(ResourceProvider):
 
     Trust boundary: root_path must not be writable by untrusted parties. A
     symlink or file swapped in between the checks and the open is followed, and
-    a hard link to a file outside the root cannot be detected.
+    a hard link to a file outside the root is not rejected.
 
     URIs are always relative to root_path: list_resources returns
     "file:///<path relative to root_path>" and no part of the absolute root
@@ -335,7 +335,9 @@ class FileResourceProvider(ResourceProvider):
     first match wins, so several FileResourceProviders with different roots
     under the same prefix are unsupported.
 
-    By default every list_resources call walks the tree. Pass ``list_cache_ttl`` to reuse
+    By default every list_resources call walks the tree, except that concurrent calls on
+    one event loop share one in-flight walk and the Resource objects are shared across
+    those calls. Pass ``list_cache_ttl`` to reuse
     one walk for that many seconds; files added or removed meanwhile show up only after
     the TTL expires, so staleness is bounded by the TTL. With a TTL set, the provider's lock binds
     to the first event loop that contends on it, so do not share one instance across event loops.
@@ -364,7 +366,8 @@ class FileResourceProvider(ResourceProvider):
             root_path: Root directory for sandboxed file access
             allowed_extensions: Permitted file extensions (default: {".txt", ".md", ".json", ".yaml"})
             list_cache_ttl: Seconds to reuse a directory listing. None (default) walks the tree on
-                every call. Listing staleness is bounded by this TTL.
+                every call, except that concurrent calls on one event loop share one in-flight walk.
+                Listing staleness is bounded by this TTL.
 
         Raises:
             ValueError: If list_cache_ttl is not a positive, finite number
@@ -386,13 +389,15 @@ class FileResourceProvider(ResourceProvider):
         self._list_cache: list[Resource] | None = None
         self._list_cached_at = 0.0
         self._list_lock = asyncio.Lock()
+        self._inflight_walk: asyncio.Task[list[Resource]] | None = None
 
     async def list_resources(self) -> list[Resource]:
         """List every file under root_path that read_resource accepts.
 
         The whole directory walk runs in one worker thread so it never blocks the event loop.
         With ``list_cache_ttl`` set, the listing is reused until the TTL expires and concurrent
-        callers share one walk.
+        callers share one walk. Without a TTL, concurrent callers on the same event loop
+        also share one in-flight walk, while a call starting after it finishes walks again.
 
         A symlink that leaves the root or points to a disallowed extension is skipped. The entry's own
         suffix is checked too, so a symlink without an allowed suffix (e.g. ``latest`` -> ``v1.md``)
@@ -401,14 +406,15 @@ class FileResourceProvider(ResourceProvider):
         Returns:
             List of Resource objects for each accessible file, each with a
             "file:///" URI relative to root_path. With ``list_cache_ttl`` set, the list is a
-            fresh copy but its Resource objects are shared across calls, so treat them as read-only
+            fresh copy but its Resource objects are shared across cached and concurrent calls, so treat them
+            as read-only
 
         Example:
             >>> provider = FileResourceProvider("/docs")
             >>> resources = await provider.list_resources()
         """
         if self.list_cache_ttl is None:
-            return await asyncio.to_thread(self._list_resources_sync)
+            return list(await asyncio.shield(self._shared_walk()))
         cached = self._fresh_list_cache()
         if cached is None:
             async with self._list_lock:
@@ -421,6 +427,21 @@ class FileResourceProvider(ResourceProvider):
                     self._list_cache = cached
                     self._list_cached_at = started
         return list(cached)
+
+    def _shared_walk(self) -> asyncio.Task[list[Resource]]:
+        """Return the in-flight walk task on this loop, starting one when none is running.
+
+        A task from another event loop is never joined; this call starts its own walk.
+        """
+        loop = asyncio.get_running_loop()
+        task = self._inflight_walk
+        if task is not None and not task.done() and task.get_loop() is loop:
+            return task
+        task = loop.create_task(asyncio.to_thread(self._list_resources_sync))
+        # Consume the exception so a failed walk whose callers were all cancelled is not logged as unretrieved
+        task.add_done_callback(lambda done: done.cancelled() or done.exception())
+        self._inflight_walk = task
+        return task
 
     def _fresh_list_cache(self) -> list[Resource] | None:
         """Return the cached listing while it is younger than list_cache_ttl, else None."""
@@ -486,33 +507,25 @@ class FileResourceProvider(ResourceProvider):
             >>> contents = await provider.read_resource("file:///docs/readme.md")
             >>> print(contents.text)
         """
-        file_path, raw_bytes = await asyncio.to_thread(self._read_resource_sync, uri)
+        return await asyncio.to_thread(self._read_resource_sync, uri)
+
+    def _read_resource_sync(self, uri: str) -> ResourceContents:
+        """Resolve, validate, read and decode or encode a file; blocking, so call it in a worker thread."""
+        file_path = _resolve_file_uri(uri, self.root_path, self.allowed_extensions)
+        raw_bytes = _read_file_within_limit(file_path, uri)
         mime_type = _guess_mime_type(file_path.suffix)
-        # Determine whether to return text or blob based on MIME type
-        if mime_type and mime_type.startswith("text/"):
+        # Text files, and JSON despite not starting with "text/", are returned as text
+        if mime_type is not None and (mime_type.startswith("text/") or mime_type == "application/json"):
             return ResourceContents(
                 uri=uri,
                 mime_type=mime_type,
                 text=raw_bytes.decode("utf-8", errors="replace"),
             )
-        # JSON is text-based despite not starting with "text/"
-        if mime_type == "application/json":
-            return ResourceContents(
-                uri=uri,
-                mime_type=mime_type,
-                text=raw_bytes.decode("utf-8", errors="replace"),
-            )
-        # Binary fallback
         return ResourceContents(
             uri=uri,
             mime_type=mime_type or "application/octet-stream",
             blob=base64.b64encode(raw_bytes).decode("ascii"),
         )
-
-    def _read_resource_sync(self, uri: str) -> tuple[Path, bytes]:
-        """Resolve, validate and read a file; blocking, so call it in a worker thread."""
-        file_path = _resolve_file_uri(uri, self.root_path, self.allowed_extensions)
-        return file_path, _read_file_within_limit(file_path, uri)
 
     def subscribe(self, uri: str) -> bool:
         """Return False; FileResourceProvider does not support subscriptions.
