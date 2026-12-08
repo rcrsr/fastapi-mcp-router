@@ -32,6 +32,7 @@ from fastapi_mcp_router import (
     MCPError,
     MCPToolRegistry,
     ProgressCallback,
+    SessionCallbacks,
     ToolContext,
     create_mcp_router,
     runtime_methods,
@@ -224,7 +225,7 @@ def _build_legacy_sse_app() -> FastAPI:
         """Accept all Bearer token requests."""
         return bearer_token is not None
 
-    async def session_getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> McpSessionData | None:
         """Return session data from in-memory store.
 
         Args:
@@ -235,7 +236,7 @@ def _build_legacy_sse_app() -> FastAPI:
         """
         return session_store_dict.get(session_id)
 
-    async def session_creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
+    async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
         """Generate a session ID and store McpSessionData.
 
         Args:
@@ -259,7 +260,7 @@ def _build_legacy_sse_app() -> FastAPI:
 
     @fastapi_app.middleware("http")
     async def set_bearer_state(request: Request, call_next):  # type: ignore[no-untyped-def]
-        """Set request.state fields so session_creator can run for Bearer tokens."""
+        """Set request.state fields so the creator callback can run for Bearer tokens."""
 
         auth_header = request.headers.get("authorization", "")
         if auth_header.lower().startswith("bearer "):
@@ -269,8 +270,7 @@ def _build_legacy_sse_app() -> FastAPI:
     mcp_router = create_mcp_router(
         MCPToolRegistry(),
         auth_validator=auth_validator,
-        session_getter=session_getter,
-        session_creator=session_creator,
+        session_callbacks=SessionCallbacks(getter, creator),
         legacy_sse=True,
     )
     fastapi_app.include_router(mcp_router, prefix="/mcp")

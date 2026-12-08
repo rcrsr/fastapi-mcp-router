@@ -14,7 +14,7 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
-from fastapi_mcp_router import MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router import MCPToolRegistry, SessionCallbacks, create_mcp_router
 from fastapi_mcp_router.types import McpSessionData
 
 # Test fixtures
@@ -76,11 +76,11 @@ def test_oauth_initialize_creates_session_and_returns_header(
 ):
     """Test OAuth initialize request creates session and returns Mcp-Session-Id header."""
 
-    async def session_getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> McpSessionData | None:
         """Get session from store."""
         return session_store.get(session_id)
 
-    async def session_creator(oauth_client_id: UUID | None, conn_id: UUID | None) -> str:
+    async def creator(oauth_client_id: UUID | None, conn_id: UUID | None) -> str:
         """Create new session."""
         session_id = f"session_{uuid4()}"
         session_store[session_id] = McpSessionData(
@@ -112,8 +112,7 @@ def test_oauth_initialize_creates_session_and_returns_header(
     mcp_router = create_mcp_router(
         registry,
         auth_validator=auth_validator,
-        session_getter=session_getter,
-        session_creator=session_creator,
+        session_callbacks=SessionCallbacks(getter, creator),
     )
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
@@ -148,13 +147,13 @@ def test_oauth_initialize_creates_session_and_returns_header(
 
 
 @pytest.mark.integration
-def test_oauth_session_getter_path_does_not_persist_negotiated_protocol_version(
+def test_oauth_session_callbacks_path_does_not_persist_negotiated_protocol_version(
     connection_id: UUID,
 ):
     """Documents a known limitation: unlike session_store, the callback-based
-    session_getter/session_creator path has no way to persist the protocol
+    session_callbacks path has no way to persist the protocol
     version negotiated at initialize (McpSessionData has no protocol_version
-    field, and SessionCreator is not passed one). A later request that omits
+    field, and SessionCallbacks.creator is not passed one). A later request that omits
     the header re-negotiates from scratch and defaults to 2025-03-26, so
     icons gated on 2025-11-25 are omitted even though the session originally
     negotiated 2025-11-25. See _resolve_session's docstring in router.py."""
@@ -167,10 +166,10 @@ def test_oauth_session_getter_path_does_not_persist_negotiated_protocol_version(
 
     session_store: dict[str, McpSessionData] = {}
 
-    async def session_getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> McpSessionData | None:
         return session_store.get(session_id)
 
-    async def session_creator(oauth_client_id: UUID | None, conn_id: UUID | None) -> str:
+    async def creator(oauth_client_id: UUID | None, conn_id: UUID | None) -> str:
         session_id = f"session_{uuid4()}"
         session_store[session_id] = McpSessionData(
             session_id=session_id,
@@ -196,8 +195,7 @@ def test_oauth_session_getter_path_does_not_persist_negotiated_protocol_version(
     mcp_router = create_mcp_router(
         registry,
         auth_validator=auth_validator,
-        session_getter=session_getter,
-        session_creator=session_creator,
+        session_callbacks=SessionCallbacks(getter, creator),
     )
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
@@ -227,11 +225,11 @@ def test_oauth_initialize_without_connection_id_returns_401(
 ):
     """Test OAuth initialize returns 401 when auth_validator doesn't set connection_id."""
 
-    async def session_getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> McpSessionData | None:
         """Get session from store."""
         return session_store.get(session_id)
 
-    async def session_creator(oauth_client_id: UUID | None, conn_id: UUID | None) -> str:
+    async def creator(oauth_client_id: UUID | None, conn_id: UUID | None) -> str:
         """Create new session."""
         session_id = f"session_{uuid4()}"
         session_store[session_id] = McpSessionData(
@@ -251,8 +249,7 @@ def test_oauth_initialize_without_connection_id_returns_401(
     mcp_router = create_mcp_router(
         registry,
         auth_validator=auth_validator,
-        session_getter=session_getter,
-        session_creator=session_creator,
+        session_callbacks=SessionCallbacks(getter, creator),
     )
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
@@ -293,11 +290,11 @@ def test_oauth_request_without_session_id_returns_400(
 ):
     """Test OAuth non-initialize requests require the Mcp-Session-Id header."""
 
-    async def session_getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> McpSessionData | None:
         """Get session from store."""
         return session_store.get(session_id)
 
-    async def session_creator(oauth_client_id: UUID | None, conn_id: UUID | None) -> str:
+    async def creator(oauth_client_id: UUID | None, conn_id: UUID | None) -> str:
         """Create new session."""
         session_id = f"session_{uuid4()}"
         session_store[session_id] = McpSessionData(
@@ -317,8 +314,7 @@ def test_oauth_request_without_session_id_returns_400(
     mcp_router = create_mcp_router(
         registry,
         auth_validator=auth_validator,
-        session_getter=session_getter,
-        session_creator=session_creator,
+        session_callbacks=SessionCallbacks(getter, creator),
     )
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
@@ -368,11 +364,11 @@ def test_oauth_request_with_valid_session_succeeds(
         created_at=datetime.now(),
     )
 
-    async def session_getter(sid: str) -> McpSessionData | None:
+    async def getter(sid: str) -> McpSessionData | None:
         """Get session from store."""
         return session_store.get(sid)
 
-    async def session_creator(oauth_client_id: UUID | None, conn_id: UUID | None) -> str:
+    async def creator(oauth_client_id: UUID | None, conn_id: UUID | None) -> str:
         """Create new session."""
         new_sid = f"session_{uuid4()}"
         session_store[new_sid] = McpSessionData(
@@ -399,8 +395,7 @@ def test_oauth_request_with_valid_session_succeeds(
     mcp_router = create_mcp_router(
         registry,
         auth_validator=auth_validator,
-        session_getter=session_getter,
-        session_creator=session_creator,
+        session_callbacks=SessionCallbacks(getter, creator),
     )
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
@@ -426,11 +421,11 @@ def test_oauth_tools_call_with_expired_session_returns_404(
 ):
     """Test OAuth tools/call with expired/nonexistent session returns 404."""
 
-    async def session_getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> McpSessionData | None:
         """Get session from store - simulate expired session."""
         return None  # Session not found/expired
 
-    async def session_creator(oauth_client_id: UUID | None, conn_id: UUID | None) -> str:
+    async def creator(oauth_client_id: UUID | None, conn_id: UUID | None) -> str:
         """Create new session."""
         session_id = f"session_{uuid4()}"
         session_store[session_id] = McpSessionData(
@@ -450,8 +445,7 @@ def test_oauth_tools_call_with_expired_session_returns_404(
     mcp_router = create_mcp_router(
         registry,
         auth_validator=auth_validator,
-        session_getter=session_getter,
-        session_creator=session_creator,
+        session_callbacks=SessionCallbacks(getter, creator),
     )
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
@@ -485,11 +479,11 @@ def test_api_key_connections_bypass_session_validation(
 ):
     """Test API key connections remain stateless and don't require sessions."""
 
-    async def session_getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> McpSessionData | None:
         """Get session from store."""
         return session_store.get(session_id)
 
-    async def session_creator(oauth_client_id: UUID | None, conn_id: UUID | None) -> str:
+    async def creator(oauth_client_id: UUID | None, conn_id: UUID | None) -> str:
         """Create new session."""
         session_id = f"session_{uuid4()}"
         session_store[session_id] = McpSessionData(
@@ -513,8 +507,7 @@ def test_api_key_connections_bypass_session_validation(
     mcp_router = create_mcp_router(
         registry,
         auth_validator=auth_validator,
-        session_getter=session_getter,
-        session_creator=session_creator,
+        session_callbacks=SessionCallbacks(getter, creator),
     )
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
@@ -548,11 +541,11 @@ def test_oauth_sse_without_connection_id_returns_401(
 ):
     """Test OAuth SSE (GET) returns 401 when auth_validator doesn't set connection_id."""
 
-    async def session_getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> McpSessionData | None:
         """Get session from store."""
         return session_store.get(session_id)
 
-    async def session_creator(oauth_client_id: UUID | None, conn_id: UUID | None) -> str:
+    async def creator(oauth_client_id: UUID | None, conn_id: UUID | None) -> str:
         """Create new session."""
         session_id = f"session_{uuid4()}"
         session_store[session_id] = McpSessionData(
@@ -572,8 +565,7 @@ def test_oauth_sse_without_connection_id_returns_401(
     mcp_router = create_mcp_router(
         registry,
         auth_validator=auth_validator,
-        session_getter=session_getter,
-        session_creator=session_creator,
+        session_callbacks=SessionCallbacks(getter, creator),
         legacy_sse=True,
     )
     app.include_router(mcp_router, prefix="/mcp")

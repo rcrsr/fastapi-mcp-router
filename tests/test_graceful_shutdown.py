@@ -14,7 +14,7 @@ import httpx2
 import pytest
 from fastapi import FastAPI, Request
 
-from fastapi_mcp_router import MCPRouter, MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router import MCPRouter, MCPToolRegistry, SessionCallbacks, create_mcp_router
 from fastapi_mcp_router.types import EventSubscriber, McpSessionData
 from tests.conftest import SseCapture, bearer_identity
 
@@ -51,7 +51,7 @@ def _build_app(
         """
         return bearer_token is not None
 
-    async def session_getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> McpSessionData | None:
         """Return session data or None when absent from store.
 
         Args:
@@ -62,7 +62,7 @@ def _build_app(
         """
         return session_store.get(session_id)
 
-    async def session_creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
+    async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
         """Generate a UUID v4 session ID and store McpSessionData.
 
         Args:
@@ -103,8 +103,7 @@ def _build_app(
     mcp_router = create_mcp_router(
         MCPToolRegistry(),
         auth_validator=auth_validator,
-        session_getter=session_getter,
-        session_creator=session_creator,
+        session_callbacks=SessionCallbacks(getter, creator),
         event_subscriber=event_subscriber,
         legacy_sse=True,
         shutdown_event=shutdown_event,

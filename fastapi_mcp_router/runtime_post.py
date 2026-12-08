@@ -20,7 +20,7 @@ from fastapi_mcp_router.auth import (
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.protocol import json_rpc_error
 from fastapi_mcp_router.runtime_base import _MethodCall
-from fastapi_mcp_router.runtime_sse import _keep_session_alive, _SseRuntime
+from fastapi_mcp_router.runtime_sse import _delete_session_quietly, _keep_session_alive, _SseRuntime
 from fastapi_mcp_router.runtime_stateless import _StatelessRuntime
 from fastapi_mcp_router.session_store import SessionStore, _check_client_params_size
 from fastapi_mcp_router.stateless import (
@@ -30,7 +30,7 @@ from fastapi_mcp_router.stateless import (
 )
 from fastapi_mcp_router.streams import _CleanupStreamingResponse, _error_frame, _RequestStream
 from fastapi_mcp_router.telemetry import log_tag
-from fastapi_mcp_router.types import SessionCreator, SessionGetter
+from fastapi_mcp_router.types import SessionCallbacks
 
 # Keep the router logger name: caplog tests and operators filter on it.
 logger = logging.getLogger("fastapi_mcp_router.router")
@@ -53,19 +53,6 @@ def _negotiate_initialize_version(requested: str) -> str:
     if _DATE_SHAPE.fullmatch(requested) and requested >= _LOWEST_LEGACY_VERSION:
         return _negotiate_protocol_version(requested)
     return _LOWEST_LEGACY_VERSION
-
-
-async def _delete_session_quietly(store: SessionStore, session_id: str) -> None:
-    """Delete a half-created session without masking the error being handled.
-
-    Args:
-        store: Session store holding the session.
-        session_id: ID of the session to roll back.
-    """
-    try:
-        await store.delete(session_id)
-    except Exception:
-        logger.exception("Failed to roll back session: %s", log_tag(session_id))
 
 
 @dataclass
@@ -317,14 +304,15 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         negotiated a newer version at `initialize` from silently downgrading
         on a later request where the header is absent or older.
 
-        Path 2 (callback-based `session_getter`/`session_creator`) does NOT
+        Path 2 (callback-based `session_callbacks`) does NOT
         get this protection today: `McpSessionData` (the type returned by
-        `session_getter`) has no `protocol_version` field, and `SessionCreator`
-        has no way to receive the negotiated version to store it, so Path 2
+        the getter) has no `protocol_version` field, and
+        `SessionCallbacks.creator` has no way to receive the negotiated
+        version to store it, so Path 2
         always falls back to the re-negotiated `protocol_version` on every
         request, identical to pre-fix behavior. Closing this gap would
-        require either a breaking `SessionCreator` signature change (passing
-        the negotiated version to consumer code) or router-owned session
+        require either a breaking change to the `SessionCallbacks.creator`
+        signature (passing the negotiated version to consumer code) or router-owned session
         state with its own lifecycle/eviction concerns that the router does
         not otherwise manage for Path 2; both are out of scope here. The
         negotiated `protocol_version` is also used as-is for
@@ -362,9 +350,9 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             )
 
         # Path 2: callback-based OAuth path
-        if self.session_getter is not None and self.session_creator is not None and is_oauth_connection:
+        if self.session_callbacks is not None and is_oauth_connection:
             return await self._resolve_callback_session(
-                self.session_getter, self.session_creator, method, request, protocol_version, caller
+                self.session_callbacks, method, request, protocol_version, caller
             )
 
         # Path 3: stateless — no session to consult, use the header-derived version
@@ -376,7 +364,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         Args:
             is_oauth_connection: True when the connection uses Bearer token auth.
         """
-        sessions_enabled = self.session_getter is not None and self.session_creator is not None
+        sessions_enabled = self.session_callbacks is not None
         auth_method = "oauth" if is_oauth_connection else "api_key"
         if is_oauth_connection and sessions_enabled:
             connection_mode = "stateful"
@@ -478,10 +466,10 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             await store.update(store_new)
             persisted = await store.get(store_new.session_id) if caller is not None else None
         except BaseException:
-            await _delete_session_quietly(store, store_new.session_id)
+            await _delete_session_quietly(store.delete, store_new.session_id)
             raise
         if caller is not None and (persisted is None or persisted.owner != caller):
-            await _delete_session_quietly(store, store_new.session_id)
+            await _delete_session_quietly(store.delete, store_new.session_id)
             raise MCPError(
                 code=-32603,
                 message="Session store did not persist the session owner",
@@ -491,8 +479,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
 
     async def _resolve_callback_session(
         self,
-        session_getter: SessionGetter,
-        session_creator: SessionCreator,
+        callbacks: SessionCallbacks,
         method: str | None,
         request: Request,
         protocol_version: str,
@@ -506,8 +493,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         is intentionally not tracked here.
 
         Args:
-            session_getter: Callback returning session data by id.
-            session_creator: Callback creating a session for an identity.
+            callbacks: Session callbacks of the router.
             method: JSON-RPC method name, or None.
             request: FastAPI Request object.
             protocol_version: Negotiated protocol version (initialize params, else header).
@@ -517,16 +503,14 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             Tuple (None, session_id_to_return, protocol_version), or a JSONResponse on failure.
         """
         if method == "initialize":
-            created = await self._create_callback_session(
-                session_getter, session_creator, request, caller, via_initialize=True
-            )
+            created = await self._create_callback_session(callbacks, request, caller, via_initialize=True)
             if isinstance(created, JSONResponse):
                 return created
             return (None, created[0], protocol_version)
         result = await self._validate_session_header(
             request,
             method,
-            session_getter,
+            callbacks.getter,
             "OAuth connection",
             "Mcp-Session-Id header required for OAuth connections. Call initialize first.",
             caller,
@@ -818,8 +802,8 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
               initialize time (from `params.protocolVersion`, else the header)
               rather than re-negotiating on every request, preventing a session from silently downgrading
               if a later request omits or lowers the header. Stateless
-              connections, and callback-based (`session_getter`/
-              `session_creator`) sessions, always use the header-derived
+              connections, and callback-based (`session_callbacks`)
+              sessions, always use the header-derived
               version (see `_resolve_session` docstring for why the latter
               is not yet covered).
 
@@ -1006,7 +990,11 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             The 202 accepted response.
         """
         reply_sid = request.headers.get("Mcp-Session-Id")
-        lookup = self.session_store.peek if self.session_store is not None else self.session_getter
+        lookup = (
+            self.session_store.peek
+            if self.session_store is not None
+            else (self.session_callbacks.getter if self.session_callbacks is not None else None)
+        )
         if lookup is not None and reply_sid:
             reply_session = await lookup(reply_sid)
             if reply_session is not None and _session_owner_mismatch(

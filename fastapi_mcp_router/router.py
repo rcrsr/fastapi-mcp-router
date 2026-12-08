@@ -72,8 +72,7 @@ from fastapi_mcp_router.types import (
     AuthValidator,
     EventSubscriber,
     ServerInfo,
-    SessionCreator,
-    SessionGetter,
+    SessionCallbacks,
     StatelessConfig,
     TelemetryConfig,
     ToolFilter,
@@ -132,8 +131,7 @@ class _McpRuntime(_PostRuntime):
         rate_limit_dependency: Callable[..., Awaitable[None]] | None,
         auth_validator: AuthValidator | None,
         base_url: str | None,
-        session_getter: SessionGetter | None,
-        session_creator: SessionCreator | None,
+        session_callbacks: SessionCallbacks | None,
         tool_filter: ToolFilter | None,
         server_info: ServerInfo | None,
         extensions: dict[str, dict[str, object]] | None,
@@ -161,8 +159,7 @@ class _McpRuntime(_PostRuntime):
             base_url: Base URL for the resource_metadata URL; required with oauth_resource_metadata, as an absolute
                 http(s) URL with a host and no whitespace, quotes, control characters, userinfo, query or
                 fragment.
-            session_getter: Optional session lookup callback.
-            session_creator: Optional session creation callback.
+            session_callbacks: Optional callback-managed sessions (getter, creator, optional deleter).
             tool_filter: Optional per-request tool exclusion callback (sync or async).
             server_info: Optional server metadata merged into initialize.
             extensions: Optional extension settings keyed by identifier.
@@ -187,8 +184,8 @@ class _McpRuntime(_PostRuntime):
         self.registry = registry
         self.auth_validator = auth_validator
         self.base_url = base_url
-        self.session_getter = session_getter
-        self.session_creator = session_creator
+        self.session_callbacks = session_callbacks
+        self.legacy_sse = legacy_sse
         _reject_legacy_tool_filter(tool_filter)
         self.tool_filter = tool_filter
         self.server_info = server_info
@@ -289,8 +286,7 @@ def create_mcp_router(
     rate_limit_dependency: Callable[..., Awaitable[None]] | None = None,
     auth_validator: AuthValidator | None = None,
     base_url: str | None = None,
-    session_getter: SessionGetter | None = None,
-    session_creator: SessionCreator | None = None,
+    session_callbacks: SessionCallbacks | None = None,
     tool_filter: ToolFilter | None = None,
     server_info: ServerInfo | None = None,
     extensions: dict[str, dict[str, object]] | None = None,
@@ -338,12 +334,11 @@ def create_mcp_router(
         base_url: Base URL for OAuth discovery metadata. Required (non-empty) when
             oauth_resource_metadata is set; it forms the resource_metadata URL in the
             WWW-Authenticate header. The request Host header is never used.
-        session_getter: Optional callback to retrieve session data by session ID.
-            Takes session_id (str) and returns session data dict or None if not
-            found. Used for SSE streaming to restore session state.
-        session_creator: Optional callback to create new session for user.
-            Takes user_id (str) and returns new session_id (str). Used when
-            initializing SSE streaming connection.
+        session_callbacks: Optional SessionCallbacks bundling the session getter (session ID to
+            session data or None), creator (oauth_client_id, connection_id to new session ID), and
+            optional deleter (session ID). Used for SSE streaming and legacy sessions. With a deleter,
+            DELETE ends sessions and a session refused after creation is rolled back; without one,
+            DELETE answers 405.
         tool_filter: Optional per-request callback (sync or async) receiving the Request
             and returning tool names to exclude, or None.
             Excluded tools are hidden from tools/list and rejected on tools/call
@@ -373,8 +368,8 @@ def create_mcp_router(
         session_store: Optional SessionStore. On legacy (2025-*) requests, passing one
             selects stateful mode and provides session lifecycle (create/get/delete)
             and message queuing for streaming tool results. On 2026-07-28 requests it
-            only enables subscriptions/listen. Cannot be combined with session_getter.
-            Raises ValueError if both session_store and session_getter are
+            only enables subscriptions/listen. Cannot be combined with session_callbacks.
+            Raises ValueError if both session_store and session_callbacks are
             provided.
         completion_handler: Optional async callable for completion/complete requests.
             Takes (ref, argument) and returns a dict with a "values" key (list).
@@ -420,7 +415,7 @@ def create_mcp_router(
             sequence, or holds an empty or non-string entry, "null", an entry
             that is not exactly scheme://host[:port], a "*" inside a host, or
             "*" combined with other entries.
-        ValueError: If both session_store and session_getter are provided.
+        ValueError: If both session_store and session_callbacks are provided.
         ValueError: If tool_filter's first parameter is annotated ``bool`` or named
             ``is_oauth``.
         ValueError: If sampling_enabled=True and session_store is None.
@@ -474,8 +469,7 @@ def create_mcp_router(
         rate_limit_dependency=rate_limit_dependency,
         auth_validator=auth_validator,
         base_url=base_url,
-        session_getter=session_getter,
-        session_creator=session_creator,
+        session_callbacks=session_callbacks,
         tool_filter=tool_filter,
         server_info=server_info,
         extensions=extensions,
@@ -534,8 +528,7 @@ class MCPRouter(APIRouter):
         *,
         auth_validator: AuthValidator | None = None,
         session_store: SessionStore | None = None,
-        session_getter: SessionGetter | None = None,
-        session_creator: SessionCreator | None = None,
+        session_callbacks: SessionCallbacks | None = None,
         event_subscriber: "EventSubscriber | None" = None,
         tool_filter: ToolFilter | None = None,
         server_info: "ServerInfo | None" = None,
@@ -564,8 +557,7 @@ class MCPRouter(APIRouter):
                 are accepted; remote or proxied requests get 401.
             session_store: Optional SessionStore. Selects stateful mode for
                 legacy requests and enables subscriptions/listen on 2026-07-28.
-            session_getter: Optional legacy callback to retrieve session data.
-            session_creator: Optional legacy callback to create a new session.
+            session_callbacks: Optional callback-managed sessions (getter, creator, optional deleter).
             event_subscriber: Optional SSE event source callable.
             tool_filter: Optional per-request tool filtering callback. Excluded
                 tools are hidden from tools/list and not callable (-32602).
@@ -609,8 +601,7 @@ class MCPRouter(APIRouter):
             rate_limit_dependency=rate_limit_dependency,
             auth_validator=auth_validator,
             base_url=base_url,
-            session_getter=session_getter,
-            session_creator=session_creator,
+            session_callbacks=session_callbacks,
             tool_filter=tool_filter,
             server_info=server_info,
             extensions=extensions,

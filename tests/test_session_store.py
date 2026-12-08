@@ -11,7 +11,7 @@ import httpx2
 import pytest
 from fastapi import FastAPI, Request
 
-from fastapi_mcp_router import InMemorySessionStore, MCPError, MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router import InMemorySessionStore, MCPError, MCPToolRegistry, SessionCallbacks, create_mcp_router
 from fastapi_mcp_router.session_store import Session, _check_client_params_size
 from fastapi_mcp_router.types import McpSessionData, _format_owner
 from tests.conftest import SseCapture
@@ -139,24 +139,28 @@ async def test_delete_without_session_store_returns_404() -> None:
 
 
 # ---------------------------------------------------------------------------
-# EC-11: session_store + session_getter → ValueError
+# session_store + session_callbacks -> ValueError
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
-def test_session_store_and_getter_raises_value_error() -> None:
-    """EC-11: create_mcp_router raises ValueError when both session_store and session_getter are provided."""
+def test_session_store_and_callbacks_raises_value_error() -> None:
+    """create_mcp_router raises ValueError when both session_store and session_callbacks are provided."""
     registry = MCPToolRegistry()
 
-    async def session_getter(session_id: str) -> None:
+    async def getter(session_id: str) -> None:
         """Stub session getter."""
         return None
+
+    async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
+        """Stub session creator."""
+        return "unused"
 
     with pytest.raises(ValueError):
         create_mcp_router(
             registry,
             session_store=InMemorySessionStore(),
-            session_getter=session_getter,
+            session_callbacks=SessionCallbacks(getter, creator),
         )
 
 
@@ -692,8 +696,7 @@ async def test_create_callback_session_when_validator_sets_connection_id() -> No
         create_mcp_router(
             MCPToolRegistry(),
             auth_validator=_connection_validator,
-            session_getter=getter,
-            session_creator=creator,
+            session_callbacks=SessionCallbacks(getter, creator),
             legacy_sse=True,
         ),
         prefix="/mcp",
@@ -854,7 +857,10 @@ def _build_callback_app(sessions: dict[str, McpSessionData], store_none_ids: boo
 
     app.include_router(
         create_mcp_router(
-            registry, auth_validator=auth_validator, session_getter=getter, session_creator=creator, legacy_sse=True
+            registry,
+            auth_validator=auth_validator,
+            session_callbacks=SessionCallbacks(getter, creator),
+            legacy_sse=True,
         ),
         prefix="/mcp",
     )
@@ -916,7 +922,7 @@ async def test_callback_initialize_fails_closed_when_creator_stores_no_ids(caplo
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_callback_initialize_with_empty_ids_returns_401_without_calling_creator() -> None:
-    """Empty-string ids count as unset: initialize gets 401 and session_creator never runs."""
+    """Empty-string ids count as unset: initialize gets 401 and the creator never runs."""
     created: list[str] = []
 
     async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
@@ -945,8 +951,7 @@ async def test_callback_initialize_with_empty_ids_returns_401_without_calling_cr
         create_mcp_router(
             MCPToolRegistry(),
             auth_validator=auth_validator,
-            session_getter=getter,
-            session_creator=creator,
+            session_callbacks=SessionCallbacks(getter, creator),
             legacy_sse=True,
         ),
         prefix="/mcp",

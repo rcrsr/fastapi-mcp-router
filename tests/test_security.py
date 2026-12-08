@@ -19,7 +19,14 @@ import pytest
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
-from fastapi_mcp_router import InMemorySessionStore, MCPRouter, MCPToolRegistry, auth, create_mcp_router
+from fastapi_mcp_router import (
+    InMemorySessionStore,
+    MCPRouter,
+    MCPToolRegistry,
+    SessionCallbacks,
+    auth,
+    create_mcp_router,
+)
 from fastapi_mcp_router.telemetry import log_tag
 from fastapi_mcp_router.types import McpSessionData, _format_owner
 from tests.conftest import bearer_identity
@@ -356,11 +363,11 @@ def test_no_identity_response_uses_configured_base_url():
         """Accept every bearer token without binding an identity."""
         return bearer_token is not None
 
-    async def session_getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> McpSessionData | None:
         """Return no session."""
         return None
 
-    async def session_creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
+    async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
         """Never reached: no identity is set."""
         return str(uuid4())
 
@@ -368,8 +375,7 @@ def test_no_identity_response_uses_configured_base_url():
     mcp_router = create_mcp_router(
         MCPToolRegistry(),
         auth_validator=accept_all,
-        session_getter=session_getter,
-        session_creator=session_creator,
+        session_callbacks=SessionCallbacks(getter, creator),
         base_url="https://api.example.com",
         oauth_resource_metadata=_PRM_DOC,
         legacy_sse=True,
@@ -958,18 +964,18 @@ async def test_log_escapes_client_values_forged_line(
 def _build_callback_app(
     *, identity: Callable[[str], tuple[object, object]] = bearer_identity
 ) -> tuple[FastAPI, dict[str, McpSessionData]]:
-    """Build an OAuth bearer app backed by session_getter/session_creator callbacks."""
+    """Build an OAuth bearer app backed by SessionCallbacks."""
     sessions: dict[str, McpSessionData] = {}
 
     async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept every bearer token."""
         return bearer_token is not None
 
-    async def session_getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> McpSessionData | None:
         """Look up a session in the dict."""
         return sessions.get(session_id)
 
-    async def session_creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
+    async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
         """Create and store a session with a random id."""
         session_id = str(uuid4())
         sessions[session_id] = McpSessionData(
@@ -994,8 +1000,7 @@ def _build_callback_app(
     router = create_mcp_router(
         MCPToolRegistry(),
         auth_validator=auth_validator,
-        session_getter=session_getter,
-        session_creator=session_creator,
+        session_callbacks=SessionCallbacks(getter, creator),
         legacy_sse=True,
     )
     app.include_router(router, prefix="/mcp")
@@ -1132,7 +1137,7 @@ async def test_logs_omit_raw_session_id(
         if store is not None:
             await asyncio.wait_for(stream, timeout=5.0)
         else:
-            # Callback streams never poll session_getter, so end the stream by cancelling the
+            # Callback streams never poll the getter, so end the stream by cancelling the
             # request once it is established.
             async with asyncio.timeout(5.0):
                 while not any("SSE stream established" in r.getMessage() for r in caplog.records):
