@@ -897,3 +897,61 @@ def test_log_tag_accepts_none() -> None:
 def test_log_tag_matches_documented_formula(value: str) -> None:
     """The tag is the first 8 hex characters of the SHA-256 of the identifier encoded with surrogatepass."""
     assert log_tag(value) == hashlib.sha256(value.encode(errors="surrogatepass")).hexdigest()[:8]
+
+
+async def _post_tools_call_with_real_use_span(registry: MCPToolRegistry, tool_name: str, args: dict) -> tuple:
+    """Post a tools/call whose span is driven by the real OTel use_span; return (response, span)."""
+    span = MagicMock(spec=trace.Span)
+    tracer = MagicMock()
+    tracer.start_as_current_span = MagicMock(side_effect=lambda name: trace.use_span(span, end_on_exit=True))
+
+    with patch("fastapi_mcp_router.router.get_tracer", return_value=tracer):
+        fastapi_app = FastAPI()
+        fastapi_app.include_router(
+            create_mcp_router(registry, telemetry=TelemetryConfig(enabled=True)),
+            prefix="/mcp",
+        )
+        transport = httpx2.ASGITransport(app=fastapi_app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                "/mcp",
+                json=_tools_call_body(tool_name, args),
+                headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"},
+            )
+    return response, span
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_tools_call_span_omits_exception_text_on_failure() -> None:
+    """A failing tool marks the span ERROR without a description, event or exception text."""
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def boom() -> str:
+        """Raise an internal error."""
+        raise RuntimeError("secret-token-123")
+
+    response, span = await _post_tools_call_with_real_use_span(registry, "boom", {})
+
+    assert response.status_code == 200
+    assert response.json()["error"]["code"] == -32603
+    span.record_exception.assert_not_called()
+    span.add_event.assert_not_called()
+    span.set_status.assert_called_once()
+    status = span.set_status.call_args.args[0]
+    assert status.status_code == trace.StatusCode.ERROR
+    assert status.description is None
+    span.set_attribute.assert_any_call("error.type", "MCPError")
+    assert "secret-token-123" not in repr(span.set_attribute.call_args_list)
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_tools_call_span_records_no_error_on_success(telemetry_registry: MCPToolRegistry) -> None:
+    """A successful tool call sets no status and records no exception."""
+    response, span = await _post_tools_call_with_real_use_span(telemetry_registry, "echo", {"message": "hi"})
+
+    assert "result" in response.json()
+    span.set_status.assert_not_called()
+    span.record_exception.assert_not_called()

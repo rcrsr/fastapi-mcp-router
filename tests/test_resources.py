@@ -24,6 +24,7 @@ from fastapi_mcp_router import (
     ResourceRegistry,
     create_mcp_router,
 )
+from fastapi_mcp_router import resources as resources_module
 from fastapi_mcp_router.exceptions import MCPError, ToolError
 from fastapi_mcp_router.methods import _shape_resource, _shape_resource_template
 from fastapi_mcp_router.resources import ResourceTemplate, _compile_uri_template
@@ -547,22 +548,58 @@ async def test_read_resource_checks_extension_on_resolved_symlink_target(tmp_pat
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_read_resource_reads_bytes_off_event_loop_thread(tmp_path, monkeypatch) -> None:
-    """FileResourceProvider reads file bytes in a worker thread, not on the event loop thread."""
+async def test_read_resource_checks_and_reads_off_event_loop_thread(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """FileResourceProvider resolves, checks, sizes and reads in a worker thread, not on the event loop thread."""
     (tmp_path / "note.txt").write_text("hello")
-    original = Path.read_bytes
-    seen: list[int] = []
+    provider = FileResourceProvider(root_path=tmp_path)
+    seen: dict[str, list[int]] = {"resolve": [], "is_file": [], "size": []}
+    real_resolve = Path.resolve
+    real_is_file = Path.is_file
+    real_validate = resources_module._validate_file_size
 
-    def recording_read_bytes(self: Path) -> bytes:
-        seen.append(threading.get_ident())
-        return original(self)
+    def spy_resolve(self: Path, strict: bool = False) -> Path:
+        seen["resolve"].append(threading.get_ident())
+        return real_resolve(self, strict=strict)
 
-    monkeypatch.setattr(Path, "read_bytes", recording_read_bytes)
+    def spy_is_file(self: Path, **kwargs: bool) -> bool:
+        seen["is_file"].append(threading.get_ident())
+        return real_is_file(self, **kwargs)
 
-    await FileResourceProvider(root_path=tmp_path).read_resource("file:///note.txt")
+    def spy_validate(file_size: int, uri: str) -> None:
+        seen["size"].append(threading.get_ident())
+        real_validate(file_size, uri)
 
-    assert len(seen) == 1
-    assert seen[0] != threading.get_ident()
+    monkeypatch.setattr(Path, "resolve", spy_resolve)
+    monkeypatch.setattr(Path, "is_file", spy_is_file)
+    monkeypatch.setattr(resources_module, "_validate_file_size", spy_validate)
+
+    await provider.read_resource("file:///note.txt")
+
+    for name, idents in seen.items():
+        assert len(idents) >= 1, name
+        assert all(ident != threading.get_ident() for ident in idents), name
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_read_resource_rejects_file_grown_after_size_check(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A file that grows past 10 MB after the size check is rejected on the bytes actually read."""
+    target = tmp_path / "grown.txt"
+    target.write_bytes(b"x" * (10 * 1024 * 1024))
+    real_validate = resources_module._validate_file_size
+
+    def grow_after_validate(file_size: int, uri: str) -> None:
+        real_validate(file_size, uri)
+        with target.open("ab") as handle:
+            handle.write(b"y")
+
+    monkeypatch.setattr(resources_module, "_validate_file_size", grow_after_validate)
+
+    with pytest.raises(MCPError) as exc_info:
+        await FileResourceProvider(root_path=tmp_path).read_resource("file:///grown.txt")
+
+    assert exc_info.value.code == -32602
+    assert exc_info.value.message == "File exceeds 10 MB limit: file:///grown.txt"
 
 
 @pytest.mark.unit

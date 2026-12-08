@@ -58,6 +58,10 @@ class SpanLike(Protocol):
         """Set one attribute on the span."""
         ...
 
+    def set_status(self, status: "Status") -> None:
+        """Set the span status."""
+        ...
+
 
 class SpanContextManagerLike(Protocol):
     """The span context manager this package drives by hand; satisfied by the one start_as_current_span returns."""
@@ -73,7 +77,7 @@ class SpanContextManagerLike(Protocol):
         traceback: TracebackType | None,
         /,
     ) -> object:
-        """End the span, recording the exception when one is passed."""
+        """End the span."""
         ...
 
 
@@ -110,7 +114,7 @@ _TRACE_CONTEXT_KEYS = ("traceparent", "tracestate")
 
 if TYPE_CHECKING:  # pragma: no cover
     from opentelemetry.metrics import Counter, Meter
-    from opentelemetry.trace import Span, Tracer
+    from opentelemetry.trace import Span, Status, Tracer
 
     def _check_protocols_match_opentelemetry(tracer: Tracer, span: Span, meter: Meter, counter: Counter) -> None:
         """Fail type checking when a Protocol above drifts from the real OpenTelemetry classes."""
@@ -118,6 +122,19 @@ if TYPE_CHECKING:  # pragma: no cover
         _span: SpanLike = span
         _meter: MeterLike = meter
         _counter: CounterLike = counter
+
+
+def record_span_error(span: SpanLike, exc: Exception) -> None:
+    """Mark a span failed without recording exception text.
+
+    Args:
+        span: The span to mark.
+        exc: The exception leaving the tools/call block; only its class name reaches the span. The registry wraps
+            an unexpected tool exception as ``MCPError``, so such a failure reports ``MCPError``.
+    """
+    span.set_attribute("error.type", type(exc).__name__)
+    if _otel_trace is not None:
+        span.set_status(_otel_trace.Status(_otel_trace.StatusCode.ERROR))
 
 
 def _get_otel_provider(enable: bool, module: object, factory: str) -> object:

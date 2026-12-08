@@ -33,6 +33,16 @@ Verify after bumping:
 uv run pytest tests/test_version.py --no-cov -q
 ```
 
+## Build backend pin
+
+`pyproject.toml` `[build-system]` pins `hatchling==1.33.0`.
+
+1. Compare the pin with the latest `hatchling` on PyPI.
+2. If newer, read its changelog, bump the exact pin, run `uv run python -m build`,
+   and confirm `dist/` holds one `.whl` and one `.tar.gz`.
+3. `pyproject.toml` is already in the "Commit only" list below.
+4. `uv.lock` does not cover build requirements; it does not change with the pin.
+
 ## Changelog
 
 Single file: `CHANGELOG.md` (Keep a Changelog 1.1.0, bracketed headings).

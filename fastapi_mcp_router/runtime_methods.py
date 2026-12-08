@@ -4,7 +4,6 @@ import asyncio
 import contextlib
 import inspect
 import logging
-import sys
 from collections.abc import Awaitable, Callable, Collection, Generator
 from typing import cast
 
@@ -55,7 +54,7 @@ from fastapi_mcp_router.streams import (
 from fastapi_mcp_router.tasks import (
     TASKS_EXTENSION,
 )
-from fastapi_mcp_router.telemetry import Spans, trace_context_from_meta
+from fastapi_mcp_router.telemetry import Spans, record_span_error, trace_context_from_meta
 
 # Keep the router logger name: caplog tests and operators filter on it.
 logger = logging.getLogger("fastapi_mcp_router.router")
@@ -373,13 +372,13 @@ class _MethodsRuntime(_TasksRuntime):
         except Exception as exc:
             if span is not None:
                 with contextlib.suppress(Exception):
-                    span.set_attribute("error.type", type(exc).__name__)
+                    record_span_error(span, exc)
             raise
         finally:
             if span_cm is not None:
                 with contextlib.suppress(Exception):
-                    exc_info = sys.exc_info()
-                    span_cm.__exit__(exc_info[0], exc_info[1], exc_info[2])
+                    # Never hand OTel the exception: it would record the message and chained causes.
+                    span_cm.__exit__(None, None, None)
             with contextlib.suppress(Exception):
                 trace_ctx_cm.__exit__(None, None, None)
 
