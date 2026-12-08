@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **BREAKING: Protected Resource Metadata follows the resource path:** The 401 challenge now names `{base_url}/.well-known/oauth-protected-resource{resource path}`. `create_prm_router` registers that single route instead of the root one. A resource with a path, such as `https://api.example.com/mcp`, is no longer served at the root URL. `create_prm_router(mcp=...)` serves `mcp.oauth_resource_metadata["resource"]` as configured and no longer builds `base_url + "/mcp"`. Both `create_mcp_router` and `create_prm_router` raise `ValueError` for an invalid `resource` (see [docs/auth.md](docs/auth.md#oauth-protected-resource-metadata)). A path-less resource is unchanged. Migration: set `resource` to the URL clients call, including the mount prefix, and make anything that fetches the root URL for a resource with a path use the path-inserted URL. ([#114](https://github.com/rcrsr/fastapi-mcp-router/pull/114))
+- **BREAKING: Protected Resource Metadata follows the resource path:** The 401 `resource_metadata` URL and `create_prm_router` route are now `/.well-known/oauth-protected-resource` plus the path of `oauth_resource_metadata["resource"]`, not the root URL. `create_prm_router(mcp=...)` no longer builds `base_url + "/mcp"`, and an invalid `resource` raises `ValueError` in `create_mcp_router`, `MCPRouter` and `create_prm_router`. Migration: set `resource` to the URL clients call and fetch the path-inserted URL. ([#114](https://github.com/rcrsr/fastapi-mcp-router/pull/114))
 
 ## [0.8.0] - 2026-12-08
 
