@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Resource provider exports:** `ResourceProvider`, `FileResourceProvider`, `Resource`, and `ResourceContents` import from `fastapi_mcp_router`. The `fastapi_mcp_router.resources` path still works. ([#108](https://github.com/rcrsr/fastapi-mcp-router/pull/108))
+- **`FileResourceProvider` listing cache:** Opt-in `list_cache_ttl` (seconds, default off) reuses one directory walk, so listing staleness is bounded by the TTL, and concurrent `resources/list` calls share one walk. ([#108](https://github.com/rcrsr/fastapi-mcp-router/pull/108))
 - **Design decisions page:** [docs/design-decisions.md](docs/design-decisions.md) lists deliberate behavior, such as rejected plain dependency parameters and no bare `Request` on resource handlers, with the reason for each and a link to the full rules. ([#90](https://github.com/rcrsr/fastapi-mcp-router/pull/90))
 
 ### Changed

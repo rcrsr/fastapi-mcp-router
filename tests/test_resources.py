@@ -1,5 +1,6 @@
 """Tests for ResourceRegistry, FileResourceProvider, and resource HTTP endpoints."""
 
+import asyncio
 import errno
 import inspect
 import logging
@@ -592,6 +593,142 @@ async def test_list_resources_walks_tree_off_event_loop_thread(tmp_path, monkeyp
     assert len(resources) == 2
     assert len(seen) >= 1
     assert all(ident != threading.get_ident() for ident in seen)
+
+
+def _spy_on_walk(provider: FileResourceProvider, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Count calls to the provider's blocking directory walk."""
+    calls: list[int] = []
+    real_walk = provider._list_resources_sync
+
+    def spy_walk() -> list[Resource]:
+        calls.append(1)
+        time.sleep(0.02)
+        return real_walk()
+
+    monkeypatch.setattr(provider, "_list_resources_sync", spy_walk)
+    return calls
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_list_resources_serves_cache_within_ttl(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With list_cache_ttl set, a second call inside the TTL does not re-walk and misses new files."""
+    (tmp_path / "a.md").write_text("ok")
+    provider = FileResourceProvider(root_path=tmp_path, list_cache_ttl=60.0)
+    walks = _spy_on_walk(provider, monkeypatch)
+
+    first = await provider.list_resources()
+    (tmp_path / "b.md").write_text("ok")
+    second = await provider.list_resources()
+
+    assert len(walks) == 1
+    assert [r.name for r in first] == ["a.md"]
+    assert [r.name for r in second] == ["a.md"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_list_resources_rewalks_after_ttl_expires(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With list_cache_ttl set, a call after the TTL has elapsed re-walks and lists new files."""
+    (tmp_path / "a.md").write_text("ok")
+    now = [100.0]
+    monkeypatch.setattr("fastapi_mcp_router.resources.monotonic", lambda: now[0])
+    provider = FileResourceProvider(root_path=tmp_path, list_cache_ttl=5.0)
+    walks = _spy_on_walk(provider, monkeypatch)
+
+    await provider.list_resources()
+    (tmp_path / "b.md").write_text("ok")
+    now[0] = 104.9
+    still_cached = await provider.list_resources()
+    now[0] = 105.0
+    refreshed = await provider.list_resources()
+
+    assert len(walks) == 2
+    assert [r.name for r in still_cached] == ["a.md"]
+    assert sorted(r.name for r in refreshed) == ["a.md", "b.md"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_list_resources_retries_walk_after_failure_without_poisoning_cache(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A walk that raises leaves the cache empty, so the next call walks again and succeeds."""
+    (tmp_path / "a.md").write_text("ok")
+    provider = FileResourceProvider(root_path=tmp_path, list_cache_ttl=60.0)
+    real_walk = provider._list_resources_sync
+    calls: list[int] = []
+
+    def flaky_walk() -> list[Resource]:
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("transient walk failure")
+        return real_walk()
+
+    monkeypatch.setattr(provider, "_list_resources_sync", flaky_walk)
+
+    with pytest.raises(OSError, match="transient"):
+        await provider.list_resources()
+    retried = await provider.list_resources()
+
+    assert len(calls) == 2
+    assert [r.name for r in retried] == ["a.md"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_list_resources_shares_one_walk_across_concurrent_callers(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent list_resources calls on a cold cache share a single directory walk."""
+    (tmp_path / "a.md").write_text("ok")
+    provider = FileResourceProvider(root_path=tmp_path, list_cache_ttl=60.0)
+    walks = _spy_on_walk(provider, monkeypatch)
+
+    results = await asyncio.gather(*(provider.list_resources() for _ in range(8)))
+
+    assert len(walks) == 1
+    assert all([r.name for r in result] == ["a.md"] for result in results)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ttl", [0, 0.0, -1.0, float("inf"), float("nan")])
+def test_file_resource_provider_rejects_invalid_list_cache_ttl(tmp_path, ttl: float) -> None:
+    """FileResourceProvider raises ValueError for a list_cache_ttl that is not a positive finite number."""
+    with pytest.raises(ValueError, match="list_cache_ttl"):
+        FileResourceProvider(root_path=tmp_path, list_cache_ttl=ttl)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_list_resources_never_caches_by_default(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without list_cache_ttl, every call walks the tree and lists files added since the last call."""
+    (tmp_path / "a.md").write_text("ok")
+    provider = FileResourceProvider(root_path=tmp_path)
+    walks = _spy_on_walk(provider, monkeypatch)
+
+    await provider.list_resources()
+    (tmp_path / "b.md").write_text("ok")
+    second = await provider.list_resources()
+
+    assert len(walks) == 2
+    assert sorted(r.name for r in second) == ["a.md", "b.md"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_list_resources_returns_copy_that_cannot_mutate_cache(tmp_path) -> None:
+    """Mutating the list returned from a cached call does not change later results."""
+    (tmp_path / "a.md").write_text("ok")
+    provider = FileResourceProvider(root_path=tmp_path, list_cache_ttl=60.0)
+
+    first = await provider.list_resources()
+    first.clear()
+    second = await provider.list_resources()
+    second.clear()
+    third = await provider.list_resources()
+
+    assert [r.name for r in third] == ["a.md"]
 
 
 @pytest.mark.unit

@@ -19,6 +19,7 @@ import base64
 import errno
 import json
 import logging
+import math
 import re
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Callable
@@ -26,6 +27,7 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from inspect import iscoroutinefunction
 from pathlib import Path
+from time import monotonic
 from typing import cast
 
 from fastapi import BackgroundTasks, Request
@@ -326,9 +328,15 @@ class FileResourceProvider(ResourceProvider):
     first match wins, so several FileResourceProviders with different roots
     under the same prefix are unsupported.
 
+    By default every list_resources call walks the tree. Pass ``list_cache_ttl`` to reuse
+    one walk for that many seconds; files added or removed meanwhile show up only after
+    the TTL expires, so staleness is bounded by the TTL. With a TTL set, the provider's lock binds
+    to the first event loop that contends on it, so do not share one instance across event loops.
+
     Attributes:
         root_path: Resolved absolute root directory for all file access
         allowed_extensions: Set of permitted file extensions (with leading dot)
+        list_cache_ttl: Seconds a listing is reused, or None when listings are never cached
 
     Example:
         >>> provider = FileResourceProvider(root_path="/data/docs")
@@ -341,22 +349,38 @@ class FileResourceProvider(ResourceProvider):
         self,
         root_path: str | Path,
         allowed_extensions: set[str] | None = None,
+        list_cache_ttl: float | None = None,
     ) -> None:
         """Initialize FileResourceProvider.
 
         Args:
             root_path: Root directory for sandboxed file access
             allowed_extensions: Permitted file extensions (default: {".txt", ".md", ".json", ".yaml"})
+            list_cache_ttl: Seconds to reuse a directory listing. None (default) walks the tree on
+                every call. Listing staleness is bounded by this TTL.
+
+        Raises:
+            ValueError: If list_cache_ttl is not a positive, finite number
         """
+        if list_cache_ttl is not None and not (math.isfinite(list_cache_ttl) and list_cache_ttl > 0):
+            raise ValueError(
+                f"list_cache_ttl must be a positive, finite number of seconds or None, got {list_cache_ttl!r}"
+            )
         self.root_path = Path(root_path).resolve()
         self.allowed_extensions: set[str] = (
             allowed_extensions if allowed_extensions is not None else set(_DEFAULT_ALLOWED_EXTENSIONS)
         )
+        self.list_cache_ttl = list_cache_ttl
+        self._list_cache: list[Resource] | None = None
+        self._list_cached_at = 0.0
+        self._list_lock = asyncio.Lock()
 
     async def list_resources(self) -> list[Resource]:
         """List every file under root_path that read_resource accepts.
 
         The whole directory walk runs in one worker thread so it never blocks the event loop.
+        With ``list_cache_ttl`` set, the listing is reused until the TTL expires and concurrent
+        callers share one walk.
 
         A symlink that leaves the root or points to a disallowed extension is skipped. The entry's own
         suffix is checked too, so a symlink without an allowed suffix (e.g. ``latest`` -> ``v1.md``)
@@ -370,7 +394,28 @@ class FileResourceProvider(ResourceProvider):
             >>> provider = FileResourceProvider("/docs")
             >>> resources = await provider.list_resources()
         """
-        return await asyncio.to_thread(self._list_resources_sync)
+        if self.list_cache_ttl is None:
+            return await asyncio.to_thread(self._list_resources_sync)
+        cached = self._fresh_list_cache()
+        if cached is None:
+            async with self._list_lock:
+                # Another caller may have refreshed the cache while this one waited for the lock
+                cached = self._fresh_list_cache()
+                if cached is None:
+                    # Stamp before the walk so staleness is bounded by the TTL, not TTL plus walk time
+                    started = monotonic()
+                    cached = await asyncio.to_thread(self._list_resources_sync)
+                    self._list_cache = cached
+                    self._list_cached_at = started
+        return list(cached)
+
+    def _fresh_list_cache(self) -> list[Resource] | None:
+        """Return the cached listing while it is younger than list_cache_ttl, else None."""
+        if self._list_cache is None or self.list_cache_ttl is None:
+            return None
+        if monotonic() - self._list_cached_at < self.list_cache_ttl:
+            return self._list_cache
+        return None
 
     def _list_resources_sync(self) -> list[Resource]:
         """Walk root_path and build the resource list; blocking, so call it in a worker thread."""

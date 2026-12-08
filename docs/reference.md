@@ -1078,8 +1078,19 @@ Sandboxed local filesystem provider.
 FileResourceProvider(
     root_path: str | Path,
     allowed_extensions: set[str] = {".txt", ".md", ".json", ".yaml"},
+    list_cache_ttl: float | None = None,
 )
 ```
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `root_path` | required | Root directory for sandboxed file access |
+| `allowed_extensions` | `{".txt", ".md", ".json", ".yaml"}` | Permitted file extensions |
+| `list_cache_ttl` | `None` | Seconds to reuse a listing; `None` walks the tree on every `list_resources` call |
+
+**Raises:** `ValueError` if `list_cache_ttl` is not a positive, finite number or `None`.
+
+With `list_cache_ttl` set, files added or removed meanwhile show up only after the TTL expires, so staleness is bounded by the TTL. Concurrent `list_resources` calls share one directory walk. A failed walk is not cached.
 
 Rejects path traversal, enforces 10 MB limit, filters by extension. URIs have the shape `file:///<relative path>`. Every rejection is `-32602`: a `..` segment raises `Path traversal not allowed: <uri>`; a file over 10 MB raises `File exceeds 10 MB limit (<n> bytes): <uri>`; a path outside the root (including a symlink escape), a missing file, a directory or other non-regular file, or a disallowed extension raises `Resource not found: <uri>`.
 
