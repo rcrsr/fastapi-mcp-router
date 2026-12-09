@@ -96,7 +96,6 @@ The registry auto-injects several FastAPI and MCP types when they appear in a to
 | `Request` | FastAPI | Injected from the HTTP request object |
 | `BackgroundTasks` | FastAPI | Injected for post-response task scheduling |
 | `ProgressCallback` | MCP types | Injected for progress reporting (no-op in stateless) |
-| `SamplingManager` | MCP session | Injected for server-to-client LLM sampling |
 | `ToolContext` | MCP request | Injected handle for progress, logging, sampling, and elicitation |
 | `Depends(fn)` / `Annotated[T, Depends(fn)]` | FastAPI | Solved by FastAPI's dependency solver at call time (see [Dependencies](#dependencies)) |
 
