@@ -61,5 +61,5 @@ jobs:
           path: conformance/results
 
       - name: Conformance summary
-        if: always()
+        if: success() || failure()
         run: uv run python conformance/summary.py conformance/results >> "$GITHUB_STEP_SUMMARY"

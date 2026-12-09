@@ -80,3 +80,10 @@ def test_main_exits_one_when_directory_missing(
 
     assert code == 1
     assert "no conformance results" in capsys.readouterr().err
+
+
+@pytest.mark.unit
+def test_scenario_name_keeps_digits_in_name(summary: ModuleType) -> None:
+    name = summary.scenario_name("server-json-schema-2020-12-2026-12-09T17-22-12-551Z")
+
+    assert name == "json-schema-2020-12"
