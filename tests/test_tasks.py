@@ -12,8 +12,10 @@ from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 
+import fakeredis
 import httpx2
 import pytest
+import redis.exceptions
 from fastapi import Depends, FastAPI, Request
 
 from fastapi_mcp_router import (
@@ -22,6 +24,7 @@ from fastapi_mcp_router import (
     MCPError,
     MCPRouter,
     MCPToolRegistry,
+    RedisTaskStore,
     TaskConfig,
     TaskExistsError,
     TaskRecord,
@@ -2589,16 +2592,54 @@ async def test_watcher_survives_a_store_read_error(monkeypatch, caplog: pytest.L
         await asyncio.wait_for(runner, timeout=2)
 
 
+async def _assert_task_key_when_redis(
+    per_router_store: Callable[[], Any], redis_server: fakeredis.FakeServer, task_id: str
+) -> None:
+    if isinstance(per_router_store(), RedisTaskStore):
+        assert await fakeredis.FakeAsyncRedis(server=redis_server).exists(f"mcp:task:{task_id}") == 1
+
+
+class _EvalDeniedRedis(fakeredis.FakeAsyncRedis):
+    async def eval(self, *args: Any, **kwargs: Any) -> Any:
+        raise redis.exceptions.ConnectionError("Error connecting to secret-host:6379")
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_tasks_update_through_another_router_completes_the_task(monkeypatch):
+async def test_tasks_call_with_failing_redis_store_hides_the_backend_host():
+    store = RedisTaskStore(_EvalDeniedRedis())
+    async with _tool_client(_ask_one_registry(), {_TASKS_KEY: {}}, tasks=TaskConfig(store=store)) as client:
+        response = await _call(client, "ask_one", caps=_FULL_CAPS)
+
+    assert "secret-host" not in response.text
+
+
+@pytest.fixture(name="redis_server")
+def redis_server_fixture() -> fakeredis.FakeServer:
+    return fakeredis.FakeServer()
+
+
+@pytest.fixture(name="per_router_store", params=["memory", "redis"])
+def per_router_store_fixture(request: pytest.FixtureRequest, redis_server: fakeredis.FakeServer) -> Callable[[], Any]:
+    """Return a factory giving each router its store; redis variants are separate instances on one server."""
+    if request.param == "memory":
+        shared = InMemoryTaskStore()
+        return lambda: shared
+    return lambda: RedisTaskStore(fakeredis.FakeAsyncRedis(server=redis_server))
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_tasks_update_through_another_router_completes_the_task(
+    monkeypatch, per_router_store: Callable[[], Any], redis_server: fakeredis.FakeServer
+):
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
-    shared = InMemoryTaskStore()
     async with (
-        _tool_client(_ask_one_registry(), {_TASKS_KEY: {}}, tasks=TaskConfig(store=shared)) as first,
-        _tool_client(_ask_one_registry(), {_TASKS_KEY: {}}, tasks=TaskConfig(store=shared)) as second,
+        _tool_client(_ask_one_registry(), {_TASKS_KEY: {}}, tasks=TaskConfig(store=per_router_store())) as first,
+        _tool_client(_ask_one_registry(), {_TASKS_KEY: {}}, tasks=TaskConfig(store=per_router_store())) as second,
     ):
         task_id = (await _call(first, "ask_one", caps=_FULL_CAPS)).json()["result"]["taskId"]
+        await _assert_task_key_when_redis(per_router_store, redis_server, task_id)
         await _wait_for_status(second, task_id, "input_required", caps=_FULL_CAPS)
         await _rpc(
             second, "tasks/update", {"taskId": task_id, "inputResponses": {"a": _ANSWER}}, name=task_id, caps=_FULL_CAPS
@@ -2610,21 +2651,25 @@ async def test_tasks_update_through_another_router_completes_the_task(monkeypatc
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_tasks_cancel_through_another_router_cancels_the_handler(monkeypatch):
+async def test_tasks_cancel_through_another_router_cancels_the_handler(
+    monkeypatch, per_router_store: Callable[[], Any], redis_server: fakeredis.FakeServer
+):
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
-    shared = InMemoryTaskStore()
     cancelled = asyncio.Event()
     async with (
         _tool_client(
-            _cancel_recording_registry(asyncio.Event(), cancelled), {_TASKS_KEY: {}}, tasks=TaskConfig(store=shared)
+            _cancel_recording_registry(asyncio.Event(), cancelled),
+            {_TASKS_KEY: {}},
+            tasks=TaskConfig(store=per_router_store()),
         ) as first,
         _tool_client(
             _cancel_recording_registry(asyncio.Event(), asyncio.Event()),
             {_TASKS_KEY: {}},
-            tasks=TaskConfig(store=shared),
+            tasks=TaskConfig(store=per_router_store()),
         ) as second,
     ):
         task_id = (await _call(first, "work")).json()["result"]["taskId"]
+        await _assert_task_key_when_redis(per_router_store, redis_server, task_id)
 
         await _rpc(second, "tasks/cancel", {"taskId": task_id}, name=task_id)
 

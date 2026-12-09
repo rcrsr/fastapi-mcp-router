@@ -219,6 +219,18 @@ def test_initialize_without_params_version_uses_header(client: TestClient, heade
 
 
 @pytest.mark.integration
+def test_initialize_with_2024_11_05_header_and_no_body_version_is_rejected(client: TestClient):
+    """initialize without a body version falls back to the header, and 2024-11-05 is unserved."""
+    request = make_jsonrpc_request(method="initialize", params={})
+
+    response = post_mcp(client, request, protocol_version="2024-11-05")
+
+    data = response.json()
+    assert data["error"]["code"] == -32602
+    assert "Unsupported protocol version" in data["error"]["message"]
+
+
+@pytest.mark.integration
 def test_initialize_non_string_params_version_returns_invalid_params(client: TestClient):
     """A non-string params.protocolVersion is rejected with -32602 at HTTP 200."""
     request = make_jsonrpc_request(method="initialize", params={"protocolVersion": 123})
@@ -656,6 +668,18 @@ def test_protocol_version_below_all_supported_returns_json_rpc_error(client: Tes
         "2025-06-18",
         "2025-03-26",
     ]
+
+
+@pytest.mark.integration
+def test_tools_call_with_2024_11_05_header_returns_unsupported_version(client: TestClient):
+    """Test tools/call naming the unserved 2024-11-05 version is rejected with -32602."""
+    request = make_jsonrpc_request(method="tools/call", params={"name": "anything", "arguments": {}})
+
+    response = post_mcp(client, request, protocol_version="2024-11-05")
+
+    data = response.json()
+    assert data["error"]["code"] == -32602
+    assert "Unsupported protocol version" in data["error"]["message"]
 
 
 @pytest.mark.integration

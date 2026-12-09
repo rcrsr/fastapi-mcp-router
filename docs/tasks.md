@@ -45,13 +45,13 @@ A handler becomes a task only by calling `await ctx.start_task()`. A handler tha
 - **`tasks/cancel`** cancels the handler. On a finished task both calls succeed and change nothing. Both return `{"resultType": "complete"}`.
 - **Outcomes:** `MCPError` from the handler fails the task with that error. `ToolError`, invalid arguments, or a result that is not strict JSON complete the task with `result.isError` true. Any other exception is logged and fails the task with `-32603` "Internal error". The log line names the exception type and a short hash of the task id, and the exception is logged with its traceback. The first terminal write wins: whichever of completion, failure, or cancellation is recorded first is the final state.
 - **`tool_filter`:** The filter runs only at `tools/call`. Tasks stay bound to their creating caller, so `tasks/get`, `tasks/update`, and `tasks/cancel` still work for that caller after the filter starts hiding the tool. See [Tool Filtering](auth.md#tool-filtering).
-- **Headers:** `tasks/get`, `tasks/update`, and `tasks/cancel` need `Mcp-Name` equal to `taskId`, otherwise `-32020` (HTTP 400).
+- **Headers:** `tasks/get`, `tasks/update`, and `tasks/cancel` need `Mcp-Name` equal to `taskId` (a `=?base64?…?=` value is decoded first), otherwise `-32020` (HTTP 400).
 
 ## Limits
 
 - **Lifetime:** A task lives one hour (`ttlMs` is `3600000`; there is no setting). A finished task keeps its result for that hour unless the retention bound evicts it.
 - **Expiry:** An expired task is cancelled if still running and dropped; its id becomes unknown. No `cancelled` notification is sent.
-- **Deployment:** The default store is per process. Multi-worker and Lambda deployments need sticky routing or a shared store; see [Task stores](#task-stores).
+- **Deployment:** The default store is per process. Multi-worker and Lambda deployments need sticky routing or a shared store such as `RedisTaskStore`; see [Task stores](#task-stores). A shared store does not keep a handler running after its Lambda container is frozen or reclaimed; see [AWS Lambda](operations.md#aws-lambda).
 - **Task cap:** Each caller may hold `TaskConfig.max_per_caller` non-terminal tasks (default 100; `None` is unlimited). Past the cap `ctx.start_task()` raises `MCPError` `-32000` "Too many active tasks".
 - **Retention bound:** One caller keeps at most twice `max_per_caller` records. A new task past that evicts the caller's oldest finished records first.
 - **Caller binding:** An unknown, expired, or other caller's `taskId` returns `-32602` "Unknown task". See the ownership rules under [Task stores](#task-stores).
@@ -77,6 +77,20 @@ A store implements `create`, `get`, and `update` (compare-and-set on `TaskRecord
 - The worker running the handler polls the store and picks up remote cancels and answers within about 1 s. The handler and its pending input stay on that worker.
 - `notifications/tasks` frames reach only streams on the worker that wrote or observed the change. The handler's worker also pushes the remote cancels and answers it picks up.
 - `TaskConfig.max_per_caller` is enforced across workers.
+
+**Redis store:** `RedisTaskStore(client)` takes a `redis.asyncio.Redis` and is the shared store the library provides. Install it with the `redis` extra. It needs standalone Redis 4.0 or later; Cluster is not supported. It keeps the cap and retention bound across workers, and Redis errors propagate unchanged. Key patterns and ACL commands are under [Redis ACL](operations.md#redis-acl).
+
+```python
+import redis.asyncio as aioredis
+
+from fastapi_mcp_router import MCPRouter, RedisTaskStore, TaskConfig, TASKS_EXTENSION
+
+client = aioredis.Redis.from_url("redis://localhost")
+router = MCPRouter(
+    extensions={TASKS_EXTENSION: {}},
+    tasks=TaskConfig(store=RedisTaskStore(client)),
+)
+```
 
 **Ownership:** A task is bound to its caller, using the [Session Ownership](sessions.md#session-ownership) identity rules. Custom stores persist the owner, which may be a token digest, so treat it as sensitive. Anonymous callers share one owner and can read and cancel each other's tasks; the router logs a warning once when it creates such a task. Set `request.state.connection_id` or `request.state.oauth_client_id` in the `auth_validator` to isolate them (see [Session Ownership](sessions.md#session-ownership)).
 

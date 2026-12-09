@@ -101,7 +101,7 @@ class TaskStore(ABC):
 
     Example::
 
-        class RedisTaskStore(TaskStore):
+        class MyTaskStore(TaskStore):
             async def get(self, task_id):
                 ...
     """

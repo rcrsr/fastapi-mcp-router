@@ -48,6 +48,8 @@ On `initialize`, a non-empty string `params.protocolVersion` wins over the heade
 
 Legacy whitelist (highest to lowest): `2025-11-25`, `2025-06-18`, `2025-03-26`.
 
+The router does not serve `2024-11-05` or its HTTP+SSE transport (a GET stream that announces a separate POST endpoint). A header naming `2024-11-05` or older is rejected on every request, except an `initialize` with a non-empty body `params.protocolVersion`, which is negotiated from the body; a body `2024-11-05` negotiates up to `2025-03-26`. `legacy_sse=True` adds the Streamable HTTP GET stream, not that transport: the stream sends no `endpoint` event.
+
 Header negotiation applies to every request, and to `initialize` without a body version:
 
 | `MCP-Protocol-Version` header | Negotiated version | Why |
@@ -143,7 +145,7 @@ The [Origin check](auth.md#origin-validation) runs first inside the handler (a `
 | 5 | Header version differs from `_meta` version | 400 | `-32020` |
 | 6 | Version not supported | 400 | `-32022`, `data.supported` and `data.requested` |
 | 7 | `Mcp-Method` header missing or different from the body `method` | 400 | `-32020` |
-| 8 | `Mcp-Name` header missing or different from `params.name` (`tools/call`, `prompts/get`) or `params.uri` (`resources/read`) or `params.taskId` (`tasks/get`, `tasks/update`, `tasks/cancel`; tasks extension enabled only) | 400 | `-32020` |
+| 8 | `Mcp-Name` header missing or different from the target: `params.name` (`tools/call`, `prompts/get`), `params.uri` (`resources/read`), or `params.taskId` (`tasks/get`, `tasks/update`, `tasks/cancel`; tasks extension enabled only). A value wrapped as `=?base64?<data>?=` is decoded first, and a malformed wrapper is rejected; see [x-mcp-header Rules](#x-mcp-header-rules) | 400 | `-32020` |
 | 9 | `Mcp-Param-*` header disagrees with its `x-mcp-header` argument (`tools/call` only; skipped for tools excluded by `tool_filter`, which fall through to step 13) | 400 | `-32020` |
 | 10 | `_meta["io.modelcontextprotocol/logLevel"]` present but not a valid level | 400 | `-32602` |
 | 11 | Method not routable (unknown, `initialize`, `ping`, `logging/setLevel`, or a feature that is not configured) | 404 | `-32601` |
@@ -234,6 +236,8 @@ On `tools/call`, for every mapped property:
 
 Any rejection is HTTP 400 with `-32020`.
 
+`Mcp-Name` uses the same encoding, per the [Streamable HTTP Value Encoding](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http#value-encoding) rules.
+
 ## Tasks Extension (io.modelcontextprotocol/tasks)
 
 Enabled only when `TASKS_EXTENSION` (`"io.modelcontextprotocol/tasks"`) is a key of `extensions`, and only on stateless versions. It is never advertised as `capabilities.tasks`, and legacy `initialize` omits the key. A client declares it with `_meta` `clientCapabilities.extensions` containing the key.
@@ -256,7 +260,7 @@ Enabled only when `TASKS_EXTENSION` (`"io.modelcontextprotocol/tasks"`) is a key
 |---|---|---|
 | `tasks/get`, `tasks/update`, `tasks/cancel` when the extension is not enabled (on legacy versions the methods are not routable at all) | 404 on stateless versions | `-32601` |
 | `tasks/result`, `tasks/list` | 404 | `-32601` |
-| `Mcp-Name` missing or different from `taskId` (checked before routing and the declaration check) | 400 | `-32020` |
+| `Mcp-Name` missing or different from `taskId` after decoding a `=?base64?…?=` value (checked before routing and the declaration check) | 400 | `-32020` |
 | Client did not declare the extension (any `tasks/*`, or `tools/call` of a `"required"` tool) | 400 | `-32021`, `data.requiredCapabilities` is `{"extensions": {"io.modelcontextprotocol/tasks": {}}}` |
 | `taskId` missing, not a string, or empty; `inputResponses` not an object | 200 | `-32602` |
 | Unknown, expired, or another caller's task | 200 | `-32602` "Unknown task" |

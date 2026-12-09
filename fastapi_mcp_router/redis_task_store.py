@@ -1,0 +1,302 @@
+"""Redis-backed task store for the MCP tasks extension."""
+
+import hashlib
+import json
+import logging
+import time
+from collections.abc import Awaitable
+from dataclasses import replace
+from typing import Final, Protocol, cast
+
+from fastapi_mcp_router.exceptions import TaskExistsError
+from fastapi_mcp_router.tasks import TaskRecord, TaskStatus, TaskStore
+
+try:
+    import redis.asyncio as _aioredis_runtime  # type: ignore[import-untyped]
+except ImportError:
+    _aioredis_runtime = None
+
+logger = logging.getLogger(__name__)
+
+_KEY_GRACE_SECONDS: Final = 60
+"""Seconds a Redis key outlives its record's ``expires_at``; reads still treat the record as gone."""
+_TASK_KEY_PREFIX: Final = "mcp:task:"
+_OWNER_KEY_PREFIX: Final = "mcp:task-owner:"
+_FINISHED_KEY_PREFIX: Final = "mcp:task-finished:"
+
+# Shared Lua helper: give the owner and finished keys a Redis expiry just past the latest
+# record expiry in the owner set. Expects `now` (seconds) and `grace` (ms) as locals.
+_REFRESH_LUA = """
+local function refresh(owner_key, finished_key)
+    local top = redis.call('ZREVRANGE', owner_key, 0, 0, 'WITHSCORES')
+    if #top == 0 then return end
+    local ttl = math.floor((tonumber(top[2]) - now) * 1000) + grace
+    redis.call('PEXPIRE', owner_key, ttl)
+    if redis.call('EXISTS', finished_key) == 1 then
+        redis.call('PEXPIRE', finished_key, ttl)
+    end
+end
+"""
+
+# KEYS: task hash, owner zset, finished list.
+# ARGV: now, max_active or "", grace ms, task id, expires_at, key prefix, then hash field/value pairs.
+# Returns 1 stored, 0 owner at cap, -1 duplicate live id.
+_CREATE_SCRIPT = (
+    """
+local now = tonumber(ARGV[1])
+local max_active = tonumber(ARGV[2])
+local grace = tonumber(ARGV[3])
+local id = ARGV[4]
+local expires_at = tonumber(ARGV[5])
+local prefix = ARGV[6]
+"""
+    + _REFRESH_LUA
+    + """
+for _, old in ipairs(redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', ARGV[1])) do
+    local exp = redis.call('HGET', prefix .. old, 'expires_at')
+    if not exp or tonumber(exp) <= now then
+        redis.call('DEL', prefix .. old)
+    end
+    redis.call('ZREM', KEYS[2], old)
+    redis.call('LREM', KEYS[3], 0, old)
+end
+local existing = redis.call('HGET', KEYS[1], 'expires_at')
+if existing then
+    if now < tonumber(existing) then return -1 end
+    redis.call('DEL', KEYS[1])
+end
+if max_active and redis.call('ZCARD', KEYS[2]) - redis.call('LLEN', KEYS[3]) >= max_active then
+    return 0
+end
+local fields = {}
+for i = 7, #ARGV do fields[#fields + 1] = ARGV[i] end
+redis.call('HSET', KEYS[1], unpack(fields))
+redis.call('PEXPIRE', KEYS[1], math.floor((expires_at - now) * 1000) + grace)
+redis.call('ZADD', KEYS[2], ARGV[5], id)
+if redis.call('HGET', KEYS[1], 'terminal') == '1' then
+    redis.call('RPUSH', KEYS[3], id)
+end
+if max_active then
+    local held = redis.call('ZCARD', KEYS[2])
+    while held > 2 * max_active and redis.call('LLEN', KEYS[3]) > 0 do
+        local victim = redis.call('LPOP', KEYS[3])
+        redis.call('DEL', prefix .. victim)
+        redis.call('ZREM', KEYS[2], victim)
+        held = held - 1
+    end
+end
+refresh(KEYS[2], KEYS[3])
+return 1
+"""
+)
+
+# KEYS: task hash only; the owner zset and finished list names are built in the script from the
+# stored owner_digest field, so a caller-supplied owner can never select them.
+# ARGV: now, grace ms, expected revision, task id, owner key prefix, finished key prefix, then the
+# six replaced fields and terminal flag as field/value pairs.
+# Returns the stored hash (flat list) after the write, or 0 when absent, expired, terminal, or revision differs.
+_UPDATE_SCRIPT = (
+    """
+local now = tonumber(ARGV[1])
+local grace = tonumber(ARGV[2])
+"""
+    + _REFRESH_LUA
+    + """
+local cur = redis.call('HMGET', KEYS[1], 'terminal', 'revision', 'expires_at', 'owner_digest')
+if not cur[1] or now >= tonumber(cur[3]) or cur[1] == '1' then return 0 end
+if tonumber(cur[2]) ~= tonumber(ARGV[3]) then return 0 end
+local owner_key = ARGV[5] .. cur[4]
+local finished_key = ARGV[6] .. cur[4]
+local fields = {'revision', tostring(tonumber(cur[2]) + 1)}
+for i = 7, #ARGV do fields[#fields + 1] = ARGV[i] end
+redis.call('HSET', KEYS[1], unpack(fields))
+if redis.call('HGET', KEYS[1], 'terminal') == '1' then
+    redis.call('RPUSH', finished_key, ARGV[4])
+    refresh(owner_key, finished_key)
+end
+return redis.call('HGETALL', KEYS[1])
+"""
+)
+
+
+class _AsyncRedisClient(Protocol):
+    """Structural protocol for the redis.asyncio.Redis methods used by RedisTaskStore."""
+
+    def eval(self, script: str, numkeys: int, *keys_and_args: str | int) -> Awaitable[object]: ...
+    def hgetall(self, name: str) -> Awaitable[dict[str | bytes, str | bytes]]: ...
+
+
+def _text(value: str | bytes) -> str:
+    return value.decode() if isinstance(value, bytes) else value
+
+
+def _owner_digest(owner: str | None) -> str:
+    if owner is None:
+        return "anonymous"
+    return hashlib.sha256(owner.encode(errors="surrogatepass")).hexdigest()
+
+
+def _dumps(value: object) -> str:
+    return json.dumps(value, allow_nan=False)
+
+
+def _to_record(raw: dict[str | bytes, str | bytes]) -> TaskRecord:
+    data = {_text(k): _text(v) for k, v in raw.items()}
+    return TaskRecord(
+        task_id=data["task_id"],
+        owner=json.loads(data["owner"]),
+        created_at=data["created_at"],
+        last_updated_at=data["last_updated_at"],
+        expires_at=float(data["expires_at"]),
+        status=cast("TaskStatus", data["status"]),
+        input_requests=json.loads(data["input_requests"]),
+        input_responses=json.loads(data["input_responses"]),
+        result=json.loads(data["result"]),
+        error=json.loads(data["error"]),
+        revision=int(data["revision"]),
+    )
+
+
+def _mutable_fields(record: TaskRecord) -> list[str]:
+    """Return the hash field/value pairs that ``update`` replaces, plus the terminal flag."""
+    return [
+        "status",
+        record.status,
+        "last_updated_at",
+        record.last_updated_at,
+        "input_requests",
+        _dumps(record.input_requests),
+        "input_responses",
+        _dumps(record.input_responses),
+        "result",
+        _dumps(record.result),
+        "error",
+        _dumps(record.error),
+        "terminal",
+        "1" if record.is_terminal else "0",
+    ]
+
+
+class RedisTaskStore(TaskStore):
+    """Redis-backed TaskStore shared by every worker that uses the same Redis.
+
+    Each record is a Redis hash at ``mcp:task:{task_id}`` holding its fields as strings
+    (JSON for owner, input_requests, input_responses, result, and error), plus an
+    ``owner_digest`` field holding the digest that names the owner's keys. Two structures
+    per owner, named by ``sha256(owner)`` (the literal ``anonymous`` for owner None, so
+    anonymous callers share one set), hold the bookkeeping, and raw owner strings never
+    appear in key names:
+
+    - ``mcp:task-owner:{digest}``: sorted set of the owner's task ids scored by
+      ``expires_at``. Its size is the number of records the owner holds.
+    - ``mcp:task-finished:{digest}``: list of the owner's terminal task ids in finish
+      order. Non-terminal count is the set size minus the list length.
+
+    ``create`` is one ``EVAL``: it purges the owner's expired records, rejects a live
+    duplicate id, enforces the cap, inserts, and evicts the oldest finished records above
+    ``2 * max_active``. ``update`` is one ``EVAL`` that compares the revision, writes the
+    mutable fields, and appends the id to the finish list on a terminal transition; it
+    builds the owner and finish-list key names from the stored ``owner_digest``, so
+    ``record.owner`` is ignored.
+    ``get`` is one ``HGETALL``. Nothing is held in process, so two instances over the
+    same Redis share the cap and the retention bound.
+
+    Expiry uses the worker clock: a record is gone when ``now >= expires_at``. Every key
+    also gets a Redis expiry a fixed grace margin past the latest record expiry, so
+    abandoned keys cannot accumulate; ``update`` never changes the record key's expiry.
+
+    Requires standalone Redis: ``create`` deletes evicted records whose key names it
+    builds inside the script, which Redis Cluster rejects. redis.asyncio is an optional
+    dependency; constructing this class without it raises ``RuntimeError``. Redis errors
+    propagate unchanged.
+
+    Example::
+
+        import redis.asyncio as aioredis
+        from fastapi_mcp_router import RedisTaskStore, TaskConfig
+
+        client = aioredis.Redis.from_url("redis://localhost")
+        config = TaskConfig(store=RedisTaskStore(client))
+    """
+
+    def __init__(self, redis_client: object) -> None:
+        """Initialize with an existing async Redis connection.
+
+        Args:
+            redis_client: A ``redis.asyncio.Redis`` instance (already connected); either
+                ``decode_responses`` setting works.
+
+        Raises:
+            RuntimeError: If redis.asyncio is not installed.
+        """
+        if _aioredis_runtime is None:
+            raise RuntimeError(
+                "redis-py is required for RedisTaskStore. Install it with: pip install 'fastapi-mcp-router[redis]'"
+            )
+        self._redis: _AsyncRedisClient = cast("_AsyncRedisClient", redis_client)
+
+    @staticmethod
+    def _keys(task_id: str, owner: str | None) -> tuple[str, str, str]:
+        digest = _owner_digest(owner)
+        return f"{_TASK_KEY_PREFIX}{task_id}", f"{_OWNER_KEY_PREFIX}{digest}", f"{_FINISHED_KEY_PREFIX}{digest}"
+
+    async def create(self, record: TaskRecord, max_active: int | None) -> bool:
+        """Store the record at revision 0 in one script; see ``TaskStore.create``."""
+        stored = replace(record, revision=0)
+        fields = [
+            "task_id",
+            stored.task_id,
+            "owner",
+            _dumps(stored.owner),
+            "owner_digest",
+            _owner_digest(stored.owner),
+            "created_at",
+            stored.created_at,
+            "expires_at",
+            repr(float(stored.expires_at)),
+            "revision",
+            "0",
+            *_mutable_fields(stored),
+        ]
+        outcome = await self._redis.eval(
+            _CREATE_SCRIPT,
+            3,
+            *self._keys(stored.task_id, stored.owner),
+            repr(time.time()),
+            "" if max_active is None else max_active,
+            _KEY_GRACE_SECONDS * 1000,
+            stored.task_id,
+            repr(float(stored.expires_at)),
+            _TASK_KEY_PREFIX,
+            *fields,
+        )
+        if outcome == -1:
+            raise TaskExistsError("A task with this id already exists.")
+        return outcome == 1
+
+    async def get(self, task_id: str) -> TaskRecord | None:
+        """Return the record with one read; see ``TaskStore.get``."""
+        raw = await self._redis.hgetall(f"{_TASK_KEY_PREFIX}{task_id}")
+        if not raw:
+            return None
+        record = _to_record(raw)
+        return None if time.time() >= record.expires_at else record
+
+    async def update(self, record: TaskRecord) -> TaskRecord | None:
+        """Compare-and-set on revision in one script; see ``TaskStore.update``."""
+        outcome = await self._redis.eval(
+            _UPDATE_SCRIPT,
+            1,
+            f"{_TASK_KEY_PREFIX}{record.task_id}",
+            repr(time.time()),
+            _KEY_GRACE_SECONDS * 1000,
+            record.revision,
+            record.task_id,
+            _OWNER_KEY_PREFIX,
+            _FINISHED_KEY_PREFIX,
+            *_mutable_fields(record),
+        )
+        if not isinstance(outcome, list):
+            return None
+        flat = [_text(item) for item in outcome]
+        return _to_record(dict(zip(flat[::2], flat[1::2], strict=True)))

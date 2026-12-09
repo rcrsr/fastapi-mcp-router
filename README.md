@@ -56,11 +56,11 @@ That's it. Your FastAPI app now speaks MCP over Streamable HTTP.
 
 ## What You Get
 
-- **Protocol versions** `2026-07-28`, `2025-11-25`, `2025-06-18`, and `2025-03-26`. Legacy requests clamp down; see [Request modes](docs/router.md#request-modes).
+- **Protocol versions** `2026-07-28`, `2025-11-25`, `2025-06-18`, and `2025-03-26`. Legacy requests clamp down; see [Request modes](docs/router.md#request-modes). Lowest version `2025-03-26`; `2024-11-05` is not served ([details](docs/protocol.md#protocol-version-negotiation)).
 - **Stateless `2026-07-28` core** with no `initialize` or session, plus `server/discover`. See [Request modes](docs/router.md#request-modes).
 - **Multi round-trip input**: `ctx.elicit()`, `ctx.sample()`, and `ctx.list_roots()` work statelessly. See [Asking the client for input](docs/tool-context.md#asking-the-client-for-input-2026-07-28).
 - **`subscriptions/listen`** streams list-changed and resource-updated notifications. See [Listening](docs/sessions.md#listening-for-notifications-2026-07-28).
-- **Tasks extension** for long-running calls polled with `tasks/get`. See [Tasks](docs/tasks.md).
+- **Tasks extension** for long-running calls polled with `tasks/get`, with an in-memory or Redis task store. See [Tasks](docs/tasks.md).
 - **Pagination**: every `*/list` method, including `resources/templates/list`, takes a `cursor`.
 - **Notifications**: `notify_tools_list_changed()` and siblings push list changes to sessions and listen streams.
 - **Content blocks**: image, audio, resource link, and embedded resource results on `2025-11-25`+.
@@ -101,7 +101,8 @@ For a team adding MCP to an existing FastAPI app. Facts are from each project's 
 - [Documentation index](docs/README.md) — every page, grouped by task
 - [Router Setup and Request Modes](docs/router.md) — the three request modes
 - [Designing Tools](docs/tool-design.md) — why tools are not endpoints, with a worked example
-- [API Reference](docs/reference.md) — all 37 exports
+- [Testing Your Tools](docs/testing.md) — call a tool from a test with `tool_call_request()`
+- [API Reference](docs/reference.md) — every public export
 - [Protocol Reference](docs/protocol.md) — methods, validation, status and error codes
 - [Examples](examples/README.md) — runnable servers for stateful, stateless input, and tasks
 - [Changelog](CHANGELOG.md) — release notes and breaking changes, including the 0.4.0 Roots removal

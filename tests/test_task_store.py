@@ -6,10 +6,12 @@ from collections.abc import Callable
 from dataclasses import asdict, fields, replace
 from types import SimpleNamespace
 
+import fakeredis
 import pytest
 
 import fastapi_mcp_router
-from fastapi_mcp_router import InMemoryTaskStore, TaskRecord, TaskStore
+from fastapi_mcp_router import InMemoryTaskStore, RedisTaskStore, TaskRecord, TaskStore
+from fastapi_mcp_router import redis_task_store as redis_task_store_module
 from fastapi_mcp_router import tasks as tasks_module
 from fastapi_mcp_router.tasks import TaskStatus
 
@@ -70,7 +72,9 @@ class _JsonRoundTripTaskStore(TaskStore):
 @pytest.fixture(name="clock", autouse=True)
 def clock_fixture(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
     state = {"now": NOW}
-    monkeypatch.setattr(tasks_module, "time", SimpleNamespace(time=lambda: state["now"]))
+    fake_time = SimpleNamespace(time=lambda: state["now"])
+    monkeypatch.setattr(tasks_module, "time", fake_time)
+    monkeypatch.setattr(redis_task_store_module, "time", fake_time)
 
     def set_now(value: float) -> None:
         state["now"] = value
@@ -78,8 +82,40 @@ def clock_fixture(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
     return set_now
 
 
-@pytest.fixture(name="store", params=[InMemoryTaskStore, _JsonRoundTripTaskStore], ids=["memory", "json"])
+class _YieldingRedis:
+    """Fake Redis client that yields to the event loop before each command.
+
+    fakeredis never suspends, so gathered calls would run back to back; yielding first
+    lets a Python-side read-then-write interleave and lose the race.
+    """
+
+    def __init__(self) -> None:
+        self._client = fakeredis.FakeAsyncRedis()
+
+    async def eval(self, script: str, numkeys: int, *keys_and_args: str | int) -> object:
+        await asyncio.sleep(0)
+        return await self._client.eval(script, numkeys, *keys_and_args)
+
+    async def hgetall(self, name: str) -> dict[str | bytes, str | bytes]:
+        await asyncio.sleep(0)
+        return await self._client.hgetall(name)
+
+
+def _redis_store() -> TaskStore:
+    return RedisTaskStore(_YieldingRedis())
+
+
+@pytest.fixture(
+    name="store",
+    params=[InMemoryTaskStore, _JsonRoundTripTaskStore, _redis_store],
+    ids=["memory", "json", "redis"],
+)
 def store_fixture(request: pytest.FixtureRequest) -> TaskStore:
+    return request.param()
+
+
+@pytest.fixture(name="retention_store", params=[InMemoryTaskStore, _redis_store], ids=["memory", "redis"])
+def retention_store_fixture(request: pytest.FixtureRequest) -> TaskStore:
     return request.param()
 
 
@@ -165,6 +201,18 @@ async def test_update_terminal_record_returns_none(store: TaskStore) -> None:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_update_with_forged_owner_keeps_stored_owner_accounting(store: TaskStore) -> None:
+    assert await store.create(make_record("t", owner="alice"), 1)
+    base = await store.get("t")
+    assert base is not None
+    assert await store.update(replace(base, owner="mallory", status="completed")) is not None
+    assert await store.create(make_record("u", owner="alice"), 1)
+    assert await store.create(make_record("m1", owner="mallory"), 1)
+    assert not await store.create(make_record("m2", owner="mallory"), 1)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_update_cannot_change_owner_or_expires_at(store: TaskStore) -> None:
     await store.create(make_record("t"), None)
     base = await store.get("t")
@@ -239,8 +287,8 @@ def test_task_record_fields_are_pinned_and_json_serializable() -> None:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_in_memory_retention_follows_finish_order() -> None:
-    store = InMemoryTaskStore()
+async def test_retention_follows_finish_order(retention_store: TaskStore) -> None:
+    store = retention_store
     for name in ("t1", "t2"):
         assert await store.create(make_record(name), 2)
     await finish(store, "t2")  # finishes first although created second
@@ -259,8 +307,8 @@ async def test_in_memory_retention_follows_finish_order() -> None:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_in_memory_retention_is_per_owner_and_spares_non_terminal() -> None:
-    store = InMemoryTaskStore()
+async def test_retention_is_per_owner_and_spares_non_terminal(retention_store: TaskStore) -> None:
+    store = retention_store
     assert await store.create(make_record("b1", owner="bob"), 1)
     await finish(store, "b1")
     assert await store.create(make_record("a1"), 1)
@@ -273,10 +321,42 @@ async def test_in_memory_retention_is_per_owner_and_spares_non_terminal() -> Non
 
 
 @pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_concurrent_at_cap_stores_exactly_one(store: TaskStore) -> None:
+    results = await asyncio.gather(store.create(make_record("c1"), 1), store.create(make_record("c2"), 1))
+    assert sorted(results) == [False, True]
+    stored = [await store.get("c1"), await store.get("c2")]
+    assert sum(record is not None for record in stored) == 1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_concurrent_same_revision_one_wins(store: TaskStore) -> None:
+    await store.create(make_record("t"), None)
+    base = await store.get("t")
+    assert base is not None
+    results = await asyncio.gather(
+        store.update(replace(base, status="input_required", input_requests={"k": {"m": 1}})),
+        store.update(replace(base, status="input_required", input_requests={"k": {"m": 2}})),
+    )
+    assert sum(result is not None for result in results) == 1
+    kept = await store.get("t")
+    assert kept is not None
+    assert kept.revision == base.revision + 1
+
+
+@pytest.mark.unit
 def test_public_exports() -> None:
-    for name in ("TaskRecord", "TaskStore", "InMemoryTaskStore"):
+    for name in ("TaskRecord", "TaskStore", "InMemoryTaskStore", "RedisTaskStore"):
         assert name in fastapi_mcp_router.__all__
         assert hasattr(fastapi_mcp_router, name)
+
+
+@pytest.mark.unit
+def test_public_exports_include_tool_call_request() -> None:
+    assert "tool_call_request" in fastapi_mcp_router.__all__
+    assert hasattr(fastapi_mcp_router, "tool_call_request")
+    assert "ToolCallRequest" not in fastapi_mcp_router.__all__
 
 
 @pytest.mark.unit

@@ -1,0 +1,207 @@
+"""Tests for RedisTaskStore behavior that needs a real Redis-like backend."""
+
+import hashlib
+from collections.abc import Callable
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import fakeredis
+import pytest
+
+from fastapi_mcp_router import RedisTaskStore, TaskRecord
+from fastapi_mcp_router import redis_task_store as redis_task_store_module
+
+NOW = 1_000_000.0
+TS = "2026-01-01T00:00:00.000Z"
+
+
+@pytest.fixture(name="clock", autouse=True)
+def clock_fixture(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
+    state = {"now": NOW}
+    monkeypatch.setattr(redis_task_store_module, "time", SimpleNamespace(time=lambda: state["now"]))
+
+    def set_now(value: float) -> None:
+        state["now"] = value
+
+    return set_now
+
+
+@pytest.fixture(name="server")
+def server_fixture() -> fakeredis.FakeServer:
+    return fakeredis.FakeServer()
+
+
+def make_record(task_id: str, owner: str | None = "alice", status: str = "working") -> TaskRecord:
+    return TaskRecord(
+        task_id=task_id,
+        owner=owner,
+        created_at=TS,
+        last_updated_at=TS,
+        expires_at=NOW + 3600,
+        status=status,  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]
+    )
+
+
+async def finish(store: RedisTaskStore, task_id: str) -> None:
+    current = await store.get(task_id)
+    assert current is not None
+    assert await store.update(replace(current, status="completed")) is not None
+
+
+async def assert_every_task_key_expires(client: fakeredis.FakeAsyncRedis) -> None:
+    keys = await client.keys("mcp:task*")
+    assert keys
+    for key in keys:
+        assert await client.ttl(key) != -1
+
+
+@pytest.mark.unit
+def test_construct_without_redis_raises_runtime_error() -> None:
+    with (
+        patch("fastapi_mcp_router.redis_task_store._aioredis_runtime", new=None),
+        pytest.raises(RuntimeError, match=r"RedisTaskStore.*fastapi-mcp-router\[redis\]"),
+    ):
+        RedisTaskStore(fakeredis.FakeAsyncRedis())
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_two_instances_share_cap(server: fakeredis.FakeServer) -> None:
+    first = RedisTaskStore(fakeredis.FakeAsyncRedis(server=server))
+    second = RedisTaskStore(fakeredis.FakeAsyncRedis(server=server))
+    assert await first.create(make_record("t1"), 2)
+    assert await second.create(make_record("t2"), 2)
+    assert not await first.create(make_record("t3"), 2)
+    assert not await second.create(make_record("t4"), 2)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_two_instances_share_retention_eviction(server: fakeredis.FakeServer) -> None:
+    first = RedisTaskStore(fakeredis.FakeAsyncRedis(server=server))
+    second = RedisTaskStore(fakeredis.FakeAsyncRedis(server=server))
+    assert await first.create(make_record("a1"), 2)
+    assert await first.create(make_record("a2"), 2)
+    await finish(first, "a1")
+    assert await second.create(make_record("a3"), 2)
+    await finish(second, "a2")
+    assert await first.create(make_record("a4"), 2)
+    await finish(first, "a3")
+    assert await second.create(make_record("a5"), 2)
+    assert await first.get("a1") is None
+    assert await first.get("a2") is not None
+    assert await second.get("a3") is not None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_every_task_key_has_expiry_through_lifecycle() -> None:
+    client = fakeredis.FakeAsyncRedis()
+    store = RedisTaskStore(client)
+    assert await store.create(make_record("t1"), 1)
+    await assert_every_task_key_expires(client)
+    base = await store.get("t1")
+    assert base is not None
+    assert await store.update(replace(base, status="input_required")) is not None
+    await assert_every_task_key_expires(client)
+    await finish(store, "t1")
+    await assert_every_task_key_expires(client)
+    assert await store.create(make_record("t2"), 1)
+    await finish(store, "t2")
+    assert await store.create(make_record("t3"), 1)
+    await finish(store, "t3")
+    assert await store.create(make_record("t4"), 1)
+    assert await store.get("t1") is None
+    await assert_every_task_key_expires(client)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_keeps_record_expiry() -> None:
+    client = fakeredis.FakeAsyncRedis()
+    store = RedisTaskStore(client)
+    await store.create(make_record("t"), None)
+    before = await client.pttl("mcp:task:t")
+    base = await store.get("t")
+    assert base is not None
+    await store.update(replace(base, status="input_required"))
+    after = await client.pttl("mcp:task:t")
+    assert 0 < after <= before
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_key_names_follow_pinned_layout_without_raw_owner() -> None:
+    client = fakeredis.FakeAsyncRedis()
+    store = RedisTaskStore(client)
+    await store.create(make_record("t1", owner="alice", status="completed"), 5)
+    await store.create(make_record("t2", owner=None), 5)
+    digest = hashlib.sha256(b"alice").hexdigest()
+    keys = {key.decode() if isinstance(key, bytes) else key for key in await client.keys("*")}
+    assert keys == {
+        "mcp:task:t1",
+        "mcp:task:t2",
+        f"mcp:task-owner:{digest}",
+        f"mcp:task-finished:{digest}",
+        "mcp:task-owner:anonymous",
+    }
+    assert not any("alice" in key for key in keys)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_with_forged_owner_writes_only_stored_owner_keys() -> None:
+    client = fakeredis.FakeAsyncRedis()
+    store = RedisTaskStore(client)
+    await store.create(make_record("t", owner="alice"), 5)
+    base = await store.get("t")
+    assert base is not None
+    await store.update(replace(base, owner="mallory", status="completed"))
+    mallory = hashlib.sha256(b"mallory").hexdigest()
+    alice = hashlib.sha256(b"alice").hexdigest()
+    assert await client.exists(f"mcp:task-finished:{mallory}") == 0
+    assert await client.lrange(f"mcp:task-finished:{alice}", 0, -1) == [b"t"]
+
+
+class _CountingRedis:
+    def __init__(self) -> None:
+        self._client = fakeredis.FakeAsyncRedis()
+        self.calls: list[str] = []
+
+    async def eval(self, script: str, numkeys: int, *keys_and_args: str | int) -> object:
+        self.calls.append("eval")
+        return await self._client.eval(script, numkeys, *keys_and_args)
+
+    async def hgetall(self, name: str) -> dict[str | bytes, str | bytes]:
+        self.calls.append("hgetall")
+        return await self._client.hgetall(name)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_issues_single_eval() -> None:
+    client = _CountingRedis()
+    store = RedisTaskStore(client)
+    await store.create(make_record("t"), 5)
+    base = await store.get("t")
+    assert base is not None
+    client.calls.clear()
+    await store.update(replace(base, status="completed"))
+    assert client.calls == ["eval"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decode_responses", [True, False])
+async def test_round_trip_with_decode_responses(decode_responses: bool) -> None:
+    store = RedisTaskStore(fakeredis.FakeAsyncRedis(decode_responses=decode_responses))
+    record = replace(make_record("t"), input_requests={"k": {"m": [1, {}]}})
+    assert await store.create(record, 2)
+    stored = await store.get("t")
+    assert stored == record
+    updated = await store.update(replace(stored, status="completed", result={"ok": True, "items": []}))
+    assert updated is not None
+    assert updated.revision == 1
+    assert updated.result == {"ok": True, "items": []}
+    assert await store.get("t") == updated

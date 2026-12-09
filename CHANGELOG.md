@@ -9,15 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`tool_call_request()`:** Builds the body and headers of a `tools/call` request for any supported protocol version, to call `client.post(path, **request)` in tests. See [Testing Your Tools](docs/testing.md).
+- **`RedisTaskStore`:** A Redis-backed `TaskStore` for sharing task records across workers and Lambda containers, passed as `TaskConfig(store=RedisTaskStore(client))`. It needs standalone Redis 4.0 or later and the `redis` extra, and it does not keep handlers running in a frozen Lambda container. See [Task stores](docs/tasks.md#task-stores) and [Redis ACL](docs/operations.md#redis-acl).
 - **Tool scopes:** `scopes=` on `MCPRouter.tool` and `MCPToolRegistry.tool` and the `granted_scopes` reader (`ScopeReader`) on `MCPRouter` and `create_mcp_router`. A `tools/call` by a caller missing a scope the tool declares returns HTTP 403 `-32000` with `data.requiredScopes` and `WWW-Authenticate: Bearer error="insufficient_scope"`, after `tool_filter` and before the handler. The library checks exact membership; expand hierarchies in the reader. See [Tool Scopes](docs/auth.md#tool-scopes). ([#115](https://github.com/rcrsr/fastapi-mcp-router/pull/115))
 - **401 `scope` parameter:** The 401 `WWW-Authenticate` challenge carries `scope` from `oauth_resource_metadata["scopes_supported"]` when it is non-empty, never from tool scopes. ([#115](https://github.com/rcrsr/fastapi-mcp-router/pull/115))
 - **Docs section "Using fastapi-oauth-server":** [docs/auth.md](docs/auth.md#using-fastapi-oauth-server) shows the three-argument `auth_validator` adapter, one shared `RESOURCE`, the audience check, omitting `offline_access` from `scopes_supported`, and how a verifier outage surfaces. ([#114](https://github.com/rcrsr/fastapi-mcp-router/pull/114))
 
 ### Changed
 
+- **`Mcp-Name` follows Value Encoding:** On `2026-07-28` the router decodes an `Mcp-Name` value per the 2026-07-28 Streamable HTTP Value Encoding rules before comparing it with `params.name`, `params.uri`, or `params.taskId`, so tool names with non-ASCII characters can be called. Migration: a raw header shaped like `=?base64?…?=` is now always decoded, so a raw copy of a sentinel-shaped body value is `-32020`; send it wrapped (`tool_call_request()` does). A malformed wrapper is `-32020` (HTTP 400) "Mcp-Name header has a malformed base64 value". See [Protocol](docs/protocol.md).
 - **BREAKING: `auth_validator` exceptions are rendered by FastAPI:** A validator exception on POST no longer returns HTTP 200 with `-32603`. An `HTTPException` with status 401 becomes the standard 401 challenge, any other `HTTPException` passes through with its status and headers, and anything else is a 500. Migration: to fail with a specific status, `raise HTTPException(status, headers=...)` from the validator (for `fastapi-oauth-server`, `raise HTTPException(e.status_code, headers=e.headers) from e` for an `OAuthError`); clients that relied on HTTP 200 for a validator failure must handle the real status. No deprecation shim. ([#115](https://github.com/rcrsr/fastapi-mcp-router/pull/115))
 - **BREAKING: `scopes_supported` is validated:** Each `oauth_resource_metadata["scopes_supported"]` entry must be a valid RFC 6749 scope token, or construction raises `ValueError`. Migration: remove entries with whitespace, quotes, backslashes, or non-ASCII characters, and entries that are not strings. ([#115](https://github.com/rcrsr/fastapi-mcp-router/pull/115))
 - **BREAKING: Protected Resource Metadata follows the resource path:** The 401 `resource_metadata` URL and `create_prm_router` route are now `/.well-known/oauth-protected-resource` plus the path of `oauth_resource_metadata["resource"]`, not the root URL. `create_prm_router(mcp=...)` no longer builds `base_url + "/mcp"`, and an invalid `resource` (including dot or empty path segments) raises `ValueError` in `create_mcp_router`, `MCPRouter` and `create_prm_router`. Migration: set `resource` to the URL clients call and fetch the path-inserted URL. ([#114](https://github.com/rcrsr/fastapi-mcp-router/pull/114))
+
+### Documentation
+
+- **Protocol version floor:** The README and [Protocol](docs/protocol.md#protocol-version-negotiation) state that the lowest served version is `2025-03-26` and the `2024-11-05` HTTP+SSE transport is not served.
 
 ## [0.8.0] - 2026-12-08
 
