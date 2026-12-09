@@ -13,6 +13,7 @@ import fakeredis
 import pytest
 
 from fastapi_mcp_router import InMemorySessionStore, SessionStore, SubscriptionResult
+from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.session_store import RedisSessionStore, Session
 
 
@@ -196,3 +197,18 @@ async def test_add_subscription_redis_refreshes_ttl_and_keeps_record_fields(
     assert stored.client_info == {"name": "c"}
     assert stored.capabilities == {"x": [1, []]}
     assert 0 < await redis_client.ttl(f"mcp:session:{session.session_id}") <= 7200
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_add_subscription_redis_retry_exhaustion_raises_internal_error(redis_store: RedisSessionStore):
+    session = await redis_store.create("2025-11-25", {}, {})
+
+    with (
+        patch.object(RedisSessionStore, "_swap_record", return_value=False) as swap,
+        pytest.raises(MCPError) as excinfo,
+    ):
+        await redis_store.add_subscription(session.session_id, "file:///a", 100)
+
+    assert excinfo.value.code == -32603
+    assert swap.await_count == 20

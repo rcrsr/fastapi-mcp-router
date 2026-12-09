@@ -72,7 +72,7 @@ Both session stores also cap live sessions at 10,000 by default (`max_sessions`)
 
 It sends these commands: `GET`, `SET` (with `EX`), `EXPIRE`, `DEL`, `LRANGE`, `MGET`, `SCAN`, `MULTI`/`EXEC`, and `EVAL` (the `@scripting` category). When `max_sessions` or `max_sessions_per_caller` is not `None`, it also sends `ZADD`, `ZCARD`, `ZREMRANGEBYSCORE`, and `ZREM`; an ACL that blocks them needs both set to `None`.
 
-Redis checks the commands a script runs against the user's ACL. The queue script runs `LLEN`, `LPUSH`, and `EXPIRE` only, on its one key `mcp:queue:{id}`.
+Redis checks the commands a script runs against the user's ACL. The queue script runs `LLEN`, `LPUSH`, and `EXPIRE` only, on its one key `mcp:queue:{id}`. The subscription compare-and-set script runs `GET` and `SET` on its one key `mcp:session:{id}`.
 
 For `RedisSessionStore`, a denied command raises `MCPError(-32603)` from the store method. `initialize` fails when `create()` or `update()` is denied, and `enqueue_message` fails without `EVAL`.
 

@@ -302,6 +302,10 @@ class SessionStore(ABC):
 
         Returns:
             ADDED, ALREADY_SUBSCRIBED, LIMIT_REACHED, or SESSION_NOT_FOUND.
+
+        Note:
+            A direct caller gets no index or owner refresh from the Redis override; call
+            ``get()`` first, as the router does.
         """
         session = await self.get(session_id)
         if session is None:
@@ -407,6 +411,15 @@ class _Unset(Enum):
 
 
 _UNSET = _Unset.UNSET
+
+
+class _Unchanged(Enum):
+    """Single-member sentinel for a subscription edit that has nothing to write."""
+
+    UNCHANGED = "unchanged"
+
+
+_UNCHANGED = _Unchanged.UNCHANGED
 
 
 def _resolve_max_sessions_per_caller(
@@ -1120,13 +1133,17 @@ class RedisSessionStore(SessionStore):
         return bool(applied)
 
     async def _edit_subscriptions(
-        self, session_id: str, edit: Callable[[list[str]], SubscriptionResult | None]
-    ) -> SubscriptionResult:
+        self, session_id: str, edit: Callable[[list[str]], SubscriptionResult | _Unchanged | None]
+    ) -> SubscriptionResult | _Unchanged:
         """Edit the stored subscription list with an atomic compare-and-set, retrying on contention.
+
+        Makes at most ``_SUBSCRIPTION_CAS_ATTEMPTS`` (20) attempts, yielding to the event loop
+        between them, then raises.
 
         Args:
             session_id: UUID4 string identifying the session.
-            edit: Changes the list in place; returns a result to stop without writing, or None to write.
+            edit: Changes the list in place; returns a result or ``_UNCHANGED`` to stop without
+                writing, or None to write.
 
         Returns:
             The result ``edit`` returned, ADDED after a write, or SESSION_NOT_FOUND.
@@ -1149,6 +1166,7 @@ class RedisSessionStore(SessionStore):
                 record["last_activity"] = datetime.now(UTC).isoformat()
                 if await self._swap_record(session_id, text, record):
                     return SubscriptionResult.ADDED
+                await asyncio.sleep(0)
         except Exception as e:
             raise _redis_error("updating subscriptions", e) from e
         raise _redis_error("updating subscriptions", RuntimeError("session record kept changing"))
@@ -1172,10 +1190,10 @@ class RedisSessionStore(SessionStore):
             ADDED, ALREADY_SUBSCRIBED, LIMIT_REACHED, or SESSION_NOT_FOUND.
 
         Raises:
-            MCPError: -32603 if the Redis operation fails or contention outlasts the retries.
+            MCPError: -32603 if the Redis operation fails or contention outlasts 20 attempts.
         """
 
-        def edit(subscriptions: list[str]) -> SubscriptionResult | None:
+        def edit(subscriptions: list[str]) -> SubscriptionResult | _Unchanged | None:
             if uri in subscriptions:
                 return SubscriptionResult.ALREADY_SUBSCRIBED
             if len(subscriptions) >= max_subscriptions:
@@ -1183,7 +1201,8 @@ class RedisSessionStore(SessionStore):
             subscriptions.append(uri)
             return None
 
-        return await self._edit_subscriptions(session_id, edit)
+        result = await self._edit_subscriptions(session_id, edit)
+        return result if isinstance(result, SubscriptionResult) else SubscriptionResult.ALREADY_SUBSCRIBED
 
     async def remove_subscription(self, session_id: str, uri: str) -> bool:
         """Remove a resource URI atomically, keeping concurrent subscription changes.
@@ -1199,9 +1218,9 @@ class RedisSessionStore(SessionStore):
             MCPError: -32603 if the Redis operation fails or contention outlasts the retries.
         """
 
-        def edit(subscriptions: list[str]) -> SubscriptionResult | None:
+        def edit(subscriptions: list[str]) -> SubscriptionResult | _Unchanged | None:
             if uri not in subscriptions:
-                return SubscriptionResult.ALREADY_SUBSCRIBED
+                return _UNCHANGED
             subscriptions.remove(uri)
             return None
 

@@ -1194,7 +1194,7 @@ async SessionStore.remove_subscription(session_id: str, uri: str) -> bool
 | `add_subscription` | Adds `uri` unless the session already holds `max_subscriptions`. Returns `SubscriptionResult`; the router answers `LIMIT_REACHED` with `-32602` "Subscription limit exceeded (max 100)" |
 | `remove_subscription` | Removes `uri`. Returns `False` when the session is absent or expired, `True` otherwise, including when `uri` was not subscribed |
 
-`RedisSessionStore` overrides both with a compare-and-set Lua script on the session key, retrying when another writer changed the record first, and refreshes the key TTL. `InMemorySessionStore` uses the defaults, which are safe in one event loop.
+`RedisSessionStore` overrides both with a compare-and-set Lua script on the session key, retrying when another writer changed the record first, and refreshes the key TTL. `InMemorySessionStore` uses the defaults, which are safe in one event loop. The Redis override makes at most 20 attempts, yielding to the event loop between them, then raises `MCPError(-32603)`. It does not refresh the session index or owner entries, so a direct caller should call `get()` first, as the router does. `resources/unsubscribe` is idempotent: it returns `{}` for a uri that is not subscribed and when the session vanishes mid-call.
 
 ### SubscriptionResult
 
