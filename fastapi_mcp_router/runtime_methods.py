@@ -44,7 +44,7 @@ from fastapi_mcp_router.session import (
     ProgressTracker,
     ToolContext,
 )
-from fastapi_mcp_router.session_store import Session, SessionStore
+from fastapi_mcp_router.session_store import Session, SessionStore, SubscriptionResult
 from fastapi_mcp_router.stateless import (
     _STATELESS_PROTOCOL_VERSIONS,
     _TASK_METHODS,
@@ -710,18 +710,18 @@ class _MethodsRuntime(_TasksRuntime):
         """Add a resource uri to the session's subscriptions."""
         logger.info("Handling resources/subscribe request")
         store, session, uri = await self._subscription_session(call)
-        if len(session.subscriptions) >= session_store_module._SUBSCRIPTIONS_MAX:
+        result = await store.add_subscription(session.session_id, uri, session_store_module._SUBSCRIPTIONS_MAX)
+        if result is SubscriptionResult.LIMIT_REACHED:
             raise MCPError(-32602, "Subscription limit exceeded (max 100)")
-        session.subscriptions.add(uri)
-        await store.update(session)
+        if result is SubscriptionResult.SESSION_NOT_FOUND:
+            raise MCPError(-32602, "Session not found")
         return {}
 
     async def _handle_resources_unsubscribe(self, call: _MethodCall) -> dict | Response:
         """Remove a resource uri from the session's subscriptions."""
         logger.info("Handling resources/unsubscribe request")
         store, session, uri = await self._subscription_session(call)
-        session.subscriptions.discard(uri)
-        await store.update(session)
+        await store.remove_subscription(session.session_id, uri)
         return {}
 
     async def _handle_ping(self, call: _MethodCall) -> dict | Response:
