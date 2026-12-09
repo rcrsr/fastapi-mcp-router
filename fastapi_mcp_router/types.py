@@ -27,7 +27,7 @@ Example:
 
 import base64
 import re
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TypedDict
@@ -873,11 +873,11 @@ def _scope_tokens(value: object, *, what: str) -> tuple[str, ...]:
         Tuple of unique tokens in first-seen order.
 
     Raises:
-        ValueError: If value is a bare str or bytes, is empty, holds a non-str
+        ValueError: If value is not a sequence (a bare str or bytes, set, or mapping), is empty, holds a non-str
             item, or holds a token that is empty or has a character outside
             the RFC 6749 scope-token set (%x21 / %x23-5B / %x5D-7E).
     """
-    if isinstance(value, str | bytes) or not isinstance(value, Iterable):
+    if isinstance(value, str | bytes) or not isinstance(value, Sequence):
         raise ValueError(f"{what} must be a sequence of scope strings, not {type(value).__name__}")
     items = list(value)
     if not items:

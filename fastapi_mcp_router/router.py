@@ -79,6 +79,7 @@ from fastapi_mcp_router.types import (
     StatelessConfig,
     TelemetryConfig,
     ToolFilter,
+    _scope_tokens,
 )
 
 logger = logging.getLogger(__name__)
@@ -934,7 +935,11 @@ class MCPRouter(APIRouter):
             )
             if problem is not None:
                 raise ValueError(problem)
-            problem = _tool_scopes_problem(name or getattr(func, "__name__", ""), scopes or (), self._scopes_enabled)
+            problem = _tool_scopes_problem(
+                name or getattr(func, "__name__", ""),
+                () if scopes is None else _scope_tokens(scopes, what="scopes"),
+                self._scopes_enabled,
+            )
             if problem is not None:
                 raise ValueError(problem)
             return registry_decorator(func)

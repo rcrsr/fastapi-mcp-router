@@ -16,7 +16,6 @@ from fastapi_mcp_router import (
     MCPRouter,
     MCPToolRegistry,
     ScopeReader,
-    ToolContext,
     create_mcp_router,
 )
 from fastapi_mcp_router.router import _McpRuntime
@@ -395,10 +394,8 @@ def test_call_tool_late_registered_scoped_tool_without_reader_logs_once(caplog: 
 
 
 @pytest.mark.integration
-def test_call_tool_late_scoped_tool_warning_is_not_shared_with_task_support_key(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A tool named like a scope-warning key does not suppress the scope warning of another tool."""
+def test_call_tool_late_scoped_tool_warning_is_per_tool_name(caplog: pytest.LogCaptureFixture) -> None:
+    """Each late scoped tool logs its own warning, including one named like a task-support key."""
     registry = MCPToolRegistry()
     app = FastAPI()
     app.include_router(create_mcp_router(registry, auth_validator=_allow_all), prefix="/mcp")
@@ -409,20 +406,72 @@ def test_call_tool_late_scoped_tool_warning_is_not_shared_with_task_support_key(
         """Late scoped tool."""
         return "ok"
 
-    @registry.tool(name="scopes:x", task_support="optional")
-    async def other(ctx: ToolContext) -> str:
-        """Late task-support tool."""
+    @registry.tool(name="scopes:x", scopes=["a"])
+    async def other() -> str:
+        """Late scoped tool named like a warning key."""
         return "ok"
 
     headers = {**_BEARER, "MCP-Protocol-Version": "2025-06-18"}
     with caplog.at_level(logging.ERROR, logger="fastapi_mcp_router"):
-        for name in ("scopes:x", "x"):
+        for name in ("scopes:x", "x", "x"):
             body = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": name, "arguments": {}}}
             client.post("/mcp", json=body, headers=headers)
 
-    scope_errors = [r for r in caplog.records if r.levelno == logging.ERROR and "declares scopes" in r.getMessage()]
-    assert len(scope_errors) == 1
-    assert "x" in scope_errors[0].getMessage()
+    messages = [
+        r.getMessage() for r in caplog.records if r.levelno == logging.ERROR and "declares scopes" in r.getMessage()
+    ]
+    assert messages == [
+        "Tool scopes:x declares scopes but granted_scopes is not set; pass granted_scopes",
+        "Tool x declares scopes but granted_scopes is not set; pass granted_scopes",
+    ]
+
+
+@pytest.mark.unit
+def test_create_router_rejects_async_granted_scopes() -> None:
+    """An async def granted_scopes reader raises ValueError at construction."""
+
+    async def read_scopes(auth_context: object) -> list[str]:
+        """Return a fixed scope list."""
+        return ["x"]
+
+    class AsyncCallable:
+        """Reader object with an async __call__."""
+
+        async def __call__(self, auth_context: object) -> list[str]:
+            """Return a fixed scope list."""
+            return ["x"]
+
+    with pytest.raises(ValueError, match="synchronous"):
+        create_mcp_router(MCPToolRegistry(), auth_validator=_allow_all, granted_scopes=read_scopes)  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="synchronous"):
+        create_mcp_router(MCPToolRegistry(), auth_validator=_allow_all, granted_scopes=AsyncCallable())  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bad", [{"a", "b"}, {"a": 1}, frozenset({"a"})])
+def test_registry_tool_rejects_unordered_scopes(bad: object) -> None:
+    """A set or mapping of scopes raises ValueError because first-seen order is undefined."""
+    registry = MCPToolRegistry()
+
+    async def handler() -> str:
+        """Scoped handler."""
+        return "ok"
+
+    with pytest.raises(ValueError, match="must be a sequence of scope strings"):
+        registry.tool(scopes=bad)(handler)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+def test_router_tool_reports_bare_string_scopes_as_not_a_sequence() -> None:
+    """A bare string scopes value without granted_scopes reports the type problem, not split characters."""
+    mcp = MCPRouter(auth_validator=_allow_all)
+
+    async def handler() -> str:
+        """Scoped handler."""
+        return "ok"
+
+    with pytest.raises(ValueError, match="must be a sequence of scope strings"):
+        mcp.tool(scopes="read")(handler)
 
 
 @pytest.mark.integration
@@ -537,3 +586,67 @@ async def test_call_tool_telemetry_entry_failure_releases_cancel_tracking(
     assert failed.json()["error"]["code"] == -32603
     assert cancel.status_code == 202
     assert "Ignoring cancellation for a request that is not in flight" in caplog.text
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_stream_tools_call_cancelled_before_first_step_releases_cancel_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A streamed scoped call whose task is cancelled before it runs leaves no tracked cancel key."""
+    registry = MCPToolRegistry()
+
+    @registry.tool(scopes=["s"])
+    async def slow() -> str:
+        """Scoped tool."""
+        return "slow"
+
+    async def validator(request: Request, api_key: str | None, bearer_token: str | None) -> dict[str, list[str]]:
+        return {"scopes": ["s"]}
+
+    streams: list[object] = []
+    trackers: list[object] = []
+    original_run = _McpRuntime._run_streamed_tools_call
+    original_track = _McpRuntime._track_cancellation
+
+    def spy_run(self: _McpRuntime, call: object, stream: object) -> object:
+        streams.append(stream)
+        return original_run(self, call, stream)  # ty: ignore[invalid-argument-type]
+
+    def spy_track(self: _McpRuntime, session_id: str | None, request_id: object) -> str | None:
+        trackers.append(self._progress_tracker)
+        return original_track(self, session_id, request_id)
+
+    def cancel_immediately(self: _McpRuntime, task: object) -> None:
+        task.cancel()  # ty: ignore[missing-attribute]
+        streams[0]._queue.put_nowait(None)  # ty: ignore[missing-attribute]
+
+    monkeypatch.setattr(_McpRuntime, "_run_streamed_tools_call", spy_run)
+    monkeypatch.setattr(_McpRuntime, "_track_cancellation", spy_track)
+    monkeypatch.setattr(_McpRuntime, "_hold_task", cancel_immediately)
+    app = FastAPI()
+    app.include_router(
+        create_mcp_router(
+            registry,
+            auth_validator=validator,
+            granted_scopes=lambda ctx: cast(dict[str, list[str]], ctx)["scopes"],
+            session_store=InMemorySessionStore(),
+        ),
+        prefix="/mcp",
+    )
+
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+        opened = await client.post("/mcp", json=init, headers=_BEARER)
+        headers = {
+            **_BEARER,
+            "Mcp-Session-Id": opened.headers["Mcp-Session-Id"],
+            "MCP-Protocol-Version": "2025-06-18",
+            "Accept": "text/event-stream",
+        }
+        body = {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "slow", "arguments": {}}}
+        await client.post("/mcp", json=body, headers=headers)
+
+    tracker = trackers[0]
+    assert tracker is not None
+    assert tracker._in_flight == set()  # ty: ignore[missing-attribute]

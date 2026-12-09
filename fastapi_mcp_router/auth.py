@@ -194,11 +194,12 @@ async def _check_authentication(
         Tuple of (api_key, bearer_token, auth_result) where:
         - api_key: Value from X-API-Key header or None
         - bearer_token: Token from Authorization Bearer header or None
-        - auth_result: The raw validator return value when a validator is
-          configured (truthy → authenticated; stored at
-          request.state.auth_context), or a bool when no validator is
-          configured (True if credentials are present on a direct loopback
-          request, False otherwise)
+        - auth_result: The raw validator return value (truthy means
+          authenticated and is stored at request.state.auth_context); False
+          when the validator raises HTTPException(401), whose detail and
+          headers are dropped in favour of the router's own challenge; or a
+          bool when no validator is configured (True if credentials are
+          present on a direct loopback request, False otherwise)
 
     Note:
         Non-constant-time string comparison for "bearer " prefix is acceptable.

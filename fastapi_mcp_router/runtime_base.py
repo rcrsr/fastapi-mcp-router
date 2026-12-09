@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import inspect
 import json
 import logging
 import secrets
@@ -433,7 +434,8 @@ class _RuntimeBase:
         resource_path = _resource_metadata_path(self.oauth_resource_metadata["resource"])
         self.resource_metadata_url = self.base_url.rstrip("/") + resource_path
         scopes_supported = self.oauth_resource_metadata.get("scopes_supported")
-        if isinstance(scopes_supported, list) and not scopes_supported:
+        is_sequence = isinstance(scopes_supported, Sequence) and not isinstance(scopes_supported, str | bytes)
+        if is_sequence and not scopes_supported:
             return
         if scopes_supported is not None:
             self.challenge_scope = " ".join(
@@ -584,6 +586,8 @@ class _RuntimeBase:
             raise ValueError("granted_scopes requires auth_validator")
         if granted_scopes is not None and not callable(granted_scopes):
             raise ValueError("granted_scopes must be callable")
+        if inspect.iscoroutinefunction(granted_scopes) or inspect.iscoroutinefunction(type(granted_scopes).__call__):
+            raise ValueError("granted_scopes must be a synchronous callable, not an async def")
         for tool in self.registry.get_raw_tools():
             problem = _tool_scopes_problem(tool.name, tool.scopes, granted_scopes is not None)
             if problem is not None:

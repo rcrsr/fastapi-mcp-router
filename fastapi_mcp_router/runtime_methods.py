@@ -3,7 +3,6 @@
 import asyncio
 import contextlib
 import inspect
-import json
 import logging
 from collections.abc import Awaitable, Callable, Collection, Generator
 from typing import cast
@@ -329,7 +328,7 @@ class _MethodsRuntime(_TasksRuntime):
         params: dict,
         request_id: object,
         excluded: Collection[str] | None,
-    ) -> Response | None:
+    ) -> tuple[Response, MCPError] | None:
         """Reject a tools/call whose caller lacks a scope the called tool declares.
 
         Applies only to a registered tool that tool_filter does not hide and that
@@ -342,8 +341,9 @@ class _MethodsRuntime(_TasksRuntime):
             excluded: Tool names tool_filter hid for this request, or None.
 
         Returns:
-            The 403 insufficient_scope response, a -32603 response for a scoped tool
-            with no scope reader, or None when the call may proceed.
+            The rejection response paired with the MCPError it encodes: the 403
+            insufficient_scope response, or a -32603 response for a scoped tool with
+            no scope reader; None when the call may proceed.
 
         Raises:
             TypeError: When the scope reader returns a str, bytes, or a non-str item.
@@ -356,7 +356,7 @@ class _MethodsRuntime(_TasksRuntime):
             if tool.name not in self._scope_warned:
                 self._scope_warned.add(tool.name)
                 logger.error("Tool %s declares scopes but granted_scopes is not set; pass granted_scopes", tool.name)
-            return json_rpc_error(request_id, -32603, "Internal error")
+            return json_rpc_error(request_id, -32603, "Internal error"), MCPError(-32603, "Internal error")
         values = self.granted_scopes(request.state.auth_context)
         if isinstance(values, str | bytes):
             raise TypeError("granted_scopes must return an iterable of scope strings")
@@ -366,7 +366,7 @@ class _MethodsRuntime(_TasksRuntime):
         if set(tool.scopes) <= set(granted):
             return None
         logger.info("Insufficient scope for tool %.80r", tool.name)
-        return self._insufficient_scope_response(request_id, tool.scopes)
+        return self._insufficient_scope_response(request_id, tool.scopes), MCPError(-32000, "Insufficient scope")
 
     def _record_failed_tools_call(self, params: dict, exc: Exception) -> None:
         """Emit the tools/call span for a call that failed before its handler ran.
@@ -409,10 +409,11 @@ class _MethodsRuntime(_TasksRuntime):
         except Exception as e:
             self._record_failed_tools_call(params, e)
             raise
-        if rejection is not None:
-            error = json.loads(bytes(rejection.body))["error"]
-            self._record_failed_tools_call(params, MCPError(error["code"], error["message"]))
-        return rejection
+        if rejection is None:
+            return None
+        response, error = rejection
+        self._record_failed_tools_call(params, error)
+        return response
 
     async def _handle_tools_call_method(self, call: _MethodCall) -> dict | Response:
         """Run tools/call inside its trace context and span, tracking cancellation in stateful mode."""
@@ -564,6 +565,26 @@ class _MethodsRuntime(_TasksRuntime):
         cancel_key = _cancel_key(active_session_id, request_id)
         self._progress_tracker.track_request(cancel_key)
         return cancel_key
+
+    def _clear_cancellation_when_done(
+        self, task: asyncio.Task[None], active_session_id: str | None, request_id: object
+    ) -> None:
+        """Clear a call's cancellation key when its task is cancelled.
+
+        A task cancelled before its first step never reaches the handler's finally, so a
+        key tracked ahead of it would leak. A task that ran has already cleared its key,
+        and clearing again could drop a fresh key if the client reused the request id.
+
+        Args:
+            task: The task running the call.
+            active_session_id: The session id, or None without a session.
+            request_id: JSON-RPC request id of the call.
+        """
+        tracker = self._progress_tracker
+        if tracker is None or active_session_id is None:
+            return
+        cancel_key = _cancel_key(active_session_id, request_id)
+        task.add_done_callback(lambda done: tracker.clear_cancellation(cancel_key) if done.cancelled() else None)
 
     def _message_sender(self, call: _MethodCall) -> MessageSender | None:
         """Return the sender for messages emitted during a stateful call, or None without a session.

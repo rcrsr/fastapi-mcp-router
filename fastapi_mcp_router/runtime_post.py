@@ -563,7 +563,9 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             stream,
             excluded_tools,
         )
-        self._hold_task(asyncio.ensure_future(self._run_streamed_tools_call(call, stream)))
+        run = asyncio.ensure_future(self._run_streamed_tools_call(call, stream))
+        self._hold_task(run)
+        self._clear_cancellation_when_done(run, active_session_id, request_id)
 
         def _close() -> None:
             stream.close()

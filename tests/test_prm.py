@@ -477,9 +477,9 @@ def test_401_challenge_carries_scope_from_scopes_supported(registry: MCPToolRegi
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("scopes_supported", [None, []])
+@pytest.mark.parametrize("scopes_supported", [None, [], ()])
 def test_401_challenge_omits_scope_without_scopes_supported(
-    registry: MCPToolRegistry, scopes_supported: list[str] | None
+    registry: MCPToolRegistry, scopes_supported: list[str] | tuple[()] | None
 ) -> None:
     """An absent or empty scopes_supported adds no scope parameter."""
     client = _challenge_app(registry, scopes_supported)
@@ -491,7 +491,7 @@ def test_401_challenge_omits_scope_without_scopes_supported(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("bad", ["a b", [""], ["a b"], [1], "mcp:read"])
+@pytest.mark.parametrize("bad", ["a b", [""], ["a b"], [1], "mcp:read", {"a"}])
 def test_create_router_rejects_invalid_scopes_supported(registry: MCPToolRegistry, bad: object) -> None:
     """An invalid scopes_supported entry raises ValueError at construction."""
     with pytest.raises(ValueError, match="scopes_supported"):
