@@ -140,7 +140,7 @@ mcp = MCPRouter(
 
 This section covers legacy stateful mode. When a `tools/call` POST sends `Accept: text/event-stream` and a session store is configured, progress, log, sampling, and elicitation messages for that request are delivered on the POST's own SSE stream, followed by the final response. A client disconnect does not cancel the tool; later messages go to the session queue and the dropped final response is logged.
 
-- A legacy `GET /mcp` stream, with a `session_store` or `session_callbacks`, counts toward `StatelessConfig.max_listen_streams_per_caller` (default 10, per worker); over the limit it returns HTTP 429 `too_many_streams`, and a store session is not extended.
+- A legacy `GET /mcp` stream, with a `session_store` or `session_callbacks`, counts toward `StatelessConfig.max_listen_streams_per_caller` (default 10, per worker); over the limit it returns HTTP 429 `too_many_streams`, and a store session is not extended. In callback mode a GET with an unknown session id at the cap gets 429, not 404, because the slot is checked before the session lookup.
 - JSON-mode POSTs (no `text/event-stream` in `Accept`) still use the session queue, so the client needs a GET stream to receive those messages.
 - Request correlation for sampling and elicitation replies is in-process only: the client's reply must reach the same worker that issued the request.
 - `2026-07-28` requests follow different rules; see [Rules on 2026-07-28 requests](tool-context.md#rules-on-2026-07-28-requests).

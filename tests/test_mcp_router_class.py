@@ -400,7 +400,7 @@ def test_listen_stream_cap_without_session_store_raises_value_error(cap: int | N
 
 @pytest.mark.unit
 @pytest.mark.parametrize("cap", [1, 10, None])
-def test_listen_stream_cap_with_session_callbacks_is_accepted(cap: int | None) -> None:
+def test_listen_stream_cap_with_session_callbacks_does_not_raise(cap: int | None) -> None:
     """Callback-mode GET streams are counted, so an explicit cap is valid with session callbacks."""
 
     async def stub_getter(session_id: str) -> None:
