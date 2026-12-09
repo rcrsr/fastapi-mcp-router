@@ -76,6 +76,8 @@ Provisional at 1.0 is the tasks extension:
 - `ToolContext.start_task()`
 - `task_support`
 
+The Provisional rule wins over the Redis data and wire behavior rules for the tasks extension. Task Redis keys, task record fields, and tasks wire behavior may change in a minor release. Each change is marked BREAKING.
+
 See [Tasks](tasks.md).
 
 ## Extension base classes

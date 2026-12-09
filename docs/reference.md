@@ -12,6 +12,7 @@ Reference for every public export of `fastapi_mcp_router`. These names are the p
 | Errors | [`MCPError`](#mcperror), [`ToolError`](#toolerror), [`TaskExistsError`](#taskexistserror) |
 | Session and task stores | [`SessionStore`](#sessionstore), [`InMemorySessionStore`](#inmemorysessionstore), [`RedisSessionStore`](#redissessionstore), [`Session`](#session), [`McpSessionData`](#mcpsessiondata), [`TaskStore`](#taskstore), [`InMemoryTaskStore`](#inmemorytaskstore), [`RedisTaskStore`](#redistaskstore), [`TaskRecord`](#taskrecord), [`TaskStatus`](#taskstatus) |
 | Callback types | [`AuthValidator`](#authvalidator), [`ToolFilter`](#toolfilter), [`ScopeReader`](#scopereader), [`EventSubscriber`](#eventsubscriber) |
+| Session callbacks | [`SessionCallbacks`](#sessioncallbacks) |
 | Pagination helpers | [`encode_cursor()`](#encode_cursor), [`paginate()`](#paginate) |
 | Test helpers | [`tool_call_request()`](#tool_call_request) |
 
