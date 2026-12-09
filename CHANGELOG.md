@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Documentation
 
 - **Protocol version floor:** The README and [Protocol](docs/protocol.md#protocol-version-negotiation) state that the lowest served version is `2025-03-26` and the `2024-11-05` HTTP+SSE transport is not served. ([#116](https://github.com/rcrsr/fastapi-mcp-router/pull/116))
+- **Conformance badge and published results:** The README shows an MCP conformance badge, and the `Conformance` workflow runs on every PR, every push to main, and weekly, publishing per-run scenario and check counts in its job summary. ([#PR](https://github.com/rcrsr/fastapi-mcp-router/pull/PR))
 
 ## [0.8.0] - 2026-12-08
 

@@ -1,6 +1,7 @@
 # fastapi-mcp-router
 
 [![CI](https://github.com/rcrsr/fastapi-mcp-router/actions/workflows/ci.yml/badge.svg)](https://github.com/rcrsr/fastapi-mcp-router/actions/workflows/ci.yml)
+[![MCP conformance](https://github.com/rcrsr/fastapi-mcp-router/actions/workflows/conformance.yml/badge.svg)](https://github.com/rcrsr/fastapi-mcp-router/actions/workflows/conformance.yml)
 [![PyPI version](https://img.shields.io/pypi/v/fastapi-mcp-router)](https://pypi.org/project/fastapi-mcp-router/)
 [![Python versions](https://img.shields.io/pypi/pyversions/fastapi-mcp-router)](https://pypi.org/project/fastapi-mcp-router/)
 [![License](https://img.shields.io/pypi/l/fastapi-mcp-router)](LICENSE)
@@ -12,7 +13,7 @@ Add MCP to the FastAPI app you already run. The MCP endpoint is an `APIRouter`: 
 - **It is an `APIRouter`, not a second app.** One `include_router()` call. No mounted sub-app, no lifespan wiring, no separate server process. Your middleware and route dependencies apply to MCP requests.
 - **FastAPI dependency injection works in tools.** Reuse the `Depends()` functions that already give your routes a database session or the current user. See [Dependencies](docs/tools.md#dependencies).
 - **Nothing new to install.** The only requirements are FastAPI and Pydantic, which your app already has. Redis and OpenTelemetry are opt-in extras.
-- **Current spec, verified.** Serves `2026-07-28` (stateless) down to `2025-03-26` from one endpoint. Passes every server scenario of the [official MCP conformance suite](https://github.com/modelcontextprotocol/conformance) for `2025-06-18`, `2025-11-25`, and `2026-07-28` with zero expected failures. Reproduce it with `bash conformance/run.sh`.
+- **Current spec, verified.** Serves `2026-07-28` (stateless) down to `2025-03-26` from one endpoint. Passes every server scenario of the [official MCP conformance suite](https://github.com/modelcontextprotocol/conformance) for `2025-06-18`, `2025-11-25`, and `2026-07-28` with zero expected failures. Each run's job summary on the [Conformance workflow](https://github.com/rcrsr/fastapi-mcp-router/actions/workflows/conformance.yml) shows the per-version scenario and check counts. Reproduce it with `bash conformance/run.sh`.
 - **Runs on AWS Lambda.** Stateless requests need no session and no sticky routing; wrap the app with Mangum. See [AWS Lambda](docs/operations.md#aws-lambda).
 - **Safe defaults.** `Origin` validation is on by default, sessions and tasks are bound to the caller that created them, only loopback clients connect without an `auth_validator`, POST bodies are capped at 4 MiB and sessions at 10,000, and unhandled exception text is logged instead of returned to clients.
 - **No lock-in.** Tools are regular async functions. Call them from tests, scripts, or other endpoints without MCP.
