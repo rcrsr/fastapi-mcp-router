@@ -86,7 +86,7 @@ All parameters are keyword-only.
 - `ValueError` if `granted_scopes` is given without `auth_validator`, or is not callable
 - `ValueError` if a tool registered on the router's registry declares `scopes` while `granted_scopes` is `None`
 - `ValueError` if `tasks` is given without the `TASKS_EXTENSION` key in `extensions`
-- `ValueError` if `stateless.max_listen_streams_per_caller` is explicitly set (any value) and `session_store` is `None`
+- `ValueError` if `stateless.max_listen_streams_per_caller` is explicitly set (any value) and both `session_store` and `session_callbacks` are `None`
 - `ValueError` if `extensions` is not a dict or `None`, a key is not a non-empty string, a value is not a dict, or the mapping is not JSON-serializable
 
 ### Methods
@@ -365,7 +365,7 @@ Frozen keyword-only dataclass grouping settings for stateless (`2026-07-28`) req
 |-------|------|---------|-------------|
 | `request_state_secret` | `str \| bytes \| None` | `None` | HMAC key (at least 32 bytes; `str` is UTF-8 encoded; reads back as immutable `bytes`) signing `requestState` for `2026-07-28` input-required results. `None` generates a random key per router and logs a warning on the first input-required result; set it for multi-worker and Lambda deployments |
 | `request_state_ttl_seconds` | `int` | `300` | Seconds a `requestState` stays valid. Tokens are signed, not encrypted (elicited content is readable by anyone who sees the token) and not single-use, so handlers must treat replayed answers as possibly stale |
-| `max_listen_streams_per_caller` | `int \| None` | `10` | Maximum open `subscriptions/listen` streams and legacy `GET /mcp` store streams per caller, counted together (anonymous callers share one count); `None` is unlimited. Over the limit a listen request fails with `-32000` at HTTP 429, and a legacy GET returns HTTP 429 with `{"error": "too_many_streams"}`. Callback-mode GET streams are not counted. Counted per process (per worker), not across workers. Requires `session_store` |
+| `max_listen_streams_per_caller` | `int \| None` | `10` | Maximum open `subscriptions/listen` streams and legacy `GET /mcp` streams (store-backed and callback-mode) per caller, counted together (anonymous callers share one count); `None` is unlimited. Over the limit a listen request fails with `-32000` at HTTP 429, and a legacy GET returns HTTP 429 with `{"error": "too_many_streams"}`. Counted per process (per worker), not across workers. Requires `session_store` or `session_callbacks` |
 
 **Raises** at construction:
 - `ValueError` if `request_state_secret` is shorter than 32 bytes

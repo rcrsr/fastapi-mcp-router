@@ -446,7 +446,8 @@ def create_mcp_router(
         ValueError: If extensions is not a dict or None, a key is not a
             non-empty string, a value is not a dict, or the mapping is not
             JSON-serializable.
-        ValueError: If stateless.max_listen_streams_per_caller is explicitly set and session_store is None.
+        ValueError: If stateless.max_listen_streams_per_caller is explicitly set and neither session_store nor
+            session_callbacks is given.
 
     Example:
         >>> from fastapi import FastAPI, HTTPException

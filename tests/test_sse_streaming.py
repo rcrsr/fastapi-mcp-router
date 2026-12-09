@@ -1021,3 +1021,122 @@ async def test_cleanup_response_runs_on_close_once_after_send_error() -> None:
     await response.body_iterator.aclose()
 
     assert closed == ["closed"]
+
+
+def _build_callback_app(stateless: StatelessConfig | None = None) -> FastAPI:
+    """Build a callback-mode app with legacy SSE on, accepting any Bearer token."""
+    sessions: dict[str, McpSessionData] = {}
+
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        return bearer_token is not None
+
+    async def getter(session_id: str) -> McpSessionData | None:
+        return sessions.get(session_id)
+
+    async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
+        session_id = str(uuid4())
+        sessions[session_id] = McpSessionData(
+            session_id=session_id,
+            oauth_client_id=oauth_client_id,
+            connection_id=connection_id,
+            last_event_id=0,
+            created_at=datetime.now(UTC),
+        )
+        return session_id
+
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def set_bearer_state(request: Request, call_next):
+        auth_header = request.headers.get("authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            request.state.oauth_client_id, request.state.connection_id = bearer_identity(auth_header)
+        return await call_next(request)
+
+    app.include_router(
+        create_mcp_router(
+            MCPToolRegistry(),
+            auth_validator=auth_validator,
+            session_callbacks=SessionCallbacks(getter, creator),
+            legacy_sse=True,
+            stateless=stateless or StatelessConfig(),
+        ),
+        prefix="/mcp",
+    )
+    return app
+
+
+def _open_callback_get(app: FastAPI) -> _OpenExchange:
+    return _OpenExchange(app, "GET", {"Authorization": "Bearer test-token"}, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_callback_stream_over_the_per_caller_cap_returns_429() -> None:
+    """A second callback-mode GET from the same caller at cap 1 is refused with the legacy error body."""
+    app = _build_callback_app(StatelessConfig(max_listen_streams_per_caller=1))
+    first = _open_callback_get(app)
+    await first.wait_started()
+
+    second = _open_callback_get(app)
+    await second.wait_started()
+    await second.wait_done()
+    await first.close()
+
+    assert first.status == 200
+    assert second.status == 429
+    assert json.loads(second.body) == {
+        "error": "too_many_streams",
+        "error_description": "Too many open streams for this caller",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_callback_stream_slot_is_freed_after_disconnect() -> None:
+    """Once the first callback-mode stream ends, the same caller can open another."""
+    app = _build_callback_app(StatelessConfig(max_listen_streams_per_caller=1))
+    first = _open_callback_get(app)
+    await first.wait_started()
+    await first.close()
+
+    second = _open_callback_get(app)
+    await second.wait_started()
+    await second.close()
+
+    assert second.status == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_callback_stream_unknown_session_releases_slot() -> None:
+    """A GET for an unknown session returns 404 and keeps no slot, so a later valid GET at cap 1 succeeds."""
+    app = _build_callback_app(StatelessConfig(max_listen_streams_per_caller=1))
+    missing = _OpenExchange(app, "GET", {"Authorization": "Bearer test-token", "Mcp-Session-Id": "nope"}, None)
+    await missing.wait_started()
+    await missing.wait_done()
+
+    valid = _open_callback_get(app)
+    await valid.wait_started()
+    await valid.close()
+
+    assert missing.status == 404
+    assert valid.status == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_callback_stream_default_cap_is_ten() -> None:
+    """With no explicit config the eleventh concurrent callback-mode stream from one caller gets 429."""
+    app = _build_callback_app()
+    streams = [_open_callback_get(app) for _ in range(10)]
+    for stream in streams:
+        await stream.wait_started()
+    extra = _open_callback_get(app)
+    await extra.wait_started()
+    await extra.wait_done()
+    for stream in streams:
+        await stream.close()
+
+    assert [stream.status for stream in streams] == [200] * 10
+    assert extra.status == 429
