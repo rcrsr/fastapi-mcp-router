@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Tool scopes:** `scopes=` on `MCPRouter.tool` and `MCPToolRegistry.tool` and the `granted_scopes` reader (`ScopeReader`) on `MCPRouter` and `create_mcp_router`. A `tools/call` by a caller missing a scope the tool declares returns HTTP 403 `-32000` with `data.requiredScopes` and `WWW-Authenticate: Bearer error="insufficient_scope"`, after `tool_filter` and before the handler. The library checks exact membership; expand hierarchies in the reader. See [Tool Scopes](docs/auth.md#tool-scopes). ([#115](https://github.com/rcrsr/fastapi-mcp-router/pull/115))
 - **401 `scope` parameter:** The 401 `WWW-Authenticate` challenge carries `scope` from `oauth_resource_metadata["scopes_supported"]` when it is non-empty, never from tool scopes. ([#115](https://github.com/rcrsr/fastapi-mcp-router/pull/115))
 - **Docs section "Using fastapi-oauth-server":** [docs/auth.md](docs/auth.md#using-fastapi-oauth-server) shows the three-argument `auth_validator` adapter, one shared `RESOURCE`, the audience check, omitting `offline_access` from `scopes_supported`, and how a verifier outage surfaces. ([#114](https://github.com/rcrsr/fastapi-mcp-router/pull/114))
-- **`SessionStore.add_subscription()` and `remove_subscription()`, `SubscriptionResult`:** Non-abstract methods that change one subscription of a session without a caller-side read-modify-write; the defaults use `get()` and `update()`, so existing custom stores keep working. Override them with an atomic step when the store is shared across workers. See [SessionStore](docs/reference.md#sessionstore). ([#PR](https://github.com/rcrsr/fastapi-mcp-router/pull/PR))
+- **`SessionStore.add_subscription()` and `remove_subscription()`, `SubscriptionResult`:** Non-abstract methods that change one subscription of a session without a caller-side read-modify-write; the defaults use `get()` and `update()`, so existing custom stores keep working. Override them with an atomic step when the store is shared across workers. See [SessionStore](docs/reference.md#sessionstore). ([#117](https://github.com/rcrsr/fastapi-mcp-router/pull/117))
 
 ### Changed
 
@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Concurrent `resources/subscribe` on Redis:** Two simultaneous subscribes or unsubscribes on one session no longer lose a uri (the last writer used to win), and the 100-subscription limit can no longer be overshot. `RedisSessionStore` now applies each change with a compare-and-set Lua script that retries on contention; `resources/subscribe` on an already-subscribed uri at the limit now succeeds. ([#PR](https://github.com/rcrsr/fastapi-mcp-router/pull/PR))
+- **Concurrent `resources/subscribe` on Redis:** Two simultaneous subscribes or unsubscribes on one session no longer lose a uri (the last writer used to win), and the 100-subscription limit can no longer be overshot. `RedisSessionStore` now applies each change with a compare-and-set Lua script that retries on contention; `resources/subscribe` on an already-subscribed uri at the limit now succeeds. ([#117](https://github.com/rcrsr/fastapi-mcp-router/pull/117))
 
 ### Documentation
 
