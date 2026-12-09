@@ -721,7 +721,8 @@ class _MethodsRuntime(_TasksRuntime):
         """Remove a resource uri from the session's subscriptions."""
         logger.info("Handling resources/unsubscribe request")
         store, session, uri = await self._subscription_session(call)
-        await store.remove_subscription(session.session_id, uri)
+        if not await store.remove_subscription(session.session_id, uri):
+            raise MCPError(-32602, "Session not found")
         return {}
 
     async def _handle_ping(self, call: _MethodCall) -> dict | Response:

@@ -1179,7 +1179,7 @@ async SessionStore.find_subscribers(uri: str) -> list[str]
 | `create` | Creates session with UUID4 id and UTC timestamps. Raises `MCPError` when the session cannot be created: `-32000` ("Too many active sessions") from either built-in store at its `max_sessions` cap, `-32603` from a `RedisSessionStore` failure, including a Redis client or ACL user that rejects the sorted-set commands the cap uses |
 | `get` | Returns session or `None` if expired/absent; returns it with `last_activity` set to now. `RedisSessionStore` refreshes only the TTL (and index and owner entries) and does not rewrite the stored value |
 | `peek` | Returns session or `None` like `get` without updating `last_activity` or the TTL. Abstract: implement it as a read-only lookup. The router uses it before the owner check so a non-owner cannot keep another caller's session alive |
-| `update` | Persists changes to an existing session. A built-in store with a per-caller limit raises `MCPError` `-32000` here when the owner is at the limit; this can occur only when `update()` stores an unbound session: its first `update()` after `create()`, or one that was deleted or expired after the request read it (for example `resources/subscribe` racing a `DELETE`) |
+| `update` | Persists changes to an existing session. A built-in store with a per-caller limit raises `MCPError` `-32000` here when the owner is at the limit; this can occur only when `update()` stores an unbound session: its first `update()` after `create()`, or one that was deleted or expired after the request read it (for example, with `InMemorySessionStore` or a store using the default `add_subscription()`, `resources/subscribe` racing a `DELETE`; `RedisSessionStore` does not call `update()` there) |
 | `delete` | Removes a session |
 | `enqueue_message` | Appends to queue (max 1000; silently drops if full) |
 | `dequeue_messages` | Returns all messages and clears queue atomically |
@@ -1200,7 +1200,7 @@ async SessionStore.remove_subscription(session_id: str, uri: str) -> bool
 | `add_subscription` | Adds `uri` unless the session already holds `max_subscriptions`. Returns `SubscriptionResult`; the router answers `LIMIT_REACHED` with `-32602` "Subscription limit exceeded (max 100)" |
 | `remove_subscription` | Removes `uri`. Returns `False` when the session is absent or expired, `True` otherwise, including when `uri` was not subscribed |
 
-`RedisSessionStore` overrides both with a compare-and-set Lua script on the session key, retrying when another writer changed the record first, and refreshes the key TTL. `InMemorySessionStore` uses the defaults, which are safe in one event loop. The Redis override makes at most 20 attempts, yielding to the event loop between them, then raises `MCPError(-32603)`. It does not refresh the session index or owner entries, so a direct caller should call `get()` first, as the router does. `resources/unsubscribe` is idempotent: it returns `{}` for a uri that is not subscribed and when the session vanishes mid-call.
+`RedisSessionStore` overrides both with a compare-and-set Lua script on the session key, retrying when another writer changed the record first, and refreshes the key TTL. `InMemorySessionStore` uses the defaults, which are safe in one event loop. The Redis override makes at most 20 attempts, sleeping a short randomized backoff (growing per attempt, capped at 10 ms) between them, then raises `MCPError(-32603)`. It does not refresh the session index or owner entries, so a direct caller should call `get()` first, as the router does. `resources/unsubscribe` is idempotent for a uri that is not subscribed (it returns `{}`), but like `resources/subscribe` it returns `-32602` "Session not found" when the session vanishes mid-call.
 
 ### SubscriptionResult
 
@@ -1255,7 +1255,7 @@ session = await store.create("2025-11-25", {}, {})
 live_ids = await store.list_sessions()
 assert session.session_id in live_ids
 
-await store.update(session)  # session.subscriptions mutated elsewhere via resources/subscribe
+await store.update(session)  # with InMemorySessionStore, session.subscriptions is mutated via resources/subscribe
 subscribers = await store.find_subscribers("file:///data/report.txt")
 ```
 

@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import random
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -81,6 +82,8 @@ return 0
 """
 _SUBSCRIPTIONS_MAX = 100
 _SUBSCRIPTION_CAS_ATTEMPTS = 20
+_SUBSCRIPTION_CAS_BACKOFF_STEP_SECONDS = 0.001
+_SUBSCRIPTION_CAS_BACKOFF_MAX_SECONDS = 0.01
 _SCAN_MGET_CHUNK_SIZE = 500
 
 
@@ -1137,8 +1140,8 @@ class RedisSessionStore(SessionStore):
     ) -> SubscriptionResult | _Unchanged:
         """Edit the stored subscription list with an atomic compare-and-set, retrying on contention.
 
-        Makes at most ``_SUBSCRIPTION_CAS_ATTEMPTS`` (20) attempts, yielding to the event loop
-        between them, then raises.
+        Makes at most ``_SUBSCRIPTION_CAS_ATTEMPTS`` (20) attempts, sleeping a randomized
+        backoff (up to 1 ms times the attempt number, capped at 10 ms) between them, then raises.
 
         Args:
             session_id: UUID4 string identifying the session.
@@ -1152,7 +1155,7 @@ class RedisSessionStore(SessionStore):
             MCPError: -32603 if Redis fails or the record keeps changing under the retries.
         """
         try:
-            for _ in range(_SUBSCRIPTION_CAS_ATTEMPTS):
+            for attempt in range(1, _SUBSCRIPTION_CAS_ATTEMPTS + 1):
                 raw = await self._redis.get(self._session_key(session_id))
                 if raw is None:
                     return SubscriptionResult.SESSION_NOT_FOUND
@@ -1166,7 +1169,8 @@ class RedisSessionStore(SessionStore):
                 record["last_activity"] = datetime.now(UTC).isoformat()
                 if await self._swap_record(session_id, text, record):
                     return SubscriptionResult.ADDED
-                await asyncio.sleep(0)
+                backoff = min(_SUBSCRIPTION_CAS_BACKOFF_STEP_SECONDS * attempt, _SUBSCRIPTION_CAS_BACKOFF_MAX_SECONDS)
+                await asyncio.sleep(random.uniform(0, backoff))
         except Exception as e:
             raise _redis_error("updating subscriptions", e) from e
         raise _redis_error("updating subscriptions", RuntimeError("session record kept changing"))
@@ -1202,7 +1206,8 @@ class RedisSessionStore(SessionStore):
             return None
 
         result = await self._edit_subscriptions(session_id, edit)
-        return result if isinstance(result, SubscriptionResult) else SubscriptionResult.ALREADY_SUBSCRIBED
+        assert isinstance(result, SubscriptionResult)  # edit never returns _UNCHANGED
+        return result
 
     async def remove_subscription(self, session_id: str, uri: str) -> bool:
         """Remove a resource URI atomically, keeping concurrent subscription changes.

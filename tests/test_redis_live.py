@@ -16,7 +16,14 @@ import pytest_asyncio
 import redis.asyncio as aioredis
 from redis.exceptions import ResponseError
 
-from fastapi_mcp_router import MCPError, RedisSessionStore, RedisTaskStore, TaskExistsError, TaskRecord
+from fastapi_mcp_router import (
+    MCPError,
+    RedisSessionStore,
+    RedisTaskStore,
+    SubscriptionResult,
+    TaskExistsError,
+    TaskRecord,
+)
 from fastapi_mcp_router.session_store import _QUEUE_MAX
 
 pytestmark = pytest.mark.redis_live
@@ -25,6 +32,7 @@ TS = "2026-01-01T00:00:00.000Z"
 FLUSH_DB = 15
 ACL_USER = "mcp-noscript"
 ACL_PASSWORD = "pw"
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 def make_record(task_id: str, owner: str | None = "alice", lifetime: float = 3600) -> TaskRecord:
@@ -38,11 +46,14 @@ def make_record(task_id: str, owner: str | None = "alice", lifetime: float = 360
 
 
 def live_redis_url() -> str:
-    """Return REDIS_URL, failing the test unless it names the dedicated database that tests may flush."""
+    """Return REDIS_URL, failing the test unless it names a loopback host and the database that tests may flush."""
     url = os.environ.get("REDIS_URL")
     if not url:
         pytest.fail("REDIS_URL is not set; point it at a dedicated Redis database, e.g. redis://localhost:6379/15")
-    db = urlparse(url).path.lstrip("/")
+    parsed = urlparse(url)
+    if parsed.hostname not in LOOPBACK_HOSTS:
+        pytest.fail(f"REDIS_URL must name a loopback host (got {parsed.hostname!r}): tests flush the database")
+    db = parsed.path.lstrip("/")
     if db != str(FLUSH_DB):
         pytest.fail(f"REDIS_URL must select database {FLUSH_DB} (got {db or 'the default'!r}): tests flush it")
     return url
@@ -329,7 +340,62 @@ async def test_task_every_key_carries_a_ttl(client: aioredis.Redis, task_store: 
     assert 3600 < await client.ttl("mcp:task:t1") <= 3660
 
 
+@pytest.mark.asyncio
+async def test_session_concurrent_subscribes_keep_every_uri(session_store: RedisSessionStore) -> None:
+    session = await session_store.create("2025-11-25", {}, {})
+    uris = [f"file:///doc-{i}" for i in range(10)]
+
+    results = await asyncio.gather(*(session_store.add_subscription(session.session_id, uri) for uri in uris))
+
+    assert results == [SubscriptionResult.ADDED] * 10
+    stored = await session_store.get(session.session_id)
+    assert stored is not None
+    assert stored.subscriptions == set(uris)
+
+
+@pytest.mark.asyncio
+async def test_session_concurrent_subscribes_enforce_cap(session_store: RedisSessionStore) -> None:
+    session = await session_store.create("2025-11-25", {}, {})
+
+    results = await asyncio.gather(
+        *(session_store.add_subscription(session.session_id, f"file:///doc-{i}", 5) for i in range(10))
+    )
+
+    assert results.count(SubscriptionResult.ADDED) == 5
+    assert results.count(SubscriptionResult.LIMIT_REACHED) == 5
+    stored = await session_store.get(session.session_id)
+    assert stored is not None
+    assert len(stored.subscriptions) == 5
+
+
+@pytest.mark.asyncio
+async def test_session_subscribe_refreshes_ttl(client: aioredis.Redis, session_store: RedisSessionStore) -> None:
+    session = await session_store.create("2025-11-25", {}, {})
+    key = f"mcp:session:{session.session_id}"
+    await client.expire(key, 5)
+
+    result = await session_store.add_subscription(session.session_id, "file:///doc")
+
+    assert result is SubscriptionResult.ADDED
+    assert await client.ttl(key) > 5
+
+
 # ACL denying @scripting
+
+
+@pytest.mark.asyncio
+async def test_session_subscribe_denied_scripting_raises_sanitized_error(noscript_client: aioredis.Redis) -> None:
+    store = RedisSessionStore(noscript_client)
+    session = await store.create("2025-11-25", {}, {})
+
+    with pytest.raises(MCPError) as exc_info:
+        await store.add_subscription(session.session_id, "file:///doc")
+
+    assert exc_info.value.code == -32603
+    host = urlparse(live_redis_url()).hostname or "localhost"
+    assert host not in exc_info.value.message
+    assert "NOPERM" not in exc_info.value.message
+    assert "Redis error updating subscriptions" in exc_info.value.message
 
 
 @pytest.mark.asyncio

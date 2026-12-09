@@ -724,16 +724,14 @@ class StatelessConfig:
             (default 300). Tokens are signed, not encrypted, and not single-use,
             so a token can be replayed until it expires.
         max_listen_streams_per_caller: Maximum concurrently open
-            subscriptions/listen streams and legacy GET session_store streams
-            per caller, counted together (default 10); None means
-            unlimited. Anonymous callers share one count. Over the limit a
-            listen request fails with -32000 at HTTP 429 and a legacy GET
-            returns 429 too_many_streams. Callback-mode GET streams are not
-            counted. The count is per process
-            (per worker), not shared across workers. Takes effect only with a
-            session_store; setting it explicitly (any value, including
-            the default or None) without one makes create_mcp_router raise
-            ValueError.
+            subscriptions/listen streams and legacy GET streams (store-backed
+            and callback-mode) per caller, counted together (default 10); None
+            means unlimited. Anonymous callers share one count. Over the limit
+            a listen request fails with -32000 at HTTP 429 and a legacy GET
+            returns 429 too_many_streams. The count is per process
+            (per worker), not shared across workers. Setting it explicitly (any
+            value, including the default or None) without a session_store or
+            session_callbacks makes create_mcp_router raise ValueError.
 
     Raises:
         ValueError: If the secret is not str, bytes, bytearray, or None, or is

@@ -16,7 +16,10 @@ def scenario_name(directory: str) -> str:
 
 
 def collect(results: Path) -> tuple[dict[str, tuple[int, Counter[str]]], list[tuple[str, str]]]:
-    """Read every checks.json under results.
+    """Read every scenario's checks.json under results.
+
+    A scenario directory with no checks.json, or one that is not valid JSON, counts as a
+    scenario and as failed.
 
     Returns:
         Per-run (scenario count, status counts) and (run, scenario) pairs with a failed check.
@@ -26,13 +29,17 @@ def collect(results: Path) -> tuple[dict[str, tuple[int, Counter[str]]], list[tu
     for run_dir in sorted(p for p in results.iterdir() if p.is_dir()):
         scenarios = 0
         counts: Counter[str] = Counter()
-        for checks_file in sorted(run_dir.glob("*/checks.json")):
-            checks = json.loads(checks_file.read_text())
-            statuses = [check.get("status") for check in checks]
+        for scenario_dir in sorted(p for p in run_dir.iterdir() if p.is_dir()):
             scenarios += 1
+            try:
+                checks = json.loads((scenario_dir / "checks.json").read_text())
+            except (FileNotFoundError, json.JSONDecodeError):
+                failed.append((run_dir.name, scenario_name(scenario_dir.name)))
+                continue
+            statuses = [check.get("status") for check in checks]
             counts.update(statuses)
             if "FAILURE" in statuses:
-                failed.append((run_dir.name, scenario_name(checks_file.parent.name)))
+                failed.append((run_dir.name, scenario_name(scenario_dir.name)))
         if scenarios:
             runs[run_dir.name] = (scenarios, counts)
     return runs, failed

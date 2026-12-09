@@ -87,3 +87,34 @@ def test_scenario_name_keeps_digits_in_name(summary: ModuleType) -> None:
     name = summary.scenario_name("server-json-schema-2020-12-2026-12-09T17-22-12-551Z")
 
     assert name == "json-schema-2020-12"
+
+
+@pytest.mark.unit
+def test_main_reports_scenario_without_checks_file_as_failed(
+    summary: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write(tmp_path, "2025-11-25", "server-a-2026-12-09T17-22-10-145Z", ["SUCCESS"])
+    (tmp_path / "2025-11-25" / "server-b-2026-12-09T17-22-10-146Z").mkdir()
+
+    code = summary.main([str(tmp_path)])
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "| 2025-11-25 | 2 | 1 | 0 | 0 | 0 |" in out
+    assert "- 2025-11-25: b" in out
+
+
+@pytest.mark.unit
+def test_main_reports_malformed_checks_file_as_failed(
+    summary: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = tmp_path / "2025-11-25" / "server-a-2026-12-09T17-22-10-145Z"
+    directory.mkdir(parents=True)
+    (directory / "checks.json").write_text("{not json")
+
+    code = summary.main([str(tmp_path)])
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "| 2025-11-25 | 1 | 0 | 0 | 0 | 0 |" in out
+    assert "- 2025-11-25: a" in out

@@ -44,6 +44,4 @@ The tasks extension (`io.modelcontextprotocol/tasks`) is a separate hard gate in
 
 A second check in the same run is a tripwire for #44: `tasks-status-notifications` must still report `SKIPPED`. The runner skips it until its harness moves to `subscriptions/listen`. When a runner bump makes it run checks, or the scenario disappears, `run.sh` exits 1. Review the new results, baseline any gaps, then delete `check_status_notifications_skipped`.
 
-CI runs this in the `conformance` job, one matrix entry per spec revision plus one for the 2026-07-28 requirements run. The `pre-push` lefthook gate runs it too.
-
-CI runs the suite in the `Conformance` workflow on every PR, every push to main, and weekly, and publishes the per-run table in the job summary.
+CI runs the suite in the `Conformance` workflow (`.github/workflows/conformance.yml`) on every PR, every push to main, and weekly, with one matrix entry per spec revision plus one for the 2026-07-28 requirements run, and publishes the per-run table in the job summary. The `pre-push` lefthook gate runs it too.

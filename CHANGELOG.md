@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Concurrent `resources/subscribe` on Redis:** Two simultaneous subscribes or unsubscribes on one session no longer lose a uri (the last writer used to win), and the 100-subscription limit can no longer be overshot. `RedisSessionStore` now applies each change with a compare-and-set Lua script that retries on contention; `resources/subscribe` on an already-subscribed uri at the limit now succeeds. ([#122](https://github.com/rcrsr/fastapi-mcp-router/pull/122))
 
+- **`resources/unsubscribe` on a vanished session:** It now returns `-32602` "Session not found" when the session is gone, as `resources/subscribe` does, instead of `{}`. Unsubscribing a uri that was not subscribed still returns `{}`. A custom `remove_subscription` override must return `True` unless the session is absent. ([#122](https://github.com/rcrsr/fastapi-mcp-router/pull/122))
+
 ### Documentation
 
 - **Stability page:** [Stability](docs/stability.md) states the public API, deprecation policy, protocol version, Redis data, default, Python version, and provisional-feature rules that apply from 1.0, and marks the tasks extension Provisional. `SamplingManager` and `MCPLoggingHandler` are no longer documented as public; tools sample with `ToolContext.sample()`. Annotation-based `SamplingManager` injection still works but is undocumented and not covered by the stability promise. ([#122](https://github.com/rcrsr/fastapi-mcp-router/pull/122))

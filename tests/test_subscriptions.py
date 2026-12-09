@@ -240,6 +240,33 @@ async def test_unsubscribe_nonsubscribed_uri_is_noop() -> None:
     assert body["result"] == {}
 
 
+class _VanishingSessionStore(InMemorySessionStore):
+    """Store whose session disappears between the router's lookup and the unsubscribe."""
+
+    async def remove_subscription(self, session_id: str, uri: str) -> bool:
+        return False
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_unsubscribe_vanished_session_returns_session_not_found() -> None:
+    app = _make_stateful_app(_VanishingSessionStore())
+
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        session_id = await _initialize_session(client)
+
+        resp = await client.post(
+            "/mcp",
+            json=_rpc("resources/unsubscribe", {"uri": "file:///doc.txt"}),
+            headers={**_HEADERS, "Mcp-Session-Id": session_id},
+        )
+
+    body = resp.json()
+    assert body["error"]["code"] == -32602
+    assert body["error"]["message"] == "Session not found"
+
+
 # ---------------------------------------------------------------------------
 # AC-48/AC-78/EC-15: (Un)subscribe without stateful mode → MCPError -32601
 # ---------------------------------------------------------------------------
