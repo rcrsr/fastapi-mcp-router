@@ -6,7 +6,8 @@ in-memory store, and RedisSessionStore under concurrent subscribes.
 
 import asyncio
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from types import TracebackType
 from unittest.mock import patch
 
 import fakeredis
@@ -119,6 +120,107 @@ async def test_add_subscription_in_memory_store_enforces_cap():
     results = [await store.add_subscription(session.session_id, f"file:///{n}", 2) for n in range(3)]
 
     assert results == [SubscriptionResult.ADDED, SubscriptionResult.ADDED, SubscriptionResult.LIMIT_REACHED]
+
+
+class _DeleteAfterFirstCriticalSection(asyncio.Lock):
+    """Lock that removes one session when its first holder leaves, as a concurrent DELETE would."""
+
+    def __init__(self, store: InMemorySessionStore, session_id: str) -> None:
+        super().__init__()
+        self._store = store
+        self._session_id = session_id
+        self._fired = False
+
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+    ) -> None:
+        await super().__aexit__(exc_type, exc, tb)
+        if not self._fired:
+            self._fired = True
+            self._store._sessions.pop(self._session_id, None)
+            self._store._unbind(self._session_id)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_add_subscription_in_memory_store_does_not_revive_session_deleted_after_first_lock_hold():
+    store = InMemorySessionStore()
+    session = await store.create("2025-11-25", {}, {})
+    store._lock = _DeleteAfterFirstCriticalSection(store, session.session_id)
+
+    await store.add_subscription(session.session_id, "file:///a", 2)
+
+    assert await store.peek(session.session_id) is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_add_subscription_in_memory_store_reports_already_subscribed_before_limit():
+    store = InMemorySessionStore()
+    session = await store.create("2025-11-25", {}, {})
+    await store.add_subscription(session.session_id, "file:///a", 1)
+
+    result = await store.add_subscription(session.session_id, "file:///a", 1)
+
+    assert result is SubscriptionResult.ALREADY_SUBSCRIBED
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_remove_subscription_in_memory_store_does_not_revive_session_deleted_after_first_lock_hold():
+    store = InMemorySessionStore()
+    session = await store.create("2025-11-25", {}, {})
+    await store.add_subscription(session.session_id, "file:///a", 2)
+    store._lock = _DeleteAfterFirstCriticalSection(store, session.session_id)
+
+    await store.remove_subscription(session.session_id, "file:///a")
+
+    assert await store.peek(session.session_id) is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_add_subscription_in_memory_store_expired_session_is_not_found_and_unbound():
+    store = InMemorySessionStore(ttl_seconds=60)
+    session = await store.create("2025-11-25", {}, {})
+    await store.update(session)
+    session.last_activity = datetime.now(UTC) - timedelta(seconds=120)
+
+    result = await store.add_subscription(session.session_id, "file:///a", 2)
+
+    assert result is SubscriptionResult.SESSION_NOT_FOUND
+    assert await store.peek(session.session_id) is None
+    assert session.session_id not in store._bound
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_remove_subscription_in_memory_store_expired_session_is_not_found_and_unbound():
+    store = InMemorySessionStore(ttl_seconds=60)
+    session = await store.create("2025-11-25", {}, {})
+    await store.update(session)
+    session.last_activity = datetime.now(UTC) - timedelta(seconds=120)
+
+    removed = await store.remove_subscription(session.session_id, "file:///a")
+
+    assert removed is False
+    assert await store.peek(session.session_id) is None
+    assert session.session_id not in store._bound
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_remove_subscription_in_memory_store_removes_uri_and_tolerates_absent_uri():
+    store = InMemorySessionStore()
+    session = await store.create("2025-11-25", {}, {})
+    await store.add_subscription(session.session_id, "file:///a", 2)
+
+    removed = await store.remove_subscription(session.session_id, "file:///a")
+    absent_uri = await store.remove_subscription(session.session_id, "file:///a")
+
+    assert removed is True
+    assert absent_uri is True
+    assert session.subscriptions == set()
 
 
 @pytest.mark.unit

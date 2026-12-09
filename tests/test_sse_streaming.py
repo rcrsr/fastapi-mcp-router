@@ -1029,6 +1029,7 @@ def _build_callback_app(
     sessions: dict[str, McpSessionData] | None = None,
     faults: list[Exception] | None = None,
     getter_faults: list[Exception] | None = None,
+    getter_calls: list[str] | None = None,
 ) -> FastAPI:
     """Build a callback-mode app with legacy SSE on, accepting any Bearer token.
 
@@ -1037,6 +1038,7 @@ def _build_callback_app(
         sessions: Backing dict the callbacks use, so a test can inspect it.
         faults: Exceptions the creator raises, one per call, before it creates anything.
         getter_faults: Exceptions the getter raises, one per call, before it looks up anything.
+        getter_calls: Receives the session id of every getter call, so a test can assert none happened.
 
     Returns:
         The app. A request with an ``X-No-Identity`` header gets no identity on request.state.
@@ -1047,6 +1049,8 @@ def _build_callback_app(
         return bearer_token is not None
 
     async def getter(session_id: str) -> McpSessionData | None:
+        if getter_calls is not None:
+            getter_calls.append(session_id)
         if getter_faults:
             raise getter_faults.pop(0)
         return sessions.get(session_id)
@@ -1216,16 +1220,27 @@ async def test_callback_stream_releases_slot_when_no_identity_returns_401() -> N
 async def test_callback_stream_over_the_cap_creates_no_session() -> None:
     """A GET refused at the cap neither looks up nor creates a session."""
     sessions: dict[str, McpSessionData] = {}
-    app = _build_callback_app(StatelessConfig(max_listen_streams_per_caller=1), sessions=sessions)
+    getter_calls: list[str] = []
+    app = _build_callback_app(
+        StatelessConfig(max_listen_streams_per_caller=1), sessions=sessions, getter_calls=getter_calls
+    )
     first = _open_callback_get(app)
     await first.wait_started()
     sessions_after_first = dict(sessions)
+    getter_calls_after_first = list(getter_calls)
 
     refused = _open_callback_get(app)
     await refused.wait_started()
     await refused.wait_done()
+    refused_with_session = _OpenExchange(
+        app, "GET", {"Authorization": "Bearer test-token", "Mcp-Session-Id": next(iter(sessions_after_first))}, None
+    )
+    await refused_with_session.wait_started()
+    await refused_with_session.wait_done()
     await first.close()
 
     assert refused.status == 429
+    assert refused_with_session.status == 429
     assert len(sessions_after_first) == 1
+    assert getter_calls == getter_calls_after_first
     assert sessions == sessions_after_first

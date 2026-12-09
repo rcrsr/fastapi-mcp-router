@@ -388,8 +388,8 @@ def test_task_config_cap_without_the_tasks_extension_raises_value_error() -> Non
 @pytest.mark.unit
 @pytest.mark.parametrize("cap", [1, 10, None])
 @pytest.mark.parametrize("entry_point", ["router_class", "factory"])
-def test_listen_stream_cap_without_session_store_raises_value_error(cap: int | None, entry_point: str) -> None:
-    """An explicitly set listen-stream cap, even 10 or None, is rejected without a session store."""
+def test_listen_stream_cap_without_store_or_callbacks_raises_value_error(cap: int | None, entry_point: str) -> None:
+    """An explicit listen-stream cap, even 10 or None, is rejected without a session store or callbacks."""
     stateless = StatelessConfig(max_listen_streams_per_caller=cap)
     with pytest.raises(ValueError, match="max_listen_streams_per_caller requires session_store or session_callbacks"):
         if entry_point == "router_class":
@@ -401,7 +401,7 @@ def test_listen_stream_cap_without_session_store_raises_value_error(cap: int | N
 @pytest.mark.unit
 @pytest.mark.parametrize("cap", [1, 10, None])
 def test_listen_stream_cap_with_session_callbacks_does_not_raise(cap: int | None) -> None:
-    """Callback-mode GET streams are counted, so an explicit cap is valid with session callbacks."""
+    """Callback-mode GET streams are counted, so an explicit cap is valid and the GET stream route is built."""
 
     async def stub_getter(session_id: str) -> None:
         return None
@@ -411,10 +411,11 @@ def test_listen_stream_cap_with_session_callbacks_does_not_raise(cap: int | None
 
     router = MCPRouter(
         session_callbacks=SessionCallbacks(stub_getter, stub_creator),
+        legacy_sse=True,
         stateless=StatelessConfig(max_listen_streams_per_caller=cap),
     )
 
-    assert router is not None
+    assert any("GET" in getattr(route, "methods", ()) for route in router.routes)
 
 
 @pytest.mark.unit

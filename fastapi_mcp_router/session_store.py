@@ -679,6 +679,70 @@ class InMemorySessionStore(SessionStore):
             self._bound[session.session_id] = session.owner
             self._bound_by_owner.setdefault(session.owner, set()).add(session.session_id)
 
+    def _live_session(self, session_id: str) -> Session | None:
+        """Return the live session, removing it when expired.
+
+        Caller must hold the lock.
+
+        Args:
+            session_id: UUID4 string identifying the session.
+
+        Returns:
+            The session, or None when absent or expired.
+        """
+        session = self._sessions.get(session_id)
+        if session is None:
+            return None
+        if datetime.now(UTC) - session.last_activity > timedelta(seconds=self.ttl_seconds):
+            del self._sessions[session_id]
+            self._unbind(session_id)
+            return None
+        return session
+
+    async def add_subscription(
+        self, session_id: str, uri: str, max_subscriptions: int = _SUBSCRIPTIONS_MAX
+    ) -> SubscriptionResult:
+        """Add a resource URI under the store lock, never reviving a deleted or expired session.
+
+        Args:
+            session_id: UUID4 string identifying the session.
+            uri: Resource URI to subscribe to.
+            max_subscriptions: Largest number of subscriptions a session may hold.
+
+        Returns:
+            ADDED, ALREADY_SUBSCRIBED, LIMIT_REACHED, or SESSION_NOT_FOUND.
+        """
+        async with self._lock:
+            session = self._live_session(session_id)
+            if session is None:
+                return SubscriptionResult.SESSION_NOT_FOUND
+            if uri in session.subscriptions:
+                return SubscriptionResult.ALREADY_SUBSCRIBED
+            if len(session.subscriptions) >= max_subscriptions:
+                return SubscriptionResult.LIMIT_REACHED
+            session.subscriptions.add(uri)
+            session.last_activity = datetime.now(UTC)
+            return SubscriptionResult.ADDED
+
+    async def remove_subscription(self, session_id: str, uri: str) -> bool:
+        """Remove a resource URI under the store lock, never reviving a deleted or expired session.
+
+        Args:
+            session_id: UUID4 string identifying the session.
+            uri: Resource URI to unsubscribe from.
+
+        Returns:
+            False when the session is absent or expired, True otherwise (including when
+            the uri was not subscribed).
+        """
+        async with self._lock:
+            session = self._live_session(session_id)
+            if session is None:
+                return False
+            session.subscriptions.discard(uri)
+            session.last_activity = datetime.now(UTC)
+            return True
+
     def _bound_count(self, session: Session, now: datetime) -> int:
         """Count the live bound sessions, other than ``session``, with its owner.
 

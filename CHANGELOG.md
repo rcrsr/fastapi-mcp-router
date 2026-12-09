@@ -28,8 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Concurrent `resources/subscribe` on Redis:** Two simultaneous subscribes or unsubscribes on one session no longer lose a uri (the last writer used to win), and the 100-subscription limit can no longer be overshot. `RedisSessionStore` now applies each change with a compare-and-set Lua script that retries on contention; `resources/subscribe` on an already-subscribed uri at the limit now succeeds. ([#122](https://github.com/rcrsr/fastapi-mcp-router/pull/122))
-
 - **`resources/unsubscribe` on a vanished session:** It now returns `-32602` "Session not found" when the session is gone, as `resources/subscribe` does, instead of `{}`. Unsubscribing a uri that was not subscribed still returns `{}`. A custom `remove_subscription` override must return `True` unless the session is absent. ([#122](https://github.com/rcrsr/fastapi-mcp-router/pull/122))
+- **`InMemorySessionStore` subscriptions no longer revive a deleted session:** `resources/subscribe` and `resources/unsubscribe` racing a `DELETE` or expiry used to re-store the session; the store now edits under its lock and returns `SESSION_NOT_FOUND` (subscribe) or `False` (unsubscribe), as `RedisSessionStore` does. ([#122](https://github.com/rcrsr/fastapi-mcp-router/pull/122))
 
 ### Documentation
 

@@ -118,3 +118,16 @@ def test_main_reports_malformed_checks_file_as_failed(
     assert code == 0
     assert "| 2025-11-25 | 1 | 0 | 0 | 0 | 0 |" in out
     assert "- 2025-11-25: a" in out
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("payload", ["null", "{}", '"text"', "[1]", '[{"status": "SUCCESS"}, null]'])
+def test_collect_counts_non_list_of_objects_checks_as_failed(summary: ModuleType, tmp_path: Path, payload: str) -> None:
+    directory = tmp_path / "2025-11-25" / "server-a-2026-12-09T17-22-10-145Z"
+    directory.mkdir(parents=True)
+    (directory / "checks.json").write_text(payload)
+
+    runs, failed = summary.collect(tmp_path)
+
+    assert runs["2025-11-25"][0] == 1
+    assert failed == [("2025-11-25", "a")]

@@ -19,7 +19,7 @@ def collect(results: Path) -> tuple[dict[str, tuple[int, Counter[str]]], list[tu
     """Read every scenario's checks.json under results.
 
     A scenario directory with no checks.json, or one that is not valid JSON, counts as a
-    scenario and as failed.
+    scenario and as failed, as does one whose JSON is not a list of objects.
 
     Returns:
         Per-run (scenario count, status counts) and (run, scenario) pairs with a failed check.
@@ -34,6 +34,9 @@ def collect(results: Path) -> tuple[dict[str, tuple[int, Counter[str]]], list[tu
             try:
                 checks = json.loads((scenario_dir / "checks.json").read_text())
             except (FileNotFoundError, json.JSONDecodeError):
+                failed.append((run_dir.name, scenario_name(scenario_dir.name)))
+                continue
+            if not isinstance(checks, list) or not all(isinstance(check, dict) for check in checks):
                 failed.append((run_dir.name, scenario_name(scenario_dir.name)))
                 continue
             statuses = [check.get("status") for check in checks]
