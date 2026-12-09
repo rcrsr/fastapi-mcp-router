@@ -23,6 +23,9 @@ depends_on = []
 path = "fastapi_mcp_router.tasks"
 depends_on = ["fastapi_mcp_router.exceptions", "fastapi_mcp_router.telemetry"]
 [[modules]]
+path = "fastapi_mcp_router.redis_task_store"
+depends_on = ["fastapi_mcp_router.exceptions", "fastapi_mcp_router.tasks"]
+[[modules]]
 path = "fastapi_mcp_router.resources"
 depends_on = ["fastapi_mcp_router.exceptions", "fastapi_mcp_router.injection", "fastapi_mcp_router.types"]
 [[modules]]
@@ -166,8 +169,9 @@ depends_on = [
 path = "fastapi_mcp_router"
 depends_on = [
   "fastapi_mcp_router.exceptions", "fastapi_mcp_router.protocol", "fastapi_mcp_router.types",
-  "fastapi_mcp_router.tasks", "fastapi_mcp_router.resources", "fastapi_mcp_router.session",
+  "fastapi_mcp_router.tasks", "fastapi_mcp_router.redis_task_store", "fastapi_mcp_router.resources",
+  "fastapi_mcp_router.session",
   "fastapi_mcp_router.session_store", "fastapi_mcp_router.registry", "fastapi_mcp_router.prompts",
-  "fastapi_mcp_router.router",
+  "fastapi_mcp_router.router", "fastapi_mcp_router.stateless",
   "fastapi_mcp_router._version",
 ]

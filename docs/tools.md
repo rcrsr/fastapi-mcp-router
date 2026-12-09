@@ -298,7 +298,8 @@ The property needs a plain `string`, `integer`, `number` or `boolean` type; an o
 
 - **Registration:** The header name must be a valid HTTP token (letters, digits and ``!#$%&'*+-.^_`|~``), unique per tool ignoring case. The property must be a `string`, `integer`, `number`, or `boolean`. An invalid annotation raises `ValueError`.
 - **Wire format:** For `{"region": "eu"}` the client sends `Mcp-Param-Region: eu`. Non-string values compare as JSON text.
-- **Mismatch:** The router returns HTTP 400 with `-32020` when the header differs from the body, is missing or extra, or carries a malformed `=?base64?...?=` value.
+- **Tool name:** `Mcp-Name` must equal the tool name. A name is sent wrapped as `=?base64?<data>?=` when it has any character outside 0x20-0x7E, leading or trailing whitespace, or starts with `=?base64?` and ends with `?=`; the router decodes before comparing.
+- **Mismatch:** The router returns HTTP 400 with `-32020` when `Mcp-Name` or an `Mcp-Param-*` header differs from the body, is missing or extra, or carries a malformed `=?base64?...?=` value; the message names the header and says "malformed base64 value".
 - **Secrets:** Proxies see mirrored values, so do not mirror secrets. The `Mcp-Param-*` redaction covers the header log only; the DEBUG request-body log still contains the arguments (see [Logging](operations.md#logging)).
 
 See the [reference](protocol.md#x-mcp-header-rules) for the full rules.

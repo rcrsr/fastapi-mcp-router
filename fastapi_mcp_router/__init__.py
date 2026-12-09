@@ -2,8 +2,8 @@
 FastAPI MCP Router - Lightweight FastAPI integration for Model Context Protocol.
 
 This package provides decorator-based tool registration and stateless HTTP
-transport, negotiating MCP protocol versions 2025-11-25, 2025-06-18, and
-2025-03-26.
+transport, serving MCP protocol versions 2026-07-28 (statelessly), 2025-11-25,
+2025-06-18, and 2025-03-26.
 """
 
 from fastapi_mcp_router._version import __version__ as __version__
@@ -12,6 +12,7 @@ from fastapi_mcp_router._version import __version__ as __version__
 from fastapi_mcp_router.exceptions import MCPError, TaskExistsError, ToolError
 from fastapi_mcp_router.prompts import PromptRegistry
 from fastapi_mcp_router.protocol import encode_cursor, paginate
+from fastapi_mcp_router.redis_task_store import RedisTaskStore
 from fastapi_mcp_router.registry import MCPToolRegistry
 from fastapi_mcp_router.resources import (
     FileResourceProvider,
@@ -23,6 +24,7 @@ from fastapi_mcp_router.resources import (
 from fastapi_mcp_router.router import MCPRouter, create_mcp_router, create_prm_router
 from fastapi_mcp_router.session import ToolContext
 from fastapi_mcp_router.session_store import InMemorySessionStore, SessionStore
+from fastapi_mcp_router.stateless import tool_call_request
 from fastapi_mcp_router.tasks import TASKS_EXTENSION, InMemoryTaskStore, TaskConfig, TaskRecord, TaskStatus, TaskStore
 from fastapi_mcp_router.types import (
     AudioContent,
@@ -61,6 +63,7 @@ __all__ = [
     "MCPToolRegistry",
     "ProgressCallback",
     "PromptRegistry",
+    "RedisTaskStore",
     "Resource",
     "ResourceContents",
     "ResourceLinkContent",
@@ -88,4 +91,5 @@ __all__ = [
     "create_prm_router",
     "encode_cursor",
     "paginate",
+    "tool_call_request",
 ]

@@ -4,6 +4,7 @@ Covers relative links and heading anchors across README.md, CHANGELOG.md, docs/,
 examples/README.md, and that every public export has a heading in docs/reference.md.
 """
 
+import ast
 import re
 from pathlib import Path
 
@@ -54,3 +55,19 @@ def test_document_every_public_export_in_reference() -> None:
     documented = _anchors(ROOT / "docs" / "reference.md")
     missing = [name for name in fastapi_mcp_router.__all__ if name.lower() not in documented]
     assert missing == []
+
+
+def _python_blocks(page: Path) -> list[str]:
+    return re.findall(r"^```python\n(.*?)^```", page.read_text(encoding="utf-8"), flags=re.DOTALL | re.MULTILINE)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("source", _python_blocks(ROOT / "docs" / "testing.md"))
+def test_run_python_blocks_in_testing_page(source: str) -> None:
+    namespace: dict[str, object] = {"__name__": "testing_page_block"}
+    exec(compile(source, "docs/testing.md", "exec"), namespace)
+    tests = [value for key, value in namespace.items() if key.startswith("test_") and callable(value)]
+    for test in tests:
+        test()
+    has_assert = any(isinstance(node, ast.Assert) for node in ast.parse(source).body)
+    assert tests or has_assert

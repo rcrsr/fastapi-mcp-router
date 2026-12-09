@@ -14,6 +14,29 @@ handler = Mangum(app, lifespan="off")
 
 Lambda serves the two stateless [request modes](router.md#request-modes): legacy stateless and `2026-07-28`. Legacy stateful sessions hold SSE streams and do not run on Lambda. Every container is a separate worker, so the checklist below applies.
 
+To make task records visible to every container, create the Redis client once at module scope, pass it to `RedisTaskStore`, and set the same `StatelessConfig.request_state_secret` on every container:
+
+```python
+import os
+
+import redis.asyncio as aioredis
+
+from fastapi_mcp_router import MCPRouter, RedisTaskStore, StatelessConfig, TaskConfig, TASKS_EXTENSION
+
+client = aioredis.Redis.from_url(os.environ["REDIS_URL"])  # e.g. rediss://user:password@my-redis:6379
+
+router = MCPRouter(
+    extensions={TASKS_EXTENSION: {}},
+    tasks=TaskConfig(store=RedisTaskStore(client)),
+    # Every container must read the same secret.
+    stateless=StatelessConfig(request_state_secret=os.environ["MCP_REQUEST_STATE_SECRET"]),
+)
+```
+
+The store holds owner identity, task inputs, and tool results in plaintext until `expires_at` plus 60 s, so Redis needs TLS (`rediss://`) and authentication or ACLs.
+
+A Redis store shares task state; it does not keep handlers running. A task handler runs only while its container is handling a request. If the container is reclaimed, its tasks stay `working` until a client cancels them or they expire after one hour. This describes Lambda freezing containers between invocations and is not verified against AWS documentation.
+
 ## Multiple Workers
 
 Each feature below keeps some state in one process by default. Configure it before you run more than one worker or Lambda container.
@@ -23,7 +46,7 @@ Each feature below keeps some state in one process by default. Configure it befo
 | Multi round-trip input | Random signing secret per router | Set the same `StatelessConfig.request_state_secret` on every worker | [Asking the client for input](tool-context.md#asking-the-client-for-input-2026-07-28) |
 | Legacy sessions | `InMemorySessionStore` is per process | Use `RedisSessionStore` or a custom `SessionStore` | [Session Stores](sessions.md#session-stores) |
 | Legacy sampling and elicitation | The client's reply must reach the worker that asked | Use sticky routing per session | [Per-request streams](sessions.md#per-request-streams-and-delivery-notes) |
-| Tasks | `InMemoryTaskStore` is per process | Pass a shared `TaskConfig(store=...)`, or use sticky routing for `tasks/*` | [Task stores](tasks.md#task-stores) |
+| Tasks | `InMemoryTaskStore` is per process | Pass a shared `TaskConfig(store=RedisTaskStore(client))`, or use sticky routing for `tasks/*` | [Task stores](tasks.md#task-stores) |
 | `subscriptions/listen` | The stream cap counts per worker | Use a shared `SessionStore` so `notify_*` on one worker reaches streams on another | [Listening for notifications](sessions.md#listening-for-notifications-2026-07-28) |
 
 ## Browser Clients
@@ -51,7 +74,21 @@ It sends these commands: `GET`, `SET` (with `EX`), `EXPIRE`, `DEL`, `LRANGE`, `M
 
 Redis checks the commands a script runs against the user's ACL. The queue script runs `LLEN`, `LPUSH`, and `EXPIRE` only, on its one key `mcp:queue:{id}`.
 
-A denied command raises `MCPError(-32603)` from the store method. `initialize` fails when `create()` or `update()` is denied, and `enqueue_message` fails without `EVAL`.
+For `RedisSessionStore`, a denied command raises `MCPError(-32603)` from the store method. `initialize` fails when `create()` or `update()` is denied, and `enqueue_message` fails without `EVAL`.
+
+`RedisTaskStore` uses these keys, on standalone Redis only (it is not Cluster-safe):
+
+- `mcp:task:*`: one hash per task record.
+- `mcp:task-owner:*`: one sorted set per owner, named by the SHA-256 digest of the owner (`anonymous` for no owner).
+- `mcp:task-finished:*`: one list per owner of finished task ids.
+
+It sends `EVAL` and `HGETALL` itself, and the update script also runs `HGETALL`. Its scripts run `ZRANGEBYSCORE`, `ZREVRANGE`, `ZADD`, `ZREM`, `ZCARD`, `HGET`, `HMGET`, `HSET`, `DEL`, `LREM`, `LLEN`, `LPOP`, `RPUSH`, `EXISTS`, and `PEXPIRE`. Scripts need Redis 4.0 or later (multi-field `HSET`). A denied command propagates the redis-py exception from the store method; the store does not wrap it. The router turns it into a generic `-32603` error without the exception text ("Tool execution failed" inside a tool call, "Internal error" on `tasks/*`), so the client never sees the Redis host.
+
+The Lua scripts read and delete keys that are not declared in `KEYS`: `create` reads and deletes other `mcp:task:*` records when it purges expired records and evicts finished ones. The Redis user therefore needs read, write, and delete on all three key patterns (`mcp:task:*`, `mcp:task-owner:*`, `mcp:task-finished:*`), not only the keys of one task.
+
+The key prefixes are fixed and there is no namespace parameter, so every app or environment that shares a Redis database shares one keyspace. Give each its own Redis database or ACL key pattern.
+
+`RedisTaskStore` stores JSON: `NaN` and infinity in a task `result` or `error` raise `ValueError` from `update`, unlike `InMemoryTaskStore`. With `max_per_caller=None` nothing bounds retention except the TTL, and each `create` purges all of the owner's expired records in one uncapped script run, so its cost grows with the number of expired records the owner still holds. The purge is not capped because the cap accounting relies on it being complete.
 
 ## Graceful Shutdown
 

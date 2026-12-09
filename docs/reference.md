@@ -1,6 +1,6 @@
 # API Reference
 
-Reference for all 37 public exports of `fastapi_mcp_router`. For wire behavior (methods, validation, status codes), see the [Protocol Reference](protocol.md).
+Reference for every public export of `fastapi_mcp_router`. For wire behavior (methods, validation, status codes), see the [Protocol Reference](protocol.md).
 
 | Group | Symbols |
 |-------|---------|
@@ -10,9 +10,10 @@ Reference for all 37 public exports of `fastapi_mcp_router`. For wire behavior (
 | Tool handler types | [`ToolContext`](#toolcontext), [`ProgressCallback`](#progresscallback), [`ToolAnnotations`](#toolannotations), [`Icon`](#icon), [`ToolResponse`](#toolresponse) |
 | Content blocks | [`TextContent`](#textcontent), [`ImageContent`](#imagecontent), [`AudioContent`](#audiocontent), [`ResourceLinkContent`](#resourcelinkcontent), [`EmbeddedResource`](#embeddedresource) |
 | Errors | [`MCPError`](#mcperror), [`ToolError`](#toolerror), [`TaskExistsError`](#taskexistserror) |
-| Session and task stores | [`SessionStore`](#sessionstore), [`InMemorySessionStore`](#inmemorysessionstore), [`TaskStore`](#taskstore), [`InMemoryTaskStore`](#inmemorytaskstore), [`TaskRecord`](#taskrecord), [`TaskStatus`](#taskstatus) |
+| Session and task stores | [`SessionStore`](#sessionstore), [`InMemorySessionStore`](#inmemorysessionstore), [`TaskStore`](#taskstore), [`InMemoryTaskStore`](#inmemorytaskstore), [`RedisTaskStore`](#redistaskstore), [`TaskRecord`](#taskrecord), [`TaskStatus`](#taskstatus) |
 | Callback types | [`AuthValidator`](#authvalidator), [`ToolFilter`](#toolfilter), [`ScopeReader`](#scopereader), [`EventSubscriber`](#eventsubscriber) |
 | Pagination helpers | [`encode_cursor()`](#encode_cursor), [`paginate()`](#paginate) |
+| Test helpers | [`tool_call_request()`](#tool_call_request) |
 | Not exported | [`Internal Types`](#internal-types) |
 
 ## MCPRouter
@@ -1255,7 +1256,7 @@ There are no delete or list methods: records leave a store by expiry or retentio
 **Example:**
 
 ```python
-class RedisTaskStore(TaskStore):
+class MyTaskStore(TaskStore):
     async def create(self, record, max_active): ...
     async def get(self, task_id): ...
     async def update(self, record): ...
@@ -1263,7 +1264,7 @@ class RedisTaskStore(TaskStore):
 
 router = MCPRouter(
     extensions={TASKS_EXTENSION: {}},
-    tasks=TaskConfig(store=RedisTaskStore()),
+    tasks=TaskConfig(store=MyTaskStore()),
 )
 ```
 
@@ -1278,6 +1279,16 @@ from fastapi_mcp_router import InMemoryTaskStore
 In-process `TaskStore`, used when `TaskConfig.store` is not given. Takes no constructor arguments.
 
 It holds no asyncio primitives and its methods never suspend, so each call is atomic within one event loop. It stores and returns copies of records, judges expiry with `time.time()`, and keeps all state in process memory, so everything is lost on restart. The retention bound is enforced in `create`, which tracks each owner's finish order privately. Without `TaskConfig.max_per_caller` nothing bounds retention except the TTL.
+
+## RedisTaskStore
+
+```python
+from fastapi_mcp_router import RedisTaskStore
+```
+
+`TaskStore` backed by Redis, shared by every worker that uses the same Redis. Constructor: `RedisTaskStore(redis_client: object)`, where the argument is a `redis.asyncio.Redis` (either `decode_responses` setting). Raises `RuntimeError` when redis-py is not installed (`pip install 'fastapi-mcp-router[redis]'`).
+
+`create` and `update` are one `EVAL` each, so the cap, the retention bound, and the revision check hold across workers; `get` is one `HGETALL`. Expiry uses the worker clock (`now >= expires_at`), and every key also gets a Redis expiry a fixed margin after the record expires. `update` ignores `record.owner`, as `TaskStore.update` requires; the owner keys come from the stored record. Requires standalone Redis 4.0 or later; Redis Cluster is not supported. Redis exceptions propagate unchanged. Keys and ACL commands are under [Redis ACL](operations.md#redis-acl).
 
 ## TaskRecord
 
@@ -1394,6 +1405,24 @@ paginate(items: list, cursor: str | None, page_size: int = 100) -> tuple[list, s
 ```
 
 Returns one page of `items` and the cursor for the next page, or `None` on the last page. Raises `ValueError` for a malformed cursor or a `page_size` below 1. Cursors are not stable across list mutations. See [Pagination](protocol.md#pagination).
+
+## tool_call_request()
+
+```python
+from fastapi_mcp_router import tool_call_request
+
+tool_call_request(
+    name: str,
+    arguments: Mapping[str, object] | None = None,
+    *,
+    protocol_version: str = "2026-07-28",
+    client_capabilities: Mapping[str, object] | None = None,
+) -> ToolCallRequest
+```
+
+Builds a `tools/call` request for tests: a dict with `json` (the JSON-RPC 2.0 body, id `1`, `arguments` defaulting to `{}`) and `headers`, to pass as `client.post(path, **request)`. On `2026-07-28`, `params._meta` carries the protocol version and `client_capabilities` (default `{}`), and the headers are `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name`; a name is sent base64-wrapped when it has any character outside 0x20-0x7E, leading or trailing whitespace, or starts with `=?base64?` and ends with `?=`. On a legacy version only `MCP-Protocol-Version` is set and there is no `_meta`. Each call returns fresh dicts, with no I/O. Credentials are not added. `ToolCallRequest` is a `TypedDict` that is not exported.
+
+Raises `ValueError` for a `protocol_version` this library does not speak (the message lists the supported ones), and for `client_capabilities` with a legacy version. See [Testing Your Tools](testing.md).
 
 ## Internal Types
 
