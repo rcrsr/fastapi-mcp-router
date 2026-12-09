@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Docs section "Using fastapi-oauth-server":** [docs/auth.md](docs/auth.md#using-fastapi-oauth-server) shows the three-argument `auth_validator` adapter, one shared `RESOURCE`, the audience check, omitting `offline_access` from `scopes_supported`, and how a verifier outage surfaces. ([#114](https://github.com/rcrsr/fastapi-mcp-router/pull/114))
+
+### Changed
+
+- **BREAKING: Protected Resource Metadata follows the resource path:** The 401 `resource_metadata` URL and `create_prm_router` route are now `/.well-known/oauth-protected-resource` plus the path of `oauth_resource_metadata["resource"]`, not the root URL. `create_prm_router(mcp=...)` no longer builds `base_url + "/mcp"`, and an invalid `resource` (including dot or empty path segments) raises `ValueError` in `create_mcp_router`, `MCPRouter` and `create_prm_router`. Migration: set `resource` to the URL clients call and fetch the path-inserted URL. ([#114](https://github.com/rcrsr/fastapi-mcp-router/pull/114))
+
 ## [0.8.0] - 2026-12-08
 
 ### Added

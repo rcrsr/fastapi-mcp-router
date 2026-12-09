@@ -144,6 +144,9 @@ def _parse_origin(value: str) -> tuple[str, str] | None:
     return f"{parts.scheme}://{netloc_host}", host
 
 
+_PRM_WELL_KNOWN = "/.well-known/oauth-protected-resource"
+
+
 def _is_valid_base_url(value: str) -> bool:
     """Return whether ``value`` is an absolute http(s) URL with a host and no unsafe characters.
 
@@ -163,6 +166,53 @@ def _is_valid_base_url(value: str) -> bool:
         return parts.scheme in ("http", "https") and bool(parts.hostname)
     except ValueError:
         return False
+
+
+def _resource_metadata_path(resource: object) -> str:
+    """Return the well-known PRM path for ``resource``, with the resource path inserted.
+
+    Args:
+        resource: The ``resource`` value of ``oauth_resource_metadata``.
+
+    Returns:
+        ``/.well-known/oauth-protected-resource`` followed by the resource URL path, or the
+        bare suffix when that path is empty or ``/``.
+
+    Raises:
+        ValueError: If ``resource`` is not a str holding an absolute http(s) URL with a host
+            and no userinfo, query, fragment, dot-segment, empty path segment, whitespace, quote,
+            backslash, ``{``, ``}``, ``%``, non-ASCII character, or unparsable port.
+    """
+    message = (
+        "oauth_resource_metadata['resource'] must be an absolute http(s) URL with a host, no userinfo, query, "
+        "fragment, dot or empty path segments, whitespace, quotes, backslash, braces, percent-encoding "
+        "or non-ASCII characters, "
+        f"got {resource!r}"
+    )
+    if not isinstance(resource, str):
+        raise ValueError(message)
+    if any(char.isspace() or char in "\"'\\{}%" or not char.isascii() or not char.isprintable() for char in resource):
+        raise ValueError(message)
+    try:
+        parts = urlsplit(resource)
+        _ = parts.port
+    except ValueError as e:
+        raise ValueError(message) from e
+    if (
+        parts.scheme not in ("http", "https")
+        or not parts.hostname
+        or parts.query
+        or parts.fragment
+        or "?" in resource
+        or "#" in resource
+        or "@" in parts.netloc
+    ):
+        raise ValueError(message)
+    path = parts.path
+    segments = path.split("/")[1:]
+    if any(segment in (".", "..") for segment in segments) or "" in segments[:-1]:
+        raise ValueError(message)
+    return _PRM_WELL_KNOWN if path in ("", "/") else _PRM_WELL_KNOWN + path
 
 
 def _origin_is_allowed(origin: str, allowed: frozenset[str]) -> bool:
@@ -337,6 +387,30 @@ class _RuntimeBase:
         else:
             self.open_listen_streams.pop(caller, None)
 
+    def _check_oauth_resource_metadata(self) -> None:
+        """Validate ``oauth_resource_metadata`` and derive the 401 challenge URL from it.
+
+        Raises:
+            ValueError: On missing keys, a missing or invalid base_url, or an invalid resource.
+        """
+        if self.oauth_resource_metadata is None:
+            return
+        missing = [key for key in ("resource", "authorization_servers") if key not in self.oauth_resource_metadata]
+        if missing:
+            raise ValueError(f"oauth_resource_metadata is missing required keys: {missing}")
+        if not self.base_url:
+            raise ValueError(
+                "oauth_resource_metadata requires base_url; the resource_metadata URL is never taken "
+                "from the request Host header."
+            )
+        if not _is_valid_base_url(self.base_url):
+            raise ValueError(
+                "base_url must be an absolute http(s) URL with a host and no whitespace, quotes or "
+                f"control characters, got {self.base_url!r}"
+            )
+        resource_path = _resource_metadata_path(self.oauth_resource_metadata["resource"])
+        self.resource_metadata_url = self.base_url.rstrip("/") + resource_path
+
     def _check_metadata_options(
         self, extensions: dict[str, dict[str, object]] | None, tasks: TaskConfig | None
     ) -> None:
@@ -350,21 +424,7 @@ class _RuntimeBase:
             ValueError: On missing metadata keys, oauth_resource_metadata without base_url, an invalid icon,
                 bad extensions, or tasks without its extension.
         """
-        if self.oauth_resource_metadata is not None:
-            missing = [key for key in ("resource", "authorization_servers") if key not in self.oauth_resource_metadata]
-            if missing:
-                raise ValueError(f"oauth_resource_metadata is missing required keys: {missing}")
-            if not self.base_url:
-                raise ValueError(
-                    "oauth_resource_metadata requires base_url; the resource_metadata URL is never taken "
-                    "from the request Host header."
-                )
-            if not _is_valid_base_url(self.base_url):
-                raise ValueError(
-                    "base_url must be an absolute http(s) URL with a host and no whitespace, quotes or "
-                    f"control characters, got {self.base_url!r}"
-                )
-            self.resource_metadata_url = f"{self.base_url.rstrip('/')}/.well-known/oauth-protected-resource"
+        self._check_oauth_resource_metadata()
         server_info_icons = (self.server_info or {}).get("icons")
         if server_info_icons:
             try:
