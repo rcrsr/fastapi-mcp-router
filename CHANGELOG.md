@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Stability page:** [Stability](docs/stability.md) states the public API, deprecation policy, protocol version, Redis data, default, Python version, and provisional-feature rules that apply from 1.0, and marks the tasks extension Provisional. `SamplingManager` and `MCPLoggingHandler` are no longer documented as public; tools sample with `ToolContext.sample()`. Annotation-based `SamplingManager` injection still works but is undocumented and not covered by the stability promise. ([#119](https://github.com/rcrsr/fastapi-mcp-router/pull/119))
 - **Protocol version floor:** The README and [Protocol](docs/protocol.md#protocol-version-negotiation) state that the lowest served version is `2025-03-26` and the `2024-11-05` HTTP+SSE transport is not served. ([#116](https://github.com/rcrsr/fastapi-mcp-router/pull/116))
+- **Conformance badge and published results:** The README shows an MCP conformance badge, and the `Conformance` workflow runs on every PR, every push to main, and weekly, publishing per-run scenario and check counts in its job summary. ([#121](https://github.com/rcrsr/fastapi-mcp-router/pull/121))
 
 ## [0.8.0] - 2026-12-08
 
