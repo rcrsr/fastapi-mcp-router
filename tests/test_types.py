@@ -245,6 +245,13 @@ def test_embedded_resource_in_public_all_but_contents_is_not() -> None:
 
 
 @pytest.mark.unit
+def test_documented_session_and_template_types_are_in_public_all() -> None:
+    for name in ("RedisSessionStore", "Session", "McpSessionData", "ResourceTemplate"):
+        assert name in fastapi_mcp_router.__all__
+        assert hasattr(fastapi_mcp_router, name)
+
+
+@pytest.mark.unit
 def test_handle_server_discover_rejects_invalid_server_icon() -> None:
     server_info = cast("ServerInfo", {"name": "s", "icons": [{"src": "javascript:alert(1)"}]})
     with pytest.raises(MCPError, match="Invalid server_info icon") as exc_info:

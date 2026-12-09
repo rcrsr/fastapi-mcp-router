@@ -31,8 +31,8 @@ The `Mcp-Session-Id` header tracks sessions across requests. Clients requesting 
 **RedisSessionStore** uses Redis for multi-instance deployments:
 
 ```python
-from fastapi_mcp_router.session import RedisSessionStore
 import redis.asyncio as redis
+from fastapi_mcp_router import RedisSessionStore
 
 client = redis.Redis(host="localhost")
 store = RedisSessionStore(redis_client=client, ttl_seconds=7200)

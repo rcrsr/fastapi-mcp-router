@@ -103,6 +103,7 @@ For a team adding MCP to an existing FastAPI app. Facts are from each project's 
 - [Designing Tools](docs/tool-design.md) — why tools are not endpoints, with a worked example
 - [Testing Your Tools](docs/testing.md) — call a tool from a test with `tool_call_request()`
 - [API Reference](docs/reference.md) — every public export
+- [Stability](docs/stability.md) — what 1.0 promises and how deprecation works
 - [Protocol Reference](docs/protocol.md) — methods, validation, status and error codes
 - [Examples](examples/README.md) — runnable servers for stateful, stateless input, and tasks
 - [Changelog](CHANGELOG.md) — release notes and breaking changes, including the 0.4.0 Roots removal

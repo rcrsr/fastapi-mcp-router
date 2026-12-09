@@ -34,6 +34,7 @@ fastapi-mcp-router adds the Model Context Protocol (MCP) to a FastAPI app. Start
 |------|----------|
 | [API Reference](reference.md) | Every public class, function, and type alias |
 | [Protocol Reference](protocol.md) | Methods, version negotiation, request validation, HTTP status codes, and error codes |
+| [Stability](stability.md) | What the 1.0 versioning promises cover, deprecation, and supported Python versions |
 | [Design Decisions](design-decisions.md) | Deliberate behavior that can look like a bug or a gap, with the reason for each |
 | [Examples](../examples/README.md) | Runnable servers with curl requests |
 | [Changelog](../CHANGELOG.md) | Release notes and breaking changes |

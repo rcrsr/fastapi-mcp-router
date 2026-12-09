@@ -20,10 +20,17 @@ from fastapi_mcp_router.resources import (
     ResourceContents,
     ResourceProvider,
     ResourceRegistry,
+    ResourceTemplate,
 )
 from fastapi_mcp_router.router import MCPRouter, create_mcp_router, create_prm_router
 from fastapi_mcp_router.session import ToolContext
-from fastapi_mcp_router.session_store import InMemorySessionStore, SessionStore, SubscriptionResult
+from fastapi_mcp_router.session_store import (
+    InMemorySessionStore,
+    RedisSessionStore,
+    Session,
+    SessionStore,
+    SubscriptionResult,
+)
 from fastapi_mcp_router.stateless import tool_call_request
 from fastapi_mcp_router.tasks import TASKS_EXTENSION, InMemoryTaskStore, TaskConfig, TaskRecord, TaskStatus, TaskStore
 from fastapi_mcp_router.types import (
@@ -33,6 +40,7 @@ from fastapi_mcp_router.types import (
     EventSubscriber,
     Icon,
     ImageContent,
+    McpSessionData,
     ProgressCallback,
     ResourceLinkContent,
     ScopeReader,
@@ -61,17 +69,21 @@ __all__ = [
     "MCPError",
     "MCPRouter",
     "MCPToolRegistry",
+    "McpSessionData",
     "ProgressCallback",
     "PromptRegistry",
+    "RedisSessionStore",
     "RedisTaskStore",
     "Resource",
     "ResourceContents",
     "ResourceLinkContent",
     "ResourceProvider",
     "ResourceRegistry",
+    "ResourceTemplate",
     "ScopeReader",
     "ServerIcon",
     "ServerInfo",
+    "Session",
     "SessionCallbacks",
     "SessionStore",
     "StatelessConfig",

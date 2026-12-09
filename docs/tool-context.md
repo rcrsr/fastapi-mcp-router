@@ -85,7 +85,7 @@ async def work(ctx: ToolContext) -> str:
     return "ok"
 ```
 
-On legacy stateful sessions, `MCPLoggingHandler` sends `notifications/message` events, and clients set the minimum level with `logging/setLevel`. On `2026-07-28` the level comes from `_meta`. See [ToolContext by mode](#toolcontext-by-mode).
+On legacy stateful sessions, the router sends `notifications/message` events, and clients set the minimum level with `logging/setLevel`. On `2026-07-28` the level comes from `_meta`. See [ToolContext by mode](#toolcontext-by-mode).
 
 Log levels follow the MCP specification (ascending priority): `debug`, `info`, `notice`, `warning`, `error`, `critical`, `alert`, `emergency`.
 
