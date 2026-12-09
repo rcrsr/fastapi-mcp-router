@@ -148,7 +148,7 @@ mcp_router = create_mcp_router(registry, base_url="https://api.example.com", oau
 app.include_router(mcp_router, prefix="/mcp")
 ```
 
-The 401 `WWW-Authenticate` header names `{base_url}/.well-known/oauth-protected-resource{resource path}`, the same URL `create_prm_router` serves. For the document above it is `https://api.example.com/.well-known/oauth-protected-resource/mcp`.
+The 401 `WWW-Authenticate` header names `{base_url}/.well-known/oauth-protected-resource{resource path}`, the URL `create_prm_router` serves at the app root. `base_url` must share the origin of `resource` and carry no path, or a reverse proxy must map the challenge URL to that route; otherwise clients get a 404. For the document above it is `https://api.example.com/.well-known/oauth-protected-resource/mcp`.
 
 - `resource` must be the public URL clients call, including the mount prefix (`https://api.example.com/mcp` for a router mounted at `/mcp`). The library takes it from `oauth_resource_metadata` and never derives it from the mount path.
 - `base_url` is the public URL that serves the metadata document. It is required with `oauth_resource_metadata`: construction raises `ValueError` without it. The `Host` header is never used.
@@ -209,8 +209,8 @@ See the [router wiring guide](https://github.com/rcrsr/fastapi-oauth-server/blob
 - **Serve the document once:** `OAuthServer(protected_resource_metadata=True)` serves the metadata document. Do not also mount `create_prm_router`: both register the same path and Starlette silently uses the first.
 - **Check the audience:** A resource server MUST check that the token audience is its own resource (MCP spec). `verify_access_token(..., resource=RESOURCE)` does. A hand-written `auth_validator` must check `aud` too.
 - **Omit `offline_access`:** Leave `offline_access` out of `scopes_supported`; the MCP `2026-07-28` spec says servers SHOULD NOT advertise it.
-- **Let a verifier outage propagate:** When `JwksVerifier` cannot reach its keys it raises `OAuthError` (503). Do not catch it and return `None`: a 401 sends the client back through authorization. On POST the exception becomes HTTP 200 with JSON-RPC `-32603` (`runtime_post.py:848-873`). On DELETE and legacy GET it is uncaught (`runtime_sse.py:254`, `runtime_sse.py:713`), so the ASGI server answers 500. Both fail closed.
-- **Keep sessions across token refresh:** Set `request.state.connection_id` from the claims, for example `f"{claims['sub_type']}:{claims['sub']}"`. Otherwise the caller identity is the token digest (`auth.py:47-48`), and a refreshed token loses its sessions and tasks.
+- **Let a verifier outage propagate:** When `JwksVerifier` cannot reach its keys it raises `OAuthError` (503). Do not catch it and return `None`: a 401 sends the client back through authorization. On POST the exception becomes HTTP 200 with JSON-RPC `-32603` (`handle_mcp_request` in `runtime_post.py`). On DELETE and legacy GET it is uncaught (`handle_mcp_sse` and `delete_mcp_session` in `runtime_sse.py`), so the ASGI server answers 500. Both fail closed.
+- **Keep sessions across token refresh:** Set `request.state.connection_id` from the claims, for example `f"{claims['sub_type']}:{claims['sub']}"`. Otherwise the caller identity is the token digest (`_caller_identity` in `auth.py`), and a refreshed token loses its sessions and tasks.
 
 ## Rate Limiting
 

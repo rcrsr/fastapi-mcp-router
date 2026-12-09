@@ -40,6 +40,7 @@ Key features:
 """
 
 import asyncio
+import copy
 import inspect
 import logging
 from collections.abc import Awaitable, Callable, Sequence
@@ -1084,10 +1085,10 @@ def create_prm_router(
         raise TypeError("one of mcp or oauth_resource_metadata is required")
 
     if mcp is not None:
-        metadata = dict(mcp.oauth_resource_metadata or {})
+        metadata = copy.deepcopy(mcp.oauth_resource_metadata or {})
     else:
         assert oauth_resource_metadata is not None  # narrowing for type checker
-        metadata = dict(oauth_resource_metadata)
+        metadata = copy.deepcopy(oauth_resource_metadata)
     missing = [key for key in ("resource", "authorization_servers") if key not in metadata]
     if missing:
         raise ValueError(f"oauth_resource_metadata is missing required keys: {missing}")

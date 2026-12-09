@@ -58,7 +58,7 @@ All parameters are keyword-only.
 | `event_subscriber` | `EventSubscriber \| None` | `None` | SSE event source callback |
 | `tool_filter` | `ToolFilter \| None` | `None` | Per-request tool filtering |
 | `server_info` | `ServerInfo \| None` | `None` | Server metadata for initialize |
-| `base_url` | `str \| None` | `None` | Public URL that serves the PRM document; required (non-empty) with `oauth_resource_metadata`. The 401 challenge names `{base_url}/.well-known/oauth-protected-resource{resource path}` |
+| `base_url` | `str \| None` | `None` | Public URL that serves the PRM document; required (non-empty) with `oauth_resource_metadata`. The 401 challenge names `{base_url}/.well-known/oauth-protected-resource{resource path}`; `create_prm_router` serves it at the app root, so `base_url` must have no path and the same origin as `resource`, or a proxy must map it |
 | `oauth_resource_metadata` | `dict \| None` | `None` | RFC 9728 PRM metadata |
 | `rate_limit_dependency` | `Callable \| None` | `None` | FastAPI rate limit dependency |
 | `sampling_enabled` | `bool` | `False` | Enable server-to-client sampling |

@@ -172,7 +172,17 @@ def test_create_prm_router_dict_form_registers_single_route(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("resource", ["not a url", "ftp://api.example.io/mcp", "https://api.example.io/mcp?x=1", 5])
+@pytest.mark.parametrize(
+    "resource",
+    [
+        "not a url",
+        "ftp://api.example.io/mcp",
+        "https://api.example.io/mcp?x=1",
+        5,
+        "https://api.example.io/a/../b",
+        "https://api.example.io//mcp",
+    ],
+)
 def test_create_prm_router_dict_form_rejects_invalid_resource(resource: object) -> None:
     """The dict form raises ValueError for an invalid resource."""
     with pytest.raises(ValueError, match="resource"):
@@ -194,6 +204,22 @@ def test_create_prm_router_snapshots_metadata() -> None:
 
     assert response.status_code == 200
     assert response.json()["resource"] == "https://api.example.io/mcp"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_prm_router_snapshots_nested_metadata_values() -> None:
+    """Mutating a nested list after creation does not change the served body."""
+    servers = ["https://a.io"]
+    metadata: dict[str, object] = {"resource": "https://api.example.io/mcp", "authorization_servers": servers}
+    app = FastAPI()
+    app.include_router(create_prm_router(metadata))
+    servers.append("https://evil.io")
+
+    with TestClient(app) as client:
+        response = client.get("/.well-known/oauth-protected-resource/mcp")
+
+    assert response.json()["authorization_servers"] == ["https://a.io"]
 
 
 # ---------------------------------------------------------------------------

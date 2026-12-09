@@ -180,12 +180,13 @@ def _resource_metadata_path(resource: object) -> str:
 
     Raises:
         ValueError: If ``resource`` is not a str holding an absolute http(s) URL with a host
-            and no userinfo, query, fragment, whitespace, quote, backslash, ``{``, ``}``, ``%``,
-            non-ASCII character, or unparsable port.
+            and no userinfo, query, fragment, dot-segment, empty path segment, whitespace, quote,
+            backslash, ``{``, ``}``, ``%``, non-ASCII character, or unparsable port.
     """
     message = (
         "oauth_resource_metadata['resource'] must be an absolute http(s) URL with a host, no userinfo, query, "
-        "fragment, whitespace, quotes, backslash, braces, percent-encoding or non-ASCII characters, "
+        "fragment, dot or empty path segments, whitespace, quotes, backslash, braces, percent-encoding "
+        "or non-ASCII characters, "
         f"got {resource!r}"
     )
     if not isinstance(resource, str):
@@ -208,6 +209,9 @@ def _resource_metadata_path(resource: object) -> str:
     ):
         raise ValueError(message)
     path = parts.path
+    segments = path.split("/")[1:]
+    if any(segment in (".", "..") for segment in segments) or "" in segments[:-1]:
+        raise ValueError(message)
     return _PRM_WELL_KNOWN if path in ("", "/") else _PRM_WELL_KNOWN + path
 
 

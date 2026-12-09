@@ -492,6 +492,11 @@ def test_challenge_url_keeps_base_url_path_and_origin(base_url: str, resource: s
         "https://api.example.com/m\u00e9",
         "https://api.example.com:notaport/mcp",
         "https://api.example.com:99999/mcp",
+        "https://api.example.com/a/../b",
+        "https://api.example.com/./mcp",
+        "https://api.example.com//mcp",
+        "https://api.example.com/a//b",
+        "https://api.example.com/mcp/..",
     ],
 )
 def test_oauth_resource_metadata_with_invalid_resource_raises_value_error(
