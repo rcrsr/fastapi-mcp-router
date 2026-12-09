@@ -2,6 +2,8 @@
 
 The tasks extension (`io.modelcontextprotocol/tasks`) lets a tool turn a long-running call into a task that the client polls or subscribes to instead of holding the POST open. Tasks exist only on `2026-07-28` requests. A runnable server is in [`examples/tasks.py`](../examples/tasks.py).
 
+**Provisional.** The tasks extension follows non-final spec text, so its API may change in a minor release. See [Stability](stability.md#provisional-features).
+
 ## Enabling Tasks
 
 Add `TASKS_EXTENSION` to `extensions` and mark the tool with `task_support`:

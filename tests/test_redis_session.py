@@ -1334,3 +1334,23 @@ def test_owner_key_prefix_never_matches_session_scan():
 
     assert not store._owner_key("alice").startswith("mcp:session:")
     assert not store._owner_key(None).startswith("mcp:session:")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_ignores_unknown_field_in_stored_record() -> None:
+    """A record written by a newer version with an extra field still reads correctly."""
+    redis_client = fakeredis.FakeAsyncRedis(decode_responses=True)
+    with patch("fastapi_mcp_router.session_store._aioredis_runtime", new=object()):
+        store = RedisSessionStore(redis_client=redis_client)
+    created = await store.create("2025-11-25", {"name": "c"}, {})
+    key = f"mcp:session:{created.session_id}"
+    stored = json.loads(await redis_client.get(key))
+    stored["added_in_a_later_minor"] = {"x": 1}
+    await redis_client.set(key, json.dumps(stored))
+
+    loaded = await store.get(created.session_id)
+
+    assert loaded is not None
+    assert loaded.session_id == created.session_id
+    assert loaded.client_info == {"name": "c"}

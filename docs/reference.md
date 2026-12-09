@@ -1,20 +1,20 @@
 # API Reference
 
-Reference for every public export of `fastapi_mcp_router`. For wire behavior (methods, validation, status codes), see the [Protocol Reference](protocol.md).
+Reference for every public export of `fastapi_mcp_router`. These names are the public API; see [Stability](stability.md). For wire behavior (methods, validation, status codes), see the [Protocol Reference](protocol.md).
 
 | Group | Symbols |
 |-------|---------|
 | Routers | [`MCPRouter`](#mcprouter), [`create_mcp_router()`](#create_mcp_router), [`create_prm_router()`](#create_prm_router) |
 | Configuration | [`StatelessConfig`](#statelessconfig), [`TaskConfig`](#taskconfig), [`TelemetryConfig`](#telemetryconfig), [`ServerInfo`](#serverinfo), [`ServerIcon`](#servericon), [`TASKS_EXTENSION`](#tasks_extension) |
 | Registries | [`MCPToolRegistry`](#mcptoolregistry), [`ResourceRegistry`](#resourceregistry), [`PromptRegistry`](#promptregistry) |
-| Tool handler types | [`ToolContext`](#toolcontext), [`ProgressCallback`](#progresscallback), [`ToolAnnotations`](#toolannotations), [`Icon`](#icon), [`ToolResponse`](#toolresponse) |
+| Tool handler types | [`ToolContext`](#toolcontext), [`ProgressCallback`](#progresscallback), [`ToolAnnotations`](#toolannotations), [`Icon`](#icon), [`ToolResponse`](#toolresponse), [`ResourceTemplate`](#resourcetemplate) |
 | Content blocks | [`TextContent`](#textcontent), [`ImageContent`](#imagecontent), [`AudioContent`](#audiocontent), [`ResourceLinkContent`](#resourcelinkcontent), [`EmbeddedResource`](#embeddedresource) |
 | Errors | [`MCPError`](#mcperror), [`ToolError`](#toolerror), [`TaskExistsError`](#taskexistserror) |
-| Session and task stores | [`SessionStore`](#sessionstore), [`InMemorySessionStore`](#inmemorysessionstore), [`TaskStore`](#taskstore), [`InMemoryTaskStore`](#inmemorytaskstore), [`RedisTaskStore`](#redistaskstore), [`TaskRecord`](#taskrecord), [`TaskStatus`](#taskstatus) |
+| Session and task stores | [`SessionStore`](#sessionstore), [`InMemorySessionStore`](#inmemorysessionstore), [`RedisSessionStore`](#redissessionstore), [`Session`](#session), [`McpSessionData`](#mcpsessiondata), [`SubscriptionResult`](#subscriptionresult), [`TaskStore`](#taskstore), [`InMemoryTaskStore`](#inmemorytaskstore), [`RedisTaskStore`](#redistaskstore), [`TaskRecord`](#taskrecord), [`TaskStatus`](#taskstatus) |
 | Callback types | [`AuthValidator`](#authvalidator), [`ToolFilter`](#toolfilter), [`ScopeReader`](#scopereader), [`EventSubscriber`](#eventsubscriber) |
+| Session callbacks | [`SessionCallbacks`](#sessioncallbacks) |
 | Pagination helpers | [`encode_cursor()`](#encode_cursor), [`paginate()`](#paginate) |
 | Test helpers | [`tool_call_request()`](#tool_call_request) |
-| Not exported | [`Internal Types`](#internal-types) |
 
 ## MCPRouter
 
@@ -86,7 +86,7 @@ All parameters are keyword-only.
 - `ValueError` if `granted_scopes` is given without `auth_validator`, or is not callable
 - `ValueError` if a tool registered on the router's registry declares `scopes` while `granted_scopes` is `None`
 - `ValueError` if `tasks` is given without the `TASKS_EXTENSION` key in `extensions`
-- `ValueError` if `stateless.max_listen_streams_per_caller` is explicitly set (any value) and `session_store` is `None`
+- `ValueError` if `stateless.max_listen_streams_per_caller` is explicitly set (any value) and both `session_store` and `session_callbacks` are `None`
 - `ValueError` if `extensions` is not a dict or `None`, a key is not a non-empty string, a value is not a dict, or the mapping is not JSON-serializable
 
 ### Methods
@@ -118,7 +118,7 @@ Decorator. Registers an async function as an MCP tool. Delegates to internal `MC
 | `output_schema` | `None` | JSON Schema for the structured result; enables `structuredContent`. Neither `outputSchema` nor `structuredContent` is emitted on `2025-03-26` (including requests with no session and no version header); the tool still returns text |
 | `title` | `None` | Human-readable tool title |
 | `icons` | `None` | List of icon dicts (`src`, `mimeType`, `sizes`, and optional `theme` of `"light"` or `"dark"`); see [Icon](#icon) |
-| `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`; `"required"` only checks the client declaration and does not force `start_task()`. See [Tasks extension](protocol.md#tasks-extension-iomodelcontextprotocoltasks) |
+| `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`; `"required"` only checks the client declaration and does not force `start_task()`. Provisional. See [Tasks extension](protocol.md#tasks-extension-iomodelcontextprotocoltasks) |
 | `scopes` | `None` | Sequence of scope tokens a caller must all hold to call the tool; duplicates are removed, first-seen order kept. Requires a router built with `granted_scopes`: registering a tool with scopes on a router without it raises `ValueError`. A direct `call_tool` never checks them, and they are not advertised in `tools/list`. A caller missing one gets HTTP 403 `insufficient_scope`; see [Tool Scopes](auth.md#tool-scopes) |
 
 **Raises:** `TypeError` if the function is not async. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter, or `scopes` is a bare string, is empty, or holds a non-string or invalid RFC 6749 scope token. `ValueError` if `scopes` is given and the router has no `granted_scopes`. `ValueError` if `task_support` is not `"forbidden"` and `TASKS_EXTENSION` is not in the router's `extensions`.
@@ -365,7 +365,7 @@ Frozen keyword-only dataclass grouping settings for stateless (`2026-07-28`) req
 |-------|------|---------|-------------|
 | `request_state_secret` | `str \| bytes \| None` | `None` | HMAC key (at least 32 bytes; `str` is UTF-8 encoded; reads back as immutable `bytes`) signing `requestState` for `2026-07-28` input-required results. `None` generates a random key per router and logs a warning on the first input-required result; set it for multi-worker and Lambda deployments |
 | `request_state_ttl_seconds` | `int` | `300` | Seconds a `requestState` stays valid. Tokens are signed, not encrypted (elicited content is readable by anyone who sees the token) and not single-use, so handlers must treat replayed answers as possibly stale |
-| `max_listen_streams_per_caller` | `int \| None` | `10` | Maximum open `subscriptions/listen` streams and legacy `GET /mcp` store streams per caller, counted together (anonymous callers share one count); `None` is unlimited. Over the limit a listen request fails with `-32000` at HTTP 429, and a legacy GET returns HTTP 429 with `{"error": "too_many_streams"}`. Callback-mode GET streams are not counted. Counted per process (per worker), not across workers. Requires `session_store` |
+| `max_listen_streams_per_caller` | `int \| None` | `10` | Maximum open `subscriptions/listen` streams and legacy `GET /mcp` streams (store-backed and callback-mode) per caller, counted together (anonymous callers share one count); `None` is unlimited. Over the limit a listen request fails with `-32000` at HTTP 429, and a legacy GET returns HTTP 429 with `{"error": "too_many_streams"}`. Counted per process (per worker), not across workers. Requires `session_store` or `session_callbacks` |
 
 **Raises** at construction:
 - `ValueError` if `request_state_secret` is shorter than 32 bytes
@@ -374,6 +374,8 @@ Frozen keyword-only dataclass grouping settings for stateless (`2026-07-28`) req
 - `ValueError` if `max_listen_streams_per_caller` is not a positive int or `None`
 
 ## TaskConfig
+
+**Provisional.** This follows non-final spec text and may change in a minor release. See [Stability](stability.md#provisional-features).
 
 ```python
 from fastapi_mcp_router import TaskConfig
@@ -465,6 +467,8 @@ from fastapi_mcp_router import ServerIcon
 
 ## TASKS_EXTENSION
 
+**Provisional.** This follows non-final spec text and may change in a minor release. See [Stability](stability.md#provisional-features).
+
 ```python
 from fastapi_mcp_router import TASKS_EXTENSION
 ```
@@ -522,7 +526,7 @@ Decorator. Registers an async function as an MCP tool.
 | `output_schema` | `None` | JSON Schema for structured results, passed through unchanged (never generated from return annotations). `structuredContent` may be any JSON value only on `2026-07-28` and later; `2025-03-26` omits `outputSchema` and `structuredContent` entirely (including requests with no session and no version header; the tool still returns text), and other earlier versions require an object, so an `outputSchema` whose top-level `type` is not `object` is omitted from `tools/list` (a schema without `type` is kept) and a non-object structured result is returned as text content only |
 | `title` | `None` | Human-readable display label for the tool. Distinct from `name`; never defaults to it. Omitted from `tools/list` when not provided |
 | `icons` | `None` | List of icon descriptor dicts (see `Icon`). Each entry is validated via `Icon.model_validate()` at registration time, then stored and re-emitted verbatim. Only emitted in `tools/list` for clients negotiating a protocol version of `2025-11-25` or later |
-| `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`; `"required"` only checks the client declaration and does not force `start_task()`. See [Tasks extension](protocol.md#tasks-extension-iomodelcontextprotocoltasks) |
+| `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`; `"required"` only checks the client declaration and does not force `start_task()`. Provisional. See [Tasks extension](protocol.md#tasks-extension-iomodelcontextprotocoltasks) |
 | `scopes` | `None` | Sequence of scope tokens a caller must all hold to call the tool; duplicates are removed, first-seen order kept. Enforced only by a router built with `granted_scopes` (a direct `call_tool` never checks them), and not advertised in `tools/list`. A caller missing one gets HTTP 403 `insufficient_scope`; see [Tool Scopes](auth.md#tool-scopes) |
 
 **Raises:** `TypeError` if the function is not async. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter, or `scopes` is a bare string, is empty, or holds a non-string or invalid RFC 6749 scope token.
@@ -545,7 +549,7 @@ async def get_weather(location: str) -> dict:
 - `self`, `cls`, `*args`, `**kwargs`
 - `FastAPI.Depends()` defaults and `Annotated[T, Depends(...)]` parameters
 - `Request`, `BackgroundTasks` (FastAPI types)
-- `ProgressCallback`, `SamplingManager`, `ToolContext` (MCP types)
+- `ProgressCallback`, `ToolContext` (MCP types)
 
 Every tool has its arguments validated and coerced against the generated model or the `input_schema` model (Pydantic lax mode, so `True` is accepted for an `int` and `"yes"` for a `bool`); handlers receive the validated types (`BaseModel` instances, `Enum` members, tuples) for the fields the client supplied. Error messages list at most 10 problems, each cut to 200 characters.
 
@@ -620,7 +624,7 @@ Executes a registered tool with dependency injection. `Depends()` parameters go 
 | `background_tasks` | FastAPI BackgroundTasks for injection |
 | `stateful` | Return raw AsyncGenerator for streaming tools. With dependencies, the caller must exhaust or close it in the calling task; its `yield` dependencies tear down then |
 | `progress_callback` | ProgressCallback for progress injection |
-| `sampling_manager` | SamplingManager for sampling injection |
+| `sampling_manager` | Sampling manager the router injects; tools call `ToolContext.sample()` instead |
 | `tool_context` | ToolContext for per-request context injection |
 
 **Returns:** Tool result (any JSON-serializable value, or a Pydantic `BaseModel`). With `output_schema` set, `structuredContent` holds the value converted by `pydantic_core.to_jsonable_python` (models dumped by alias; dataclasses, `datetime`, `UUID`, sets and tuples made JSON-ready), not the instance. Non-stateful generator tools return the collected `list[dict]`; with `output_schema` set they return a dict holding the list as `structuredContent` plus its JSON text as `content`. With `stateful=True`, generator tools return the raw `AsyncGenerator` whether or not `output_schema` is set, and the router collects it and applies the same wrapping.
@@ -690,7 +694,7 @@ Registers a `ResourceProvider` for all URIs matching `uri_prefix`.
 async ResourceRegistry.list_resources() -> list[Resource]
 ```
 
-Returns provider resources and function-based resources with static URIs. Handlers whose URI contains `{param}` placeholders are not included; they are returned by `list_templates()` as `ResourceTemplate` objects.
+Returns provider resources and function-based resources with static URIs. Handlers whose URI contains `{param}` placeholders are not included; they are returned by `list_templates()` as [`ResourceTemplate`](#resourcetemplate) objects.
 
 #### read_resource()
 
@@ -833,7 +837,7 @@ For how each operation behaves per request mode, see [ToolContext by mode](tool-
 | `await sample(messages, *, max_tokens, system_prompt=None, temperature=None, stop_sequences=None, model_preferences=None, key=None)` | Request an LLM completion; returns the raw `CreateMessageResult` dict. `None` options are omitted |
 | `await elicit(message, requested_schema, *, key=None)` | Request user input; returns a dict with `action` and `content` |
 | `await elicit_url(message, url, *, key=None)` | Ask the client to send the user to an http(s) URL; returns `{"action": ...}` with no `content`. `accept` means consent to open the URL, not completion. Only bound on stateless `2026-07-28` requests |
-| `await start_task()` | Turn the call into a task; returns `None`. No-op when tasks are not bound or it was already called. See [Tasks](tasks.md) |
+| `await start_task()` | Provisional. Turn the call into a task; returns `None`. No-op when tasks are not bound or it was already called. See [Tasks](tasks.md) |
 | `await list_roots(*, key=None)` | Request the client's roots; returns a dict with a `roots` list. Only bound on stateless `2026-07-28` requests |
 
 `sample()` and `elicit()` raise `MCPError` (-32601) when unavailable, raise `MCPError` (-32021) on `2026-07-28` requests when the client did not declare the capability, and raise `MCPError` with the client's code when the client replies with a JSON-RPC error. `list_roots()` and `elicit_url()` raise `MCPError` (-32601) when unbound, and `MCPError` (-32021) on `2026-07-28` requests when the client did not declare the capability. `elicit_url()` raises `ValueError` when `url` is not an absolute `http` or `https` URL with a host and without userinfo, whitespace, or control characters.
@@ -1088,6 +1092,8 @@ ToolError(
 
 ## TaskExistsError
 
+**Provisional.** This follows non-final spec text and may change in a minor release. See [Stability](stability.md#provisional-features).
+
 ```python
 from fastapi_mcp_router import TaskExistsError
 ```
@@ -1173,12 +1179,36 @@ async SessionStore.find_subscribers(uri: str) -> list[str]
 | `create` | Creates session with UUID4 id and UTC timestamps. Raises `MCPError` when the session cannot be created: `-32000` ("Too many active sessions") from either built-in store at its `max_sessions` cap, `-32603` from a `RedisSessionStore` failure, including a Redis client or ACL user that rejects the sorted-set commands the cap uses |
 | `get` | Returns session or `None` if expired/absent; returns it with `last_activity` set to now. `RedisSessionStore` refreshes only the TTL (and index and owner entries) and does not rewrite the stored value |
 | `peek` | Returns session or `None` like `get` without updating `last_activity` or the TTL. Abstract: implement it as a read-only lookup. The router uses it before the owner check so a non-owner cannot keep another caller's session alive |
-| `update` | Persists changes to an existing session. A built-in store with a per-caller limit raises `MCPError` `-32000` here when the owner is at the limit; this can occur only when `update()` stores an unbound session: its first `update()` after `create()`, or one that was deleted or expired after the request read it (for example `resources/subscribe` racing a `DELETE`) |
+| `update` | Persists changes to an existing session. A built-in store with a per-caller limit raises `MCPError` `-32000` here when the owner is at the limit; this can occur only when `update()` stores an unbound session: its first `update()` after `create()`, or one that was deleted or expired after the request read it (for example, with a store using the default `add_subscription()`, `resources/subscribe` racing a `DELETE`; `InMemorySessionStore` and `RedisSessionStore` do not call `update()` there) |
 | `delete` | Removes a session |
 | `enqueue_message` | Appends to queue (max 1000; silently drops if full) |
 | `dequeue_messages` | Returns all messages and clears queue atomically |
 | `list_sessions` | Returns the ids of all live (non-expired) sessions. Backs `MCPRouter.notify_tools_list_changed()` / `notify_resources_list_changed()` / `notify_prompts_list_changed()`, which enqueue a notification onto every id this returns. Includes `subscriptions/listen` sessions (distinguish by `protocol_version`) |
 | `find_subscribers` | Returns the ids of live sessions whose subscriptions set contains `uri`. Backs `MCPRouter.notify_resource_updated(uri)` |
+
+### Optional Methods
+
+```python
+async SessionStore.add_subscription(session_id: str, uri: str, max_subscriptions: int = 100) -> SubscriptionResult
+async SessionStore.remove_subscription(session_id: str, uri: str) -> bool
+```
+
+`resources/subscribe` and `resources/unsubscribe` call these instead of editing a `Session` and calling `update()`. They are not abstract: the defaults call `get()`, change `subscriptions`, and call `update()`, which loses a concurrent change on a store whose `update()` replaces the whole record. Override both with an atomic step on a store shared across workers.
+
+| Method | Description |
+|--------|-------------|
+| `add_subscription` | Adds `uri` unless the session already holds `max_subscriptions`. Returns `SubscriptionResult`; the router answers `LIMIT_REACHED` with `-32602` "Subscription limit exceeded (max 100)" |
+| `remove_subscription` | Removes `uri`. Returns `False` when the session is absent or expired, `True` otherwise, including when `uri` was not subscribed |
+
+`RedisSessionStore` overrides both with a compare-and-set Lua script on the session key, retrying when another writer changed the record first, and refreshes the key TTL. `InMemorySessionStore` overrides both too: it edits under its lock and never revives a deleted or expired session (it returns `SESSION_NOT_FOUND` / `False`). Only a custom store using the default `SessionStore` methods can re-store such a session through `update()`. The Redis override makes at most 20 attempts, sleeping a short randomized backoff (growing per attempt, capped at 10 ms) between them, then raises `MCPError(-32603)`. It does not refresh the session index or owner entries, so a direct caller should call `get()` first, as the router does. `resources/unsubscribe` is idempotent for a uri that is not subscribed (it returns `{}`), but like `resources/subscribe` it returns `-32602` "Session not found" when the session vanishes mid-call.
+
+### SubscriptionResult
+
+```python
+from fastapi_mcp_router import SubscriptionResult
+```
+
+Enum returned by `SessionStore.add_subscription`: `ADDED`, `ALREADY_SUBSCRIBED`, `LIMIT_REACHED`, `SESSION_NOT_FOUND`.
 
 ## InMemorySessionStore
 
@@ -1206,7 +1236,7 @@ InMemorySessionStore(
 
 Uses `asyncio.Lock` for concurrent safety. Single-process only: state is not shared between workers and is lost on restart; use `RedisSessionStore` for production. `get()` removes an expired session when it is read, and `create()` also sweeps every expired session, at most once per `ttl_seconds`, so sessions that are never read again do not accumulate. Unless `max_sessions` is `None`, a full store sweeps expired sessions at most once per `min(1 s, ttl_seconds)`; if it is still full, `create()` raises `MCPError(-32000, "Too many active sessions")` and stores nothing. Every live entry counts, including `subscriptions/listen` sessions.
 
-`max_sessions_per_caller` limits one caller's live sessions. The two limits differ: `max_sessions` counts every live entry from all callers and is checked in `create()`; `max_sessions_per_caller` counts one caller's live sessions and is checked when the router binds the owner during `initialize` and `subscriptions/listen`. Both apply, and the first one reached rejects. Each caller identity has its own count (see [Session Ownership](sessions.md#session-ownership)). Without an `auth_validator`, each distinct `X-API-Key` or Bearer token is a separate caller. Only requests with no derivable identity (no `oauth_client_id`, `connection_id`, Bearer token, or API key, which happens when an `auth_validator` accepts a request without credentials) share one anonymous count. `subscriptions/listen` sessions count toward both. `InMemorySessionStore` counts per process; `RedisSessionStore` accepts the same parameter and counts across workers (see [RedisSessionStore](#redissessionstore)). A rejection is `-32000` ("Too many active sessions for this caller") at HTTP 200, not the HTTP 429 of the listen-stream cap. An explicit `max_sessions_per_caller` must be a positive `int` or `None` (a `bool` is rejected) and, unless `max_sessions` is `None`, strictly less than it; otherwise the constructor raises `ValueError`. The store checks the limit once per session, on the first `update()` that stores it with its owner, which the router makes right after `create()` during `initialize` and `subscriptions/listen`. Created-but-unbound sessions do not count. Later `update()` calls on a bound session (`resources/subscribe`, `resources/unsubscribe`) never check the limit or remove the session. Deleting or expiring a session unbinds it, so an `update()` that stores it again (a `resources/subscribe` or `resources/unsubscribe` that read the session just before a concurrent `DELETE` or expiry) is a new binding: it is checked like a first `update()`, and at the limit the session stays removed and the request gets `-32000`. At the limit, the first `update()` removes the session and raises `MCPError(-32000, "Too many active sessions for this caller")`; `create()` does not enforce it. The per-caller limit is a fairness control, not an abuse boundary: without an `auth_validator` each non-empty `X-API-Key` or Bearer value from a loopback client is a new caller identity, and callers with no identity share one anonymous bucket.
+`max_sessions_per_caller` limits one caller's live sessions. The two limits differ: `max_sessions` counts every live entry from all callers and is checked in `create()`; `max_sessions_per_caller` counts one caller's live sessions and is checked when the router binds the owner during `initialize` and `subscriptions/listen`. Both apply, and the first one reached rejects. Each caller identity has its own count (see [Session Ownership](sessions.md#session-ownership)). Without an `auth_validator`, each distinct `X-API-Key` or Bearer token is a separate caller. Only requests with no derivable identity (no `oauth_client_id`, `connection_id`, Bearer token, or API key, which happens when an `auth_validator` accepts a request without credentials) share one anonymous count. `subscriptions/listen` sessions count toward both. `InMemorySessionStore` counts per process; `RedisSessionStore` accepts the same parameter and counts across workers (see [RedisSessionStore](#redissessionstore)). A rejection is `-32000` ("Too many active sessions for this caller") at HTTP 200, not the HTTP 429 of the listen-stream cap. An explicit `max_sessions_per_caller` must be a positive `int` or `None` (a `bool` is rejected) and, unless `max_sessions` is `None`, strictly less than it; otherwise the constructor raises `ValueError`. The store checks the limit once per session, on the first `update()` that stores it with its owner, which the router makes right after `create()` during `initialize` and `subscriptions/listen`. Created-but-unbound sessions do not count. Later `update()` calls on a bound session never check the limit or remove the session. Deleting or expiring a session unbinds it, so an `update()` that stores it again is a new binding, checked like a first `update()`. `resources/subscribe` and `resources/unsubscribe` do not call `update()` on `InMemorySessionStore` or `RedisSessionStore`: racing a `DELETE` or expiry, they return `-32602` "Session not found". Only a custom store using the default `SessionStore.add_subscription()` / `remove_subscription()` re-binds the session there, and at the limit the session stays removed and the request gets `-32000`. At the limit, the first `update()` removes the session and raises `MCPError(-32000, "Too many active sessions for this caller")`; `create()` does not enforce it. The per-caller limit is a fairness control, not an abuse boundary: without an `auth_validator` each non-empty `X-API-Key` or Bearer value from a loopback client is a new caller identity, and callers with no identity share one anonymous bucket.
 
 ### list_sessions() / find_subscribers()
 
@@ -1225,11 +1255,13 @@ session = await store.create("2025-11-25", {}, {})
 live_ids = await store.list_sessions()
 assert session.session_id in live_ids
 
-await store.update(session)  # session.subscriptions mutated elsewhere via resources/subscribe
+await store.update(session)  # with InMemorySessionStore, session.subscriptions is mutated via resources/subscribe
 subscribers = await store.find_subscribers("file:///data/report.txt")
 ```
 
 ## TaskStore
+
+**Provisional.** This follows non-final spec text and may change in a minor release. See [Stability](stability.md#provisional-features).
 
 ```python
 from fastapi_mcp_router import TaskStore
@@ -1272,6 +1304,8 @@ A shared store shares task state, so any worker can serve `tasks/get`, `tasks/up
 
 ## InMemoryTaskStore
 
+**Provisional.** This follows non-final spec text and may change in a minor release. See [Stability](stability.md#provisional-features).
+
 ```python
 from fastapi_mcp_router import InMemoryTaskStore
 ```
@@ -1282,6 +1316,8 @@ It holds no asyncio primitives and its methods never suspend, so each call is at
 
 ## RedisTaskStore
 
+**Provisional.** This follows non-final spec text and may change in a minor release. See [Stability](stability.md#provisional-features).
+
 ```python
 from fastapi_mcp_router import RedisTaskStore
 ```
@@ -1291,6 +1327,8 @@ from fastapi_mcp_router import RedisTaskStore
 `create` and `update` are one `EVAL` each, so the cap, the retention bound, and the revision check hold across workers; `get` is one `HGETALL`. Expiry uses the worker clock (`now >= expires_at`), and every key also gets a Redis expiry a fixed margin after the record expires. `update` ignores `record.owner`, as `TaskStore.update` requires; the owner keys come from the stored record. Requires standalone Redis 4.0 or later; Redis Cluster is not supported. Redis exceptions propagate unchanged. Keys and ACL commands are under [Redis ACL](operations.md#redis-acl).
 
 ## TaskRecord
+
+**Provisional.** This follows non-final spec text and may change in a minor release. See [Stability](stability.md#provisional-features).
 
 ```python
 from fastapi_mcp_router import TaskRecord
@@ -1315,6 +1353,8 @@ Frozen dataclass: the JSON-serializable snapshot of one task, as persisted by a 
 `is_terminal` is `True` for `completed`, `failed`, and `cancelled`.
 
 ## TaskStatus
+
+**Provisional.** This follows non-final spec text and may change in a minor release. See [Stability](stability.md#provisional-features).
 
 ```python
 from fastapi_mcp_router import TaskStatus
@@ -1424,14 +1464,10 @@ Builds a `tools/call` request for tests: a dict with `json` (the JSON-RPC 2.0 bo
 
 Raises `ValueError` for a `protocol_version` this library does not speak (the message lists the supported ones), and for `client_capabilities` with a legacy version. See [Testing Your Tools](testing.md).
 
-## Internal Types
-
-These types are not in `__all__`. Import them from their submodules when needed.
-
-### Session
+## Session
 
 ```python
-from fastapi_mcp_router.session import Session
+from fastapi_mcp_router import Session
 ```
 
 Dataclass tracking a single MCP session.
@@ -1448,10 +1484,10 @@ Dataclass tracking a single MCP session.
 | `subscriptions` | `set[str]` | Resource URIs (max 100) |
 | `owner` | `str \| None` | Opaque identity of the caller that initialized the session; `None` means anonymous, and only an anonymous caller can use that session. Custom stores must persist it in `update()` |
 
-### RedisSessionStore
+## RedisSessionStore
 
 ```python
-from fastapi_mcp_router.session import RedisSessionStore
+from fastapi_mcp_router import RedisSessionStore
 ```
 
 Redis-backed session store for multi-instance deployments.
@@ -1473,7 +1509,7 @@ RedisSessionStore(
 
 Requires `redis.asyncio` (install `redis` package). Keys: `mcp:session:{id}`, `mcp:queue:{id}`, one sorted set per owner at `mcp:session-owner:{sha256(owner)}` (`mcp:session-owner:anonymous` for an anonymous caller) when a per-caller limit applies, and, when `max_sessions` is set, the sorted set `mcp:session-index` that scores each session id by its key's expiry time. `create()` and `update()` write with `SET key value EX ttl`. `get()` sends no `SET`: one pipeline refreshes the TTL with `EXPIRE`, which does not create a missing key, so it does not overwrite a concurrent `update()` or recreate a deleted session; when `EXPIRE` finds the key gone, it removes the index and owner entries it just added and returns `None`. With `max_sessions` set, the same pipeline sends the index `ZADD`. `None` for `max_sessions` skips the index. `enqueue_message` runs one `EVAL` script on `mcp:queue:{id}`: below 1,000 messages it runs `LPUSH` and `EXPIRE` and returns 1; otherwise it pushes nothing, returns 0, and the store logs the drop. A command the Redis ACL denies raises `MCPError(-32603)`; see [Redis ACL](operations.md#redis-acl). `create()` prunes expired index entries, counts the rest, and raises `MCPError(-32000, "Too many active sessions")` at the cap. The cap is soft: the count and the insert are not atomic, so concurrent creates can overshoot slightly. With `max_sessions` set (the default), or `max_sessions_per_caller` not `None`, the store sends sorted-set commands, so an ACL that blocks them needs both set to `None`; otherwise `create()`, `get()`, `update()`, and `delete()` raise `MCPError(-32603)` and every `initialize` fails. Keys and commands are listed in [Redis ACL](operations.md#redis-acl). With a per-caller limit, `get()` adds the session to its owner set, `update()` raises `MCPError(-32000)` at the limit (binding semantics: see [Session Ownership](sessions.md#session-ownership)), and `delete()` first makes an extra `GET` to find the owner and removes the owner entry before deleting the key (two extra round trips; a record whose owner cannot be read is still deleted). The per-caller limit is strict on standalone Redis (a binding never succeeds past it, though a concurrent binding can be refused even when it would have fit) and soft on Redis Cluster, where concurrent bindings can overshoot slightly.
 
-#### RedisSessionStore.list_sessions() / find_subscribers()
+### RedisSessionStore.list_sessions() / find_subscribers()
 
 ```python
 async RedisSessionStore.list_sessions() -> list[str]
@@ -1482,34 +1518,26 @@ async RedisSessionStore.find_subscribers(uri: str) -> list[str]
 
 `list_sessions()` enumerates the `mcp:session:*` namespace via non-blocking `SCAN` (not `KEYS`) and returns every matched id; Redis TTL-based expiration means only unexpired keys exist, so no live/expired filtering is needed. `find_subscribers(uri)` scans the same namespace, fetches and deserializes each session, and returns the ids whose `subscriptions` set contains `uri` — an O(n) operation over the live session count. Both raise `MCPError(-32603)` on Redis errors. Sessions created by `subscriptions/listen` streams appear in this list too; distinguish them by `protocol_version` (`2026-07-28`).
 
-### SamplingManager
+## ResourceTemplate
 
 ```python
-from fastapi_mcp_router.session import SamplingManager
+from fastapi_mcp_router import ResourceTemplate
 ```
 
-Manages server-to-client LLM sampling requests in stateful mode. Injected into tools with a `SamplingManager` parameter.
+Dataclass returned by `ResourceRegistry.list_templates()` for a `resource()` handler whose URI has `{name}` placeholders.
 
-### MCPLoggingHandler
+| Field | Type | Description |
+|-------|------|-------------|
+| `uri_template` | `str` | URI template with simple `{name}` placeholders (RFC 6570 level 1) |
+| `name` | `str` | Human-readable name |
+| `description` | `str` | Human-readable description |
+| `mime_type` | `str \| None` | MIME type of the content |
+| `icons` | `list[Icon] \| None` | Icons, emitted only for protocol versions that support them |
 
-```python
-from fastapi_mcp_router.session import MCPLoggingHandler
-```
-
-Sends log messages to connected clients via SSE.
-
-### ResourceTemplate
-
-```python
-from fastapi_mcp_router.resources import ResourceTemplate
-```
-
-Dataclass for resource template metadata, built by the `resource()` decorator.
-
-### McpSessionData
+## McpSessionData
 
 ```python
-from fastapi_mcp_router.types import McpSessionData
+from fastapi_mcp_router import McpSessionData
 ```
 
 Dataclass for session metadata (session_id, oauth_client_id, connection_id, last_event_id, created_at). `owner` is a read-only property derived from the ids (`oauth+conn:{n}:{oauth_client_id}:{connection_id}` when both are set, else `oauth:{id}`, else `conn:{id}`, else `None`); the `owner=` constructor argument is removed.

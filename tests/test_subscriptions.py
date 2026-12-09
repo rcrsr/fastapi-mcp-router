@@ -18,7 +18,7 @@ import httpx2
 import pytest
 from fastapi import FastAPI, Request
 
-from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, SubscriptionResult, create_mcp_router
 
 # ---------------------------------------------------------------------------
 # Shared constants and helpers
@@ -240,6 +240,33 @@ async def test_unsubscribe_nonsubscribed_uri_is_noop() -> None:
     assert body["result"] == {}
 
 
+class _VanishingSessionStore(InMemorySessionStore):
+    """Store whose session disappears between the router's lookup and the unsubscribe."""
+
+    async def remove_subscription(self, session_id: str, uri: str) -> bool:
+        return False
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_unsubscribe_vanished_session_returns_session_not_found() -> None:
+    app = _make_stateful_app(_VanishingSessionStore())
+
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        session_id = await _initialize_session(client)
+
+        resp = await client.post(
+            "/mcp",
+            json=_rpc("resources/unsubscribe", {"uri": "file:///doc.txt"}),
+            headers={**_HEADERS, "Mcp-Session-Id": session_id},
+        )
+
+    body = resp.json()
+    assert body["error"]["code"] == -32602
+    assert body["error"]["message"] == "Session not found"
+
+
 # ---------------------------------------------------------------------------
 # AC-48/AC-78/EC-15: (Un)subscribe without stateful mode → MCPError -32601
 # ---------------------------------------------------------------------------
@@ -336,6 +363,59 @@ async def test_subscription_limit_100_enforced() -> None:
     session = await store.get(session_id)
     assert session is not None
     assert len(session.subscriptions) == 100, f"Expected 100 subscriptions, got {len(session.subscriptions)}"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_resubscribe_existing_uri_at_cap_succeeds() -> None:
+    store = InMemorySessionStore()
+    app = _make_stateful_app(store)
+
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        session_id = await _initialize_session(client)
+        session_headers = {**_HEADERS, "Mcp-Session-Id": session_id}
+        for i in range(100):
+            await client.post(
+                "/mcp",
+                json=_rpc("resources/subscribe", {"uri": f"file:///doc{i}.txt"}, rpc_id=i + 2),
+                headers=session_headers,
+            )
+
+        resp = await client.post(
+            "/mcp",
+            json=_rpc("resources/subscribe", {"uri": "file:///doc0.txt"}, rpc_id=500),
+            headers=session_headers,
+        )
+
+    assert resp.status_code == 200
+    assert resp.json()["result"] == {}
+
+
+class _VanishingStore(InMemorySessionStore):
+    """Reports the session as gone when the subscription is written."""
+
+    async def add_subscription(self, session_id: str, uri: str, max_subscriptions: int = 100) -> SubscriptionResult:
+        return SubscriptionResult.SESSION_NOT_FOUND
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_subscribe_session_vanishing_returns_session_not_found() -> None:
+    app = _make_stateful_app(_VanishingStore())
+
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        session_id = await _initialize_session(client)
+        resp = await client.post(
+            "/mcp",
+            json=_rpc("resources/subscribe", {"uri": "file:///a.txt"}, rpc_id=2),
+            headers={**_HEADERS, "Mcp-Session-Id": session_id},
+        )
+
+    error = resp.json()["error"]
+    assert error["code"] == -32602
+    assert error["message"] == "Session not found"
 
 
 @pytest.mark.integration

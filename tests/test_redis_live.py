@@ -1,0 +1,421 @@
+"""Contract tests for the Redis-backed stores against a real Redis server.
+
+Run with ``REDIS_URL=redis://localhost:6379/15 uv run pytest -m redis_live --no-cov``. The
+database is flushed before and after every test, so point REDIS_URL at a dedicated database.
+"""
+
+import asyncio
+import os
+import time
+from collections.abc import AsyncGenerator
+from dataclasses import replace
+from urllib.parse import urlparse
+
+import pytest
+import pytest_asyncio
+import redis.asyncio as aioredis
+from redis.exceptions import ResponseError
+
+from fastapi_mcp_router import (
+    MCPError,
+    RedisSessionStore,
+    RedisTaskStore,
+    SubscriptionResult,
+    TaskExistsError,
+    TaskRecord,
+)
+from fastapi_mcp_router.session_store import _QUEUE_MAX
+
+pytestmark = pytest.mark.redis_live
+
+TS = "2026-01-01T00:00:00.000Z"
+FLUSH_DB = 15
+ACL_USER = "mcp-noscript"
+ACL_PASSWORD = "pw"
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def make_record(task_id: str, owner: str | None = "alice", lifetime: float = 3600) -> TaskRecord:
+    return TaskRecord(
+        task_id=task_id,
+        owner=owner,
+        created_at=TS,
+        last_updated_at=TS,
+        expires_at=time.time() + lifetime,
+    )
+
+
+def live_redis_url() -> str:
+    """Return REDIS_URL, failing the test unless it names a loopback host and the database that tests may flush."""
+    url = os.environ.get("REDIS_URL")
+    if not url:
+        pytest.fail("REDIS_URL is not set; point it at a dedicated Redis database, e.g. redis://localhost:6379/15")
+    parsed = urlparse(url)
+    if parsed.hostname not in LOOPBACK_HOSTS:
+        pytest.fail(f"REDIS_URL must name a loopback host (got {parsed.hostname!r}): tests flush the database")
+    db = parsed.path.lstrip("/")
+    if db != str(FLUSH_DB):
+        pytest.fail(f"REDIS_URL must select database {FLUSH_DB} (got {db or 'the default'!r}): tests flush it")
+    return url
+
+
+async def assert_every_key_has_ttl(client: aioredis.Redis, *, except_keys: frozenset[str] = frozenset()) -> None:
+    keys = [key async for key in client.scan_iter(match="mcp:*") if key not in except_keys]
+    assert keys
+    for key in keys:
+        assert await client.ttl(key) > 0, f"{key!r} has no TTL"
+
+
+@pytest_asyncio.fixture(name="client")
+async def client_fixture() -> AsyncGenerator[aioredis.Redis]:
+    client = aioredis.from_url(live_redis_url(), decode_responses=True)
+    await client.flushdb()
+    yield client
+    await client.flushdb()
+    await client.aclose()
+
+
+@pytest.fixture(name="session_store")
+def session_store_fixture(client: aioredis.Redis) -> RedisSessionStore:
+    return RedisSessionStore(client, ttl_seconds=100, max_sessions=10, max_sessions_per_caller=2)
+
+
+@pytest.fixture(name="task_store")
+def task_store_fixture(client: aioredis.Redis) -> RedisTaskStore:
+    return RedisTaskStore(client)
+
+
+@pytest_asyncio.fixture(name="noscript_client")
+async def noscript_client_fixture(client: aioredis.Redis) -> AsyncGenerator[aioredis.Redis]:
+    await client.execute_command("ACL", "SETUSER", ACL_USER, "on", f">{ACL_PASSWORD}", "~*", "+@all", "-@scripting")
+    try:
+        url = urlparse(live_redis_url())
+        restricted = aioredis.Redis(
+            host=url.hostname or "localhost",
+            port=url.port or 6379,
+            db=FLUSH_DB,
+            username=ACL_USER,
+            password=ACL_PASSWORD,
+            decode_responses=True,
+        )
+        try:
+            yield restricted
+        finally:
+            await restricted.aclose()
+    finally:
+        await client.execute_command("ACL", "DELUSER", ACL_USER)
+
+
+# RedisSessionStore
+
+
+@pytest.mark.asyncio
+async def test_session_round_trip_create_get_update_delete(session_store: RedisSessionStore) -> None:
+    session = await session_store.create("2025-11-25", {"name": "c"}, {"roots": {}})
+    fetched = await session_store.get(session.session_id)
+    assert fetched is not None
+    assert fetched.client_info == {"name": "c"}
+    session.owner = "alice"
+    session.subscriptions.add("file:///a")
+    await session_store.update(session)
+    peeked = await session_store.peek(session.session_id)
+    assert peeked is not None
+    assert peeked.owner == "alice"
+    assert peeked.subscriptions == {"file:///a"}
+    assert await session_store.list_sessions() == [session.session_id]
+    assert await session_store.find_subscribers("file:///a") == [session.session_id]
+
+    await session_store.delete(session.session_id)
+
+    assert await session_store.get(session.session_id) is None
+    assert await session_store.list_sessions() == []
+
+
+@pytest.mark.asyncio
+async def test_session_keys_carry_ttl(client: aioredis.Redis, session_store: RedisSessionStore) -> None:
+    session = await session_store.create("2025-11-25", {}, {})
+    session.owner = "alice"
+    await session_store.update(session)
+    await session_store.enqueue_message(session.session_id, {"method": "ping"})
+
+    # The index sorted set is pruned by score on create and never expires on its own.
+    await assert_every_key_has_ttl(client, except_keys=frozenset({"mcp:session-index"}))
+    assert await client.ttl("mcp:session-index") == -1
+    assert 0 < await client.ttl(f"mcp:session:{session.session_id}") <= 100
+    assert 0 < await client.ttl(f"mcp:queue:{session.session_id}") <= 100
+
+
+@pytest.mark.asyncio
+async def test_session_get_refreshes_ttl_without_recreating_deleted_key(
+    client: aioredis.Redis, session_store: RedisSessionStore
+) -> None:
+    session = await session_store.create("2025-11-25", {}, {})
+    await client.expire(f"mcp:session:{session.session_id}", 5)
+
+    await session_store.get(session.session_id)
+
+    assert await client.ttl(f"mcp:session:{session.session_id}") > 5
+    await client.delete(f"mcp:session:{session.session_id}")
+    assert await session_store.get(session.session_id) is None
+    assert await client.exists(f"mcp:session:{session.session_id}") == 0
+
+
+@pytest.mark.asyncio
+async def test_session_enqueue_script_bounds_queue_at_cap(
+    client: aioredis.Redis, session_store: RedisSessionStore
+) -> None:
+    session = await session_store.create("2025-11-25", {}, {})
+    for i in range(_QUEUE_MAX + 5):
+        await session_store.enqueue_message(session.session_id, {"n": i})
+
+    assert await client.llen(f"mcp:queue:{session.session_id}") == _QUEUE_MAX
+    drained = await session_store.dequeue_messages(session.session_id)
+    assert [m["n"] for m in drained] == list(range(_QUEUE_MAX))
+    assert await session_store.dequeue_messages(session.session_id) == []
+
+
+@pytest.mark.asyncio
+async def test_session_create_refused_at_max_sessions(client: aioredis.Redis) -> None:
+    store = RedisSessionStore(client, max_sessions=2, max_sessions_per_caller=1)
+    await store.create("2025-11-25", {}, {})
+    await store.create("2025-11-25", {}, {})
+
+    with pytest.raises(MCPError) as exc_info:
+        await store.create("2025-11-25", {}, {})
+
+    assert exc_info.value.code == -32000
+    assert await client.zcard("mcp:session-index") == 2
+
+
+@pytest.mark.asyncio
+async def test_session_per_caller_limit_refuses_and_removes_extra_binding(session_store: RedisSessionStore) -> None:
+    bound = []
+    for _ in range(2):
+        session = await session_store.create("2025-11-25", {}, {})
+        session.owner = "alice"
+        await session_store.update(session)
+        bound.append(session)
+    extra = await session_store.create("2025-11-25", {}, {})
+    extra.owner = "alice"
+
+    with pytest.raises(MCPError) as exc_info:
+        await session_store.update(extra)
+
+    assert exc_info.value.code == -32000
+    assert await session_store.peek(extra.session_id) is None
+    assert await session_store.peek(bound[0].session_id) is not None
+    other = await session_store.create("2025-11-25", {}, {})
+    other.owner = "bob"
+    await session_store.update(other)
+
+
+@pytest.mark.asyncio
+async def test_session_owner_index_tracks_binding_and_delete(
+    client: aioredis.Redis, session_store: RedisSessionStore
+) -> None:
+    session = await session_store.create("2025-11-25", {}, {})
+    session.owner = "alice"
+    await session_store.update(session)
+    owner_keys = [key async for key in client.scan_iter(match="mcp:session-owner:*")]
+    assert len(owner_keys) == 1
+    assert "alice" not in owner_keys[0]
+    assert await client.zrange(owner_keys[0], 0, -1) == [session.session_id]
+
+    await session_store.delete(session.session_id)
+
+    assert await client.zcard(owner_keys[0]) == 0
+    assert await client.zrange("mcp:session-index", 0, -1) == []
+
+
+# RedisTaskStore
+
+
+@pytest.mark.asyncio
+async def test_task_create_get_round_trip_starts_at_revision_zero(task_store: RedisTaskStore) -> None:
+    assert await task_store.create(replace(make_record("t1"), revision=7), max_active=None) is True
+
+    stored = await task_store.get("t1")
+
+    assert stored is not None
+    assert stored.owner == "alice"
+    assert stored.status == "working"
+    assert stored.revision == 0
+    assert await task_store.get("missing") is None
+
+
+@pytest.mark.asyncio
+async def test_task_create_rejects_live_duplicate_id(task_store: RedisTaskStore) -> None:
+    await task_store.create(make_record("t1"), max_active=None)
+
+    with pytest.raises(TaskExistsError):
+        await task_store.create(make_record("t1", owner="bob"), max_active=None)
+
+
+@pytest.mark.asyncio
+async def test_task_create_refused_at_per_owner_cap(task_store: RedisTaskStore) -> None:
+    assert await task_store.create(make_record("t1"), max_active=2) is True
+    assert await task_store.create(make_record("t2"), max_active=2) is True
+
+    assert await task_store.create(make_record("t3"), max_active=2) is False
+
+    assert await task_store.get("t3") is None
+    assert await task_store.create(make_record("t4", owner="bob"), max_active=2) is True
+
+
+@pytest.mark.asyncio
+async def test_task_update_compares_revision(task_store: RedisTaskStore) -> None:
+    await task_store.create(make_record("t1"), max_active=None)
+    current = await task_store.get("t1")
+    assert current is not None
+
+    updated = await task_store.update(replace(current, input_requests={"k": {"method": "elicitation/create"}}))
+    stale = await task_store.update(replace(current, input_responses={"k": 1}))
+
+    assert updated is not None
+    assert updated.revision == 1
+    assert updated.input_requests == {"k": {"method": "elicitation/create"}}
+    assert stale is None
+    refreshed = await task_store.get("t1")
+    assert refreshed is not None
+    assert refreshed.input_responses == {}
+
+
+@pytest.mark.asyncio
+async def test_task_terminal_transition_is_final_and_joins_finished_list(
+    client: aioredis.Redis, task_store: RedisTaskStore
+) -> None:
+    await task_store.create(make_record("t1"), max_active=None)
+    current = await task_store.get("t1")
+    assert current is not None
+
+    done = await task_store.update(replace(current, status="completed", result={"ok": True}))
+
+    assert done is not None
+    assert done.status == "completed"
+    assert done.result == {"ok": True}
+    finished = [key async for key in client.scan_iter(match="mcp:task-finished:*")]
+    assert len(finished) == 1
+    assert await client.lrange(finished[0], 0, -1) == ["t1"]
+    assert await task_store.update(replace(done, status="failed")) is None
+
+
+@pytest.mark.asyncio
+async def test_task_create_evicts_oldest_finished_above_twice_cap(task_store: RedisTaskStore) -> None:
+    for task_id in ("t1", "t2"):
+        await task_store.create(make_record(task_id), max_active=1)
+        current = await task_store.get(task_id)
+        assert current is not None
+        await task_store.update(replace(current, status="completed"))
+
+    assert await task_store.create(make_record("t3"), max_active=1) is True
+
+    assert await task_store.get("t1") is None
+    assert await task_store.get("t2") is not None
+    assert await task_store.get("t3") is not None
+
+
+@pytest.mark.asyncio
+async def test_task_expired_record_is_gone_and_id_reusable(task_store: RedisTaskStore) -> None:
+    await task_store.create(make_record("t1", lifetime=0.3), max_active=None)
+    assert await task_store.get("t1") is not None
+
+    deadline = time.monotonic() + 5
+    while await task_store.get("t1") is not None and time.monotonic() < deadline:
+        await asyncio.sleep(0.1)
+
+    assert await task_store.get("t1") is None
+    assert await task_store.update(make_record("t1")) is None
+    assert await task_store.create(make_record("t1"), max_active=None) is True
+
+
+@pytest.mark.asyncio
+async def test_task_every_key_carries_a_ttl(client: aioredis.Redis, task_store: RedisTaskStore) -> None:
+    await task_store.create(make_record("t1"), max_active=5)
+    await task_store.create(make_record("t2"), max_active=5)
+    current = await task_store.get("t2")
+    assert current is not None
+    await task_store.update(replace(current, status="completed"))
+
+    await assert_every_key_has_ttl(client)
+    assert 3600 < await client.ttl("mcp:task:t1") <= 3660
+
+
+@pytest.mark.asyncio
+async def test_session_concurrent_subscribes_keep_every_uri(session_store: RedisSessionStore) -> None:
+    session = await session_store.create("2025-11-25", {}, {})
+    uris = [f"file:///doc-{i}" for i in range(10)]
+
+    results = await asyncio.gather(*(session_store.add_subscription(session.session_id, uri) for uri in uris))
+
+    assert results == [SubscriptionResult.ADDED] * 10
+    stored = await session_store.get(session.session_id)
+    assert stored is not None
+    assert stored.subscriptions == set(uris)
+
+
+@pytest.mark.asyncio
+async def test_session_concurrent_subscribes_enforce_cap(session_store: RedisSessionStore) -> None:
+    session = await session_store.create("2025-11-25", {}, {})
+
+    results = await asyncio.gather(
+        *(session_store.add_subscription(session.session_id, f"file:///doc-{i}", 5) for i in range(10))
+    )
+
+    assert results.count(SubscriptionResult.ADDED) == 5
+    assert results.count(SubscriptionResult.LIMIT_REACHED) == 5
+    stored = await session_store.get(session.session_id)
+    assert stored is not None
+    assert len(stored.subscriptions) == 5
+
+
+@pytest.mark.asyncio
+async def test_session_subscribe_refreshes_ttl(client: aioredis.Redis, session_store: RedisSessionStore) -> None:
+    session = await session_store.create("2025-11-25", {}, {})
+    key = f"mcp:session:{session.session_id}"
+    await client.expire(key, 5)
+
+    result = await session_store.add_subscription(session.session_id, "file:///doc")
+
+    assert result is SubscriptionResult.ADDED
+    assert await client.ttl(key) > 5
+
+
+# ACL denying @scripting
+
+
+@pytest.mark.asyncio
+async def test_session_subscribe_denied_scripting_raises_sanitized_error(noscript_client: aioredis.Redis) -> None:
+    store = RedisSessionStore(noscript_client)
+    session = await store.create("2025-11-25", {}, {})
+
+    with pytest.raises(MCPError) as exc_info:
+        await store.add_subscription(session.session_id, "file:///doc")
+
+    assert exc_info.value.code == -32603
+    host = urlparse(live_redis_url()).hostname or "localhost"
+    assert host not in exc_info.value.message
+    assert "NOPERM" not in exc_info.value.message
+    assert "Redis error updating subscriptions" in exc_info.value.message
+
+
+@pytest.mark.asyncio
+async def test_session_enqueue_denied_scripting_raises_sanitized_error(noscript_client: aioredis.Redis) -> None:
+    store = RedisSessionStore(noscript_client)
+    session = await store.create("2025-11-25", {}, {})
+
+    with pytest.raises(MCPError) as exc_info:
+        await store.enqueue_message(session.session_id, {"method": "ping"})
+
+    assert exc_info.value.code == -32603
+    host = urlparse(live_redis_url()).hostname or "localhost"
+    assert host not in exc_info.value.message
+    assert "NOPERM" not in exc_info.value.message
+    assert "Redis error enqueuing message" in exc_info.value.message
+
+
+@pytest.mark.asyncio
+async def test_task_create_denied_scripting_propagates_redis_error(noscript_client: aioredis.Redis) -> None:
+    store = RedisTaskStore(noscript_client)
+
+    with pytest.raises(ResponseError, match="no permissions"):
+        await store.create(make_record("t1"), max_active=None)

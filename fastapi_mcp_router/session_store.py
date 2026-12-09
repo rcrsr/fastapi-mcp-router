@@ -9,10 +9,11 @@ import asyncio
 import hashlib
 import json
 import logging
+import random
 import time
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum
@@ -71,7 +72,18 @@ if redis.call('LLEN', KEYS[1]) < tonumber(ARGV[2]) then
 end
 return 0
 """
+# Compare-and-set on the session record: SET with the TTL only while the stored value still equals the one read.
+_COMPARE_AND_SET_SCRIPT = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    redis.call('SET', KEYS[1], ARGV[2], 'EX', tonumber(ARGV[3]))
+    return 1
+end
+return 0
+"""
 _SUBSCRIPTIONS_MAX = 100
+_SUBSCRIPTION_CAS_ATTEMPTS = 20
+_SUBSCRIPTION_CAS_BACKOFF_STEP_SECONDS = 0.001
+_SUBSCRIPTION_CAS_BACKOFF_MAX_SECONDS = 0.01
 _SCAN_MGET_CHUNK_SIZE = 500
 
 
@@ -90,6 +102,22 @@ def _redis_error(operation: str, exc: BaseException) -> MCPError:
     """
     logger.error("Redis error %s", operation, exc_info=exc)
     return MCPError(code=-32603, message=f"Redis error {operation}")
+
+
+class SubscriptionResult(Enum):
+    """Outcome of ``SessionStore.add_subscription``.
+
+    Members:
+        ADDED: The uri was added to the session's subscriptions.
+        ALREADY_SUBSCRIBED: The uri was already subscribed; nothing changed.
+        LIMIT_REACHED: The session already holds the maximum number of subscriptions.
+        SESSION_NOT_FOUND: The session is absent or expired.
+    """
+
+    ADDED = "added"
+    ALREADY_SUBSCRIBED = "already_subscribed"
+    LIMIT_REACHED = "limit_reached"
+    SESSION_NOT_FOUND = "session_not_found"
 
 
 @dataclass
@@ -260,6 +288,60 @@ class SessionStore(ABC):
         """
         ...
 
+    async def add_subscription(
+        self, session_id: str, uri: str, max_subscriptions: int = _SUBSCRIPTIONS_MAX
+    ) -> SubscriptionResult:
+        """Add a resource URI to a session's subscriptions without losing concurrent changes.
+
+        Not abstract: the default reads the session with ``get()``, adds the uri, and
+        writes it back with ``update()``. That read-modify-write loses a concurrent
+        change on a store whose ``update()`` replaces the whole record; override it
+        with an atomic step when the store is shared across workers.
+
+        Args:
+            session_id: UUID4 string identifying the session.
+            uri: Resource URI to subscribe to.
+            max_subscriptions: Largest number of subscriptions a session may hold.
+
+        Returns:
+            ADDED, ALREADY_SUBSCRIBED, LIMIT_REACHED, or SESSION_NOT_FOUND.
+
+        Note:
+            A direct caller gets no index or owner refresh from the Redis override; call
+            ``get()`` first, as the router does.
+        """
+        session = await self.get(session_id)
+        if session is None:
+            return SubscriptionResult.SESSION_NOT_FOUND
+        if uri in session.subscriptions:
+            return SubscriptionResult.ALREADY_SUBSCRIBED
+        if len(session.subscriptions) >= max_subscriptions:
+            return SubscriptionResult.LIMIT_REACHED
+        session.subscriptions.add(uri)
+        await self.update(session)
+        return SubscriptionResult.ADDED
+
+    async def remove_subscription(self, session_id: str, uri: str) -> bool:
+        """Remove a resource URI from a session's subscriptions without losing concurrent changes.
+
+        Not abstract: the default reads with ``get()`` and writes back with ``update()``.
+        Override it with an atomic step when the store is shared across workers.
+
+        Args:
+            session_id: UUID4 string identifying the session.
+            uri: Resource URI to unsubscribe from.
+
+        Returns:
+            False when the session is absent or expired, True otherwise (including when
+            the uri was not subscribed).
+        """
+        session = await self.get(session_id)
+        if session is None:
+            return False
+        session.subscriptions.discard(uri)
+        await self.update(session)
+        return True
+
 
 def _session_refresh_seconds(store: SessionStore, ceiling: float) -> float:
     """Return how often an open stream refreshes its session.
@@ -332,6 +414,15 @@ class _Unset(Enum):
 
 
 _UNSET = _Unset.UNSET
+
+
+class _Unchanged(Enum):
+    """Single-member sentinel for a subscription edit that has nothing to write."""
+
+    UNCHANGED = "unchanged"
+
+
+_UNCHANGED = _Unchanged.UNCHANGED
 
 
 def _resolve_max_sessions_per_caller(
@@ -587,6 +678,70 @@ class InMemorySessionStore(SessionStore):
                 raise MCPError(code=-32000, message="Too many active sessions for this caller")
             self._bound[session.session_id] = session.owner
             self._bound_by_owner.setdefault(session.owner, set()).add(session.session_id)
+
+    def _live_session(self, session_id: str) -> Session | None:
+        """Return the live session, removing it when expired.
+
+        Caller must hold the lock.
+
+        Args:
+            session_id: UUID4 string identifying the session.
+
+        Returns:
+            The session, or None when absent or expired.
+        """
+        session = self._sessions.get(session_id)
+        if session is None:
+            return None
+        if datetime.now(UTC) - session.last_activity > timedelta(seconds=self.ttl_seconds):
+            del self._sessions[session_id]
+            self._unbind(session_id)
+            return None
+        return session
+
+    async def add_subscription(
+        self, session_id: str, uri: str, max_subscriptions: int = _SUBSCRIPTIONS_MAX
+    ) -> SubscriptionResult:
+        """Add a resource URI under the store lock, never reviving a deleted or expired session.
+
+        Args:
+            session_id: UUID4 string identifying the session.
+            uri: Resource URI to subscribe to.
+            max_subscriptions: Largest number of subscriptions a session may hold.
+
+        Returns:
+            ADDED, ALREADY_SUBSCRIBED, LIMIT_REACHED, or SESSION_NOT_FOUND.
+        """
+        async with self._lock:
+            session = self._live_session(session_id)
+            if session is None:
+                return SubscriptionResult.SESSION_NOT_FOUND
+            if uri in session.subscriptions:
+                return SubscriptionResult.ALREADY_SUBSCRIBED
+            if len(session.subscriptions) >= max_subscriptions:
+                return SubscriptionResult.LIMIT_REACHED
+            session.subscriptions.add(uri)
+            session.last_activity = datetime.now(UTC)
+            return SubscriptionResult.ADDED
+
+    async def remove_subscription(self, session_id: str, uri: str) -> bool:
+        """Remove a resource URI under the store lock, never reviving a deleted or expired session.
+
+        Args:
+            session_id: UUID4 string identifying the session.
+            uri: Resource URI to unsubscribe from.
+
+        Returns:
+            False when the session is absent or expired, True otherwise (including when
+            the uri was not subscribed).
+        """
+        async with self._lock:
+            session = self._live_session(session_id)
+            if session is None:
+                return False
+            session.subscriptions.discard(uri)
+            session.last_activity = datetime.now(UTC)
+            return True
 
     def _bound_count(self, session: Session, now: datetime) -> int:
         """Count the live bound sessions, other than ``session``, with its owner.
@@ -1032,6 +1187,114 @@ class RedisSessionStore(SessionStore):
             raise
         except Exception as e:
             raise _redis_error("updating session", e) from e
+
+    async def _swap_record(self, session_id: str, raw: str, record: dict) -> bool:
+        """Write ``record`` over the stored value only while it still equals ``raw``.
+
+        Returns:
+            True when the write applied; False when another writer changed the record first.
+        """
+        applied = await self._redis.eval(
+            _COMPARE_AND_SET_SCRIPT, 1, self._session_key(session_id), raw, json.dumps(record), self.ttl_seconds
+        )
+        return bool(applied)
+
+    async def _edit_subscriptions(
+        self, session_id: str, edit: Callable[[list[str]], SubscriptionResult | _Unchanged | None]
+    ) -> SubscriptionResult | _Unchanged:
+        """Edit the stored subscription list with an atomic compare-and-set, retrying on contention.
+
+        Makes at most ``_SUBSCRIPTION_CAS_ATTEMPTS`` (20) attempts, sleeping a randomized
+        backoff (up to 1 ms times the attempt number, capped at 10 ms) between them, then raises.
+
+        Args:
+            session_id: UUID4 string identifying the session.
+            edit: Changes the list in place; returns a result or ``_UNCHANGED`` to stop without
+                writing, or None to write.
+
+        Returns:
+            The result ``edit`` returned, ADDED after a write, or SESSION_NOT_FOUND.
+
+        Raises:
+            MCPError: -32603 if Redis fails or the record keeps changing under the retries.
+        """
+        try:
+            for attempt in range(1, _SUBSCRIPTION_CAS_ATTEMPTS + 1):
+                raw = await self._redis.get(self._session_key(session_id))
+                if raw is None:
+                    return SubscriptionResult.SESSION_NOT_FOUND
+                text = raw if isinstance(raw, str) else raw.decode()
+                record = json.loads(text)
+                subscriptions = list(record.get("subscriptions", []))
+                stop = edit(subscriptions)
+                if stop is not None:
+                    return stop
+                record["subscriptions"] = subscriptions
+                record["last_activity"] = datetime.now(UTC).isoformat()
+                if await self._swap_record(session_id, text, record):
+                    return SubscriptionResult.ADDED
+                backoff = min(_SUBSCRIPTION_CAS_BACKOFF_STEP_SECONDS * attempt, _SUBSCRIPTION_CAS_BACKOFF_MAX_SECONDS)
+                await asyncio.sleep(random.uniform(0, backoff))
+        except Exception as e:
+            raise _redis_error("updating subscriptions", e) from e
+        raise _redis_error("updating subscriptions", RuntimeError("session record kept changing"))
+
+    async def add_subscription(
+        self, session_id: str, uri: str, max_subscriptions: int = _SUBSCRIPTIONS_MAX
+    ) -> SubscriptionResult:
+        """Add a resource URI atomically, enforcing the cap against the stored record.
+
+        Reads the record and writes it back with a compare-and-set Lua script, retrying
+        when another writer changed it, so concurrent subscribes keep every uri and
+        cannot exceed ``max_subscriptions``. Refreshes the key TTL; the owner and
+        index entries are untouched (``get()`` refreshed them).
+
+        Args:
+            session_id: UUID4 string identifying the session.
+            uri: Resource URI to subscribe to.
+            max_subscriptions: Largest number of subscriptions a session may hold.
+
+        Returns:
+            ADDED, ALREADY_SUBSCRIBED, LIMIT_REACHED, or SESSION_NOT_FOUND.
+
+        Raises:
+            MCPError: -32603 if the Redis operation fails or contention outlasts 20 attempts.
+        """
+
+        def edit(subscriptions: list[str]) -> SubscriptionResult | _Unchanged | None:
+            if uri in subscriptions:
+                return SubscriptionResult.ALREADY_SUBSCRIBED
+            if len(subscriptions) >= max_subscriptions:
+                return SubscriptionResult.LIMIT_REACHED
+            subscriptions.append(uri)
+            return None
+
+        result = await self._edit_subscriptions(session_id, edit)
+        assert isinstance(result, SubscriptionResult)  # edit never returns _UNCHANGED
+        return result
+
+    async def remove_subscription(self, session_id: str, uri: str) -> bool:
+        """Remove a resource URI atomically, keeping concurrent subscription changes.
+
+        Args:
+            session_id: UUID4 string identifying the session.
+            uri: Resource URI to unsubscribe from.
+
+        Returns:
+            False when the session is absent or expired, True otherwise.
+
+        Raises:
+            MCPError: -32603 if the Redis operation fails or contention outlasts the retries.
+        """
+
+        def edit(subscriptions: list[str]) -> SubscriptionResult | _Unchanged | None:
+            if uri not in subscriptions:
+                return _UNCHANGED
+            subscriptions.remove(uri)
+            return None
+
+        result = await self._edit_subscriptions(session_id, edit)
+        return result is not SubscriptionResult.SESSION_NOT_FOUND
 
     async def delete(self, session_id: str) -> None:
         """Remove a session and its message queue from Redis.

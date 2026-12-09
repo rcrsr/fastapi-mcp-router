@@ -285,3 +285,16 @@ async def test_get_hash_missing_field_raises_value_error() -> None:
         await store.get("t")
 
     assert isinstance(excinfo.value.__cause__, KeyError)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_ignores_unknown_field_in_stored_record() -> None:
+    client = fakeredis.FakeAsyncRedis()
+    store = RedisTaskStore(client)
+    await store.create(make_record("t1"), 5)
+    await client.hset("mcp:task:t1", "added_in_a_later_minor", "x")
+
+    loaded = await store.get("t1")
+
+    assert loaded == make_record("t1")
