@@ -9,7 +9,7 @@ from unittest.mock import patch
 import fakeredis
 import pytest
 
-from fastapi_mcp_router import RedisTaskStore, TaskRecord
+from fastapi_mcp_router import RedisTaskStore, TaskRecord, TaskStatus
 from fastapi_mcp_router import redis_task_store as redis_task_store_module
 
 NOW = 1_000_000.0
@@ -32,14 +32,14 @@ def server_fixture() -> fakeredis.FakeServer:
     return fakeredis.FakeServer()
 
 
-def make_record(task_id: str, owner: str | None = "alice", status: str = "working") -> TaskRecord:
+def make_record(task_id: str, owner: str | None = "alice", status: TaskStatus = "working") -> TaskRecord:
     return TaskRecord(
         task_id=task_id,
         owner=owner,
         created_at=TS,
         last_updated_at=TS,
         expires_at=NOW + 3600,
-        status=status,  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]
+        status=status,
     )
 
 
