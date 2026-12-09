@@ -1,0 +1,198 @@
+"""Tests for the atomic SessionStore subscription methods.
+
+Covers the default get/update implementation on a minimal custom store, the
+in-memory store, and RedisSessionStore under concurrent subscribes.
+"""
+
+import asyncio
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from unittest.mock import patch
+
+import fakeredis
+import pytest
+
+from fastapi_mcp_router import InMemorySessionStore, SessionStore, SubscriptionResult
+from fastapi_mcp_router.session_store import RedisSessionStore, Session
+
+
+class _YieldingRedis(fakeredis.FakeAsyncRedis):
+    """FakeAsyncRedis whose GET yields to the event loop, so concurrent callers interleave like on a network."""
+
+    async def get(self, name, **kwargs):
+        value = await super().get(name, **kwargs)
+        await asyncio.sleep(0)
+        return value
+
+
+class _MinimalStore(SessionStore):
+    """Implements only the abstract methods, over a plain dict."""
+
+    def __init__(self) -> None:
+        self.sessions: dict[str, Session] = {}
+
+    async def create(self, protocol_version: str, client_info: dict, capabilities: dict) -> Session:
+        now = datetime.now(UTC)
+        session = Session("s1", now, now, protocol_version, client_info, capabilities)
+        self.sessions[session.session_id] = session
+        return session
+
+    async def get(self, session_id: str) -> Session | None:
+        return self.sessions.get(session_id)
+
+    async def peek(self, session_id: str) -> Session | None:
+        return self.sessions.get(session_id)
+
+    async def update(self, session: Session) -> None:
+        self.sessions[session.session_id] = session
+
+    async def delete(self, session_id: str) -> None:
+        self.sessions.pop(session_id, None)
+
+    async def enqueue_message(self, session_id: str, message: dict) -> None:
+        return None
+
+    async def dequeue_messages(self, session_id: str) -> list[dict]:
+        return []
+
+    async def list_sessions(self) -> list[str]:
+        return list(self.sessions)
+
+    async def find_subscribers(self, uri: str) -> list[str]:
+        return [sid for sid, s in self.sessions.items() if uri in s.subscriptions]
+
+
+@pytest.fixture(name="redis_client")
+def redis_client_fixture() -> _YieldingRedis:
+    return _YieldingRedis(decode_responses=True)
+
+
+@pytest.fixture(name="redis_store")
+def redis_store_fixture(redis_client: _YieldingRedis) -> Iterator[RedisSessionStore]:
+    with patch("fastapi_mcp_router.session_store._aioredis_runtime", new=object()):
+        yield RedisSessionStore(redis_client=redis_client, ttl_seconds=7200)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_add_subscription_default_implementation_on_custom_store():
+    store = _MinimalStore()
+    await store.create("2025-11-25", {}, {})
+
+    first = await store.add_subscription("s1", "file:///a", 2)
+    again = await store.add_subscription("s1", "file:///a", 2)
+    await store.add_subscription("s1", "file:///b", 2)
+    capped = await store.add_subscription("s1", "file:///c", 2)
+    missing = await store.add_subscription("nope", "file:///a", 2)
+
+    assert first is SubscriptionResult.ADDED
+    assert again is SubscriptionResult.ALREADY_SUBSCRIBED
+    assert capped is SubscriptionResult.LIMIT_REACHED
+    assert missing is SubscriptionResult.SESSION_NOT_FOUND
+    assert store.sessions["s1"].subscriptions == {"file:///a", "file:///b"}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_remove_subscription_default_implementation_on_custom_store():
+    store = _MinimalStore()
+    await store.create("2025-11-25", {}, {})
+    await store.add_subscription("s1", "file:///a", 5)
+
+    removed = await store.remove_subscription("s1", "file:///a")
+    absent_uri = await store.remove_subscription("s1", "file:///a")
+    missing = await store.remove_subscription("nope", "file:///a")
+
+    assert removed is True
+    assert absent_uri is True
+    assert missing is False
+    assert store.sessions["s1"].subscriptions == set()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_add_subscription_in_memory_store_enforces_cap():
+    store = InMemorySessionStore()
+    session = await store.create("2025-11-25", {}, {})
+
+    results = [await store.add_subscription(session.session_id, f"file:///{n}", 2) for n in range(3)]
+
+    assert results == [SubscriptionResult.ADDED, SubscriptionResult.ADDED, SubscriptionResult.LIMIT_REACHED]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_default_add_subscription_loses_concurrent_update_on_redis(redis_store: RedisSessionStore):
+    """Documents why the Redis store overrides the default: get + update overwrites the whole record."""
+    session = await redis_store.create("2025-11-25", {}, {})
+    uris = [f"file:///{n}" for n in range(5)]
+
+    await asyncio.gather(*(SessionStore.add_subscription(redis_store, session.session_id, u, 100) for u in uris))
+
+    stored = await redis_store.peek(session.session_id)
+    assert stored is not None
+    assert len(stored.subscriptions) < len(uris)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_add_subscription_redis_concurrent_subscribes_keep_every_uri(redis_store: RedisSessionStore):
+    session = await redis_store.create("2025-11-25", {}, {})
+    uris = [f"file:///{n}" for n in range(10)]
+
+    results = await asyncio.gather(*(redis_store.add_subscription(session.session_id, u, 100) for u in uris))
+
+    stored = await redis_store.peek(session.session_id)
+    assert stored is not None
+    assert stored.subscriptions == set(uris)
+    assert all(r is SubscriptionResult.ADDED for r in results)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_add_subscription_redis_concurrent_subscribes_never_exceed_cap(redis_store: RedisSessionStore):
+    session = await redis_store.create("2025-11-25", {}, {})
+
+    results = await asyncio.gather(
+        *(redis_store.add_subscription(session.session_id, f"file:///{n}", 3) for n in range(8))
+    )
+
+    stored = await redis_store.peek(session.session_id)
+    assert stored is not None
+    assert len(stored.subscriptions) == 3
+    assert results.count(SubscriptionResult.ADDED) == 3
+    assert results.count(SubscriptionResult.LIMIT_REACHED) == 5
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_remove_subscription_redis_concurrent_with_subscribe_keeps_other_uris(redis_store: RedisSessionStore):
+    session = await redis_store.create("2025-11-25", {}, {})
+    await redis_store.add_subscription(session.session_id, "file:///old", 100)
+
+    await asyncio.gather(
+        redis_store.remove_subscription(session.session_id, "file:///old"),
+        redis_store.add_subscription(session.session_id, "file:///new", 100),
+    )
+
+    stored = await redis_store.peek(session.session_id)
+    assert stored is not None
+    assert stored.subscriptions == {"file:///new"}
+    assert await redis_store.remove_subscription("nope", "file:///x") is False
+    assert await redis_store.add_subscription("nope", "file:///x", 5) is SubscriptionResult.SESSION_NOT_FOUND
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_add_subscription_redis_refreshes_ttl_and_keeps_record_fields(
+    redis_store: RedisSessionStore, redis_client: _YieldingRedis
+):
+    session = await redis_store.create("2025-11-25", {"name": "c"}, {"x": [1, []]})
+
+    await redis_store.add_subscription(session.session_id, "file:///a", 100)
+
+    stored = await redis_store.peek(session.session_id)
+    assert stored is not None
+    assert stored.client_info == {"name": "c"}
+    assert stored.capabilities == {"x": [1, []]}
+    assert 0 < await redis_client.ttl(f"mcp:session:{session.session_id}") <= 7200

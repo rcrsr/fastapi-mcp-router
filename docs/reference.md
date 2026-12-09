@@ -10,7 +10,7 @@ Reference for every public export of `fastapi_mcp_router`. For wire behavior (me
 | Tool handler types | [`ToolContext`](#toolcontext), [`ProgressCallback`](#progresscallback), [`ToolAnnotations`](#toolannotations), [`Icon`](#icon), [`ToolResponse`](#toolresponse) |
 | Content blocks | [`TextContent`](#textcontent), [`ImageContent`](#imagecontent), [`AudioContent`](#audiocontent), [`ResourceLinkContent`](#resourcelinkcontent), [`EmbeddedResource`](#embeddedresource) |
 | Errors | [`MCPError`](#mcperror), [`ToolError`](#toolerror), [`TaskExistsError`](#taskexistserror) |
-| Session and task stores | [`SessionStore`](#sessionstore), [`InMemorySessionStore`](#inmemorysessionstore), [`TaskStore`](#taskstore), [`InMemoryTaskStore`](#inmemorytaskstore), [`RedisTaskStore`](#redistaskstore), [`TaskRecord`](#taskrecord), [`TaskStatus`](#taskstatus) |
+| Session and task stores | [`SessionStore`](#sessionstore), [`InMemorySessionStore`](#inmemorysessionstore), [`SubscriptionResult`](#subscriptionresult), [`TaskStore`](#taskstore), [`InMemoryTaskStore`](#inmemorytaskstore), [`RedisTaskStore`](#redistaskstore), [`TaskRecord`](#taskrecord), [`TaskStatus`](#taskstatus) |
 | Callback types | [`AuthValidator`](#authvalidator), [`ToolFilter`](#toolfilter), [`ScopeReader`](#scopereader), [`EventSubscriber`](#eventsubscriber) |
 | Pagination helpers | [`encode_cursor()`](#encode_cursor), [`paginate()`](#paginate) |
 | Test helpers | [`tool_call_request()`](#tool_call_request) |
@@ -1179,6 +1179,30 @@ async SessionStore.find_subscribers(uri: str) -> list[str]
 | `dequeue_messages` | Returns all messages and clears queue atomically |
 | `list_sessions` | Returns the ids of all live (non-expired) sessions. Backs `MCPRouter.notify_tools_list_changed()` / `notify_resources_list_changed()` / `notify_prompts_list_changed()`, which enqueue a notification onto every id this returns. Includes `subscriptions/listen` sessions (distinguish by `protocol_version`) |
 | `find_subscribers` | Returns the ids of live sessions whose subscriptions set contains `uri`. Backs `MCPRouter.notify_resource_updated(uri)` |
+
+### Optional Methods
+
+```python
+async SessionStore.add_subscription(session_id: str, uri: str, max_subscriptions: int = 100) -> SubscriptionResult
+async SessionStore.remove_subscription(session_id: str, uri: str) -> bool
+```
+
+`resources/subscribe` and `resources/unsubscribe` call these instead of editing a `Session` and calling `update()`. They are not abstract: the defaults call `get()`, change `subscriptions`, and call `update()`, which loses a concurrent change on a store whose `update()` replaces the whole record. Override both with an atomic step on a store shared across workers.
+
+| Method | Description |
+|--------|-------------|
+| `add_subscription` | Adds `uri` unless the session already holds `max_subscriptions`. Returns `SubscriptionResult`; the router answers `LIMIT_REACHED` with `-32602` "Subscription limit exceeded (max 100)" |
+| `remove_subscription` | Removes `uri`. Returns `False` when the session is absent or expired, `True` otherwise, including when `uri` was not subscribed |
+
+`RedisSessionStore` overrides both with a compare-and-set Lua script on the session key, retrying when another writer changed the record first, and refreshes the key TTL. `InMemorySessionStore` uses the defaults, which are safe in one event loop.
+
+### SubscriptionResult
+
+```python
+from fastapi_mcp_router import SubscriptionResult
+```
+
+Enum returned by `SessionStore.add_subscription`: `ADDED`, `ALREADY_SUBSCRIBED`, `LIMIT_REACHED`, `SESSION_NOT_FOUND`.
 
 ## InMemorySessionStore
 
