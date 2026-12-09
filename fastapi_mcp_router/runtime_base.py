@@ -377,10 +377,14 @@ class _RuntimeBase:
             )
         if sampling_enabled and self.session_store is None:
             raise ValueError("sampling_enabled=True requires session_store to be provided.")
-        if self.session_store is None and self.stateless._max_listen_streams_explicit:
+        if (
+            self.session_store is None
+            and self.session_callbacks is None
+            and self.stateless._max_listen_streams_explicit
+        ):
             raise ValueError(
-                "StatelessConfig.max_listen_streams_per_caller requires session_store; "
-                "subscriptions/listen and legacy GET store streams are only served with a session store."
+                "StatelessConfig.max_listen_streams_per_caller requires session_store or session_callbacks; "
+                "listen and legacy GET streams are only served with session support."
             )
 
     def _reserve_listen_slot(self, caller: str | None) -> bool:

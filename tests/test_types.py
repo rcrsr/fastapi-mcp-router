@@ -393,7 +393,7 @@ def test_stateless_config_replace_keeps_explicit_cap_explicit(cap: int | None) -
     copied = dataclasses.replace(StatelessConfig(max_listen_streams_per_caller=cap), request_state_ttl_seconds=60)
 
     assert copied._max_listen_streams_explicit
-    with pytest.raises(ValueError, match="max_listen_streams_per_caller requires session_store"):
+    with pytest.raises(ValueError, match="max_listen_streams_per_caller requires session_store or session_callbacks"):
         create_mcp_router(MCPToolRegistry(), stateless=copied)
 
 

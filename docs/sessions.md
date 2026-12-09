@@ -20,7 +20,7 @@ Stateful mode adds HTTP endpoints at the mounted prefix:
 |--------|------|---------|
 | POST | `/mcp` | Streamable HTTP: JSON or SSE response based on `Accept` header |
 | DELETE | `/mcp` | Session termination (204 on success; requires authentication; 405 with callback sessions that have no `deleter`) |
-| GET | `/mcp` | Legacy SSE stream (only when `legacy_sse=True`); with a `session_store`, counts toward `StatelessConfig.max_listen_streams_per_caller` (HTTP 429 `too_many_streams` over the limit) |
+| GET | `/mcp` | Legacy SSE stream (only when `legacy_sse=True`); counts toward `StatelessConfig.max_listen_streams_per_caller` (HTTP 429 `too_many_streams` over the limit) |
 
 The `Mcp-Session-Id` header tracks sessions across requests. Clients requesting `Accept: text/event-stream` on POST receive a `StreamingResponse` with the JSON-RPC result as an SSE data event. Without that header (or with `Accept: application/json`), POST returns a standard `JSONResponse`.
 
@@ -140,7 +140,7 @@ mcp = MCPRouter(
 
 This section covers legacy stateful mode. When a `tools/call` POST sends `Accept: text/event-stream` and a session store is configured, progress, log, sampling, and elicitation messages for that request are delivered on the POST's own SSE stream, followed by the final response. A client disconnect does not cancel the tool; later messages go to the session queue and the dropped final response is logged.
 
-- A legacy `GET /mcp` stream counts only with a `session_store`; a callback-mode GET stream (`session_callbacks`) is not counted, so you bound those streams yourself. A store stream counts toward `StatelessConfig.max_listen_streams_per_caller` (default 10, per worker); over the limit it returns HTTP 429 `too_many_streams` and does not extend the session.
+- A legacy `GET /mcp` stream, with a `session_store` or `session_callbacks`, counts toward `StatelessConfig.max_listen_streams_per_caller` (default 10, per worker); over the limit it returns HTTP 429 `too_many_streams`, and a store session is not extended. In callback mode a GET with an unknown session id at the cap gets 429, not 404, because the slot is checked before the session lookup.
 - JSON-mode POSTs (no `text/event-stream` in `Accept`) still use the session queue, so the client needs a GET stream to receive those messages.
 - Request correlation for sampling and elicitation replies is in-process only: the client's reply must reach the same worker that issued the request.
 - `2026-07-28` requests follow different rules; see [Rules on 2026-07-28 requests](tool-context.md#rules-on-2026-07-28-requests).
@@ -161,6 +161,6 @@ With a `session_store`, a `2026-07-28` client opens `subscriptions/listen` to re
 - **Tagging:** Every frame carries `_meta["io.modelcontextprotocol/subscriptionId"]` equal to the request id.
 - **Triggering:** `notify_tools_list_changed()`, `notify_resources_list_changed()`, `notify_prompts_list_changed()`, and `notify_resource_updated(uri)` reach matching streams.
 - **Shutdown:** When the router's shutdown event is set the stream ends with a `complete` result. A disconnect or an expired session also ends it, and the internal session is deleted. Under uvicorn, lifespan shutdown runs after connections drain, so set `--timeout-graceful-shutdown` (or signal shutdown before the drain) for listen streams to close promptly.
-- **Stream cap:** Each caller may hold `StatelessConfig.max_listen_streams_per_caller` streams (default 10, per worker); beyond that the request returns HTTP 429. Legacy GET streams backed by a `session_store` share the same per-caller count; over the limit a legacy GET returns 429 with `{"error": "too_many_streams"}`. Callback-mode GET streams are not counted. Requires `session_store`; an explicitly set value without one raises `ValueError`.
+- **Stream cap:** Each caller may hold `StatelessConfig.max_listen_streams_per_caller` streams (default 10, per worker); beyond that the request returns HTTP 429. Legacy GET streams (store-backed or callback-mode) share the same per-caller count; over the limit a legacy GET returns 429 with `{"error": "too_many_streams"}`. Requires `session_store` or `session_callbacks`; an explicitly set value with neither raises `ValueError`.
 - **Polling latency:** The stream polls its session queue once per second, so notifications can arrive about a second after the `notify_*` call.
 - **Sessions:** Each stream appears in `list_sessions()` with `protocol_version` `2026-07-28`.

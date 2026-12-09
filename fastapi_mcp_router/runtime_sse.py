@@ -492,18 +492,34 @@ class _SseRuntime(_RuntimeBase):
         """
         logger.info("OAuth connection - establishing SSE stream")
         caller = _caller_identity(request, api_key, bearer_token)
-        session_id_header = request.headers.get("Mcp-Session-Id")
-        if session_id_header:
-            outcome = await self._resume_callback_session(callbacks.getter, session_id_header, caller)
-        else:
-            created = await self._create_callback_session(callbacks, request, caller, via_initialize=False)
-            outcome = created if isinstance(created, JSONResponse) else created[1]
+        # Reserve before resolving the session so a refused request neither looks up nor creates one.
+        # No await between the check and the reservation, so concurrent opens cannot overshoot.
+        if not self._reserve_listen_slot(caller):
+            logger.warning("Too many open streams for caller on callback GET")
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "error": "too_many_streams",
+                    "error_description": "Too many open streams for this caller",
+                },
+            )
+        try:
+            session_id_header = request.headers.get("Mcp-Session-Id")
+            if session_id_header:
+                outcome = await self._resume_callback_session(callbacks.getter, session_id_header, caller)
+            else:
+                created = await self._create_callback_session(callbacks, request, caller, via_initialize=False)
+                outcome = created if isinstance(created, JSONResponse) else created[1]
+        except BaseException:
+            self._release_listen_slot(caller)
+            raise
         if isinstance(outcome, JSONResponse):
+            self._release_listen_slot(caller)
             return outcome
         last_event_id = _parse_last_event_id(request.headers.get("Last-Event-ID"), log=True)
-        return StreamingResponse(
+        return _CleanupStreamingResponse(
             self._callback_event_stream(outcome.session_id, last_event_id),
-            media_type="text/event-stream",
+            on_close=lambda: self._release_listen_slot(caller),
             headers={
                 "Mcp-Session-Id": outcome.session_id,
                 "Cache-Control": "no-cache",
