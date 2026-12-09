@@ -22,6 +22,7 @@ from fastapi_mcp_router.session_store import _QUEUE_MAX, RedisSessionStore
 pytestmark = pytest.mark.redis_live
 
 TS = "2026-01-01T00:00:00.000Z"
+FLUSH_DB = 15
 ACL_USER = "mcp-noscript"
 ACL_PASSWORD = "pw"
 
@@ -36,6 +37,17 @@ def make_record(task_id: str, owner: str | None = "alice", lifetime: float = 360
     )
 
 
+def live_redis_url() -> str:
+    """Return REDIS_URL, failing the test unless it names the dedicated database that tests may flush."""
+    url = os.environ.get("REDIS_URL")
+    if not url:
+        pytest.fail("REDIS_URL is not set; point it at a dedicated Redis database, e.g. redis://localhost:6379/15")
+    db = urlparse(url).path.lstrip("/")
+    if db != str(FLUSH_DB):
+        pytest.fail(f"REDIS_URL must select database {FLUSH_DB} (got {db or 'the default'!r}): tests flush it")
+    return url
+
+
 async def assert_every_key_has_ttl(client: aioredis.Redis, *, except_keys: frozenset[str] = frozenset()) -> None:
     keys = [key async for key in client.scan_iter(match="mcp:*") if key not in except_keys]
     assert keys
@@ -45,7 +57,7 @@ async def assert_every_key_has_ttl(client: aioredis.Redis, *, except_keys: froze
 
 @pytest_asyncio.fixture(name="client")
 async def client_fixture() -> AsyncGenerator[aioredis.Redis]:
-    client = aioredis.from_url(os.environ["REDIS_URL"], decode_responses=True)
+    client = aioredis.from_url(live_redis_url(), decode_responses=True)
     await client.flushdb()
     yield client
     await client.flushdb()
@@ -65,18 +77,22 @@ def task_store_fixture(client: aioredis.Redis) -> RedisTaskStore:
 @pytest_asyncio.fixture(name="noscript_client")
 async def noscript_client_fixture(client: aioredis.Redis) -> AsyncGenerator[aioredis.Redis]:
     await client.execute_command("ACL", "SETUSER", ACL_USER, "on", f">{ACL_PASSWORD}", "~*", "+@all", "-@scripting")
-    url = urlparse(os.environ["REDIS_URL"])
-    restricted = aioredis.Redis(
-        host=url.hostname or "localhost",
-        port=url.port or 6379,
-        db=int(url.path.lstrip("/") or 0),
-        username=ACL_USER,
-        password=ACL_PASSWORD,
-        decode_responses=True,
-    )
-    yield restricted
-    await restricted.aclose()
-    await client.execute_command("ACL", "DELUSER", ACL_USER)
+    try:
+        url = urlparse(live_redis_url())
+        restricted = aioredis.Redis(
+            host=url.hostname or "localhost",
+            port=url.port or 6379,
+            db=FLUSH_DB,
+            username=ACL_USER,
+            password=ACL_PASSWORD,
+            decode_responses=True,
+        )
+        try:
+            yield restricted
+        finally:
+            await restricted.aclose()
+    finally:
+        await client.execute_command("ACL", "DELUSER", ACL_USER)
 
 
 # RedisSessionStore
@@ -289,10 +305,12 @@ async def test_task_create_evicts_oldest_finished_above_twice_cap(task_store: Re
 
 @pytest.mark.asyncio
 async def test_task_expired_record_is_gone_and_id_reusable(task_store: RedisTaskStore) -> None:
-    await task_store.create(make_record("t1", lifetime=0.5), max_active=None)
+    await task_store.create(make_record("t1", lifetime=0.3), max_active=None)
     assert await task_store.get("t1") is not None
 
-    await asyncio.sleep(0.7)
+    deadline = time.monotonic() + 5
+    while await task_store.get("t1") is not None and time.monotonic() < deadline:
+        await asyncio.sleep(0.1)
 
     assert await task_store.get("t1") is None
     assert await task_store.update(make_record("t1")) is None
@@ -323,7 +341,7 @@ async def test_session_enqueue_denied_scripting_raises_sanitized_error(noscript_
         await store.enqueue_message(session.session_id, {"method": "ping"})
 
     assert exc_info.value.code == -32603
-    host = urlparse(os.environ["REDIS_URL"]).hostname or "localhost"
+    host = urlparse(live_redis_url()).hostname or "localhost"
     assert host not in exc_info.value.message
     assert "NOPERM" not in exc_info.value.message
     assert "Redis error enqueuing message" in exc_info.value.message

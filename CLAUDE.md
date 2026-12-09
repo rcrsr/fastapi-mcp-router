@@ -11,6 +11,9 @@ uv run pytest
 # Run tests without coverage (faster iteration)
 uv run pytest --no-cov
 
+# Redis store contract tests against a real Redis (DB 15 is flushed)
+REDIS_URL=redis://localhost:6379/15 uv run pytest -m redis_live --no-cov
+
 # Lint, format, type check, import boundaries, module length (same commands CI runs)
 uv run ruff check . && uv run ruff format --check . && uv run ty check . \
   && uv run tach check --exact && bash scripts/check-module-length.sh
