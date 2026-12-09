@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Root exports:** `RedisSessionStore`, `Session`, `McpSessionData`, and `ResourceTemplate` are importable from `fastapi_mcp_router` and listed in `__all__`. Importing the package still does not need `redis`. Submodule imports keep working. ([#PR](https://github.com/rcrsr/fastapi-mcp-router/pull/PR))
+- **Root exports:** `RedisSessionStore`, `Session`, `McpSessionData`, and `ResourceTemplate` are importable from `fastapi_mcp_router` and listed in `__all__`. Importing the package still does not need `redis`. Submodule imports keep working. ([#119](https://github.com/rcrsr/fastapi-mcp-router/pull/119))
 - **`tool_call_request()`:** Builds the body and headers of a `tools/call` request for any supported protocol version, to call `client.post(path, **request)` in tests. See [Testing Your Tools](docs/testing.md). ([#116](https://github.com/rcrsr/fastapi-mcp-router/pull/116))
 - **`RedisTaskStore`:** A Redis-backed `TaskStore` for sharing task records across workers and Lambda containers, passed as `TaskConfig(store=RedisTaskStore(client))`. It needs standalone Redis 4.0 or later and the `redis` extra, and it does not keep handlers running in a frozen Lambda container. See [Task stores](docs/tasks.md#task-stores) and [Redis ACL](docs/operations.md#redis-acl). ([#116](https://github.com/rcrsr/fastapi-mcp-router/pull/116))
 - **Tool scopes:** `scopes=` on `MCPRouter.tool` and `MCPToolRegistry.tool` and the `granted_scopes` reader (`ScopeReader`) on `MCPRouter` and `create_mcp_router`. A `tools/call` by a caller missing a scope the tool declares returns HTTP 403 `-32000` with `data.requiredScopes` and `WWW-Authenticate: Bearer error="insufficient_scope"`, after `tool_filter` and before the handler. The library checks exact membership; expand hierarchies in the reader. See [Tool Scopes](docs/auth.md#tool-scopes). ([#115](https://github.com/rcrsr/fastapi-mcp-router/pull/115))
@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
-- **Stability page:** [Stability](docs/stability.md) states the public API, deprecation policy, protocol version, Redis data, default, Python version, and provisional-feature rules that apply from 1.0, and marks the tasks extension Provisional. `SamplingManager` and `MCPLoggingHandler` are no longer documented as public; tools sample with `ToolContext.sample()`. Annotation-based `SamplingManager` injection still works but is undocumented and not covered by the stability promise. ([#PR](https://github.com/rcrsr/fastapi-mcp-router/pull/PR))
+- **Stability page:** [Stability](docs/stability.md) states the public API, deprecation policy, protocol version, Redis data, default, Python version, and provisional-feature rules that apply from 1.0, and marks the tasks extension Provisional. `SamplingManager` and `MCPLoggingHandler` are no longer documented as public; tools sample with `ToolContext.sample()`. Annotation-based `SamplingManager` injection still works but is undocumented and not covered by the stability promise. ([#119](https://github.com/rcrsr/fastapi-mcp-router/pull/119))
 - **Protocol version floor:** The README and [Protocol](docs/protocol.md#protocol-version-negotiation) state that the lowest served version is `2025-03-26` and the `2024-11-05` HTTP+SSE transport is not served. ([#116](https://github.com/rcrsr/fastapi-mcp-router/pull/116))
 
 ## [0.8.0] - 2026-12-08
