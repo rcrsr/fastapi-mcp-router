@@ -3789,3 +3789,70 @@ def test_tool_raises_value_error_when_model_cannot_produce_json_schema() -> None
 
     with pytest.raises(ValueError, match="cannot produce a JSON schema"):
         registry.tool(input_schema=Bad)(handler)
+
+
+# Tool scopes tests
+
+
+@pytest.mark.unit
+def test_tool_stores_scopes_as_tuple_in_declared_order():
+    registry = MCPToolRegistry()
+
+    @registry.tool(scopes=["write", "read"])
+    async def scoped() -> str:
+        return "ok"
+
+    assert registry._tools["scoped"].scopes == ("write", "read")
+
+
+@pytest.mark.unit
+def test_tool_defaults_scopes_to_empty_tuple():
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def open_tool() -> str:
+        return "ok"
+
+    assert registry._tools["open_tool"].scopes == ()
+
+
+@pytest.mark.unit
+def test_tool_removes_duplicate_scopes_keeping_first_seen_order():
+    registry = MCPToolRegistry()
+
+    @registry.tool(scopes=["b", "a", "b", "a", "c"])
+    async def scoped() -> str:
+        return "ok"
+
+    assert registry._tools["scoped"].scopes == ("b", "a", "c")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "bad_scopes",
+    ["a", b"a", [], ["has space"], ['has"quote'], ["back\\slash"], ["café"], [""], ["ok", 1]],
+)
+def test_tool_rejects_invalid_scopes_with_value_error(bad_scopes: object):
+    registry = MCPToolRegistry()
+
+    with pytest.raises(ValueError, match="scopes"):
+
+        @registry.tool(scopes=bad_scopes)  # type: ignore[arg-type]
+        async def scoped() -> str:
+            return "ok"
+
+
+@pytest.mark.unit
+def test_list_tools_output_unchanged_for_scoped_tool():
+    plain = MCPToolRegistry()
+    scoped = MCPToolRegistry()
+
+    @plain.tool(name="t", description="d")
+    async def plain_tool(x: int) -> int:
+        return x
+
+    @scoped.tool(name="t", description="d", scopes=["read"])
+    async def scoped_tool(x: int) -> int:
+        return x
+
+    assert scoped.list_tools() == plain.list_tools()

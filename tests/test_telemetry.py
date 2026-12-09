@@ -11,13 +11,14 @@ injected by patching get_tracer and get_meter before router creation.
 
 import hashlib
 import logging
+from collections.abc import Callable
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import httpx2
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from opentelemetry import baggage, context, trace
 
 from fastapi_mcp_router import MCPToolRegistry, TelemetryConfig, ToolError, create_mcp_router
@@ -1056,5 +1057,134 @@ def test_record_span_error_sets_error_status_when_set_attribute_raises() -> None
     with pytest.raises(RuntimeError):
         record_span_error(span, ValueError("x"))
 
+    span.set_status.assert_called_once()
+    assert span.set_status.call_args.args[0].status_code == trace.StatusCode.ERROR
+
+
+_SCOPE_META = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities": {},
+}
+
+
+async def _post_scoped_tools_call(
+    version: str,
+    *,
+    reader: Callable[[object], object] | None = None,
+    tool_filter: Callable[[object], object] | None = None,
+    granted: list[str] | None = None,
+) -> tuple[httpx2.Response, MagicMock, MagicMock]:
+    """Post a tools/call for a scoped tool against a traced router.
+
+    Returns:
+        The response, the span mock, and the tracer mock.
+    """
+    registry = MCPToolRegistry()
+
+    @registry.tool(scopes=["s"])
+    async def scoped() -> str:
+        """Scoped tool."""
+        return "ok"
+
+    async def validator(request: object, api_key: str | None, bearer_token: str | None) -> bool:
+        return True
+
+    span = MagicMock(spec=trace.Span)
+    tracer = MagicMock()
+    tracer.start_as_current_span = MagicMock(side_effect=lambda name: trace.use_span(span, end_on_exit=True))
+    body = _tools_call_body("scoped", {})
+    headers = {"MCP-Protocol-Version": version, "Authorization": "Bearer tok"}
+    if version == "2026-07-28":
+        body["params"]["_meta"] = _SCOPE_META
+        headers.update({"Mcp-Method": "tools/call", "Mcp-Name": "scoped"})
+    options: dict = {}
+    if tool_filter is not None:
+        options["tool_filter"] = tool_filter
+    with patch("fastapi_mcp_router.router.get_tracer", return_value=tracer):
+        app = FastAPI()
+        app.include_router(
+            create_mcp_router(
+                registry,
+                auth_validator=validator,
+                granted_scopes=reader if reader is not None else (lambda ctx: granted or []),
+                telemetry=TelemetryConfig(enabled=True),
+                **options,
+            ),
+            prefix="/mcp",
+        )
+        transport = httpx2.ASGITransport(app=app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post("/mcp", json=body, headers=headers)
+    return response, span, tracer
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+@pytest.mark.parametrize("version", ["2025-06-18", "2026-07-28"])
+async def test_tools_call_span_marks_error_on_scope_rejection(version: str) -> None:
+    """A scope-rejected tools/call emits exactly one span marked ERROR with error.type MCPError."""
+    response, span, tracer = await _post_scoped_tools_call(version)
+
+    assert response.status_code == 403
+    tracer.start_as_current_span.assert_called_once_with("mcp tools/call scoped")
+    span.set_status.assert_called_once()
+    assert span.set_status.call_args.args[0].status_code == trace.StatusCode.ERROR
+    span.set_attribute.assert_any_call("error.type", "MCPError")
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_tools_call_span_single_and_clean_for_allowed_scoped_call() -> None:
+    """A fully granted scoped call emits one span and records no error."""
+    response, span, tracer = await _post_scoped_tools_call("2025-06-18", granted=["s"])
+
+    assert "result" in response.json()
+    tracer.start_as_current_span.assert_called_once_with("mcp tools/call scoped")
+    span.set_status.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_tools_call_span_reports_type_error_for_bad_scope_reader() -> None:
+    """A scope reader returning a non-str item marks the single span ERROR with error.type TypeError."""
+    _, span, tracer = await _post_scoped_tools_call("2025-06-18", reader=lambda ctx: [1])
+
+    tracer.start_as_current_span.assert_called_once_with("mcp tools/call scoped")
+    span.set_attribute.assert_any_call("error.type", "TypeError")
+    span.set_status.assert_called_once()
+    assert span.set_status.call_args.args[0].status_code == trace.StatusCode.ERROR
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_tools_call_span_reports_type_error_for_bad_tool_filter_on_scoped_call() -> None:
+    """A tool_filter returning a str on a scoped call marks the single span ERROR with error.type TypeError."""
+    _, span, tracer = await _post_scoped_tools_call("2025-06-18", tool_filter=lambda request: "scoped")
+
+    tracer.start_as_current_span.assert_called_once_with("mcp tools/call scoped")
+    span.set_attribute.assert_any_call("error.type", "TypeError")
+    span.set_status.assert_called_once()
+    assert span.set_status.call_args.args[0].status_code == trace.StatusCode.ERROR
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+@pytest.mark.parametrize("version", ["2025-06-18", "2026-07-28"])
+@pytest.mark.parametrize(
+    ("raised", "error_type"),
+    [(KeyError("scopes"), "KeyError"), (HTTPException(status_code=401), "HTTPException")],
+)
+async def test_tools_call_span_reports_reader_exception_class(version: str, raised: Exception, error_type: str) -> None:
+    """A scope reader that raises marks the single span ERROR with the exception class and answers -32603."""
+
+    def reader(ctx: object) -> list[str]:
+        raise raised
+
+    response, span, tracer = await _post_scoped_tools_call(version, reader=reader)
+
+    assert response.status_code == 200
+    assert response.json()["error"]["code"] == -32603
+    tracer.start_as_current_span.assert_called_once_with("mcp tools/call scoped")
+    span.set_attribute.assert_any_call("error.type", error_type)
     span.set_status.assert_called_once()
     assert span.set_status.call_args.args[0].status_code == trace.StatusCode.ERROR

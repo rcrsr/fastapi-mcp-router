@@ -13,7 +13,7 @@ import json
 import logging
 import re
 import types
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import AsyncExitStack, aclosing
 from inspect import Parameter, Signature, isasyncgenfunction, iscoroutinefunction
 from typing import Literal, TypeVar, cast
@@ -40,6 +40,7 @@ from fastapi_mcp_router.injection import (
 from fastapi_mcp_router.types import (
     Icon,
     ToolAnnotations,
+    _scope_tokens,
     any_json_output_supported,
     icons_supported,
     structured_output_supported,
@@ -297,6 +298,7 @@ class ToolDefinition:
     arguments_model: type[BaseModel]
     task_support: str
     dependant: Dependant | None
+    scopes: tuple[str, ...]
 
     def __init__(
         self,
@@ -313,6 +315,7 @@ class ToolDefinition:
         mcp_headers: dict[str, str] | None = None,
         task_support: str = "forbidden",
         dependant: Dependant | None = None,
+        scopes: tuple[str, ...] = (),
     ) -> None:
         """Initialize tool definition.
 
@@ -330,6 +333,7 @@ class ToolDefinition:
             mcp_headers: Mapping of input property name to x-mcp-header name
             task_support: Task augmentation support: "forbidden", "optional" or "required"
             dependant: FastAPI dependency graph of the handler's Depends parameters
+            scopes: Scope tokens a caller needs; () means the tool needs none
         """
         self.name = name
         self.description = description
@@ -344,6 +348,7 @@ class ToolDefinition:
         self.arguments_model = arguments_model
         self.task_support = task_support
         self.dependant = dependant
+        self.scopes = scopes
 
 
 class MCPToolRegistry:
@@ -429,6 +434,7 @@ class MCPToolRegistry:
         title: str | None = None,
         icons: list[dict[str, object]] | None = None,
         task_support: Literal["forbidden", "optional", "required"] = "forbidden",
+        scopes: Sequence[str] | None = None,
     ) -> Callable:
         """Register function as MCP tool.
 
@@ -486,6 +492,11 @@ class MCPToolRegistry:
                 create_mcp_router logs one warning per tool when the tasks
                 extension is not enabled: at construction for tools already
                 registered, on the first tools/call for tools registered later.
+            scopes: Scope tokens a caller must hold to call the tool. Duplicates
+                are removed, keeping first-seen order. Only a router built with
+                granted_scopes enforces them; a direct call_tool never checks
+                them. They are not advertised in tools/list. None means the
+                tool needs no scope.
 
         Returns:
             Decorator function that returns original function unchanged
@@ -494,6 +505,8 @@ class MCPToolRegistry:
             TypeError: If decorated function is not async
             ValueError: If task_support is not a known value, or is not
                 "forbidden" and the function has no ToolContext parameter; if
+                scopes is a bare str or bytes, is empty, or holds a non-str item
+                or an invalid RFC 6749 scope token; if
                 input_schema is a dict, an instance, a RootModel subclass or
                 not a model class, or its root schema is not an object; or if
                 the model and handler disagree: a model field that is no
@@ -564,6 +577,8 @@ class MCPToolRegistry:
                     f"Tool {func.__name__}: task_support={task_support!r} requires a ToolContext parameter"
                 )
 
+            tool_scopes = () if scopes is None else _scope_tokens(scopes, what=f"Tool {func.__name__}: scopes")
+
             dependant = _build_dependant(func.__name__, func)
 
             tool_name = name or func.__name__
@@ -598,6 +613,7 @@ class MCPToolRegistry:
                 mcp_headers=mcp_headers,
                 task_support=task_support,
                 dependant=dependant,
+                scopes=tool_scopes,
             )
 
             return func

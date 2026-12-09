@@ -1,6 +1,6 @@
 # API Reference
 
-Reference for all 36 public exports of `fastapi_mcp_router`. For wire behavior (methods, validation, status codes), see the [Protocol Reference](protocol.md).
+Reference for all 37 public exports of `fastapi_mcp_router`. For wire behavior (methods, validation, status codes), see the [Protocol Reference](protocol.md).
 
 | Group | Symbols |
 |-------|---------|
@@ -11,7 +11,7 @@ Reference for all 36 public exports of `fastapi_mcp_router`. For wire behavior (
 | Content blocks | [`TextContent`](#textcontent), [`ImageContent`](#imagecontent), [`AudioContent`](#audiocontent), [`ResourceLinkContent`](#resourcelinkcontent), [`EmbeddedResource`](#embeddedresource) |
 | Errors | [`MCPError`](#mcperror), [`ToolError`](#toolerror), [`TaskExistsError`](#taskexistserror) |
 | Session and task stores | [`SessionStore`](#sessionstore), [`InMemorySessionStore`](#inmemorysessionstore), [`TaskStore`](#taskstore), [`InMemoryTaskStore`](#inmemorytaskstore), [`TaskRecord`](#taskrecord), [`TaskStatus`](#taskstatus) |
-| Callback types | [`AuthValidator`](#authvalidator), [`ToolFilter`](#toolfilter), [`EventSubscriber`](#eventsubscriber) |
+| Callback types | [`AuthValidator`](#authvalidator), [`ToolFilter`](#toolfilter), [`ScopeReader`](#scopereader), [`EventSubscriber`](#eventsubscriber) |
 | Pagination helpers | [`encode_cursor()`](#encode_cursor), [`paginate()`](#paginate) |
 | Not exported | [`Internal Types`](#internal-types) |
 
@@ -45,6 +45,7 @@ MCPRouter(
     telemetry: TelemetryConfig | None = None,
     extensions: dict[str, dict[str, object]] | None = None,
     allowed_origins: Sequence[str] | None = None,
+    granted_scopes: ScopeReader | None = None,
 )
 ```
 
@@ -57,6 +58,7 @@ All parameters are keyword-only.
 | `session_callbacks` | `SessionCallbacks \| None` | `None` | Callback-based session persistence; see [SessionCallbacks](#sessioncallbacks). Mutually exclusive with `session_store` |
 | `event_subscriber` | `EventSubscriber \| None` | `None` | SSE event source callback |
 | `tool_filter` | `ToolFilter \| None` | `None` | Per-request tool filtering |
+| `granted_scopes` | `ScopeReader \| None` | `None` | Reader `(auth_context) -> Iterable[str]` of the scopes granted to a caller; takes the value `auth_validator` stored at `request.state.auth_context` and returns the already-expanded scope set. Required for any tool that declares `scopes=`; `None` enforces no tool scopes. Requires `auth_validator`: without it, or when not callable, construction raises `ValueError`. A scoped tool registered directly on `MCPToolRegistry` after `create_mcp_router` cannot be rejected at construction; its `tools/call` answers HTTP 200 JSON-RPC `-32603`, and the router logs one error per tool. See [Tool Scopes](auth.md#tool-scopes) |
 | `server_info` | `ServerInfo \| None` | `None` | Server metadata for initialize |
 | `base_url` | `str \| None` | `None` | Public URL that serves the PRM document; required (non-empty) with `oauth_resource_metadata`. The 401 challenge names `{base_url}/.well-known/oauth-protected-resource{resource path}`; `create_prm_router` serves it at the app root, so `base_url` must have no path and the same origin as `resource`, or a proxy must map it |
 | `oauth_resource_metadata` | `dict \| None` | `None` | RFC 9728 PRM metadata |
@@ -79,6 +81,9 @@ All parameters are keyword-only.
 - `ValueError` if `oauth_resource_metadata` is missing `resource` or `authorization_servers`
 - `ValueError` if `oauth_resource_metadata` is set and `base_url` is not an absolute http(s) URL with a host and no userinfo, query, fragment, whitespace, quotes or control characters
 - `ValueError` if `oauth_resource_metadata["resource"]` is not an absolute http(s) URL with a host, or has userinfo, query, fragment, unsafe or non-ASCII characters, or a bad port
+- `ValueError` if `oauth_resource_metadata["scopes_supported"]` is not a sequence of valid RFC 6749 scope tokens
+- `ValueError` if `granted_scopes` is given without `auth_validator`, or is not callable
+- `ValueError` if a tool registered on the router's registry declares `scopes` while `granted_scopes` is `None`
 - `ValueError` if `tasks` is given without the `TASKS_EXTENSION` key in `extensions`
 - `ValueError` if `stateless.max_listen_streams_per_caller` is explicitly set (any value) and `session_store` is `None`
 - `ValueError` if `extensions` is not a dict or `None`, a key is not a non-empty string, a value is not a dict, or the mapping is not JSON-serializable
@@ -97,6 +102,7 @@ MCPRouter.tool(
     title: str | None = None,
     icons: list[dict] | None = None,
     task_support: Literal["forbidden", "optional", "required"] = "forbidden",
+    scopes: Sequence[str] | None = None,
 ) -> Callable
 ```
 
@@ -112,8 +118,9 @@ Decorator. Registers an async function as an MCP tool. Delegates to internal `MC
 | `title` | `None` | Human-readable tool title |
 | `icons` | `None` | List of icon dicts (`src`, `mimeType`, `sizes`, and optional `theme` of `"light"` or `"dark"`); see [Icon](#icon) |
 | `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`; `"required"` only checks the client declaration and does not force `start_task()`. See [Tasks extension](protocol.md#tasks-extension-iomodelcontextprotocoltasks) |
+| `scopes` | `None` | Sequence of scope tokens a caller must all hold to call the tool; duplicates are removed, first-seen order kept. Requires a router built with `granted_scopes`: registering a tool with scopes on a router without it raises `ValueError`. A direct `call_tool` never checks them, and they are not advertised in `tools/list`. A caller missing one gets HTTP 403 `insufficient_scope`; see [Tool Scopes](auth.md#tool-scopes) |
 
-**Raises:** `TypeError` if the function is not async. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter. `ValueError` if `task_support` is not `"forbidden"` and `TASKS_EXTENSION` is not in the router's `extensions`.
+**Raises:** `TypeError` if the function is not async. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter, or `scopes` is a bare string, is empty, or holds a non-string or invalid RFC 6749 scope token. `ValueError` if `scopes` is given and the router has no `granted_scopes`. `ValueError` if `task_support` is not `"forbidden"` and `TASKS_EXTENSION` is not in the router's `extensions`.
 
 #### resource()
 
@@ -266,6 +273,7 @@ create_mcp_router(
     telemetry: TelemetryConfig | None = None,
     extensions: dict[str, dict[str, object]] | None = None,
     allowed_origins: Sequence[str] | None = None,
+    granted_scopes: ScopeReader | None = None,
 ) -> APIRouter
 ```
 
@@ -498,6 +506,7 @@ MCPToolRegistry.tool(
     title: str | None = None,
     icons: list[dict] | None = None,
     task_support: Literal["forbidden", "optional", "required"] = "forbidden",
+    scopes: Sequence[str] | None = None,
 ) -> Callable
 ```
 
@@ -513,8 +522,9 @@ Decorator. Registers an async function as an MCP tool.
 | `title` | `None` | Human-readable display label for the tool. Distinct from `name`; never defaults to it. Omitted from `tools/list` when not provided |
 | `icons` | `None` | List of icon descriptor dicts (see `Icon`). Each entry is validated via `Icon.model_validate()` at registration time, then stored and re-emitted verbatim. Only emitted in `tools/list` for clients negotiating a protocol version of `2025-11-25` or later |
 | `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`; `"required"` only checks the client declaration and does not force `start_task()`. See [Tasks extension](protocol.md#tasks-extension-iomodelcontextprotocoltasks) |
+| `scopes` | `None` | Sequence of scope tokens a caller must all hold to call the tool; duplicates are removed, first-seen order kept. Enforced only by a router built with `granted_scopes` (a direct `call_tool` never checks them), and not advertised in `tools/list`. A caller missing one gets HTTP 403 `insufficient_scope`; see [Tool Scopes](auth.md#tool-scopes) |
 
-**Raises:** `TypeError` if the function is not async. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter.
+**Raises:** `TypeError` if the function is not async. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter, or `scopes` is a bare string, is empty, or holds a non-string or invalid RFC 6749 scope token.
 
 **Warning:** when `task_support` is not `"forbidden"` and the tasks extension is not enabled, `create_mcp_router` logs one warning per tool per router: at construction for tools already registered, on the first `tools/call` for tools registered later.
 
@@ -1334,6 +1344,21 @@ ToolFilter = Callable[[Request], list[str] | Awaitable[list[str] | None] | None]
 ```
 
 The filter applies to `tools/list` and `tools/call`. An excluded tool is rejected on `tools/call` like an unknown tool (200, `-32602`). The callback runs once per `tools/list` and `tools/call` request.
+
+## ScopeReader
+
+```python
+from fastapi_mcp_router import ScopeReader
+```
+
+Type alias for the `granted_scopes` callback:
+
+```python
+ScopeReader = Callable[[object], Iterable[str]]
+#                      request.state.auth_context -> granted scopes
+```
+
+Synchronous. Receives the value `auth_validator` stored at `request.state.auth_context` and returns the already-expanded set of scopes granted to the caller; the library checks exact membership and does not expand hierarchies. A string, bytes, or non-string item in the result fails the request as an unexpected error. A scoped tool registered on the registry after construction without `granted_scopes` answers `-32603`, and one error is logged per tool. See [Tool Scopes](auth.md#tool-scopes).
 
 ## EventSubscriber
 

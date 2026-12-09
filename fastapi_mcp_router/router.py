@@ -56,7 +56,7 @@ from fastapi_mcp_router.registry import (
     MCPToolRegistry,
 )
 from fastapi_mcp_router.resources import ResourceProvider, ResourceRegistry
-from fastapi_mcp_router.runtime_base import _resource_metadata_path
+from fastapi_mcp_router.runtime_base import _resource_metadata_path, _tool_scopes_problem
 from fastapi_mcp_router.runtime_post import _PostRuntime
 from fastapi_mcp_router.session import (
     ElicitationManager,
@@ -73,11 +73,13 @@ from fastapi_mcp_router.telemetry import get_meter, get_tracer, log_tag
 from fastapi_mcp_router.types import (
     AuthValidator,
     EventSubscriber,
+    ScopeReader,
     ServerInfo,
     SessionCallbacks,
     StatelessConfig,
     TelemetryConfig,
     ToolFilter,
+    _scope_tokens,
 )
 
 logger = logging.getLogger(__name__)
@@ -151,6 +153,7 @@ class _McpRuntime(_PostRuntime):
         telemetry: TelemetryConfig | None,
         allowed_origins: Sequence[str] | None,
         max_body_bytes: int | None,
+        granted_scopes: ScopeReader | None,
     ) -> None:
         """Validate the options, build the per-router state, and register the routes.
 
@@ -180,6 +183,7 @@ class _McpRuntime(_PostRuntime):
             telemetry: OpenTelemetry settings; None uses the defaults.
             allowed_origins: Origins allowed besides loopback; see `create_mcp_router`.
             max_body_bytes: POST body size limit in bytes, or None; see `create_mcp_router`.
+            granted_scopes: Reader of the scopes granted to a caller, or None; see `create_mcp_router`.
 
         Raises:
             ValueError: As `create_mcp_router`.
@@ -205,6 +209,7 @@ class _McpRuntime(_PostRuntime):
         self._check_metadata_options(extensions, tasks)
         self._check_origin_options(allowed_origins)
         self._check_body_limit(max_body_bytes)
+        self._check_scope_options(granted_scopes)
         self._init_request_state()
         self._init_tasks(tasks)
         self._init_telemetry()
@@ -307,6 +312,7 @@ def create_mcp_router(
     telemetry: TelemetryConfig | None = None,
     allowed_origins: Sequence[str] | None = None,
     max_body_bytes: int | None = 4_194_304,
+    granted_scopes: ScopeReader | None = None,
 ) -> APIRouter:
     """
     Create FastAPI router for MCP protocol.
@@ -407,6 +413,10 @@ def create_mcp_router(
         max_body_bytes: Largest POST body accepted, in bytes (default 4 MiB).
             A larger body gets 413 with JSON-RPC code -32600, after the Origin
             and authentication checks. None disables the limit.
+        granted_scopes: Reader of the scopes granted to a caller: takes the
+            value auth_validator stored for the request and returns an iterable
+            of scope tokens. Required for any tool that declares scopes. None
+            enforces no tool scopes. Requires auth_validator.
 
     Returns:
         Configured APIRouter with POST and DELETE endpoints at route "", plus
@@ -414,6 +424,8 @@ def create_mcp_router(
         prefix="/mcp", creates /mcp endpoint.
 
     Raises:
+        ValueError: If granted_scopes is given without auth_validator or is not
+            callable, or a registry tool declares scopes and granted_scopes is None.
         ValueError: If max_body_bytes is a bool, not an int, or not positive.
         ValueError: If allowed_origins is a bare string other than "*", not a
             sequence, or holds an empty or non-string entry, "null", an entry
@@ -494,6 +506,7 @@ def create_mcp_router(
         telemetry=telemetry,
         allowed_origins=allowed_origins,
         max_body_bytes=max_body_bytes,
+        granted_scopes=granted_scopes,
     ).router
 
 
@@ -551,6 +564,7 @@ class MCPRouter(APIRouter):
         telemetry: TelemetryConfig | None = None,
         allowed_origins: Sequence[str] | None = None,
         max_body_bytes: int | None = 4_194_304,
+        granted_scopes: ScopeReader | None = None,
     ) -> None:
         """Initialize MCPRouter with MCP configuration.
 
@@ -590,6 +604,8 @@ class MCPRouter(APIRouter):
                 create_mcp_router.
             max_body_bytes: POST body size limit in bytes, or None; passed through
                 to create_mcp_router.
+            granted_scopes: Reader of the scopes granted to a caller; passed
+                through to create_mcp_router. Required by tool(scopes=...).
 
         Raises:
             ValueError: As create_mcp_router; see its Raises section.
@@ -627,6 +643,7 @@ class MCPRouter(APIRouter):
             telemetry=telemetry,
             allowed_origins=allowed_origins,
             max_body_bytes=max_body_bytes,
+            granted_scopes=granted_scopes,
         )
         # FastAPI blocks include_router when both prefix and route path are
         # empty strings. Since create_mcp_router() registers routes at ""
@@ -637,6 +654,7 @@ class MCPRouter(APIRouter):
         self._cancel_tasks: Callable[[], Awaitable[None]] | None = getattr(inner, _CANCEL_TASKS_ATTR, None)
         # The inner router sets the cancel hook only when the tasks extension is enabled.
         self._tasks_enabled = self._cancel_tasks is not None
+        self._scopes_enabled = granted_scopes is not None
 
     async def shutdown(self) -> None:
         """Signal active SSE streams to close gracefully.
@@ -824,6 +842,7 @@ class MCPRouter(APIRouter):
         title: str | None = None,
         icons: list[dict[str, object]] | None = None,
         task_support: Literal["forbidden", "optional", "required"] = "forbidden",
+        scopes: Sequence[str] | None = None,
     ) -> Callable:
         """Decorator to register an async function as an MCP tool.
 
@@ -873,6 +892,9 @@ class MCPRouter(APIRouter):
                 task; the handler decides.
                 Anything but "forbidden" also needs TASKS_EXTENSION in the
                 router's extensions; otherwise registration fails.
+            scopes: Scope tokens a caller must hold to call the tool; see
+                MCPToolRegistry.tool. Needs granted_scopes on the router;
+                otherwise registration fails.
 
         Returns:
             Decorator that returns the original function unchanged
@@ -881,7 +903,8 @@ class MCPRouter(APIRouter):
             TypeError: If decorated function is not async
             ValueError: If task_support is unknown, or is not "forbidden" and
                 the function has no ToolContext parameter or the tasks
-                extension is not enabled; or if input_schema is not a
+                extension is not enabled; if scopes is given and the router has
+                no granted_scopes, or scopes is invalid; or if input_schema is not a
                 Pydantic model class, cannot produce a JSON schema, or
                 disagrees with the handler; nothing is registered
             pydantic.ValidationError: If an icon dict fails Icon validation
@@ -903,11 +926,19 @@ class MCPRouter(APIRouter):
             title=title,
             icons=icons,
             task_support=task_support,
+            scopes=scopes,
         )
 
         def decorator(func: Callable) -> Callable:
             problem = _task_support_extension_problem(
                 name or getattr(func, "__name__", ""), task_support, self._tasks_enabled
+            )
+            if problem is not None:
+                raise ValueError(problem)
+            problem = _tool_scopes_problem(
+                name or getattr(func, "__name__", ""),
+                () if scopes is None else _scope_tokens(scopes, what="scopes"),
+                self._scopes_enabled,
             )
             if problem is not None:
                 raise ValueError(problem)

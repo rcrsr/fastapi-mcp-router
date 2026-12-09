@@ -101,7 +101,7 @@ For a team adding MCP to an existing FastAPI app. Facts are from each project's 
 - [Documentation index](docs/README.md) — every page, grouped by task
 - [Router Setup and Request Modes](docs/router.md) — the three request modes
 - [Designing Tools](docs/tool-design.md) — why tools are not endpoints, with a worked example
-- [API Reference](docs/reference.md) — all 36 exports
+- [API Reference](docs/reference.md) — all 37 exports
 - [Protocol Reference](docs/protocol.md) — methods, validation, status and error codes
 - [Examples](examples/README.md) — runnable servers for stateful, stateless input, and tasks
 - [Changelog](CHANGELOG.md) — release notes and breaking changes, including the 0.4.0 Roots removal
