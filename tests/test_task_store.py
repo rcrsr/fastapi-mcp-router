@@ -353,13 +353,6 @@ def test_public_exports() -> None:
 
 
 @pytest.mark.unit
-def test_public_exports_include_tool_call_request() -> None:
-    assert "tool_call_request" in fastapi_mcp_router.__all__
-    assert hasattr(fastapi_mcp_router, "tool_call_request")
-    assert "ToolCallRequest" not in fastapi_mcp_router.__all__
-
-
-@pytest.mark.unit
 def test_in_memory_store_holds_no_asyncio_primitives() -> None:
     store = InMemoryTaskStore()
     banned = (asyncio.Lock, asyncio.Event, asyncio.Condition, asyncio.Semaphore)

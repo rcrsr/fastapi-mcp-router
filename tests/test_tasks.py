@@ -2592,10 +2592,9 @@ async def test_watcher_survives_a_store_read_error(monkeypatch, caplog: pytest.L
         await asyncio.wait_for(runner, timeout=2)
 
 
-async def _assert_task_key_when_redis(
-    per_router_store: Callable[[], Any], redis_server: fakeredis.FakeServer, task_id: str
-) -> None:
-    if isinstance(per_router_store(), RedisTaskStore):
+async def _assert_task_key_when_redis(store_backend: str, redis_server: fakeredis.FakeServer, task_id: str) -> None:
+    assert store_backend in ("memory", "redis")
+    if store_backend == "redis":
         assert await fakeredis.FakeAsyncRedis(server=redis_server).exists(f"mcp:task:{task_id}") == 1
 
 
@@ -2611,12 +2610,20 @@ async def test_tasks_call_with_failing_redis_store_hides_the_backend_host():
     async with _tool_client(_ask_one_registry(), {_TASKS_KEY: {}}, tasks=TaskConfig(store=store)) as client:
         response = await _call(client, "ask_one", caps=_FULL_CAPS)
 
+    assert response.status_code == 200
+    assert response.json()["error"] == {"code": -32603, "message": "Tool execution failed"}
     assert "secret-host" not in response.text
 
 
 @pytest.fixture(name="redis_server")
 def redis_server_fixture() -> fakeredis.FakeServer:
     return fakeredis.FakeServer()
+
+
+@pytest.fixture(name="store_backend")
+def store_backend_fixture(per_router_store: Callable[[], Any], request: pytest.FixtureRequest) -> str:
+    """Return the backend name ("memory" or "redis") the per_router_store fixture was parametrized with."""
+    return str(request.node.callspec.params["per_router_store"])
 
 
 @pytest.fixture(name="per_router_store", params=["memory", "redis"])
@@ -2631,7 +2638,10 @@ def per_router_store_fixture(request: pytest.FixtureRequest, redis_server: faker
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_tasks_update_through_another_router_completes_the_task(
-    monkeypatch, per_router_store: Callable[[], Any], redis_server: fakeredis.FakeServer
+    monkeypatch,
+    per_router_store: Callable[[], Any],
+    store_backend: str,
+    redis_server: fakeredis.FakeServer,
 ):
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
     async with (
@@ -2639,7 +2649,7 @@ async def test_tasks_update_through_another_router_completes_the_task(
         _tool_client(_ask_one_registry(), {_TASKS_KEY: {}}, tasks=TaskConfig(store=per_router_store())) as second,
     ):
         task_id = (await _call(first, "ask_one", caps=_FULL_CAPS)).json()["result"]["taskId"]
-        await _assert_task_key_when_redis(per_router_store, redis_server, task_id)
+        await _assert_task_key_when_redis(store_backend, redis_server, task_id)
         await _wait_for_status(second, task_id, "input_required", caps=_FULL_CAPS)
         await _rpc(
             second, "tasks/update", {"taskId": task_id, "inputResponses": {"a": _ANSWER}}, name=task_id, caps=_FULL_CAPS
@@ -2652,7 +2662,10 @@ async def test_tasks_update_through_another_router_completes_the_task(
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_tasks_cancel_through_another_router_cancels_the_handler(
-    monkeypatch, per_router_store: Callable[[], Any], redis_server: fakeredis.FakeServer
+    monkeypatch,
+    per_router_store: Callable[[], Any],
+    store_backend: str,
+    redis_server: fakeredis.FakeServer,
 ):
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
     cancelled = asyncio.Event()
@@ -2669,7 +2682,7 @@ async def test_tasks_cancel_through_another_router_cancels_the_handler(
         ) as second,
     ):
         task_id = (await _call(first, "work")).json()["result"]["taskId"]
-        await _assert_task_key_when_redis(per_router_store, redis_server, task_id)
+        await _assert_task_key_when_redis(store_backend, redis_server, task_id)
 
         await _rpc(second, "tasks/cancel", {"taskId": task_id}, name=task_id)
 

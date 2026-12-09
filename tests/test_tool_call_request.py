@@ -1,11 +1,13 @@
 """Tests for the tool_call_request builder."""
 
 import base64
+from typing import Any, cast
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+import fastapi_mcp_router
 from fastapi_mcp_router import MCPRouter, MCPToolRegistry, tool_call_request
 from fastapi_mcp_router.stateless import _ALL_PROTOCOL_VERSIONS, _stateless_rejection
 
@@ -253,3 +255,24 @@ def test_build_request_wraps_sentinel_shaped_name_in_base64_header() -> None:
 
     encoded = base64.b64encode(b"=?base64?x?=").decode()
     assert request["headers"]["Mcp-Name"] == f"=?base64?{encoded}?="
+
+
+@pytest.mark.unit
+def test_public_exports_include_tool_call_request() -> None:
+    assert "tool_call_request" in fastapi_mcp_router.__all__
+    assert hasattr(fastapi_mcp_router, "tool_call_request")
+    assert "ToolCallRequest" not in fastapi_mcp_router.__all__
+
+
+@pytest.mark.unit
+def test_build_request_deep_copies_nested_arguments_and_capabilities() -> None:
+    arguments = {"filter": {"tags": ["a"]}}
+    capabilities = {"ext": {"flags": ["x"]}}
+
+    request = tool_call_request("greet", arguments, client_capabilities=capabilities)
+    params = cast("dict[str, Any]", request["json"]["params"])
+    params["arguments"]["filter"]["tags"].append("b")
+    params["_meta"][_META_CAPABILITIES]["ext"]["flags"].append("y")
+
+    assert arguments == {"filter": {"tags": ["a"]}}
+    assert capabilities == {"ext": {"flags": ["x"]}}

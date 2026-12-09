@@ -205,3 +205,83 @@ async def test_round_trip_with_decode_responses(decode_responses: bool) -> None:
     assert updated.revision == 1
     assert updated.result == {"ok": True, "items": []}
     assert await store.get("t") == updated
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_reuses_task_id_after_previous_record_expired(clock: Callable[[float], None]) -> None:
+    store = RedisTaskStore(fakeredis.FakeAsyncRedis())
+    assert await store.create(make_record("t"), 2)
+    clock(NOW + 3601)
+
+    reborn = replace(make_record("t"), expires_at=NOW + 7200, created_at="2026-02-02T00:00:00.000Z")
+    assert await store.create(reborn, 2)
+
+    stored = await store.get("t")
+    assert stored is not None
+    assert stored.created_at == "2026-02-02T00:00:00.000Z"
+    assert stored.revision == 0
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_terminal_record_counts_as_finished_not_active() -> None:
+    store = RedisTaskStore(fakeredis.FakeAsyncRedis())
+    assert await store.create(make_record("done1", status="completed"), 1)
+    assert await store.create(make_record("live"), 1)
+    assert not await store.create(make_record("blocked"), 1)
+    assert await store.create(make_record("done2", status="completed"), 1) is False
+    assert await store.get("done1") is not None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_terminal_records_evict_oldest_finished_above_retention_bound() -> None:
+    store = RedisTaskStore(fakeredis.FakeAsyncRedis())
+    for task_id in ("d1", "d2", "d3"):
+        assert await store.create(make_record(task_id, status="completed"), 1)
+
+    assert await store.get("d1") is None
+    assert await store.get("d2") is not None
+    assert await store.get("d3") is not None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("status", "bogus"),
+        ("expires_at", "inf"),
+        ("expires_at", "nan"),
+        ("expires_at", "not-a-number"),
+        ("result", "{not json"),
+        ("revision", "x"),
+    ],
+)
+async def test_get_corrupt_hash_raises_value_error_naming_task_id_only(field: str, value: str) -> None:
+    client = fakeredis.FakeAsyncRedis()
+    store = RedisTaskStore(client)
+    assert await store.create(make_record("t", owner="secret-owner"), None)
+    await client.hset("mcp:task:t", field, value)
+
+    with pytest.raises(ValueError, match=r"'t' is corrupt") as excinfo:
+        await store.get("t")
+
+    assert excinfo.value.__cause__ is not None
+    assert value not in str(excinfo.value)
+    assert "secret-owner" not in str(excinfo.value)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_hash_missing_field_raises_value_error() -> None:
+    client = fakeredis.FakeAsyncRedis()
+    store = RedisTaskStore(client)
+    assert await store.create(make_record("t"), None)
+    await client.hdel("mcp:task:t", "owner")
+
+    with pytest.raises(ValueError, match="corrupt") as excinfo:
+        await store.get("t")
+
+    assert isinstance(excinfo.value.__cause__, KeyError)

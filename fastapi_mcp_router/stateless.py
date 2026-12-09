@@ -10,6 +10,7 @@ the `requestState` tokens used to retry a handler with client answers.
 
 import base64
 import binascii
+import copy
 import hashlib
 import hmac
 import json
@@ -192,12 +193,12 @@ def tool_call_request(
     if protocol_version not in _ALL_PROTOCOL_VERSIONS:
         supported = ", ".join(_ALL_PROTOCOL_VERSIONS)
         raise ValueError(f"Unsupported protocol_version {protocol_version!r}; supported: {supported}")
-    params: dict[str, object] = {"name": name, "arguments": dict(arguments or {})}
+    params: dict[str, object] = {"name": name, "arguments": copy.deepcopy(dict(arguments or {}))}
     headers = {"MCP-Protocol-Version": protocol_version}
     if protocol_version in _STATELESS_PROTOCOL_VERSIONS:
         params["_meta"] = {
             _META_PROTOCOL_VERSION: protocol_version,
-            _META_CLIENT_CAPABILITIES: dict(client_capabilities or {}),
+            _META_CLIENT_CAPABILITIES: copy.deepcopy(dict(client_capabilities or {})),
         }
         needs_wrap = (
             not all(" " <= char <= "~" for char in name)

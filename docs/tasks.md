@@ -85,12 +85,14 @@ import redis.asyncio as aioredis
 
 from fastapi_mcp_router import MCPRouter, RedisTaskStore, TaskConfig, TASKS_EXTENSION
 
-client = aioredis.Redis.from_url("redis://localhost")
+client = aioredis.Redis.from_url("rediss://user:password@my-redis:6379")  # placeholder credentials
 router = MCPRouter(
     extensions={TASKS_EXTENSION: {}},
     tasks=TaskConfig(store=RedisTaskStore(client)),
 )
 ```
+
+The store holds owner identity, task inputs, and tool results in plaintext until `expires_at` plus 60 s, so Redis needs TLS (`rediss://`) and authentication or ACLs. The keyspace has fixed prefixes and is shared, so give each app or environment its own Redis database or ACL key pattern. Task `result` and `error` values must be JSON-strict (`NaN` and infinity raise `ValueError` from `update`, unlike `InMemoryTaskStore`). With `max_per_caller=None`, `create` purges all of an owner's expired records in one uncapped script run; see [Redis ACL](operations.md#redis-acl).
 
 **Ownership:** A task is bound to its caller, using the [Session Ownership](sessions.md#session-ownership) identity rules. Custom stores persist the owner, which may be a token digest, so treat it as sensitive. Anonymous callers share one owner and can read and cancel each other's tasks; the router logs a warning once when it creates such a task. Set `request.state.connection_id` or `request.state.oauth_client_id` in the `auth_validator` to isolate them (see [Session Ownership](sessions.md#session-ownership)).
 

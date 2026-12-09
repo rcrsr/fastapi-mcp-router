@@ -23,7 +23,7 @@ import redis.asyncio as aioredis
 
 from fastapi_mcp_router import MCPRouter, RedisTaskStore, StatelessConfig, TaskConfig, TASKS_EXTENSION
 
-client = aioredis.Redis.from_url("redis://my-redis:6379")
+client = aioredis.Redis.from_url(os.environ["REDIS_URL"])  # e.g. rediss://user:password@my-redis:6379
 
 router = MCPRouter(
     extensions={TASKS_EXTENSION: {}},
@@ -32,6 +32,8 @@ router = MCPRouter(
     stateless=StatelessConfig(request_state_secret=os.environ["MCP_REQUEST_STATE_SECRET"]),
 )
 ```
+
+The store holds owner identity, task inputs, and tool results in plaintext until `expires_at` plus 60 s, so Redis needs TLS (`rediss://`) and authentication or ACLs.
 
 A Redis store shares task state; it does not keep handlers running. A task handler runs only while its container is handling a request. If the container is reclaimed, its tasks stay `working` until a client cancels them or they expire after one hour. This describes Lambda freezing containers between invocations and is not verified against AWS documentation.
 
@@ -81,6 +83,12 @@ For `RedisSessionStore`, a denied command raises `MCPError(-32603)` from the sto
 - `mcp:task-finished:*`: one list per owner of finished task ids.
 
 It sends `EVAL` and `HGETALL` itself, and the update script also runs `HGETALL`. Its scripts run `ZRANGEBYSCORE`, `ZREVRANGE`, `ZADD`, `ZREM`, `ZCARD`, `HGET`, `HMGET`, `HSET`, `DEL`, `LREM`, `LLEN`, `LPOP`, `RPUSH`, `EXISTS`, and `PEXPIRE`. Scripts need Redis 4.0 or later (multi-field `HSET`). A denied command propagates the redis-py exception from the store method; the store does not wrap it. The router turns it into a generic `-32603` error without the exception text ("Tool execution failed" inside a tool call, "Internal error" on `tasks/*`), so the client never sees the Redis host.
+
+The Lua scripts read and delete keys that are not declared in `KEYS`: `create` reads and deletes other `mcp:task:*` records when it purges expired records and evicts finished ones. The Redis user therefore needs read, write, and delete on all three key patterns (`mcp:task:*`, `mcp:task-owner:*`, `mcp:task-finished:*`), not only the keys of one task.
+
+The key prefixes are fixed and there is no namespace parameter, so every app or environment that shares a Redis database shares one keyspace. Give each its own Redis database or ACL key pattern.
+
+`RedisTaskStore` stores JSON: `NaN` and infinity in a task `result` or `error` raise `ValueError` from `update`, unlike `InMemoryTaskStore`. With `max_per_caller=None` nothing bounds retention except the TTL, and each `create` purges all of the owner's expired records in one uncapped script run, so its cost grows with the number of expired records the owner still holds. The purge is not capped because the cap accounting relies on it being complete.
 
 ## Graceful Shutdown
 

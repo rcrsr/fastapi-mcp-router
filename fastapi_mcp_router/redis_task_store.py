@@ -2,11 +2,11 @@
 
 import hashlib
 import json
-import logging
+import math
 import time
 from collections.abc import Awaitable
 from dataclasses import replace
-from typing import Final, Protocol, cast
+from typing import Final, Protocol, cast, get_args
 
 from fastapi_mcp_router.exceptions import TaskExistsError
 from fastapi_mcp_router.tasks import TaskRecord, TaskStatus, TaskStore
@@ -16,10 +16,9 @@ try:
 except ImportError:
     _aioredis_runtime = None
 
-logger = logging.getLogger(__name__)
-
 _KEY_GRACE_SECONDS: Final = 60
 """Seconds a Redis key outlives its record's ``expires_at``; reads still treat the record as gone."""
+_TASK_STATUSES: Final = frozenset(get_args(TaskStatus))
 _TASK_KEY_PREFIX: Final = "mcp:task:"
 _OWNER_KEY_PREFIX: Final = "mcp:task-owner:"
 _FINISHED_KEY_PREFIX: Final = "mcp:task-finished:"
@@ -141,20 +140,31 @@ def _dumps(value: object) -> str:
 
 
 def _to_record(raw: dict[str | bytes, str | bytes]) -> TaskRecord:
+    """Build a record from a stored hash, raising ``ValueError`` when the hash is corrupt."""
     data = {_text(k): _text(v) for k, v in raw.items()}
-    return TaskRecord(
-        task_id=data["task_id"],
-        owner=json.loads(data["owner"]),
-        created_at=data["created_at"],
-        last_updated_at=data["last_updated_at"],
-        expires_at=float(data["expires_at"]),
-        status=cast("TaskStatus", data["status"]),
-        input_requests=json.loads(data["input_requests"]),
-        input_responses=json.loads(data["input_responses"]),
-        result=json.loads(data["result"]),
-        error=json.loads(data["error"]),
-        revision=int(data["revision"]),
-    )
+    task_id = data.get("task_id", "<unknown>")
+    try:
+        status = data["status"]
+        if status not in _TASK_STATUSES:
+            raise ValueError("unknown status")
+        expires_at = float(data["expires_at"])
+        if not math.isfinite(expires_at):
+            raise ValueError("non-finite expires_at")
+        return TaskRecord(
+            task_id=data["task_id"],
+            owner=json.loads(data["owner"]),
+            created_at=data["created_at"],
+            last_updated_at=data["last_updated_at"],
+            expires_at=expires_at,
+            status=cast("TaskStatus", status),
+            input_requests=json.loads(data["input_requests"]),
+            input_responses=json.loads(data["input_responses"]),
+            result=json.loads(data["result"]),
+            error=json.loads(data["error"]),
+            revision=int(data["revision"]),
+        )
+    except (KeyError, ValueError, TypeError) as e:
+        raise ValueError(f"Stored task record {task_id!r} is corrupt.") from e
 
 
 def _mutable_fields(record: TaskRecord) -> list[str]:
@@ -204,6 +214,19 @@ class RedisTaskStore(TaskStore):
     Expiry uses the worker clock: a record is gone when ``now >= expires_at``. Every key
     also gets a Redis expiry a fixed grace margin past the latest record expiry, so
     abandoned keys cannot accumulate; ``update`` never changes the record key's expiry.
+
+    Keys use fixed prefixes with no namespace parameter, so every app or environment
+    that shares a Redis database shares one keyspace: give each its own Redis database
+    or ACL key pattern.
+
+    With ``max_active=None`` nothing bounds retention except the TTL, and ``create``
+    purges the owner's expired records in full on every call, so its cost grows with the
+    number of expired records the owner still holds. The purge is deliberately not
+    capped: the cap accounting depends on it being complete.
+
+    Values must be JSON-strict: ``NaN`` and infinity in ``result`` or ``error`` raise
+    ``ValueError`` from ``update`` (``InMemoryTaskStore`` accepts them). A stored hash
+    that fails validation on read raises ``ValueError`` naming the task id.
 
     Requires standalone Redis: ``create`` deletes evicted records whose key names it
     builds inside the script, which Redis Cluster rejects. redis.asyncio is an optional
