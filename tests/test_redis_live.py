@@ -16,8 +16,8 @@ import pytest_asyncio
 import redis.asyncio as aioredis
 from redis.exceptions import ResponseError
 
-from fastapi_mcp_router import MCPError, RedisTaskStore, TaskExistsError, TaskRecord
-from fastapi_mcp_router.session_store import _QUEUE_MAX, RedisSessionStore
+from fastapi_mcp_router import MCPError, RedisSessionStore, RedisTaskStore, TaskExistsError, TaskRecord
+from fastapi_mcp_router.session_store import _QUEUE_MAX
 
 pytestmark = pytest.mark.redis_live
 
