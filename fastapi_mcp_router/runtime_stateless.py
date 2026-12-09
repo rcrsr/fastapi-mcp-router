@@ -674,8 +674,13 @@ class _StatelessRuntime(_MethodsRuntime):
         logger.info("Processing stateless method: %.80r (id: %.80r)", method, request_id)
         routable = method in self._stateless_routable_methods()
         self._count_stateless_request(method, routable)
-        if not routable:
-            return json_rpc_error(request_id, -32601, f"Method not found: {method}", status_code=404)
+        early_rejection = (
+            json_rpc_error(request_id, -32601, f"Method not found: {method}", status_code=404)
+            if not routable
+            else (self._checked_scope(request, params, request_id, excluded) if method == "tools/call" else None)
+        )
+        if early_rejection is not None:
+            return early_rejection
 
         stateless_version = request.headers["MCP-Protocol-Version"].strip()
         if method == "subscriptions/listen":

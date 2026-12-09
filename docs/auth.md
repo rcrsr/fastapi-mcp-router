@@ -74,7 +74,9 @@ Only do this when nothing but the gateway can reach the endpoint. Caller identit
 
 Authentication applies to POST, GET, and DELETE on the MCP endpoint.
 
-When authentication fails, the endpoint returns HTTP 401 with a `WWW-Authenticate` header. If a PRM (Protected Resource Metadata) URL is configured, the header references that URL; otherwise the header is `WWW-Authenticate: Bearer realm="mcp"`.
+When authentication fails, the endpoint returns HTTP 401 with a `WWW-Authenticate` header. If a PRM (Protected Resource Metadata) URL is configured, the header references that URL; otherwise the header is `WWW-Authenticate: Bearer realm="mcp"`. When `oauth_resource_metadata` has a non-empty `scopes_supported`, the header also carries `scope="<scopes_supported joined by spaces>"`. The 401 `scope` comes from `scopes_supported` only, never from tool scopes (see [Tool Scopes](#tool-scopes)). Each `scopes_supported` entry must be a valid RFC 6749 scope token (no whitespace, quotes, or backslashes), or construction raises `ValueError`.
+
+A validator may also raise instead of returning. An `HTTPException` with status 401 is treated like a falsy return and gets the standard challenge above. Any other `HTTPException` passes through and FastAPI renders it with its own status and headers. Any other exception is a 500. On POST none of these becomes a JSON-RPC error. To fail with a specific status, raise `HTTPException`.
 
 ## Origin Validation
 
@@ -122,6 +124,48 @@ The callback receives the `Request` and returns a list of tool names to exclude,
 The filter is called as `tool_filter(request)`: a filter still declared as `(is_oauth: bool)` is rejected with `ValueError` when the router is built. It runs only at `tools/list` and `tools/call`. `tasks/get` and `tasks/cancel` never consult it: a task stays bound to the caller that created it, so that caller can still read or cancel it after the filter starts hiding the tool.
 
 The filter is enforced on `tools/call` as well as `tools/list`. Calling an excluded tool is rejected exactly like an unknown tool (HTTP 200, JSON-RPC `-32602`) in every mode, and on 2026-07-28 it skips `Mcp-Param-*` header validation. The callback runs once per `tools/list` and `tools/call` request in every mode, never for other methods. An exception fails the request with `-32603` (an `MCPError` keeps its code).
+
+## Tool Scopes
+
+Declare the scopes a tool needs with `scopes=`, and tell the router how to read the scopes a caller holds with `granted_scopes`:
+
+```python
+from fastapi_mcp_router import MCPRouter
+
+
+def read_scopes(auth_context: object) -> list[str]:
+    return auth_context["scopes"]  # whatever your auth_validator stored
+
+
+mcp = MCPRouter(auth_validator=my_validator, granted_scopes=read_scopes)
+
+
+@mcp.tool(scopes=["files:write"])
+async def delete_file(path: str) -> str:
+    """Delete a file."""
+    ...
+```
+
+- **`scopes=`:** A sequence of scope tokens on `MCPRouter.tool` or `MCPToolRegistry.tool`. The caller must hold every one. Duplicates are removed, keeping first-seen order. A bare string, an empty sequence, a non-string item, or a token outside RFC 6749 (`%x21 / %x23-5B / %x5D-7E`) raises `ValueError` at registration.
+- **`granted_scopes`:** A synchronous callable `(auth_context) -> Iterable[str]`, typed as [`ScopeReader`](reference.md#scopereader). It receives the value `auth_validator` stored at `request.state.auth_context` and returns the scopes granted to the caller. It requires `auth_validator`; without it, or when it is not callable, construction raises `ValueError`. A tool that declares scopes while `granted_scopes` is `None` also raises `ValueError` (at registration on `MCPRouter`, at construction on `create_mcp_router`). A scoped tool registered directly on `MCPToolRegistry` after `create_mcp_router` cannot be rejected at construction; its `tools/call` answers HTTP 200 JSON-RPC `-32603`, and the router logs one error per tool. With no scoped tool, the router enforces nothing. A reader that returns a string, bytes, or a non-string item fails the request as an unexpected error.
+- **Hierarchies:** The library checks exact membership: a tool's scopes must all be in the set the reader returns. It does not interpret hierarchies, wildcards, or prefixes. Expand them in the reader:
+
+```python
+HIERARCHY = {"files:admin": {"files:write", "files:read"}, "files:write": {"files:read"}}
+
+
+def read_scopes(auth_context: dict) -> set[str]:
+    granted = set(auth_context["scopes"])
+    for scope in list(granted):
+        granted |= HIERARCHY.get(scope, set())
+    return granted  # a token with files:admin now satisfies scopes=["files:read"]
+```
+
+- **`tools/list`:** Scoped tools are listed for every caller that `tool_filter` does not hide them from, and tool scopes are not advertised. Use `tool_filter` to hide a tool from callers.
+- **Rejection:** A caller missing a scope gets HTTP 403 with JSON-RPC error `-32000` (`"Insufficient scope"`, `data.requiredScopes` listing every scope the tool declares) and the header `WWW-Authenticate: Bearer error="insufficient_scope", scope="<the tool's scopes joined by spaces>", resource_metadata="<PRM URL>", error_description="..."`. `resource_metadata` appears only when `oauth_resource_metadata` is set. The 403 applies on every protocol version.
+- **Check order:** `tool_filter` runs first, so a hidden tool is rejected as unknown (`-32602`) and never as a scope failure. The scope check comes next. On `2026-07-28` requests, stateless request validation (HTTP 400) and method routability (HTTP 404 `-32601`) also run before the scope check, so a malformed or unroutable request never gets a 403. The scope check runs before any SSE frame is sent and before the handler runs. `granted_scopes` runs only for a registered, unfiltered tool that declares scopes.
+- **Tasks:** A task-augmented call is checked on `tools/call` only. `tasks/get`, `tasks/update`, and `tasks/cancel` do not check scopes; the task stays bound to the caller that created it.
+- **Direct calls:** `registry.call_tool(...)` never checks scopes. Only the router enforces them.
 
 ## OAuth Protected Resource Metadata
 
@@ -209,7 +253,21 @@ See the [router wiring guide](https://github.com/rcrsr/fastapi-oauth-server/blob
 - **Serve the document once:** `OAuthServer(protected_resource_metadata=True)` serves the metadata document. Do not also mount `create_prm_router`: both register the same path and Starlette silently uses the first.
 - **Check the audience:** A resource server MUST check that the token audience is its own resource (MCP spec). `verify_access_token(..., resource=RESOURCE)` does. A hand-written `auth_validator` must check `aud` too.
 - **Omit `offline_access`:** Leave `offline_access` out of `scopes_supported`; the MCP `2026-07-28` spec says servers SHOULD NOT advertise it.
-- **Let a verifier outage propagate:** When `JwksVerifier` cannot reach its keys it raises `OAuthError` (503). Do not catch it and return `None`: a 401 sends the client back through authorization. On POST the exception becomes HTTP 200 with JSON-RPC `-32603` (`handle_mcp_request` in `runtime_post.py`). On DELETE and legacy GET it is uncaught (`handle_mcp_sse` and `delete_mcp_session` in `runtime_sse.py`), so the ASGI server answers 500. Both fail closed.
+- **Let a verifier outage propagate:** When `JwksVerifier` cannot reach its keys it raises `OAuthError` (503). Do not catch it and return `None`: a 401 sends the client back through authorization. A validator exception is rendered by FastAPI, not turned into a JSON-RPC error, on POST, DELETE, and legacy GET alike. An `HTTPException` with status 401 becomes the standard challenge; any other `HTTPException` passes through with its status and headers; anything else is a 500. All fail closed. To fail with a specific status, raise `HTTPException`; a return value can only mean accepted or 401. Map `OAuthError` in the adapter so the 503 and its headers reach the client:
+
+```python
+from fastapi import HTTPException
+from fastapi_oauth_server import OAuthError
+
+
+async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> dict | None:
+    if bearer_token is None:
+        return None
+    try:
+        return await verifier.verify_access_token(bearer_token, resource=RESOURCE)
+    except OAuthError as e:
+        raise HTTPException(e.status_code, headers=e.headers) from e
+```
 - **Keep sessions across token refresh:** Set `request.state.connection_id` from the claims, for example `f"{claims['sub_type']}:{claims['sub']}"`. Otherwise the caller identity is the token digest (`_caller_identity` in `auth.py`), and a refreshed token loses its sessions and tasks.
 
 ## Rate Limiting

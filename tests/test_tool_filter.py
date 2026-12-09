@@ -513,6 +513,67 @@ async def test_tool_filter_cancelled_while_running_stops_the_tools_call() -> Non
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_tool_filter_cancelled_while_running_stops_scoped_tools_call() -> None:
+    """A cancel that arrives while the filter runs ahead of a scoped call is honoured by the tool."""
+    registry = MCPToolRegistry()
+    finished: list[str] = []
+
+    @registry.tool(scopes=["s"])
+    async def slow(progress: ProgressCallback) -> str:
+        """Report progress, which raises once the request is cancelled."""
+        await progress(1, 2, None)
+        finished.append("slow")
+        return "slow"
+
+    filter_started = asyncio.Event()
+    filter_release = asyncio.Event()
+
+    async def tool_filter(request: Request) -> list[str] | None:
+        filter_started.set()
+        await filter_release.wait()
+        return None
+
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        return True
+
+    app = FastAPI()
+    app.include_router(
+        create_mcp_router(
+            registry,
+            auth_validator=auth_validator,
+            granted_scopes=lambda ctx: ["s"],
+            tool_filter=tool_filter,
+            session_store=InMemorySessionStore(),
+        ),
+        prefix="/mcp",
+    )
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+        init_response = await client.post("/mcp", json=init, headers={**BEARER, "Accept": "application/json"})
+        headers = {**BEARER, "Mcp-Session-Id": init_response.headers["Mcp-Session-Id"]}
+        call = asyncio.create_task(
+            client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "slow", "arguments": {}}},
+                headers=headers,
+            )
+        )
+        await asyncio.wait_for(filter_started.wait(), timeout=5)
+        cancel = await client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 5}},
+            headers=headers,
+        )
+        filter_release.set()
+        response = await call
+
+    assert cancel.status_code == 202
+    assert response.status_code == 202
+    assert finished == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "result", ["hidden", b"hidden", [1], ["hidden", None], 5], ids=["str", "bytes", "int_item", "mixed", "non_iterable"]
 )

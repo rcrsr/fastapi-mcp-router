@@ -9,10 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Tool scopes:** `scopes=` on `MCPRouter.tool` and `MCPToolRegistry.tool` and the `granted_scopes` reader (`ScopeReader`) on `MCPRouter` and `create_mcp_router`. A `tools/call` by a caller missing a scope the tool declares returns HTTP 403 `-32000` with `data.requiredScopes` and `WWW-Authenticate: Bearer error="insufficient_scope"`, after `tool_filter` and before the handler. The library checks exact membership; expand hierarchies in the reader. See [Tool Scopes](docs/auth.md#tool-scopes).
+- **401 `scope` parameter:** The 401 `WWW-Authenticate` challenge carries `scope` from `oauth_resource_metadata["scopes_supported"]` when it is non-empty, never from tool scopes.
 - **Docs section "Using fastapi-oauth-server":** [docs/auth.md](docs/auth.md#using-fastapi-oauth-server) shows the three-argument `auth_validator` adapter, one shared `RESOURCE`, the audience check, omitting `offline_access` from `scopes_supported`, and how a verifier outage surfaces. ([#114](https://github.com/rcrsr/fastapi-mcp-router/pull/114))
 
 ### Changed
 
+- **BREAKING: `auth_validator` exceptions are rendered by FastAPI:** A validator exception on POST no longer returns HTTP 200 with `-32603`. An `HTTPException` with status 401 becomes the standard 401 challenge, any other `HTTPException` passes through with its status and headers, and anything else is a 500. Migration: to fail with a specific status, `raise HTTPException(status, headers=...)` from the validator (for `fastapi-oauth-server`, `raise HTTPException(e.status_code, headers=e.headers) from e` for an `OAuthError`); clients that relied on HTTP 200 for a validator failure must handle the real status. No deprecation shim.
+- **BREAKING: `scopes_supported` is validated:** Each `oauth_resource_metadata["scopes_supported"]` entry must be a valid RFC 6749 scope token, or construction raises `ValueError`. Migration: remove entries with whitespace, quotes, backslashes, or non-ASCII characters, and entries that are not strings.
 - **BREAKING: Protected Resource Metadata follows the resource path:** The 401 `resource_metadata` URL and `create_prm_router` route are now `/.well-known/oauth-protected-resource` plus the path of `oauth_resource_metadata["resource"]`, not the root URL. `create_prm_router(mcp=...)` no longer builds `base_url + "/mcp"`, and an invalid `resource` (including dot or empty path segments) raises `ValueError` in `create_mcp_router`, `MCPRouter` and `create_prm_router`. Migration: set `resource` to the URL clients call and fetch the path-inserted URL. ([#114](https://github.com/rcrsr/fastapi-mcp-router/pull/114))
 
 ## [0.8.0] - 2026-12-08

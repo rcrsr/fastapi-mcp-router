@@ -20,6 +20,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
 from fastapi_mcp_router import (
+    AuthValidator,
     InMemorySessionStore,
     MCPRouter,
     MCPToolRegistry,
@@ -689,41 +690,105 @@ def test_auth_validator_returns_true_stores_auth_context_and_proceeds():
     assert captured.get("auth_context") is True
 
 
-@pytest.mark.integration
-def test_auth_validator_raises_exception_returns_internal_error(registry: MCPToolRegistry):
-    """EC-2: Validator raises exception → internal error response.
+def _validator_app(registry: MCPToolRegistry, validator: AuthValidator) -> TestClient:
+    """Build a legacy-SSE app with the validator and PRM metadata; server errors become 500 responses."""
+    app = FastAPI()
+    mcp_router = create_mcp_router(
+        registry,
+        auth_validator=validator,
+        legacy_sse=True,
+        oauth_resource_metadata=_PRM_DOC,
+        base_url="https://api.example.com",
+    )
+    app.include_router(mcp_router, prefix="/mcp")
+    return TestClient(app, raise_server_exceptions=False)
 
-    The router's outer except-Exception handler catches errors from
-    auth_validator and returns HTTP 200 with a JSON-RPC internal error
-    (code -32603). FastAPI does not propagate the exception to a 500 response
-    because the exception is caught within the route handler.
-    """
+
+def _send_on_every_verb(client: TestClient) -> list[httpx2.Response]:
+    """Send an authenticated-looking POST, legacy GET, and DELETE."""
+    headers = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "any-key"}
+    return [
+        client.post("/mcp", json=make_jsonrpc_request(method="ping"), headers=headers),
+        client.get("/mcp", headers=headers),
+        client.delete("/mcp", headers={**headers, "Mcp-Session-Id": "abc"}),
+    ]
+
+
+@pytest.mark.integration
+def test_post_auth_validator_runtime_error_returns_http_500(registry: MCPToolRegistry):
+    """A validator raising an unexpected error is a server error, not a JSON-RPC reply."""
 
     async def validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        """Always raise an unexpected error."""
         raise RuntimeError("auth service unavailable")
 
-    app = FastAPI()
-    mcp_router = create_mcp_router(registry, auth_validator=validate_auth)
-    app.include_router(mcp_router, prefix="/mcp")
-    client = TestClient(app, raise_server_exceptions=False)
+    client = _validator_app(registry, validate_auth)
 
-    body = make_jsonrpc_request(method="ping")
     response = client.post(
         "/mcp",
-        json=body,
-        headers={
-            "MCP-Protocol-Version": "2025-06-18",
-            "X-API-Key": "any-key",
-        },
+        json=make_jsonrpc_request(method="ping"),
+        headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "any-key"},
     )
 
-    # The route handler catches the exception and returns a JSON-RPC internal error.
-    # HTTP status is 200 per JSON-RPC 2.0 convention (errors are protocol-level).
-    assert response.status_code == 200
-    data = response.json()
-    assert "error" in data
-    assert data["error"]["code"] == -32603
+    assert response.status_code == 500
+
+
+@pytest.mark.integration
+def test_auth_validator_http_503_reaches_client_on_every_verb(registry: MCPToolRegistry):
+    """An HTTPException(503) from the validator keeps its status and Retry-After header."""
+
+    async def validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        raise HTTPException(status_code=503, headers={"Retry-After": "7"})
+
+    responses = _send_on_every_verb(_validator_app(registry, validate_auth))
+
+    assert [r.status_code for r in responses] == [503, 503, 503]
+    assert [r.headers["Retry-After"] for r in responses] == ["7", "7", "7"]
+
+
+@pytest.mark.integration
+def test_auth_validator_http_401_sends_challenge_on_every_verb(registry: MCPToolRegistry):
+    """An HTTPException(401) from the validator is treated like a rejected credential."""
+
+    async def validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        raise HTTPException(status_code=401)
+
+    responses = _send_on_every_verb(_validator_app(registry, validate_auth))
+
+    assert [r.status_code for r in responses] == [401, 401, 401]
+    assert [r.headers["WWW-Authenticate"] for r in responses] == [f'Bearer resource_metadata="{_PRM_URL}"'] * 3
+
+
+@pytest.mark.integration
+def test_auth_validator_http_403_passes_through_on_every_verb(registry: MCPToolRegistry):
+    """An HTTPException(403) from the validator reaches the client as 403."""
+
+    async def validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        raise HTTPException(status_code=403)
+
+    responses = _send_on_every_verb(_validator_app(registry, validate_auth))
+
+    assert [r.status_code for r in responses] == [403, 403, 403]
+
+
+@pytest.mark.integration
+def test_post_disallowed_origin_returns_403_before_validator_runs(registry: MCPToolRegistry):
+    """Origin rejection happens before the validator is called."""
+    calls: list[str] = []
+
+    async def validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        calls.append("called")
+        raise RuntimeError("must not run")
+
+    client = _validator_app(registry, validate_auth)
+
+    response = client.post(
+        "/mcp",
+        json=make_jsonrpc_request(method="ping"),
+        headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "any-key", "Origin": "https://evil.example.com"},
+    )
+
+    assert response.status_code == 403
+    assert not calls
 
 
 # Header sanitization tests

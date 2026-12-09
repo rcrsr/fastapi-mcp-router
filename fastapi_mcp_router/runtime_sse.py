@@ -557,7 +557,7 @@ class _SseRuntime(_RuntimeBase):
         )
         headers: dict[str, str] = {}
         if self.oauth_resource_metadata is not None:
-            headers["WWW-Authenticate"] = f'Bearer resource_metadata="{self.resource_metadata_url}"'
+            headers["WWW-Authenticate"] = self._bearer_challenge(scope=self.challenge_scope)
         return JSONResponse(
             status_code=401,
             headers=headers,

@@ -27,7 +27,7 @@ Example:
 
 import base64
 import re
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TypedDict
@@ -846,3 +846,45 @@ class SessionCallbacks:
 # Type alias for tool filtering callback
 # (request) -> excluded_tool_names or None; sync or async
 ToolFilter = Callable[[Request], list[str] | Awaitable[list[str] | None] | None]
+
+
+ScopeReader = Callable[[object], Iterable[str]]
+"""Synchronous reader of granted scopes.
+
+Receives ``request.state.auth_context`` and returns the already-expanded set of
+scopes granted to the caller.
+"""
+
+
+def _is_scope_char(char: str) -> bool:
+    """Return whether a character is allowed in an RFC 6749 scope token."""
+    code = ord(char)
+    return code == 0x21 or 0x23 <= code <= 0x5B or 0x5D <= code <= 0x7E
+
+
+def _scope_tokens(value: object, *, what: str) -> tuple[str, ...]:
+    """Validate scope tokens and return them de-duplicated in first-seen order.
+
+    Args:
+        value: Sequence of scope tokens.
+        what: Name of the validated setting, used in error messages.
+
+    Returns:
+        Tuple of unique tokens in first-seen order.
+
+    Raises:
+        ValueError: If value is a bare str or bytes, is empty, holds a non-str
+            item, or holds a token that is empty or has a character outside
+            the RFC 6749 scope-token set (%x21 / %x23-5B / %x5D-7E).
+    """
+    if isinstance(value, str | bytes) or not isinstance(value, Iterable):
+        raise ValueError(f"{what} must be a sequence of scope strings, not {type(value).__name__}")
+    items = list(value)
+    if not items:
+        raise ValueError(f"{what} must not be empty")
+    for item in items:
+        if not isinstance(item, str):
+            raise ValueError(f"{what} items must be str, got {type(item).__name__}")
+        if not item or not all(_is_scope_char(char) for char in item):
+            raise ValueError(f"{what} has an invalid scope token: {item!r}")
+    return tuple(dict.fromkeys(items))

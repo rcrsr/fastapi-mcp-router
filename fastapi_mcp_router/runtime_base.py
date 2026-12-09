@@ -48,11 +48,13 @@ from fastapi_mcp_router.types import (
     _MIN_REQUEST_STATE_SECRET_BYTES,
     AuthValidator,
     EventSubscriber,
+    ScopeReader,
     ServerInfo,
     SessionCallbacks,
     StatelessConfig,
     TelemetryConfig,
     ToolFilter,
+    _scope_tokens,
 )
 
 # Keep the router logger name: caplog tests and operators filter on it.
@@ -301,6 +303,22 @@ class _MethodCall:
 _MethodHandler = Callable[[_MethodCall], Awaitable["dict | Response"]]
 
 
+def _tool_scopes_problem(tool_name: str, scopes: Sequence[str], scopes_enabled: bool) -> str | None:
+    """Describe a tool that declares scopes while scope enforcement is not enabled.
+
+    Args:
+        tool_name: Registered tool name.
+        scopes: The tool's declared scopes.
+        scopes_enabled: Whether granted_scopes is configured.
+
+    Returns:
+        An error message when the tool declares scopes and scopes are not enabled, else None.
+    """
+    if scopes_enabled or not scopes:
+        return None
+    return f"Tool {tool_name}: declares scopes {list(scopes)!r} but granted_scopes is not set; pass granted_scopes"
+
+
 class _RuntimeBase:
     """Instance attributes and the shared helpers every runtime layer builds on."""
 
@@ -308,6 +326,8 @@ class _RuntimeBase:
     auth_validator: AuthValidator | None
     base_url: str | None
     resource_metadata_url: str
+    challenge_scope: str | None = None
+    granted_scopes: ScopeReader | None = None
     session_callbacks: SessionCallbacks | None
     legacy_sse: bool
     tool_filter: ToolFilter | None
@@ -328,6 +348,7 @@ class _RuntimeBase:
     state_secret: bytes
     _secret_warning_pending: bool
     _task_support_warned: set[str]
+    _scope_warned: set[str]
     open_listen_streams: dict[str | None, int]
     _running_calls: set[asyncio.Task[object]]
     task_feeds: dict[str, list[list[dict]]]
@@ -391,7 +412,8 @@ class _RuntimeBase:
         """Validate ``oauth_resource_metadata`` and derive the 401 challenge URL from it.
 
         Raises:
-            ValueError: On missing keys, a missing or invalid base_url, or an invalid resource.
+            ValueError: On missing keys, a missing or invalid base_url, an invalid resource,
+                or an invalid scopes_supported entry.
         """
         if self.oauth_resource_metadata is None:
             return
@@ -410,6 +432,13 @@ class _RuntimeBase:
             )
         resource_path = _resource_metadata_path(self.oauth_resource_metadata["resource"])
         self.resource_metadata_url = self.base_url.rstrip("/") + resource_path
+        scopes_supported = self.oauth_resource_metadata.get("scopes_supported")
+        if isinstance(scopes_supported, list) and not scopes_supported:
+            return
+        if scopes_supported is not None:
+            self.challenge_scope = " ".join(
+                _scope_tokens(scopes_supported, what="oauth_resource_metadata scopes_supported")
+            )
 
     def _check_metadata_options(
         self, extensions: dict[str, dict[str, object]] | None, tasks: TaskConfig | None
@@ -470,27 +499,96 @@ class _RuntimeBase:
             self.state_secret = cast(bytes, configured_secret)
         self._secret_warning_pending = configured_secret is None
         self._task_support_warned = set()
+        self._scope_warned = set()
         # Open listen streams per caller key; in-process only, so the cap applies per worker.
         self.open_listen_streams = {}
         # Strong references keep streaming tools/call tasks alive until they finish.
         self._running_calls = set()
+
+    def _bearer_challenge(
+        self, *, error: str | None = None, scope: str | None = None, error_description: str | None = None
+    ) -> str:
+        """Build a WWW-Authenticate Bearer challenge value.
+
+        Args:
+            error: RFC 6750 error code, or None.
+            scope: Space-joined scope string, or None to omit the parameter.
+            error_description: Human-readable description, or None.
+
+        Returns:
+            The challenge; `Bearer realm="mcp"` when no parameter applies.
+        """
+        params: list[str] = []
+        if error is not None:
+            params.append(f'error="{error}"')
+        if scope is not None:
+            params.append(f'scope="{scope}"')
+        if self.oauth_resource_metadata is not None:
+            params.append(f'resource_metadata="{self.resource_metadata_url}"')
+        if error_description is not None:
+            params.append(f'error_description="{error_description}"')
+        return "Bearer " + ", ".join(params) if params else 'Bearer realm="mcp"'
 
     def _unauthenticated_response(self) -> JSONResponse:
         """Build the 401 response for missing or invalid credentials.
 
         Returns:
             401 JSONResponse with a WWW-Authenticate challenge, pointing at the
-            protected resource metadata when oauth_resource_metadata is configured.
+            protected resource metadata when oauth_resource_metadata is configured
+            and carrying the scopes_supported scope when one is advertised.
         """
-        headers: dict[str, str] = {"WWW-Authenticate": 'Bearer realm="mcp"'}
         content: dict[str, object] = {
             "error": "Authentication required",
             "error_description": "Bearer token missing or invalid. Re-authenticate.",
         }
         if self.oauth_resource_metadata is not None:
-            headers["WWW-Authenticate"] = f'Bearer resource_metadata="{self.resource_metadata_url}"'
             content["resource_metadata"] = self.resource_metadata_url
+        headers = {"WWW-Authenticate": self._bearer_challenge(scope=self.challenge_scope)}
         return JSONResponse(status_code=401, headers=headers, content=content)
+
+    def _insufficient_scope_response(self, request_id: object, required: Sequence[str]) -> JSONResponse:
+        """Build the 403 response for a caller missing scopes a tool requires.
+
+        Args:
+            request_id: JSON-RPC request id to echo.
+            required: Every scope the tool declares, in declared order.
+
+        Returns:
+            403 JSONResponse with an insufficient_scope challenge and a JSON-RPC error body.
+        """
+        response = json_rpc_error(
+            request_id,
+            -32000,
+            "Insufficient scope",
+            data={"requiredScopes": list(required)},
+            status_code=403,
+        )
+        response.headers["WWW-Authenticate"] = self._bearer_challenge(
+            error="insufficient_scope",
+            scope=" ".join(required),
+            error_description="The access token lacks a scope required by this tool",
+        )
+        return response
+
+    def _check_scope_options(self, granted_scopes: ScopeReader | None) -> None:
+        """Validate the scope-enforcement settings and store them.
+
+        Args:
+            granted_scopes: Reader of the scopes granted to a caller, or None.
+
+        Raises:
+            ValueError: When granted_scopes is given without auth_validator or is not
+                callable, or when a registry tool declares scopes and granted_scopes is None.
+        """
+        if granted_scopes is not None and self.auth_validator is None:
+            raise ValueError("granted_scopes requires auth_validator")
+        if granted_scopes is not None and not callable(granted_scopes):
+            raise ValueError("granted_scopes must be callable")
+        for tool in self.registry.get_raw_tools():
+            problem = _tool_scopes_problem(tool.name, tool.scopes, granted_scopes is not None)
+            if problem is not None:
+                raise ValueError(problem)
+        self.granted_scopes = granted_scopes
 
     def _forbidden_origin_response(self, request: Request) -> JSONResponse | None:
         """Build the 403 response for a request whose Origin header is not allowed.

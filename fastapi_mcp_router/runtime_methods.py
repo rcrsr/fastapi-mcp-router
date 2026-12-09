@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import inspect
+import json
 import logging
 from collections.abc import Awaitable, Callable, Collection, Generator
 from typing import cast
@@ -28,6 +29,7 @@ from fastapi_mcp_router.methods import (
 from fastapi_mcp_router.prompts import PromptRegistry
 from fastapi_mcp_router.protocol import (
     _is_wire_id,
+    json_rpc_error,
 )
 from fastapi_mcp_router.registry import (
     ToolDefinition,
@@ -321,16 +323,109 @@ class _MethodsRuntime(_TasksRuntime):
             raise TypeError("tool_filter must return a list of tool name strings or None")
         return frozenset(names)
 
+    def _scope_rejection(
+        self,
+        request: Request,
+        params: dict,
+        request_id: object,
+        excluded: Collection[str] | None,
+    ) -> Response | None:
+        """Reject a tools/call whose caller lacks a scope the called tool declares.
+
+        Applies only to a registered tool that tool_filter does not hide and that
+        declares scopes; any other call returns None without reading scopes.
+
+        Args:
+            request: The request carrying `state.auth_context`.
+            params: Parsed tools/call params.
+            request_id: JSON-RPC request id, echoed in the error.
+            excluded: Tool names tool_filter hid for this request, or None.
+
+        Returns:
+            The 403 insufficient_scope response, a -32603 response for a scoped tool
+            with no scope reader, or None when the call may proceed.
+
+        Raises:
+            TypeError: When the scope reader returns a str, bytes, or a non-str item.
+        """
+        tool_name = params.get("name")
+        tool = self.registry.get_tool(tool_name) if isinstance(tool_name, str) else None
+        if tool is None or not tool.scopes or tool.name in (excluded or ()):
+            return None
+        if self.granted_scopes is None:
+            if tool.name not in self._scope_warned:
+                self._scope_warned.add(tool.name)
+                logger.error("Tool %s declares scopes but granted_scopes is not set; pass granted_scopes", tool.name)
+            return json_rpc_error(request_id, -32603, "Internal error")
+        values = self.granted_scopes(request.state.auth_context)
+        if isinstance(values, str | bytes):
+            raise TypeError("granted_scopes must return an iterable of scope strings")
+        granted = list(values)  # materialize once: a generator would be consumed by the validation
+        if not all(isinstance(scope, str) for scope in granted):
+            raise TypeError("granted_scopes must return an iterable of scope strings")
+        if set(tool.scopes) <= set(granted):
+            return None
+        logger.info("Insufficient scope for tool %.80r", tool.name)
+        return self._insufficient_scope_response(request_id, tool.scopes)
+
+    def _record_failed_tools_call(self, params: dict, exc: Exception) -> None:
+        """Emit the tools/call span for a call that failed before its handler ran.
+
+        Goes through the same telemetry block as a handled call, so the trace parent,
+        span name, attributes, and ERROR status match. Never raises.
+
+        Args:
+            params: Parsed tools/call params.
+            exc: The failure to record on the span.
+        """
+        tool_name = params.get("name") if params else None
+        with contextlib.suppress(Exception), self._tools_call_telemetry(params, tool_name):
+            raise exc
+
+    def _checked_scope(
+        self,
+        request: Request,
+        params: dict,
+        request_id: object,
+        excluded: Collection[str] | None,
+    ) -> Response | None:
+        """Run the scope check and give a failed check its own tools/call span.
+
+        Args:
+            request: The request carrying `state.auth_context`.
+            params: Parsed tools/call params.
+            request_id: JSON-RPC request id, echoed in the error.
+            excluded: Tool names tool_filter hid for this request, or None.
+
+        Returns:
+            The rejection response, or None when the call may proceed (no span emitted).
+
+        Raises:
+            Exception: Whatever the scope reader raised, or TypeError for a bad reader result, after the span
+                records it.
+        """
+        try:
+            rejection = self._scope_rejection(request, params, request_id, excluded)
+        except Exception as e:
+            self._record_failed_tools_call(params, e)
+            raise
+        if rejection is not None:
+            error = json.loads(bytes(rejection.body))["error"]
+            self._record_failed_tools_call(params, MCPError(error["code"], error["message"]))
+        return rejection
+
     async def _handle_tools_call_method(self, call: _MethodCall) -> dict | Response:
         """Run tools/call inside its trace context and span, tracking cancellation in stateful mode."""
         logger.info("Handling tools/call request: %.80r", call.params.get("name"))
         tool_name = call.params.get("name") if call.params else None
-        with self._tools_call_telemetry(call.params, tool_name):
-            cancel_key: str | None = None
-            try:
-                if call.protocol_version not in _STATELESS_PROTOCOL_VERSIONS:
-                    # Track before the filter runs so a cancel that arrives during a slow filter is honoured.
-                    cancel_key = self._track_cancellation(call)
+        cancel_key: str | None = None
+        if call.protocol_version not in _STATELESS_PROTOCOL_VERSIONS:
+            # Track before the filter runs so a cancel that arrives during a slow filter is honoured, and before
+            # telemetry entry so the finally below covers a failure there. A scoped session call is already
+            # tracked by the POST path before its early filter; tracking again is an idempotent set.add.
+            cancel_key = self._track_cancellation(call.active_session_id, call.request_id)
+        try:
+            with self._tools_call_telemetry(call.params, tool_name):
                 excluded = (
                     call.excluded_tools
                     if call.excluded_tools is not None
@@ -342,9 +437,9 @@ class _MethodsRuntime(_TasksRuntime):
                 if call.protocol_version in _STATELESS_PROTOCOL_VERSIONS:
                     return await self._call_tool_stateless(call, tool_name, called_tool, excluded)
                 return await self._call_tool_stateful(call, tool_name, excluded, cancel_key)
-            finally:
-                if self._progress_tracker is not None and cancel_key is not None:
-                    self._progress_tracker.clear_cancellation(cancel_key)
+        finally:
+            if self._progress_tracker is not None and cancel_key is not None:
+                self._progress_tracker.clear_cancellation(cancel_key)
 
     @contextlib.contextmanager
     def _tools_call_telemetry(self, params: dict, tool_name: object) -> Generator[None]:
@@ -451,21 +546,22 @@ class _MethodsRuntime(_TasksRuntime):
             "tools/call", call.params, call.caller, call.stream, _call_tool, task_run
         )
 
-    def _track_cancellation(self, call: _MethodCall) -> str | None:
+    def _track_cancellation(self, active_session_id: str | None, request_id: object) -> str | None:
         """Start tracking the request for cancellation in stateful mode.
 
         Cancellation is keyed on (session id, typed request id); the wire token
         is client-supplied only and keeps its JSON type.
 
         Args:
-            call: The routed call.
+            active_session_id: The session id, or None without a session.
+            request_id: JSON-RPC request id of the call.
 
         Returns:
-            The cancellation key, or None without a session.
+            The cancellation key, or None without a progress tracker or session.
         """
-        if self._progress_tracker is None or call.active_session_id is None:
+        if self._progress_tracker is None or active_session_id is None:
             return None
-        cancel_key = _cancel_key(call.active_session_id, call.request_id)
+        cancel_key = _cancel_key(active_session_id, request_id)
         self._progress_tracker.track_request(cancel_key)
         return cancel_key
 

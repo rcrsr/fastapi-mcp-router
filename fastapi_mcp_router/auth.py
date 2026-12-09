@@ -6,6 +6,7 @@ import ipaddress
 import logging
 
 from fastapi import Request
+from starlette.exceptions import HTTPException
 
 from fastapi_mcp_router.types import (
     AuthValidator,
@@ -216,7 +217,13 @@ async def _check_authentication(
 
     # If validator provided, capture the full return value
     if auth_validator is not None:
-        auth_result = await auth_validator(request, api_key, bearer_token)
+        try:
+            auth_result = await auth_validator(request, api_key, bearer_token)
+        except HTTPException as e:
+            # A 401 means rejected credentials, like a falsy return; anything else is the app's to render.
+            if e.status_code != 401:
+                raise
+            auth_result = False
         if auth_result:
             request.state.auth_context = auth_result
     else:

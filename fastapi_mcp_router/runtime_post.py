@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 
 from fastapi import BackgroundTasks, Request
@@ -528,6 +528,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         active_session_id: str | None,
         session_id_to_return: str | None,
         protocol_version: str,
+        excluded_tools: Collection[str] | None = None,
     ) -> StreamingResponse:
         """Run tools/call as a task and stream its messages and final response.
 
@@ -545,6 +546,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             active_session_id: Current session ID.
             session_id_to_return: Session ID for the response header, or None.
             protocol_version: Negotiated MCP protocol version string.
+            excluded_tools: Tool names already resolved from tool_filter for this request, or None.
 
         Returns:
             StreamingResponse with text/event-stream media type.
@@ -559,6 +561,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             active_session_id,
             protocol_version,
             stream,
+            excluded_tools,
         )
         self._hold_task(asyncio.ensure_future(self._run_streamed_tools_call(call, stream)))
 
@@ -610,6 +613,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                 call.active_session_id,
                 call.protocol_version,
                 stream,
+                call.excluded_tools,
             )
             if isinstance(dispatched, Response):
                 return json.loads(self._response_text(dispatched))
@@ -844,9 +848,32 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             ...     "params": {"name": "hello", "arguments": {"name": "World"}}
             ... }
         """
+        # Both checks run outside the error handling below: a validator exception is not
+        # a JSON-RPC error, so it propagates to FastAPI.
+        credentials = await self._authenticate_post(request)
+        if isinstance(credentials, Response):
+            return credentials
+        api_key, bearer_token = credentials
+
+        return await self._process_post_guarded(request, background_tasks, api_key, bearer_token)
+
+    async def _process_post_guarded(
+        self, request: Request, background_tasks: BackgroundTasks, api_key: str | None, bearer_token: str | None
+    ) -> Response:
+        """Process an authenticated POST, turning processing failures into JSON-RPC replies.
+
+        Args:
+            request: FastAPI Request object.
+            background_tasks: FastAPI BackgroundTasks injected into tool handlers.
+            api_key: Value from the X-API-Key header, or None.
+            bearer_token: Bearer token from the Authorization header, or None.
+
+        Returns:
+            The response for the request.
+        """
         state = _PostState()
         try:
-            return await self._process_post(request, background_tasks, state)
+            return await self._process_post(request, background_tasks, state, api_key, bearer_token)
         except ValueError as e:
             # ValueError should not occur here since we already parsed the body
             # This catch is for any other unexpected ValueError
@@ -871,6 +898,30 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             # Unexpected errors return Internal error
             logger.error("Internal error: %s", type(e).__name__, exc_info=True)
             return json_rpc_error(request_id=state.request_id, code=-32603, message="Internal error")
+
+    async def _authenticate_post(self, request: Request) -> tuple[str | None, str | None] | Response:
+        """Check Origin, then credentials, for a POST.
+
+        Origin comes before auth so a rebinding page learns nothing about credentials.
+
+        Args:
+            request: FastAPI Request object.
+
+        Returns:
+            Tuple (api_key, bearer_token) when authenticated, or the 403 or 401 response.
+        """
+        logger.info("Received MCP request")
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug("Request headers: %s", self._sanitize_headers(dict(request.headers)))
+
+        forbidden = self._forbidden_origin_response(request)
+        if forbidden is not None:
+            return forbidden
+        api_key, bearer_token, is_valid = await _check_authentication(request, self.auth_validator)
+        if not is_valid:
+            logger.warning("Unauthenticated POST request to MCP endpoint")
+            return self._unauthenticated_response()
+        return api_key, bearer_token
 
     async def _read_limited_body(self, request: Request) -> bytes | Response:
         """Read the request body, refusing one over ``max_body_bytes``.
@@ -921,40 +972,34 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             return raw_body
         return self._parse_and_validate(raw_body)
 
-    async def _process_post(self, request: Request, background_tasks: BackgroundTasks, state: "_PostState") -> Response:
-        """Authenticate and parse a POST, then route it to the stateless or the session-based flow.
+    async def _process_post(
+        self,
+        request: Request,
+        background_tasks: BackgroundTasks,
+        state: "_PostState",
+        api_key: str | None,
+        bearer_token: str | None,
+    ) -> Response:
+        """Parse an authenticated POST, then route it to the stateless or the session-based flow.
 
         Args:
             request: FastAPI Request object.
             background_tasks: FastAPI BackgroundTasks injected into tool handlers.
             state: Receives the parsed body for the caller's error responses.
+            api_key: Value from the X-API-Key header, or None.
+            bearer_token: Bearer token from the Authorization header, or None.
 
         Returns:
             The response for the request.
         """
-        logger.info("Received MCP request")
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug("Request headers: %s", self._sanitize_headers(dict(request.headers)))
-
-        # 0. Origin comes before auth so a rebinding page learns nothing about credentials
-        forbidden = self._forbidden_origin_response(request)
-        if forbidden is not None:
-            return forbidden
-
-        # 1. Auth
-        api_key, bearer_token, is_valid = await _check_authentication(request, self.auth_validator)
-        if not is_valid:
-            logger.warning("Unauthenticated POST request to MCP endpoint")
-            return self._unauthenticated_response()
-
-        # 2. Size limit, then parse
+        # 1. Size limit, then parse
         parsed = await self._read_and_parse(request)
         if isinstance(parsed, Response):
             return parsed
         body, method, request_id, params = parsed
         state.body = body
 
-        # 3. Stateless protocol versions are served without a session
+        # 2. Stateless protocol versions are served without a session
         if _is_stateless_request(request.headers.get("MCP-Protocol-Version"), params):
             return await self._handle_stateless(
                 request,
@@ -974,6 +1019,48 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         return await self._handle_session_call(
             request, background_tasks, body, method, request_id, params, protocol_version, api_key, bearer_token
         )
+
+    async def _scoped_call_gate(
+        self, request: Request, params: dict, request_id: object, active_session_id: str | None
+    ) -> tuple[Collection[str] | None, Response | None]:
+        """Resolve tool_filter early and check scopes for a tools/call of a scoped tool.
+
+        The call is tracked for cancellation before the filter is awaited. Every exit
+        other than a pass clears the tracked key; on a pass the handler clears it.
+
+        Args:
+            request: The request passed to tool_filter and the scope reader.
+            params: Parsed tools/call params.
+            request_id: JSON-RPC request id.
+            active_session_id: The session id, or None without a session.
+
+        Returns:
+            (None, None) for an unknown or unscoped tool, which the handler filters itself;
+            (exclusions, None) when a scoped call passes; (None, response) when it is rejected.
+
+        Raises:
+            Exception: Whatever tool_filter or the scope reader raised, after the span records it.
+        """
+        tool_name = params.get("name")
+        tool = self.registry.get_tool(tool_name) if isinstance(tool_name, str) else None
+        if tool is None or not tool.scopes:
+            return None, None
+        cancel_key = self._track_cancellation(active_session_id, request_id)
+        handed_off = False
+        try:
+            try:
+                excluded = await self._excluded_by_filter(request)
+            except Exception as e:
+                self._record_failed_tools_call(params, e)
+                raise
+            rejection = self._checked_scope(request, params, request_id, excluded)
+            if rejection is not None:
+                return None, rejection
+            handed_off = True
+            return excluded, None
+        finally:
+            if not handed_off and cancel_key is not None and self._progress_tracker is not None:
+                self._progress_tracker.clear_cancellation(cancel_key)
 
     async def _handle_client_reply(
         self, request: Request, body: dict, api_key: str | None, bearer_token: str | None
@@ -1058,6 +1145,13 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             return session_result
         active_session_id, session_id_to_return, effective_protocol_version = session_result
 
+        # 5b. Scope check: tool_filter runs first, once, and only for a scoped tool
+        excluded: Collection[str] | None = None
+        if method == "tools/call":
+            excluded, rejection = await self._scoped_call_gate(request, params, request_id, active_session_id)
+            if rejection is not None:
+                return rejection
+
         # 6. Dispatch
         if method == "tools/call" and self._wants_sse(request):
             return self._stream_tools_call(
@@ -1068,6 +1162,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                 active_session_id,
                 session_id_to_return,
                 effective_protocol_version,
+                excluded,
             )
         dispatch_result = await self._dispatch_method(
             method,
@@ -1077,6 +1172,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             background_tasks,
             active_session_id,
             effective_protocol_version,
+            excluded_tools=excluded,
         )
         if isinstance(dispatch_result, Response):
             return dispatch_result
