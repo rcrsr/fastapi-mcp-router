@@ -15,6 +15,7 @@ from starlette.responses import Response
 from fastapi_mcp_router.auth import (
     _caller_identity,
     _check_authentication,
+    _missing_validator_hint,
     _session_owner_mismatch,
 )
 from fastapi_mcp_router.exceptions import MCPError
@@ -922,7 +923,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         api_key, bearer_token, is_valid = await _check_authentication(request, self.auth_validator)
         if not is_valid:
             logger.warning("Unauthenticated POST request to MCP endpoint")
-            return self._unauthenticated_response()
+            return self._unauthenticated_response(_missing_validator_hint(request, self.auth_validator))
         return api_key, bearer_token
 
     async def _read_limited_body(self, request: Request) -> bytes | Response:

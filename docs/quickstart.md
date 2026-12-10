@@ -1,6 +1,6 @@
 # Quick Start
 
-Install the package, register a tool, and serve it over HTTP in under 5 minutes.
+Install the package, register a tool, and serve it over HTTP in under 5 minutes. New to MCP? Read [Concepts](concepts.md) first; it defines tools, resources, prompts, and the protocol versions in about 5 minutes.
 
 ## Prerequisites
 
@@ -44,19 +44,28 @@ Start the server:
 uvicorn server:app --reload
 ```
 
+The MCP endpoint is now at `http://localhost:8000/mcp`.
+
+## Send a Credential Header
+
+Every request in this guide sends `X-API-Key: dev`. Without it the server answers HTTP 401.
+
+The router is locked down by default. With no `auth_validator` configured, it accepts only clients on the same machine that send an `X-API-Key` or `Authorization: Bearer` header. The value is not checked, so any string works for local development. Remote clients, proxied requests, and AWS Lambda always get 401 until you add an `auth_validator`; see [Authentication](auth.md).
+
 ## Test with MCP Inspector
 
 ```bash
 npx @modelcontextprotocol/inspector
 ```
 
-Set transport to **Streamable HTTP** and URL to `http://localhost:8000/mcp`. Add a custom header `X-API-Key: dev` under the authentication settings.
-
-Without an `auth_validator`, the router accepts only direct loopback clients that carry an `X-API-Key` or `Authorization: Bearer` header, and rejects every other request with HTTP 401. That is enough for local development against `localhost`. Remote clients need an `auth_validator`; add one before you deploy (see [Authentication](auth.md)). The same applies on Lambda, where requests do not come from loopback.
+1. Set transport to **Streamable HTTP**.
+2. Set URL to `http://localhost:8000/mcp`.
+3. Under the authentication settings, add a custom header `X-API-Key` with value `dev`.
+4. Click **Connect**, then open the **Tools** tab and run `greet`.
 
 ## Test with curl
 
-Initialize the connection:
+Initialize the connection. This step is optional without a session store, but it shows what the server offers:
 
 ```bash
 curl -X POST http://localhost:8000/mcp \
@@ -75,7 +84,7 @@ curl -X POST http://localhost:8000/mcp \
   }'
 ```
 
-Call the tool. Without a `session_store` the server is stateless, so no session header is needed:
+Call the tool. Without a `session_store` the server is stateless, so no session header is needed. The response is `{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"Hello, World!"}]}}`:
 
 ```bash
 curl -X POST http://localhost:8000/mcp \
@@ -114,7 +123,7 @@ async def review_code(language: str, style: str = "concise") -> list[dict]:
 
 ## Enable Stateful Mode
 
-Stateful mode adds Streamable HTTP, session management, and progress notifications:
+You need stateful mode only when the server pushes notifications to clients or asks a `2025-*` client for input mid-call. It adds sessions and progress notifications, and it rules out AWS Lambda:
 
 ```python
 from fastapi_mcp_router import MCPRouter, InMemorySessionStore
@@ -140,6 +149,7 @@ See [Deployment and Operations](operations.md) before you run more than one cont
 
 ## Next Steps
 
+- [Concepts](concepts.md) defines the terms the other pages use.
 - [Router Setup and Request Modes](router.md) explains the three request modes every other page refers to.
 - [Tools](tools.md) covers schemas, injection, result types, and errors.
 - [Authentication](auth.md) replaces the loopback-only header-presence check with real validation.

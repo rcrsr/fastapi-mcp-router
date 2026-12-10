@@ -150,6 +150,39 @@ def _is_loopback_peer(request: Request) -> bool:
     return address.is_loopback
 
 
+def _is_direct_loopback(request: Request) -> bool:
+    """Report whether a request came from a loopback peer with no proxy forwarding headers.
+
+    Args:
+        request: FastAPI Request object.
+
+    Returns:
+        True when the peer is loopback and no forwarding header is present.
+    """
+    return _is_loopback_peer(request) and not any(name in request.headers for name in _FORWARDING_HEADERS)
+
+
+def _missing_validator_hint(request: Request, auth_validator: AuthValidator | None) -> str | None:
+    """Explain the header-presence auth rule to a direct loopback client.
+
+    Args:
+        request: FastAPI Request object.
+        auth_validator: The configured validator, if any.
+
+    Returns:
+        A 401 error_description naming the missing auth_validator, or None when a
+        validator is configured or the request is remote or proxied (so remote
+        callers learn nothing about server configuration).
+    """
+    if auth_validator is not None or not _is_direct_loopback(request):
+        return None
+    return (
+        "No auth_validator is configured: local clients must send an X-API-Key or "
+        "Authorization: Bearer header (any value). Remote and proxied clients are "
+        "rejected until auth_validator is set."
+    )
+
+
 def _accepts_header_presence_auth(request: Request) -> bool:
     """Decide whether header-presence auth may succeed without a validator.
 
@@ -163,7 +196,7 @@ def _accepts_header_presence_auth(request: Request) -> bool:
         True when the request is a direct loopback request.
     """
     global _non_loopback_rejection_warned
-    if _is_loopback_peer(request) and not any(name in request.headers for name in _FORWARDING_HEADERS):
+    if _is_direct_loopback(request):
         return True
     if not _non_loopback_rejection_warned:
         _non_loopback_rejection_warned = True

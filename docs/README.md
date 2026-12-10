@@ -6,6 +6,7 @@ fastapi-mcp-router adds the Model Context Protocol (MCP) to a FastAPI app. Start
 
 | Page | Read it when you want to |
 |------|--------------------------|
+| [Concepts](concepts.md) | Learn the MCP terms the other pages use: tools, resources, prompts, and legacy versus stateless versions |
 | [Quick Start](quickstart.md) | Install the package and serve your first tool in 5 minutes |
 | [Router Setup and Request Modes](router.md) | Create a router and understand legacy stateless, legacy stateful, and `2026-07-28` requests |
 
@@ -41,4 +42,4 @@ fastapi-mcp-router adds the Model Context Protocol (MCP) to a FastAPI app. Start
 
 ## Contributing
 
-The module layout and development commands are in [CLAUDE.md](../CLAUDE.md). Allowed imports between modules are defined in [tach.toml](../tach.toml).
+Setup, checks, and the pull request flow are in [Contributing](contributing.md).

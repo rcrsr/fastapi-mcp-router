@@ -1,6 +1,6 @@
 # Protocol Reference
 
-This page documents wire behavior: methods, version negotiation, request validation, HTTP status codes, and error codes. For the Python API, see the [API Reference](reference.md).
+Read this page when you build or debug a client, or need an exact error code; app code rarely needs it. It documents wire behavior: methods, version negotiation, request validation, HTTP status codes, and error codes. For the Python API, see the [API Reference](reference.md).
 
 ## Methods
 
@@ -283,4 +283,10 @@ Standard JSON-RPC codes plus the codes this library defines:
 | `-32021` | Missing client capability | The client did not declare a capability the call needs; see `data.requiredCapabilities` (HTTP 400 before any SSE frame) |
 | `-32022` | Unsupported protocol version | A stateless version the server does not speak; see `data.supported` and `data.requested` (HTTP 400) |
 
-Legacy versions answer every JSON-RPC error with HTTP 200, except the Origin rejection, which is HTTP 403 on every version (see [Origin Validation](auth.md#origin-validation)), a body over `max_body_bytes`, which is HTTP 413 on every version, and a `tools/call` of a scoped tool by a caller without its scopes, which is HTTP 403 `insufficient_scope` on every version (see [Tool Scopes](auth.md#tool-scopes)). Authentication failures are HTTP 401: without an `auth_validator`, that includes every request that is not a direct loopback request (see [Authentication](auth.md#auth-validator)). The handler checks Origin (403), then authentication (401), then the body size (413). An `auth_validator` exception is not a JSON-RPC error: FastAPI renders it (see [Using fastapi-oauth-server](auth.md#using-fastapi-oauth-server)). The order of `2026-07-28` checks is under [Stateless request validation and errors](#stateless-request-validation-and-errors).
+Legacy versions answer every JSON-RPC error with HTTP 200, with these exceptions on every version:
+
+- **403:** a disallowed Origin (see [Origin Validation](auth.md#origin-validation)), or a `tools/call` of a scoped tool by a caller without its scopes, `insufficient_scope` (see [Tool Scopes](auth.md#tool-scopes)).
+- **401:** an authentication failure. Without an `auth_validator`, that includes every request that is not a direct loopback request (see [Authentication](auth.md#auth-validator)).
+- **413:** a body over `max_body_bytes`.
+
+The handler checks Origin (403), then authentication (401), then the body size (413). An `auth_validator` exception is not a JSON-RPC error: FastAPI renders it (see [Using fastapi-oauth-server](auth.md#using-fastapi-oauth-server)). The order of `2026-07-28` checks is under [Stateless request validation and errors](#stateless-request-validation-and-errors). All HTTP statuses are summarized in [HTTP Status Codes](router.md#http-status-codes).

@@ -1,6 +1,6 @@
 # Deployment and Operations
 
-This page covers AWS Lambda, multi-worker deployments, graceful shutdown, and OpenTelemetry.
+Read this page when you move from one local process to production. It covers AWS Lambda, running several workers, browser clients, reverse proxies, Redis permissions, graceful shutdown, logging, and OpenTelemetry.
 
 ## AWS Lambda
 
@@ -59,7 +59,11 @@ The router rejects a POST body over `max_body_bytes` (default 4 MiB) with HTTP 4
 
 Without an `auth_validator`, the router accepts only direct loopback peers, and any request with a `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, `X-Client-IP`, `Via`, `CF-Connecting-IP`, or `True-Client-IP` header counts as remote and gets 401. A proxy on the same host connects from loopback and a proxy that sends none of those headers looks local, so behind any proxy pass an `auth_validator` (see [Authentication](auth.md#auth-validator)).
 
-Both session stores also cap live sessions at 10,000 by default (`max_sessions`); size it for your traffic. `RedisSessionStore` enforces it with sorted-set commands; see [Redis ACL](#redis-acl) for the commands to allow, or pass `max_sessions=None` and `max_sessions_per_caller=None`. Both stores also limit each caller to `max(1, max_sessions // 10)` live sessions by default (1,000 at the default; `max_sessions_per_caller=None` opts out). An explicit `max_sessions_per_caller` that is not below `max_sessions` (default 10,000) raises `ValueError` at construction in both stores. Rolling deploy: while old and new workers share one Redis, old workers do not write owner sets, so the new workers may over-count or under-count a caller for at most one TTL. On downgrade the owner keys are orphaned and expire within one TTL.
+Both session stores cap live sessions; size the caps for your traffic. The full rules are in [Expiry and Limits](sessions.md#expiry-and-limits).
+
+- **`max_sessions`:** 10,000 by default. `RedisSessionStore` enforces it with sorted-set commands; see [Redis ACL](#redis-acl) for the commands to allow, or pass `max_sessions=None` and `max_sessions_per_caller=None`.
+- **`max_sessions_per_caller`:** `max(1, max_sessions // 10)` by default, so 1,000. `None` opts out. An explicit value that is not below `max_sessions` raises `ValueError` at construction in both stores.
+- **Rolling deploy:** While old and new workers share one Redis, old workers do not write owner sets, so the new workers may over-count or under-count a caller for at most one TTL. On downgrade the owner keys are orphaned and expire within one TTL.
 
 ## Redis ACL
 

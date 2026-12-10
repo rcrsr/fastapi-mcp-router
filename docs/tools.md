@@ -1,6 +1,6 @@
 # Tools
 
-This page covers tool registration, schemas, injection, result types, and error handling.
+Read this page when you write a tool. A tool is an async function the model can call; the decorator turns its signature into the JSON Schema the model sees. This page covers registration, schemas, `Depends()` injection, result types, and errors. Before you wrap an existing endpoint, read [Designing Tools](tool-design.md).
 
 ## Registration
 
@@ -101,7 +101,11 @@ The registry auto-injects several FastAPI and MCP types when they appear in a to
 
 These parameters are excluded from the generated JSON Schema. The LLM client never sees them.
 
-A `Depends` marker is found as a default, in `Annotated` metadata, or in `Annotated[T, Depends(fn)] | None` (also `Optional[...]`); `Security(fn)` counts as `Depends`. `Depends()` with no function calls the annotated class, as FastAPI does; with no callable annotation the decorator raises `ValueError`. A client value for a `Depends` parameter is rejected with `-32602`, or dropped under `**kwargs` where the dependency result replaces it; a resource URI variable with the same name is overwritten. A client value for any other injected parameter follows the same rule.
+How the decorator finds dependencies:
+
+- **Markers:** A `Depends` marker is found as a default, in `Annotated` metadata, or in `Annotated[T, Depends(fn)] | None` (also `Optional[...]`). `Security(fn)` counts as `Depends`.
+- **Bare `Depends()`:** Calls the annotated class, as FastAPI does. With no callable annotation the decorator raises `ValueError`.
+- **Client values:** A client value for a `Depends` parameter, or any other injected parameter, is rejected with `-32602`. Under `**kwargs` it is dropped, and the dependency result replaces it. A resource URI variable with the same name is overwritten.
 
 ```python
 from fastapi import Request, BackgroundTasks
@@ -157,7 +161,11 @@ A `yield` dependency sees the handler's own exception, as in a FastAPI route. If
 | `HTTPException` with status 500 or above, or any other exception | `-32603` "Dependency failed"; the details go to the server log only |
 | `ToolError`, `MCPError`, or a `BaseException` such as cancellation | Passed through unchanged |
 
-A passed-through dependency `ToolError` is an `isError` result on `tools/call`, and a JSON-RPC `-32603` "Internal error" on `resources/read` and `prompts/get`. A `ToolError` from a resource or prompt handler is `-32603` "Resource handler failed" or "Prompt handler failed", with the details in the server log. On tools, errors from the handler and from `yield` teardown keep their usual handling. On resources and prompts, an exception from a `yield` teardown, `ToolError` included, is also `-32603` "Resource handler failed" or "Prompt handler failed"; an `MCPError` or `BaseException` from the handler or a teardown passes through.
+Errors from dependencies and teardown, by handler kind:
+
+- **Tools:** A passed-through dependency `ToolError` is an `isError` result on `tools/call`. Errors from the handler and from `yield` teardown keep their usual handling.
+- **Resources and prompts:** A dependency `ToolError` is a JSON-RPC `-32603` "Internal error" on `resources/read` and `prompts/get`. A `ToolError` from the handler is `-32603` "Resource handler failed" or "Prompt handler failed", with the details in the server log. An exception from a `yield` teardown, `ToolError` included, gives the same `-32603`.
+- **Pass-through:** On resources and prompts, an `MCPError` or `BaseException` from the handler or a teardown passes through.
 
 **Limits:**
 

@@ -17,6 +17,7 @@ from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from fastapi_mcp_router import (
+    AuthValidator,
     InMemorySessionStore,
     MCPError,
     MCPToolRegistry,
@@ -1368,3 +1369,118 @@ def test_unknown_notification_in_stateful_mode_returns_202_without_session():
     response = post_mcp(stateful_client, {"jsonrpc": "2.0", "method": "notifications/unknown"})
 
     assert response.status_code == 202
+
+
+_GENERIC_401_DESCRIPTION = "Bearer token missing or invalid. Re-authenticate."
+
+
+@pytest.mark.integration
+def test_post_without_credentials_and_no_validator_hints_at_auth_validator(client: TestClient):
+    """A direct loopback request with no credential header is told how local auth works."""
+    response = post_mcp(client, make_jsonrpc_request(method="ping"), auth_header=None)
+
+    assert response.status_code == 401
+    description = response.json()["error_description"]
+    assert "X-API-Key" in description
+    assert "auth_validator" in description
+
+
+@pytest.mark.integration
+def test_post_proxied_without_validator_keeps_generic_description(client: TestClient):
+    """A proxied request learns nothing about the server's auth configuration."""
+    response = client.post(
+        "/mcp",
+        json=make_jsonrpc_request(method="ping"),
+        headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "dev", "X-Forwarded-For": "203.0.113.7"},
+    )
+
+    assert response.status_code == 401
+    assert response.json()["error_description"] == _GENERIC_401_DESCRIPTION
+
+
+@pytest.mark.integration
+def test_post_rejected_by_validator_keeps_generic_description(registry: MCPToolRegistry):
+    """A configured validator that rejects the caller never reveals the hint."""
+
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        return False
+
+    app = FastAPI()
+    app.include_router(create_mcp_router(registry, auth_validator=auth_validator), prefix="/mcp")
+
+    response = TestClient(app).post(
+        "/mcp",
+        json=make_jsonrpc_request(method="ping"),
+        headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "dev"},
+    )
+
+    assert response.status_code == 401
+    assert response.json()["error_description"] == _GENERIC_401_DESCRIPTION
+
+
+@pytest.mark.integration
+def test_get_without_credentials_and_no_validator_hints_at_header(client: TestClient):
+    """GET on the stream endpoint gives the same local-auth hint."""
+    response = client.get("/mcp")
+
+    assert response.status_code == 401
+    assert "X-API-Key" in response.json()["error_description"]
+
+
+@pytest.mark.integration
+def test_delete_without_credentials_and_no_validator_hints_at_header():
+    """DELETE on a session-store router gives the local-auth hint to a direct loopback client."""
+    client = _make_stateful_client(InMemorySessionStore())
+
+    response = client.delete("/mcp", headers={"Mcp-Session-Id": "abc"})
+
+    assert response.status_code == 401
+    assert "X-API-Key" in response.json()["error_description"]
+
+
+@pytest.mark.integration
+def test_delete_proxied_without_validator_keeps_generic_description():
+    """A proxied DELETE learns nothing about the server's auth configuration."""
+    client = _make_stateful_client(InMemorySessionStore())
+
+    response = client.delete("/mcp", headers={"Mcp-Session-Id": "abc", "X-Forwarded-For": "203.0.113.7"})
+
+    assert response.status_code == 401
+    assert response.json()["error_description"] == _GENERIC_401_DESCRIPTION
+
+
+@pytest.mark.integration
+def test_hint_response_keeps_error_resource_metadata_and_challenge(registry: MCPToolRegistry):
+    """The hint changes only error_description; every other part matches the generic 401."""
+    metadata: dict[str, object] = {
+        "resource": "https://api.example.io/mcp",
+        "authorization_servers": ["https://auth.example.io"],
+    }
+
+    async def reject(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        return False
+
+    def post_without_credentials(validator: AuthValidator | None = None) -> httpx2.Response:
+        app = FastAPI()
+        app.include_router(
+            create_mcp_router(
+                registry, base_url="https://api.example.io", oauth_resource_metadata=metadata, auth_validator=validator
+            ),
+            prefix="/mcp",
+        )
+        return TestClient(app).post(
+            "/mcp",
+            json=make_jsonrpc_request(method="ping"),
+            headers={"MCP-Protocol-Version": "2025-06-18"},
+        )
+
+    hinted = post_without_credentials()
+    generic = post_without_credentials(validator=reject)
+
+    assert "auth_validator" in hinted.json()["error_description"]
+    assert generic.json()["error_description"] == _GENERIC_401_DESCRIPTION
+    assert {k: v for k, v in hinted.json().items() if k != "error_description"} == {
+        k: v for k, v in generic.json().items() if k != "error_description"
+    }
+    assert "resource_metadata" in hinted.json()
+    assert hinted.headers["www-authenticate"] == generic.headers["www-authenticate"]

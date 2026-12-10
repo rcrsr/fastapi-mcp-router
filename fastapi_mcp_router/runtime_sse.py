@@ -13,6 +13,7 @@ from starlette.responses import Response
 from fastapi_mcp_router.auth import (
     _caller_identity,
     _check_authentication,
+    _missing_validator_hint,
     _session_owner_mismatch,
 )
 from fastapi_mcp_router.exceptions import MCPError
@@ -256,7 +257,7 @@ class _SseRuntime(_RuntimeBase):
         # Require authentication: either X-API-Key or Authorization Bearer token
         if not is_valid:
             logger.warning("Unauthenticated GET request to MCP endpoint")
-            return self._unauthenticated_response()
+            return self._unauthenticated_response(_missing_validator_hint(request, self.auth_validator))
 
         # session_store path: require Mcp-Session-Id header, resume existing session
         if self.session_store is not None:
@@ -729,7 +730,7 @@ class _SseRuntime(_RuntimeBase):
         api_key, bearer_token, is_valid = await _check_authentication(request, self.auth_validator)
         if not is_valid:
             logger.warning("Unauthenticated DELETE request to MCP endpoint")
-            return self._unauthenticated_response()
+            return self._unauthenticated_response(_missing_validator_hint(request, self.auth_validator))
         caller = _caller_identity(request, api_key, bearer_token)
         if self.session_store is not None:
             return await self._delete_store_session(self.session_store, request, caller)

@@ -1,6 +1,6 @@
 # Resources, Prompts, and Completions
 
-This page covers resource registration and providers, prompt templates, and argument completion.
+Read this page when the client needs data or templates, not actions. A resource is read-only data at a URI that the application or user chooses to load. A prompt is a message template the user picks. This page covers both, plus argument completion.
 
 ## Resources
 
@@ -15,7 +15,14 @@ async def env_settings(env: str) -> dict:
     return {"env": env, "debug": False}
 ```
 
-Parameters in `{braces}` map to function arguments. A placeholder matches exactly one path segment (it never matches `/`), and a segment holds at most one placeholder: `{a}-{b}`, `{a}{b}`, and `{host}:{port}` raise `ValueError` at registration. Values are passed undecoded and `..` is a valid segment, so handlers must validate values before using them in paths, URLs, or keys. `resources/read`, `resources/subscribe`, `resources/unsubscribe`, and `subscriptions/listen` `resourceSubscriptions` reject URIs over 2,048 characters with `-32602`. Template names must be unique valid identifiers or registration raises `ValueError`. For multi-segment needs, use one placeholder per segment or a `ResourceProvider`. Operator expressions such as `{+path}`, `{?q}`, or `{a,b}` are rejected with `ValueError` at registration. Static URIs are listed in `resources/list`; parameterized ones appear only as templates in `resources/templates/list`. Resources without parameters are static:
+Parameters in `{braces}` map to function arguments. Resources without parameters are static. Static URIs are listed in `resources/list`; parameterized ones appear only as templates in `resources/templates/list`.
+
+- **One segment per placeholder:** A placeholder matches exactly one path segment and never matches `/`. For multi-segment needs, use one placeholder per segment or a `ResourceProvider`.
+- **Rejected at registration with `ValueError`:** More than one placeholder in a segment (`{a}-{b}`, `{a}{b}`, `{host}:{port}`), operator expressions (`{+path}`, `{?q}`, `{a,b}`), and template names that are not unique valid identifiers.
+- **Validate values yourself:** Values are passed undecoded and `..` is a valid segment, so check them before using them in paths, URLs, or keys.
+- **URI length:** `resources/read`, `resources/subscribe`, `resources/unsubscribe`, and `subscriptions/listen` `resourceSubscriptions` reject URIs over 2,048 characters with `-32602`.
+
+A static resource:
 
 ```python
 @mcp.resource("time://now", name="Current Time")
