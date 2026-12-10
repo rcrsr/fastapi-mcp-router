@@ -1,6 +1,6 @@
 # ToolContext: Progress, Logging, and Client Input
 
-Declare a `ToolContext` parameter to get one handle for everything a tool sends to the client. The parameter is hidden from the input schema.
+Read this page when a tool needs to talk to the client while it runs: report progress, send log messages, ask the client's model a question, or ask the user for input. Declare a `ToolContext` parameter to get one handle for all of it. The parameter is hidden from the input schema, so the model never sees it.
 
 ```python
 from fastapi_mcp_router import ToolContext
@@ -22,16 +22,27 @@ async def summarize(url: str, ctx: ToolContext) -> str:
 | `list_roots()` | Ask for the client's roots (`2026-07-28` only) | [Asking the client for input](#asking-the-client-for-input-2026-07-28) |
 | `start_task()` | Turn the call into a task | [Tasks](tasks.md) |
 
-What each method does depends on the request mode; see [ToolContext by mode](#toolcontext-by-mode).
-
 ## ToolContext by Mode
 
-| Mode | progress / log | sample / elicit | elicit_url / list_roots | start_task | Handler runs |
-|------|----------------|-----------------|-------------------------|------------|--------------|
-| Legacy stateful | Sent through the session or the POST stream | Sends a request to the client and waits. Needs the client capability, and `sampling_enabled` for `sample`, else `-32601`. Times out after 60 s (sample) or 30 s (elicit) | `-32601` | No-op | Once |
-| Legacy stateless | No-op | `-32601` | `-32601` | No-op | Once |
-| `2026-07-28` | Sent on the POST's SSE stream only with a `progressToken` / `logLevel` | `input_required` plus `requestState`; `-32021` when the capability is undeclared | Same as sample / elicit | Bound only when tasks are enabled, the tool is not `forbidden`, and the client declared the extension | k+1 runs for k sequential rounds, each tearing down its `yield` dependencies; asks batched with `asyncio.gather` count as one round |
-| Inside a task | No-op | Parks the task in `input_required` until `tasks/update` | Same | No-op on a second call | Once from escalation on, with `yield` dependencies torn down when the handler ends; code before the call re-runs each round |
+What a method does depends on the [request mode](router.md#request-modes). Code written for one mode runs in every mode; unavailable calls are no-ops or raise `MCPError`.
+
+| Mode | progress / log | sample / elicit | elicit_url / list_roots | start_task |
+|------|----------------|-----------------|-------------------------|------------|
+| Legacy stateful | Sent | Sends a request to the client and waits | `-32601` | No-op |
+| Legacy stateless | No-op | `-32601` | `-32601` | No-op |
+| `2026-07-28` | Sent when the client asks for it | Returns `input_required`; the client retries with the answer | Same as sample / elicit | Starts a task, when enabled |
+| Inside a task | No-op | Parks the task in `input_required` until `tasks/update` | Same as sample / elicit | No-op on a second call |
+
+- **Legacy stateful sample / elicit:** Needs the client capability, and `sampling_enabled` for `sample`, else `-32601`. Times out after 60 s (sample) or 30 s (elicit). Progress and log go through the session or the POST stream.
+- **`2026-07-28` progress / log:** Sent on the POST's SSE stream only with a `progressToken` / `logLevel`. See [Rules on 2026-07-28 requests](#rules-on-2026-07-28-requests).
+- **`2026-07-28` client input:** `-32021` when the client did not declare the capability.
+- **`2026-07-28` start_task:** Bound only when tasks are enabled, the tool is not `forbidden`, and the client declared the extension.
+
+**How many times the handler runs:**
+
+- Legacy modes: once.
+- `2026-07-28`: k+1 runs for k sequential rounds of asks, each run tearing down its `yield` dependencies. Asks batched with `asyncio.gather` count as one round.
+- Inside a task: once from escalation on, with `yield` dependencies torn down when the handler ends. Code before the `start_task()` call re-runs each round.
 
 In legacy stateful mode, a POST with `Accept: text/event-stream` carries its own messages; see [Per-request streams](sessions.md#per-request-streams-and-delivery-notes).
 
@@ -140,7 +151,22 @@ async def book_table(ctx: ToolContext) -> str:
 
 The client responds with `{"action": "accept", "content": {...}}`, `{"action": "decline"}`, or `{"action": "cancel"}`.
 
-The response content is validated against the requested schema, and an invalid answer is rejected with `-32602`. For each declared property the router checks `type` (a boolean is never a number or integer, numbers must be finite), `enum` and `oneOf`/`anyOf` `const` values, `minLength`/`maxLength` (counted in code points), `pattern` (an unanchored search in an ASCII-mode Python regex whose `$` matches only at the end of the value; ECMA-262-only syntax such as `\p{L}` is not supported), `minimum`/`maximum` (inclusive), `minItems`/`maxItems`, the JSON type of `items`, and the `email`, `uri`, `date`, and `date-time` formats (other formats are ignored). A schema `pattern` that is not a valid Python regular expression fails with `-32603`. Error messages name the field, never the submitted value. Keys that the schema neither declares in `properties` nor lists in `required` are dropped, unless `additionalProperties` is `true` or a schema, from the content your handler receives; values are not coerced and defaults are not filled in. Legacy elicitation times out after 30 s.
+The router validates the answer against the requested schema and rejects an invalid answer with `-32602`. Error messages name the field, never the submitted value. Legacy elicitation times out after 30 s.
+
+For each declared property the router checks:
+
+- **`type`:** A boolean is never a number or integer, and numbers must be finite.
+- **Allowed values:** `enum`, and `oneOf`/`anyOf` `const` values.
+- **Lengths:** `minLength`/`maxLength` (counted in code points) and `minItems`/`maxItems`.
+- **`pattern`:** An unanchored search in an ASCII-mode Python regex whose `$` matches only at the end of the value. ECMA-262-only syntax such as `\p{L}` is not supported. A `pattern` that is not a valid Python regular expression fails with `-32603`.
+- **Ranges:** `minimum`/`maximum`, inclusive.
+- **Arrays:** The JSON type of `items`.
+- **Formats:** `email`, `uri`, `date`, and `date-time`. Other formats are ignored.
+
+What your handler receives:
+
+- Keys that the schema neither declares in `properties` nor lists in `required` are dropped, unless `additionalProperties` is `true` or a schema.
+- Values are not coerced, and defaults are not filled in.
 
 URL-mode elicitation (`ctx.elicit_url()`) exists only on `2026-07-28` requests; see [Asking the client for input](#asking-the-client-for-input-2026-07-28).
 

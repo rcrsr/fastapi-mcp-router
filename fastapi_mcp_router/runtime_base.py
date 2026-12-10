@@ -535,18 +535,21 @@ class _RuntimeBase:
             params.append(f'error_description="{error_description}"')
         return "Bearer " + ", ".join(params) if params else 'Bearer realm="mcp"'
 
-    def _unauthenticated_response(self) -> JSONResponse:
+    def _unauthenticated_response(self, description: str | None = None) -> JSONResponse:
         """Build the 401 response for missing or invalid credentials.
+
+        Args:
+            description: Replacement error_description; the generic re-authenticate
+                text when None.
 
         Returns:
             401 JSONResponse with a WWW-Authenticate challenge, pointing at the
             protected resource metadata when oauth_resource_metadata is configured
             and carrying the scopes_supported scope when one is advertised.
         """
-        content: dict[str, object] = {
-            "error": "Authentication required",
-            "error_description": "Bearer token missing or invalid. Re-authenticate.",
-        }
+        if description is None:
+            description = "Bearer token missing or invalid. Re-authenticate."
+        content: dict[str, object] = {"error": "Authentication required", "error_description": description}
         if self.oauth_resource_metadata is not None:
             content["resource_metadata"] = self.resource_metadata_url
         headers = {"WWW-Authenticate": self._bearer_challenge(scope=self.challenge_scope)}

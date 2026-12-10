@@ -98,6 +98,7 @@ For a team adding MCP to an existing FastAPI app. Facts are from each project's 
 
 ## Documentation
 
+- [Concepts](docs/concepts.md) — MCP in 5 minutes for FastAPI developers
 - [Quick Start](docs/quickstart.md) — install, first tool, stateful mode, Lambda
 - [Documentation index](docs/README.md) — every page, grouped by task
 - [Router Setup and Request Modes](docs/router.md) — the three request modes
@@ -107,6 +108,7 @@ For a team adding MCP to an existing FastAPI app. Facts are from each project's 
 - [Stability](docs/stability.md) — what 1.0 promises and how deprecation works
 - [Protocol Reference](docs/protocol.md) — methods, validation, status and error codes
 - [Examples](examples/README.md) — runnable servers for stateful, stateless input, and tasks
+- [Contributing](docs/contributing.md) — development setup and checks
 - [Changelog](CHANGELOG.md) — release notes and breaking changes, including the 0.4.0 Roots removal
 
 ## License

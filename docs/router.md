@@ -1,6 +1,6 @@
 # Router Setup and Request Modes
 
-This page covers how to create the router and how it classifies each request. All MCP traffic flows through one prefix (for example `/mcp`) as JSON-RPC 2.0 over HTTP POST. With `legacy_sse=True`, a GET endpoint registers alongside POST for older MCP clients.
+Read this page to create the router and to learn the three request modes that every other page refers to. All MCP traffic flows through one prefix (for example `/mcp`) as JSON-RPC 2.0 over HTTP POST. With `legacy_sse=True`, a GET endpoint registers alongside POST for older MCP clients. New to MCP? Start with [Concepts](concepts.md).
 
 ## Two Ways to Create a Router
 
@@ -55,6 +55,8 @@ app.include_router(router, prefix="/mcp")
 
 Every request runs in one of three modes. The mode decides what sessions, streams, and `ToolContext` do. Other pages link here instead of repeating these rules.
 
+**Legacy** means the session-based protocol versions `2025-03-26`, `2025-06-18`, and `2025-11-25`, which start with `initialize`. It does not mean deprecated: the router supports them fully. **Stateless** `2026-07-28` requests have no `initialize` and no session. See [Concepts](concepts.md#protocol-versions-legacy-and-stateless).
+
 | Mode | Applies when | Sessions | Response | Lambda |
 |------|--------------|----------|----------|--------|
 | Legacy stateless | A `2025-*` request and no `session_store` | No | JSON | Yes |
@@ -95,7 +97,22 @@ mcp = MCPRouter(
 
 - **Transport**: Streamable HTTP (POST with JSON or SSE response). Legacy SSE GET via `legacy_sse=True`.
 - **Header**: Send `MCP-Protocol-Version` on every POST. On `initialize`, a string `params.protocolVersion` is negotiated first and the header is only the fallback; every other method uses the header alone, and a request with neither is treated as legacy `2025-03-26`; see [Legacy Negotiation](protocol.md#legacy-negotiation-2025-03-26-to-2025-11-25)
-- **Responses**: A request with a disallowed `Origin` header gets HTTP 403 (`-32000`) on every version; the check runs first inside the handler, before the handler's 405 and authentication, while a `rate_limit_dependency` and Starlette's 405 for an unregistered method run earlier; see [Origin Validation](auth.md#origin-validation). Without an `auth_validator`, a request that is not a direct loopback peer with a credential header gets 401, and a POST body over `max_body_bytes` gets HTTP 413 (`-32600`, `id` null); the order is Origin 403, then 401, then 413. Otherwise legacy versions answer all JSON-RPC responses with HTTP 200. On 2026-07-28, validation errors are HTTP 400, an unroutable method is 404, and other JSON-RPC errors stay 200; see [Error Codes](protocol.md#error-codes)
 - **Listening**: On 2026-07-28 with a `session_store`, `subscriptions/listen` streams notifications over SSE (see [Listening for notifications](sessions.md#listening-for-notifications-2026-07-28))
-- **Notifications and client responses**: Return HTTP 202 Accepted with an empty body
 - **Methods**: The full list is under [Methods](protocol.md#methods)
+
+### HTTP Status Codes
+
+Most JSON-RPC errors return HTTP 200 with an `error` body. These are the exceptions:
+
+| Status | When | Body |
+|--------|------|------|
+| 403 | Disallowed `Origin` header, on every version; see [Origin Validation](auth.md#origin-validation) | JSON-RPC `-32000` |
+| 403 | A scoped tool called without its scope, on every version; see [Tool Scopes](auth.md#tool-scopes) | JSON-RPC `-32000` plus `WWW-Authenticate: Bearer error="insufficient_scope"` |
+| 401 | No `auth_validator` and the request is not a direct loopback peer with a credential header, or the validator rejects it | Auth challenge |
+| 413 | POST body over `max_body_bytes` | JSON-RPC `-32600`, `id` null |
+| 400 | `2026-07-28` only: request validation fails, a client capability is missing (`-32021`), or a `subscriptions/listen` check fails | JSON-RPC error |
+| 404 | `2026-07-28` only: the method cannot be routed | JSON-RPC error |
+| 429 | Too many open listen or legacy GET streams for one caller | `too_many_streams` |
+| 202 | Notifications and client responses | Empty |
+
+**Check order:** Origin 403, then 401, then 413. The Origin check runs first inside the handler, before the handler's 405 and authentication. A `rate_limit_dependency` and Starlette's 405 for an unregistered method run earlier. All codes are in [Error Codes](protocol.md#error-codes).

@@ -31,5 +31,5 @@ pre-push:
       run: uv run ty check .
     - name: tests
       run: uv run pytest -q
-    - name: conformance
-      run: bash conformance/run.sh
+# The MCP conformance suite needs Node.js, so it runs in CI only
+# (.github/workflows/conformance.yml). Run it locally with: bash conformance/run.sh

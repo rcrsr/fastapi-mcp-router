@@ -1,10 +1,10 @@
 # Authentication and Access Control
 
-This page covers credential validation, per-request tool filtering, OAuth discovery metadata, and rate limiting.
+Read this page before you deploy. Without an `auth_validator`, the router accepts only local clients that send a credential header, and every remote request gets HTTP 401. This page covers credential validation, hiding tools per caller, tool scopes, OAuth discovery metadata, and rate limiting.
 
 ## Auth Validator
 
-Pass an `auth_validator` callback to validate credentials on every request:
+An `auth_validator` is an async function that decides whether a request may proceed. It runs on every POST, GET, and DELETE to the MCP endpoint. Return a truthy value to accept the caller, or a falsy value to reject it with HTTP 401:
 
 ```python
 import secrets
@@ -50,17 +50,21 @@ async def my_tool(request: Request) -> str:
     return f"Hello {user_id}"
 ```
 
+### Without a Validator (Local Development)
+
 When no `auth_validator` is configured, the router accepts a request only when three conditions hold; any other request gets HTTP 401. `request.state.auth_context` is not set.
 
 - **Loopback peer:** The ASGI peer address is a loopback IP (`127.0.0.0/8`, `::1`, or an IPv4-mapped loopback address) or the host `localhost` or `testclient`. A scope with no client address, such as a Unix socket, is not loopback.
 - **Credential header present:** The request carries a non-empty `X-API-Key` or `Authorization: Bearer` header. The value is not validated.
 - **No forwarded headers:** The request has none of `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, `X-Client-IP`, `Via`, `CF-Connecting-IP`, or `True-Client-IP`. A proxy that sets one makes the request count as remote.
 
-The router logs a warning once per process when it is built without an `auth_validator`, and a second warning once per process on the first rejected remote or proxied request.
+The router logs a warning once per process when it is built without an `auth_validator`, and a second warning once per process on the first rejected remote or proxied request. A direct loopback client rejected for a missing header gets a 401 whose `error_description` names the headers to send and `auth_validator`. Remote and proxied clients get the generic description, so they learn nothing about the server's configuration.
 
 **Same-host proxy caveat:** A reverse proxy on the same host connects from loopback. The router can reject it only when the proxy adds one of the forwarded headers listed above, so a proxy that strips them or never sets them makes every remote request look local. Do not rely on the loopback rule behind a proxy; pass an `auth_validator`.
 
-**Gateway-authenticated deployments:** When a gateway or sidecar already authenticates callers, pass a validator that accepts every request the gateway lets through:
+### Behind an Authenticating Gateway
+
+When a gateway or sidecar already authenticates callers, pass a validator that accepts every request the gateway lets through:
 
 ```python
 async def accept_all(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
@@ -72,11 +76,21 @@ mcp = MCPRouter(auth_validator=accept_all)
 
 Only do this when nothing but the gateway can reach the endpoint. Caller identity still comes from the credential digest, `oauth_client_id`, or `connection_id`, so set `connection_id` in the validator (see [Session ownership](sessions.md#session-ownership)) when callers need separate sessions; a per-user `connection_id` separates callers even with `oauth_client_id` set.
 
-Authentication applies to POST, GET, and DELETE on the MCP endpoint.
+### When Authentication Fails
 
-When authentication fails, the endpoint returns HTTP 401 with a `WWW-Authenticate` header. If a PRM (Protected Resource Metadata) URL is configured, the header references that URL; otherwise the header is `WWW-Authenticate: Bearer realm="mcp"`. When `oauth_resource_metadata` has a non-empty `scopes_supported`, the header also carries `scope="<scopes_supported joined by spaces>"`. The 401 `scope` comes from `scopes_supported` only, never from tool scopes (see [Tool Scopes](#tool-scopes)). Each `scopes_supported` entry must be a valid RFC 6749 scope token (no whitespace, quotes, or backslashes), or construction raises `ValueError`.
+The endpoint returns HTTP 401 with a `WWW-Authenticate` header. MCP clients read that header to start an OAuth flow.
 
-A validator may also raise instead of returning. An `HTTPException` with status 401 is treated like a falsy return and gets the standard challenge above; its own detail and headers are dropped. Any other `HTTPException` passes through and FastAPI renders it with its own status and headers. Any other exception is a 500. On POST none of these becomes a JSON-RPC error. To fail with a specific status, raise `HTTPException`.
+- **Default header:** `WWW-Authenticate: Bearer realm="mcp"`.
+- **With Protected Resource Metadata (PRM):** The header references the PRM URL; see [OAuth Protected Resource Metadata](#oauth-protected-resource-metadata).
+- **`scope`:** When `oauth_resource_metadata` has a non-empty `scopes_supported`, the header also carries `scope="<scopes_supported joined by spaces>"`. It comes from `scopes_supported` only, never from tool scopes (see [Tool Scopes](#tool-scopes)). Each entry must be a valid RFC 6749 scope token (no whitespace, quotes, or backslashes), or construction raises `ValueError`.
+
+A validator may also raise instead of returning:
+
+- `HTTPException` with status 401: treated like a falsy return, with the standard challenge above. Its own detail and headers are dropped.
+- Any other `HTTPException`: passes through, and FastAPI renders it with its own status and headers. Raise one to fail with a specific status.
+- Any other exception: HTTP 500.
+
+On POST none of these becomes a JSON-RPC error.
 
 ## Origin Validation
 
@@ -119,15 +133,19 @@ async def my_filter(request: Request) -> list[str] | None:
 mcp = MCPRouter(tool_filter=my_filter)
 ```
 
-The callback receives the `Request` and returns a list of tool names to exclude, or `None` to include all. It reads headers and `request.state.auth_context` (unset when there is no `auth_validator`). The filter may be sync or async; a sync filter runs on the event loop, so do I/O in an async filter. It runs after authentication. Key decisions on a field your `auth_validator` set, such as `request.state.auth_context["role"]`, never on a client-controlled header. The filter must not mutate the request, and exception messages are logged, so they must not contain request values.
+The callback receives the `Request` and returns a list of tool names to exclude, or `None` to include all. A hidden tool disappears from `tools/list`, and calling it fails exactly like calling an unknown tool.
 
-The filter is called as `tool_filter(request)`: a filter still declared as `(is_oauth: bool)` is rejected with `ValueError` when the router is built. It runs only at `tools/list` and `tools/call`. `tasks/get` and `tasks/cancel` never consult it: a task stays bound to the caller that created it, so that caller can still read or cancel it after the filter starts hiding the tool.
-
-The filter is enforced on `tools/call` as well as `tools/list`. Calling an excluded tool is rejected exactly like an unknown tool (HTTP 200, JSON-RPC `-32602`) in every mode, and on 2026-07-28 it skips `Mcp-Param-*` header validation. The callback runs once per `tools/list` and `tools/call` request in every mode, never for other methods. An exception fails the request with `-32603` (an `MCPError` keeps its code).
+- **Decide on verified data:** Key decisions on a field your `auth_validator` set, such as `request.state.auth_context["role"]`, never on a client-controlled header. `request.state.auth_context` is unset when there is no `auth_validator`.
+- **When it runs:** After authentication, once per `tools/list` and `tools/call` request in every mode, never for other methods.
+- **Hidden tool calls:** Rejected like an unknown tool (HTTP 200, JSON-RPC `-32602`) in every mode. On `2026-07-28` this skips `Mcp-Param-*` header validation.
+- **Tasks:** `tasks/get` and `tasks/cancel` never consult the filter. A task stays bound to the caller that created it, so that caller can still read or cancel it after the filter starts hiding the tool.
+- **Sync or async:** Either works. A sync filter runs on the event loop, so do I/O in an async filter.
+- **Errors:** An exception fails the request with `-32603` (an `MCPError` keeps its code). Exception messages are logged, so they must not contain request values. The filter must not mutate the request.
+- **Signature:** The filter is called as `tool_filter(request)`. A filter still declared as `(is_oauth: bool)` is rejected with `ValueError` when the router is built.
 
 ## Tool Scopes
 
-Declare the scopes a tool needs with `scopes=`, and tell the router how to read the scopes a caller holds with `granted_scopes`:
+Use tool scopes when a caller may see a tool but needs a specific OAuth scope to call it. Declare the scopes a tool needs with `scopes=`, and tell the router how to read the scopes a caller holds with `granted_scopes`:
 
 ```python
 from fastapi_mcp_router import MCPRouter
@@ -147,7 +165,10 @@ async def delete_file(path: str) -> str:
 ```
 
 - **`scopes=`:** A sequence of scope tokens on `MCPRouter.tool` or `MCPToolRegistry.tool`. The caller must hold every one. Duplicates are removed, keeping first-seen order. A bare string, a set or mapping (order would be undefined), an empty sequence, a non-string item, or a token outside RFC 6749 (`%x21 / %x23-5B / %x5D-7E`) raises `ValueError` at registration.
-- **`granted_scopes`:** A synchronous callable (an `async def` reader raises `ValueError`) `(auth_context) -> Iterable[str]`, typed as [`ScopeReader`](reference.md#scopereader). It receives the value `auth_validator` stored at `request.state.auth_context` and returns the scopes granted to the caller. It requires `auth_validator`; without it, or when it is not callable, construction raises `ValueError`. A tool that declares scopes while `granted_scopes` is `None` also raises `ValueError` (at registration on `MCPRouter`, at construction on `create_mcp_router`). A scoped tool registered directly on `MCPToolRegistry` after `create_mcp_router` cannot be rejected at construction; its `tools/call` answers HTTP 200 JSON-RPC `-32603`, and the router logs one error per tool. With no scoped tool, the router enforces nothing. A reader that returns a string, bytes, or a non-string item fails the request as an unexpected error.
+- **`granted_scopes`:** A synchronous callable `(auth_context) -> Iterable[str]`, typed as [`ScopeReader`](reference.md#scopereader). It receives the value `auth_validator` stored at `request.state.auth_context` and returns the scopes granted to the caller. With no scoped tool, the router enforces nothing.
+- **Configuration errors:** Construction raises `ValueError` when `granted_scopes` is an `async def`, is not callable, or is set without `auth_validator`. A tool that declares scopes while `granted_scopes` is `None` also raises `ValueError`, at registration on `MCPRouter` and at construction on `create_mcp_router`.
+- **Late registration:** A scoped tool registered directly on `MCPToolRegistry` after `create_mcp_router` cannot be rejected at construction. Its `tools/call` answers HTTP 200 JSON-RPC `-32603`, and the router logs one error per tool.
+- **Bad reader output:** A reader that returns a string, bytes, or a non-string item fails the request as an unexpected error.
 - **Hierarchies:** The library checks exact membership: a tool's scopes must all be in the set the reader returns. It does not interpret hierarchies, wildcards, or prefixes. Expand them in the reader:
 
 ```python
