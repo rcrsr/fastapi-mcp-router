@@ -5,9 +5,11 @@ database is flushed before and after every test, so point REDIS_URL at a dedicat
 """
 
 import asyncio
+import hashlib
 import os
 import time
-from collections.abc import AsyncGenerator
+import uuid
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import replace
 from urllib.parse import urlparse
 
@@ -17,14 +19,21 @@ import redis.asyncio as aioredis
 from redis.exceptions import ResponseError
 
 from fastapi_mcp_router import (
+    SESSION_STORE_CHECKS,
+    TASK_STORE_CHECKS,
     MCPError,
     RedisSessionStore,
     RedisTaskStore,
+    SessionStore,
+    SessionStoreHarness,
     SubscriptionResult,
     TaskExistsError,
     TaskRecord,
+    TaskStore,
+    TaskStoreHarness,
 )
 from fastapi_mcp_router.session_store import _QUEUE_MAX
+from tests.store_doubles import RecordingRedis, expire_redis_session
 
 pytestmark = pytest.mark.redis_live
 
@@ -138,9 +147,8 @@ async def test_session_keys_carry_ttl(client: aioredis.Redis, session_store: Red
     await session_store.update(session)
     await session_store.enqueue_message(session.session_id, {"method": "ping"})
 
-    # The index sorted set is pruned by score on create and never expires on its own.
-    await assert_every_key_has_ttl(client, except_keys=frozenset({"mcp:session-index"}))
-    assert await client.ttl("mcp:session-index") == -1
+    await assert_every_key_has_ttl(client)
+    assert 100 < await client.ttl("mcp:session-index") <= 160
     assert 0 < await client.ttl(f"mcp:session:{session.session_id}") <= 100
     assert 0 < await client.ttl(f"mcp:queue:{session.session_id}") <= 100
 
@@ -225,6 +233,95 @@ async def test_session_owner_index_tracks_binding_and_delete(
 
     assert await client.zcard(owner_keys[0]) == 0
     assert await client.zrange("mcp:session-index", 0, -1) == []
+
+
+@pytest.mark.asyncio
+async def test_session_reads_and_writes_issue_no_scan_or_mget(client: aioredis.Redis) -> None:
+    recording = RecordingRedis(client)
+    store = RedisSessionStore(recording, key_prefix=f"live-{uuid.uuid4().hex}:", max_sessions=None)  # type: ignore[arg-type]
+
+    session = await store.create("2025-11-25", {}, {})
+    session.subscriptions.add("file:///a")
+    await store.update(session)
+    assert await store.add_subscription(session.session_id, "file:///b") is SubscriptionResult.ADDED
+    assert await store.list_sessions() == [session.session_id]
+    assert await store.find_subscribers("file:///b") == [session.session_id]
+    await store.delete(session.session_id)
+
+    assert recording.commands
+    assert not {"scan", "scan_iter", "keys", "mget"} & set(recording.commands)
+    assert recording.scripts
+    assert not any(word in script.upper() for script in recording.scripts for word in ("'SCAN'", "'KEYS'", "'MGET'"))
+
+
+@pytest.mark.asyncio
+async def test_add_uri_entry_of_vanished_session_leaves_no_entry(client: aioredis.Redis) -> None:
+    prefix = f"live-{uuid.uuid4().hex}:"
+    store = RedisSessionStore(client, ttl_seconds=100, key_prefix=prefix)
+    session = await store.create("2025-11-25", {}, {})
+    await client.delete(f"{prefix}session:{session.session_id}")
+    uri_key = f"{prefix}session-subscribers:{hashlib.sha256(b'file:///a').hexdigest()}"
+
+    await store._add_uri_entry(session.session_id, "file:///a")
+
+    assert await client.zscore(f"{prefix}session-index", session.session_id) is None
+    assert await client.zscore(uri_key, session.session_id) is None
+
+
+@pytest.mark.asyncio
+async def test_session_index_keys_carry_expiry_and_leave_with_delete(client: aioredis.Redis) -> None:
+    prefix = f"live-{uuid.uuid4().hex}:"
+    store = RedisSessionStore(client, ttl_seconds=100, key_prefix=prefix)
+    session = await store.create("2025-11-25", {}, {})
+    session.subscriptions.add("file:///a")
+    await store.update(session)
+    uri_key = f"{prefix}session-subscribers:{hashlib.sha256(b'file:///a').hexdigest()}"
+
+    for key in (f"{prefix}session-index", uri_key):
+        assert 100 < await client.ttl(key) <= 160
+
+    await store.delete(session.session_id)
+
+    assert await client.zscore(f"{prefix}session-index", session.session_id) is None
+    assert await client.zscore(uri_key, session.session_id) is None
+
+
+@pytest.mark.asyncio
+async def test_session_get_backfills_index_for_raw_written_record(client: aioredis.Redis) -> None:
+    prefix = f"live-{uuid.uuid4().hex}:"
+    store = RedisSessionStore(client, ttl_seconds=100, key_prefix=prefix)
+    session = await store.create("2025-11-25", {}, {})
+    session.subscriptions.add("file:///a")
+    await client.set(f"{prefix}session:{session.session_id}", store._serialize(session), ex=100)
+    await client.delete(f"{prefix}session-index")
+    assert await store.list_sessions() == []
+
+    await store.get(session.session_id)
+
+    assert await store.list_sessions() == [session.session_id]
+    assert await store.find_subscribers("file:///a") == [session.session_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("check", SESSION_STORE_CHECKS, ids=lambda c: c.__name__)
+async def test_session_store_contract_holds_on_real_redis(
+    check: Callable[[SessionStoreHarness], Awaitable[None]], client: aioredis.Redis
+) -> None:
+    async def make_store() -> SessionStore:
+        return RedisSessionStore(client, key_prefix=f"live-{uuid.uuid4().hex}:")
+
+    await check(SessionStoreHarness(make_store=make_store, expire=expire_redis_session))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("check", TASK_STORE_CHECKS, ids=lambda c: c.__name__)
+async def test_task_store_contract_holds_on_real_redis(
+    check: Callable[[TaskStoreHarness], Awaitable[None]], client: aioredis.Redis
+) -> None:
+    async def make_store() -> TaskStore:
+        return RedisTaskStore(client, key_prefix=f"live-{uuid.uuid4().hex}:")
+
+    await check(TaskStoreHarness(make_store=make_store))
 
 
 # RedisTaskStore

@@ -61,36 +61,39 @@ Without an `auth_validator`, the router accepts only direct loopback peers, and 
 
 Both session stores cap live sessions; size the caps for your traffic. The full rules are in [Expiry and Limits](sessions.md#expiry-and-limits).
 
-- **`max_sessions`:** 10,000 by default. `RedisSessionStore` enforces it with sorted-set commands; see [Redis ACL](#redis-acl) for the commands to allow, or pass `max_sessions=None` and `max_sessions_per_caller=None`.
+- **`max_sessions`:** 10,000 by default. `RedisSessionStore` enforces it with sorted-set commands, and sends those commands even when both limits are `None`; see [Redis ACL](#redis-acl) for the commands to allow.
 - **`max_sessions_per_caller`:** `max(1, max_sessions // 10)` by default, so 1,000. `None` opts out. An explicit value that is not below `max_sessions` raises `ValueError` at construction in both stores.
-- **Rolling deploy:** While old and new workers share one Redis, old workers do not write owner sets, so the new workers may over-count or under-count a caller for at most one TTL. On downgrade the owner keys are orphaned and expire within one TTL.
+- **Rolling deploy:** While old and new workers share one Redis, workers on 0.5.0 and earlier do not write owner sets, so the new workers may over-count or under-count a caller for at most one TTL. Workers on 0.9.0 and earlier never write the subscriber sets, and write the session index only when `max_sessions` is set (the default; 0.5.0 and earlier never). During a rolling upgrade, `find_subscribers()` can omit a session whose subscriptions only old workers changed, and `list_sessions()` can omit a session that only old workers running with `max_sessions=None` created or refreshed. Both last until an upgraded worker's `get()` or `update()` of that session, at most one session TTL after the last old worker stops. A `notify_*` call can miss that session during the window. Downgrading to 0.9.0 orphans only the subscriber sets, which expire within one TTL plus 60 seconds.
 
 ## Redis ACL
 
 `RedisSessionStore` uses these keys; an ACL that restricts key patterns must allow each:
 
-- `mcp:session:*`: session records.
-- `mcp:queue:*`: message queues.
-- `mcp:session-index`: sorted set of live sessions, used when `max_sessions` is not `None`.
-- `mcp:session-owner:*`: one sorted set per owner, used when `max_sessions_per_caller` is not `None`.
+- `{prefix}session:*`: session records.
+- `{prefix}queue:*`: message queues.
+- `{prefix}session-index`: sorted set of sessions, which `list_sessions()` reads and `max_sessions` counts.
+- `{prefix}session-subscribers:*`: one sorted set per subscribed URI, named by the SHA-256 digest of the URI, which `find_subscribers()` reads.
+- `{prefix}session-owner:*`: one sorted set per owner, used when `max_sessions_per_caller` is not `None`.
 
-It sends these commands: `GET`, `SET` (with `EX`), `EXPIRE`, `DEL`, `LRANGE`, `MGET`, `SCAN`, `MULTI`/`EXEC`, and `EVAL` (the `@scripting` category). When `max_sessions` or `max_sessions_per_caller` is not `None`, it also sends `ZADD`, `ZCARD`, `ZREMRANGEBYSCORE`, and `ZREM`; an ACL that blocks them needs both set to `None`.
+`{prefix}` is `mcp:` unless you pass `key_prefix`.
 
-Redis checks the commands a script runs against the user's ACL. The queue script runs `LLEN`, `LPUSH`, and `EXPIRE` only, on its one key `mcp:queue:{id}`. The subscription compare-and-set script runs `GET` and `SET` on its one key `mcp:session:{id}`.
+It sends these commands: `GET`, `SET` (with `EX`), `EXPIRE`, `DEL`, `EXISTS`, `LRANGE`, `ZADD`, `ZCARD`, `ZCOUNT`, `ZRANGEBYSCORE`, `ZREM`, `ZREMRANGEBYSCORE`, `MULTI`/`EXEC`, and `EVAL` (the `@scripting` category). `ZADD`, `ZRANGEBYSCORE`, `ZREM`, and `ZREMRANGEBYSCORE` are always sent; `ZCOUNT` only with `max_sessions` set; `ZCARD` only with a per-caller limit. Allow all six whatever the limits, because the index and the subscriber sets are always written. The store never runs `SCAN` or `KEYS`.
+
+Redis checks the commands a script runs against the user's ACL. The queue script runs `LLEN`, `LPUSH`, and `EXPIRE` only, on its one key `{prefix}queue:{id}`. The subscription compare-and-set script runs `GET` and `SET` on its one key `{prefix}session:{id}`.
 
 For `RedisSessionStore`, a denied command raises `MCPError(-32603)` from the store method. `initialize` fails when `create()` or `update()` is denied, and `enqueue_message` fails without `EVAL`.
 
 `RedisTaskStore` uses these keys, on standalone Redis only (it is not Cluster-safe):
 
-- `mcp:task:*`: one hash per task record.
-- `mcp:task-owner:*`: one sorted set per owner, named by the SHA-256 digest of the owner (`anonymous` for no owner).
-- `mcp:task-finished:*`: one list per owner of finished task ids.
+- `{prefix}task:*`: one hash per task record.
+- `{prefix}task-owner:*`: one sorted set per owner, named by the SHA-256 digest of the owner (`anonymous` for no owner).
+- `{prefix}task-finished:*`: one list per owner of finished task ids.
 
 It sends `EVAL` and `HGETALL` itself, and the update script also runs `HGETALL`. Its scripts run `ZRANGEBYSCORE`, `ZREVRANGE`, `ZADD`, `ZREM`, `ZCARD`, `HGET`, `HMGET`, `HSET`, `DEL`, `LREM`, `LLEN`, `LPOP`, `RPUSH`, `EXISTS`, and `PEXPIRE`. Scripts need Redis 4.0 or later (multi-field `HSET`). A denied command propagates the redis-py exception from the store method; the store does not wrap it. The router turns it into a generic `-32603` error without the exception text ("Tool execution failed" inside a tool call, "Internal error" on `tasks/*`), so the client never sees the Redis host.
 
-The Lua scripts read and delete keys that are not declared in `KEYS`: `create` reads and deletes other `mcp:task:*` records when it purges expired records and evicts finished ones. The Redis user therefore needs read, write, and delete on all three key patterns (`mcp:task:*`, `mcp:task-owner:*`, `mcp:task-finished:*`), not only the keys of one task.
+The Lua scripts read and delete keys that are not declared in `KEYS`: `create` reads and deletes other `{prefix}task:*` records when it purges expired records and evicts finished ones. The Redis user therefore needs read, write, and delete on all three key patterns (`{prefix}task:*`, `{prefix}task-owner:*`, `{prefix}task-finished:*`), not only the keys of one task.
 
-The key prefixes are fixed and there is no namespace parameter, so every app or environment that shares a Redis database shares one keyspace. Give each its own Redis database or ACL key pattern.
+Both stores take `key_prefix` (default `mcp:`), the start of every key name. Stores with different prefixes on one Redis share no keys, caps, or retention, so give each app or environment that shares a Redis database its own prefix and match it in the ACL key patterns. A prefix must be a non-empty string without whitespace or any of `*?[]`, or the constructor raises `ValueError`. Changing `key_prefix` on a live deployment abandons the existing sessions and tasks, which are unreachable under the new prefix until they expire.
 
 `RedisTaskStore` stores JSON: `NaN` and infinity in a task `result` or `error` raise `ValueError` from `update`, unlike `InMemoryTaskStore`. With `max_per_caller=None` nothing bounds retention except the TTL, and each `create` purges all of the owner's expired records in one uncapped script run, so its cost grows with the number of expired records the owner still holds. The purge is not capped because the cap accounting relies on it being complete.
 

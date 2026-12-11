@@ -34,6 +34,10 @@ _SSE_KEEPALIVE_TICKS = 30
 """Ticks of ``_SSE_POLL_SECONDS`` between legacy SSE keepalive comments."""
 
 
+_STORE_WAIT_GRACE_SECONDS = 0.05
+"""Most a tick waits past its length for a store wait started in that tick to finish."""
+
+
 async def _cancel_pending_next(pending: asyncio.Future[tuple[int, dict]] | None) -> None:
     """Cancel an outstanding subscriber ``__anext__`` and wait for it, so the generator can be closed.
 
@@ -73,13 +77,32 @@ class _EventFeed:
             The (event id, payload) pair, or None when the tick passed without one
             (or the generator is exhausted; see ``exhausted``).
         """
-        if self.gen is None or self.exhausted:
+        pending = self.start()
+        if pending is None:
             await asyncio.sleep(timeout)
+            return None
+        await asyncio.wait({pending}, timeout=timeout)
+        return self.take()
+
+    def start(self) -> asyncio.Future[tuple[int, dict]] | None:
+        """Make sure an ``__anext__`` is in flight.
+
+        Returns:
+            The in-flight future, or None without a generator or after it is exhausted.
+        """
+        if self.gen is None or self.exhausted:
             return None
         if self.pending is None:
             self.pending = asyncio.ensure_future(self.gen.__anext__())
-        await asyncio.wait({self.pending}, timeout=timeout)
-        if not self.pending.done():
+        return self.pending
+
+    def take(self) -> tuple[int, dict] | None:
+        """Collect the in-flight ``__anext__`` if it has finished.
+
+        Returns:
+            The (event id, payload) pair, or None when it is still pending or the generator ended.
+        """
+        if self.pending is None or not self.pending.done():
             return None
         finished, self.pending = self.pending, None
         try:
@@ -99,6 +122,113 @@ class _EventFeed:
         gen, self.gen = self.gen, None
         if gen is not None:
             await gen.aclose()
+
+
+class _StoreFeed:
+    """Waits on the store and an `_EventFeed` together, keeping one store wait pending across ticks.
+
+    Cancelling an in-flight ``wait_for_messages`` could drop a message it already took off
+    the queue, so a pending wait is kept across ticks and cancelled only at stream teardown.
+    A wait that returns empty early, or raises any exception other than cancellation, is
+    logged and followed by sleeping out the rest of the tick, so a store that does not block
+    or keeps failing cannot spin the stream. A wait that has completed is delivered at
+    shutdown; after a fatal stream error, messages it already took end with the stream.
+    """
+
+    def __init__(self, store: SessionStore, session_id: str, feed: _EventFeed) -> None:
+        """Bind the store session and the subscriber feed.
+
+        Args:
+            store: The session store to wait on.
+            session_id: Session the stream belongs to.
+            feed: The subscriber feed to wait on alongside the store.
+        """
+        self.store = store
+        self.session_id = session_id
+        self.feed = feed
+        self.pending: asyncio.Future[list[dict]] | None = None
+
+    async def next_tick(self, timeout: float) -> tuple[tuple[int, dict] | None, list[dict]]:
+        """Wait up to one tick for a subscriber event or queued messages.
+
+        Args:
+            timeout: Tick length in seconds, also passed to the store wait.
+
+        Returns:
+            The subscriber event or None, and the queued messages (empty on timeout or store error).
+        """
+        started = time.monotonic()
+        fresh = self.pending is None
+        if self.pending is None:
+            self.pending = asyncio.ensure_future(self.store.wait_for_messages(self.session_id, timeout))
+        waiting: set[asyncio.Future] = {self.pending}
+        subscriber = self.feed.start()
+        if subscriber is not None:
+            waiting.add(subscriber)
+        await asyncio.wait(waiting, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        event = self.feed.take()
+        if fresh and event is None and not self.pending.done():
+            # The store wait's own timer started just after this tick's; let it finish so the
+            # tick ends on that deadline instead of leaving an instant tick behind.
+            await asyncio.wait({self.pending}, timeout=min(_STORE_WAIT_GRACE_SECONDS, timeout / 2))
+        messages = self._collect()
+        rest = timeout - (time.monotonic() - started)
+        if fresh and not messages and event is None and self.pending is None and rest > 0:
+            event = await self.feed.next_event(rest)
+        return event, messages
+
+    def _collect(self) -> list[dict]:
+        if self.pending is None or not self.pending.done():
+            return []
+        finished, self.pending = self.pending, None
+        try:
+            return finished.result()
+        except MCPError as e:
+            logger.warning(
+                "wait_for_messages failed for session %s, retrying next tick: %.80r", log_tag(self.session_id), e
+            )
+            return []
+        except Exception:
+            logger.warning(
+                "wait_for_messages failed for session %s, retrying next tick", log_tag(self.session_id), exc_info=True
+            )
+            return []
+
+    async def cancel_pending(self) -> list[dict]:
+        """Take a completed store wait's messages, cancel the rest, and wait for them.
+
+        Returns:
+            The messages a completed wait already took off the queue; empty when the wait was
+            unfinished (it is cancelled), failed, or absent.
+        """
+        messages = self._collect()
+        pending, self.pending = self.pending, None
+        if pending is not None:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+        await self.feed.cancel_pending()
+        return messages
+
+    async def close(self) -> None:
+        """Cancel the in-flight store wait, then close the subscriber feed; safe to call again.
+
+        Messages a completed wait already took are discarded.
+        """
+        await self.cancel_pending()
+        await self.feed.close()
+
+
+def _message_frame(event_id: int, msg: dict) -> str:
+    """Format a store message as an SSE ``message`` frame.
+
+    Args:
+        event_id: The frame's SSE id.
+        msg: The JSON-RPC message.
+
+    Returns:
+        The SSE-formatted frame.
+    """
+    return f"id: {event_id}\nevent: message\ndata: {json.dumps(msg)}\n\n"
 
 
 def _parse_last_event_id(header: str | None, *, log: bool = False) -> int | None:
@@ -124,23 +254,6 @@ def _parse_last_event_id(header: str | None, *, log: bool = False) -> int | None
     return value
 
 
-async def _dequeue_or_retry(store: SessionStore, session_id: str) -> list[dict]:
-    """Dequeue queued messages, treating a store error as an empty tick.
-
-    Args:
-        store: The session store.
-        session_id: Session to dequeue from.
-
-    Returns:
-        The queued messages, or an empty list when the store raised MCPError.
-    """
-    try:
-        return await store.dequeue_messages(session_id)
-    except MCPError as e:
-        logger.warning("dequeue_messages failed for session %s, retrying next tick: %.80r", log_tag(session_id), e)
-        return []
-
-
 async def _refresh_session(store: SessionStore, session_id: str) -> bool:
     """Refresh the session behind an open stream, treating a store error as a missed refresh.
 
@@ -149,12 +262,18 @@ async def _refresh_session(store: SessionStore, session_id: str) -> bool:
         session_id: Session the stream belongs to.
 
     Returns:
-        False when the session is gone, True otherwise (including a store MCPError, retried later).
+        False when the session is gone, True otherwise (including a store error other than
+        cancellation, which is logged and retried later).
     """
     try:
         return await store.get(session_id) is not None
     except MCPError as e:
         logger.warning("Session refresh failed for session %s, retrying next interval: %.80r", log_tag(session_id), e)
+        return True
+    except Exception:
+        logger.warning(
+            "Session refresh failed for session %s, retrying next interval", log_tag(session_id), exc_info=True
+        )
         return True
 
 
@@ -395,9 +514,9 @@ class _SseRuntime(_RuntimeBase):
         self, store: SessionStore, store_sid: str, last_event_id: int | None
     ) -> AsyncGenerator[str]:
         r"""
-        Generate SSE events merging event_subscriber and dequeue_messages.
+        Generate SSE events merging event_subscriber and the store's queued messages.
 
-        Polls session_store.dequeue_messages() every tick (``_SSE_POLL_SECONDS``) and
+        Waits on session_store.wait_for_messages() each tick (``_SSE_POLL_SECONDS``) and
         delivers application events from event_subscriber. Refreshes the session at least every
         min(30 s, ttl/2) and ends when it is gone. Sends a keepalive comment every 30s when
         no events arrive.
@@ -414,8 +533,10 @@ class _SseRuntime(_RuntimeBase):
         logger.info("SSE stream established for session_store session: %s", log_tag(store_sid))
         yield ": SSE stream established\n\n"
 
-        feed = _EventFeed(
-            self.event_subscriber(store_sid, last_event_id) if self.event_subscriber is not None else None
+        feed = _StoreFeed(
+            store,
+            store_sid,
+            _EventFeed(self.event_subscriber(store_sid, last_event_id) if self.event_subscriber is not None else None),
         )
         event_counter = 0
         keepalive_ticks = 0  # 1 tick = _SSE_POLL_SECONDS; keepalive every _SSE_KEEPALIVE_TICKS
@@ -424,20 +545,17 @@ class _SseRuntime(_RuntimeBase):
 
         try:
             while self.shutdown_event is None or not self.shutdown_event.is_set():
-                event = await feed.next_event(_SSE_POLL_SECONDS)
+                event, messages = await feed.next_tick(_SSE_POLL_SECONDS)
                 if event is None:
                     keepalive_ticks += 1
                 else:
                     yield f"id: {event[0]}\nevent: message\ndata: {json.dumps(event[1])}\n\n"
                     keepalive_ticks = 0
 
-                # poll dequeue_messages every 1s
-                messages = await _dequeue_or_retry(store, store_sid)
                 for msg in messages:
                     event_counter += 1
-                    yield f"id: {event_counter}\nevent: message\ndata: {json.dumps(msg)}\n\n"
-                if messages:
-                    keepalive_ticks = 0
+                    yield _message_frame(event_counter, msg)
+                keepalive_ticks = 0 if messages else keepalive_ticks
 
                 # Refresh the session so an idle-but-connected stream is not expired
                 if time.monotonic() - last_refresh >= refresh_seconds:
@@ -452,7 +570,9 @@ class _SseRuntime(_RuntimeBase):
                     keepalive_ticks = 0
 
             # Shutdown requested — notify client and close stream.
-            await feed.cancel_pending()
+            for msg in await feed.cancel_pending():
+                event_counter += 1
+                yield _message_frame(event_counter, msg)
             yield ": server-shutdown\n\n"
 
         except asyncio.CancelledError:

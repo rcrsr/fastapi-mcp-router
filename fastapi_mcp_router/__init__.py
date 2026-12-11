@@ -12,6 +12,7 @@ from fastapi_mcp_router._version import __version__ as __version__
 from fastapi_mcp_router.exceptions import MCPError, TaskExistsError, ToolError
 from fastapi_mcp_router.prompts import PromptRegistry
 from fastapi_mcp_router.protocol import encode_cursor, paginate
+from fastapi_mcp_router.redis_session_store import RedisSessionStore
 from fastapi_mcp_router.redis_task_store import RedisTaskStore
 from fastapi_mcp_router.registry import MCPToolRegistry
 from fastapi_mcp_router.resources import (
@@ -26,12 +27,17 @@ from fastapi_mcp_router.router import MCPRouter, create_mcp_router, create_prm_r
 from fastapi_mcp_router.session import ToolContext
 from fastapi_mcp_router.session_store import (
     InMemorySessionStore,
-    RedisSessionStore,
     Session,
     SessionStore,
     SubscriptionResult,
 )
 from fastapi_mcp_router.stateless import tool_call_request
+from fastapi_mcp_router.store_contract import (
+    SESSION_STORE_CHECKS,
+    TASK_STORE_CHECKS,
+    SessionStoreHarness,
+    TaskStoreHarness,
+)
 from fastapi_mcp_router.tasks import TASKS_EXTENSION, InMemoryTaskStore, TaskConfig, TaskRecord, TaskStatus, TaskStore
 from fastapi_mcp_router.types import (
     AudioContent,
@@ -56,7 +62,9 @@ from fastapi_mcp_router.types import (
 )
 
 __all__ = [
+    "SESSION_STORE_CHECKS",
     "TASKS_EXTENSION",
+    "TASK_STORE_CHECKS",
     "AudioContent",
     "AuthValidator",
     "EmbeddedResource",
@@ -86,6 +94,7 @@ __all__ = [
     "Session",
     "SessionCallbacks",
     "SessionStore",
+    "SessionStoreHarness",
     "StatelessConfig",
     "SubscriptionResult",
     "TaskConfig",
@@ -93,6 +102,7 @@ __all__ = [
     "TaskRecord",
     "TaskStatus",
     "TaskStore",
+    "TaskStoreHarness",
     "TelemetryConfig",
     "TextContent",
     "ToolAnnotations",

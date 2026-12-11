@@ -1,0 +1,218 @@
+"""Shared test doubles and helpers for the store tests; a helper module, not collected by pytest."""
+
+import asyncio
+import contextlib
+import json
+from dataclasses import asdict, replace
+from typing import cast
+
+import fakeredis
+
+from fastapi_mcp_router import InMemorySessionStore, RedisSessionStore, SessionStore, TaskRecord, TaskStore
+from fastapi_mcp_router import tasks as tasks_module
+from fastapi_mcp_router.exceptions import TaskExistsError
+
+
+class JsonRoundTripTaskStore(TaskStore):
+    """Test-only store that persists each record as a JSON string."""
+
+    def __init__(self) -> None:
+        self._data: dict[str, str] = {}
+        self._finished: list[str] = []
+
+    @staticmethod
+    def _load(raw: str) -> TaskRecord:
+        return TaskRecord(**json.loads(raw))
+
+    def _live(self) -> list[TaskRecord]:
+        return [r for r in map(self._load, self._data.values()) if tasks_module.time.time() < r.expires_at]
+
+    async def create(self, record: TaskRecord, max_active: int | None) -> bool:
+        live = {r.task_id for r in self._live()}
+        self._data = {k: v for k, v in self._data.items() if k in live}
+        if record.task_id in self._data:
+            raise TaskExistsError("duplicate")
+        active = [r for r in self._live() if r.owner == record.owner and not r.is_terminal]
+        if max_active is not None and len(active) >= max_active:
+            return False
+        self._data[record.task_id] = json.dumps(asdict(replace(record, revision=0)))
+        self._evict(record.owner, max_active)
+        return True
+
+    def _evict(self, owner: str | None, max_active: int | None) -> None:
+        if max_active is None:
+            return
+        owned = {r.task_id for r in self._live() if r.owner == owner}
+        for task_id in [t for t in self._finished if t in owned]:
+            if len(owned) <= 2 * max_active:
+                break
+            del self._data[task_id]
+            self._finished.remove(task_id)
+            owned.discard(task_id)
+
+    async def get(self, task_id: str) -> TaskRecord | None:
+        raw = self._data.get(task_id)
+        if raw is None:
+            return None
+        record = self._load(raw)
+        return record if tasks_module.time.time() < record.expires_at else None
+
+    async def update(self, record: TaskRecord) -> TaskRecord | None:
+        stored = await self.get(record.task_id)
+        if stored is None or stored.is_terminal or stored.revision != record.revision:
+            return None
+        new = replace(
+            stored,
+            status=record.status,
+            last_updated_at=record.last_updated_at,
+            input_requests=record.input_requests,
+            input_responses=record.input_responses,
+            result=record.result,
+            error=record.error,
+            revision=stored.revision + 1,
+        )
+        self._data[new.task_id] = json.dumps(asdict(new))
+        if new.is_terminal:
+            self._finished.append(new.task_id)
+        return self._load(self._data[new.task_id])
+
+
+class _YieldingPipeline:
+    """Pipeline wrapper whose execute yields to the event loop first."""
+
+    def __init__(self, pipeline: object) -> None:
+        self._pipeline = pipeline
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._pipeline, name)
+
+    async def execute(self) -> list[object]:
+        await asyncio.sleep(0)
+        return await self._pipeline.execute()  # ty: ignore[missing-attribute]
+
+
+class YieldingRedis(fakeredis.FakeAsyncRedis):
+    """FakeAsyncRedis that yields to the event loop around get and before eval, hgetall and pipeline execute.
+
+    fakeredis never suspends, so gathered calls would run back to back; yielding lets a
+    read-then-write sequence interleave and lose the race, like on a network. get yields both
+    before and after the read, so a reader holds a stale value while another writer commits.
+    """
+
+    async def get(self, name, **kwargs):
+        await asyncio.sleep(0)
+        value = await super().get(name, **kwargs)
+        await asyncio.sleep(0)
+        return value
+
+    async def eval(self, script, numkeys, *keys_and_args):
+        await asyncio.sleep(0)
+        return await super().eval(script, numkeys, *keys_and_args)
+
+    async def hgetall(self, name):
+        await asyncio.sleep(0)
+        return await super().hgetall(name)
+
+    def pipeline(self, *args, **kwargs):
+        return _YieldingPipeline(super().pipeline(*args, **kwargs))
+
+
+class _RecordingPipeline:
+    """Pipeline wrapper that records the name of every queued command."""
+
+    def __init__(self, pipeline: object, commands: list[str]) -> None:
+        self._pipeline = pipeline
+        self._commands = commands
+
+    def __getattr__(self, name: str) -> object:
+        attr = getattr(self._pipeline, name)
+        if not callable(attr) or name == "execute":
+            return attr
+
+        def recorded(*args: object, **kwargs: object) -> object:
+            self._commands.append(name)
+            return attr(*args, **kwargs)
+
+        return recorded
+
+
+class RecordingRedis:
+    """Wraps a Redis client (default: a new FakeAsyncRedis) and records every command name, pipelined ones included."""
+
+    def __init__(self, client: object | None = None) -> None:
+        self.client = cast("fakeredis.FakeAsyncRedis", client) if client is not None else fakeredis.FakeAsyncRedis()
+        self.commands: list[str] = []
+        self.scripts: list[str] = []
+        self.script_keys: list[tuple[int, tuple[object, ...]]] = []
+
+    def __getattr__(self, name: str) -> object:
+        attr = getattr(self.client, name)
+        if not callable(attr):
+            return attr
+        if name == "pipeline":
+            return lambda *args, **kwargs: _RecordingPipeline(attr(*args, **kwargs), self.commands)
+
+        def recorded(*args: object, **kwargs: object) -> object:
+            self.commands.append(name)
+            if name == "eval":
+                self.scripts.append(str(args[0]))
+                numkeys = int(args[1])  # type: ignore[call-overload]  # ty:ignore[invalid-argument-type]
+                self.script_keys.append((numkeys, tuple(args[2 : 2 + numkeys])))
+            return attr(*args, **kwargs)
+
+        return recorded
+
+
+class PushSessionStore(InMemorySessionStore):
+    """A store whose wait_for_messages wakes on an enqueue instead of polling."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.wake = asyncio.Event()
+        self.waits = 0
+        self.dequeues = 0
+
+    async def enqueue_message(self, session_id: str, message: dict) -> None:
+        await super().enqueue_message(session_id, message)
+        self.wake.set()
+
+    async def dequeue_messages(self, session_id: str) -> list[dict]:
+        self.dequeues += 1
+        return await super().dequeue_messages(session_id)
+
+    async def wait_for_messages(self, session_id: str, timeout: float) -> list[dict]:
+        self.waits += 1
+        queued = await super().dequeue_messages(session_id)
+        if queued:
+            return queued
+        self.wake.clear()
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self.wake.wait(), timeout)
+        return await super().dequeue_messages(session_id)
+
+
+class EarlyWaitSessionStore(InMemorySessionStore):
+    """A store whose wait returns [] at once or raises the given error, counting waits."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        super().__init__()
+        self.error = error
+        self.waits = 0
+
+    async def wait_for_messages(self, session_id: str, timeout: float) -> list[dict]:
+        self.waits += 1
+        if self.error is not None:
+            raise self.error
+        return []
+
+
+async def all_keys(client: fakeredis.FakeAsyncRedis) -> set[str]:
+    """Return every key in the fake Redis as text."""
+    return {key.decode() if isinstance(key, bytes) else key for key in await client.keys("*")}
+
+
+async def expire_redis_session(store: SessionStore, session_id: str) -> None:
+    """Expire a RedisSessionStore session by giving its key a 1 ms life and sleeping past it."""
+    assert isinstance(store, RedisSessionStore)
+    await store._redis.pexpire(store._session_key(session_id), 1)  # ty: ignore[missing-attribute]
+    await asyncio.sleep(0.05)

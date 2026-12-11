@@ -90,10 +90,10 @@ client = redis.Redis(host="localhost")
 store = RedisSessionStore(redis_client=client, ttl_seconds=7200)
 ```
 
-- **Keys:** `mcp:session:{id}` (JSON) and `mcp:queue:{id}` (list), plus the index sets described below.
+- **Keys:** `mcp:session:{id}` (JSON) and `mcp:queue:{id}` (list), plus the index sets described below. Every key starts with `key_prefix` (default `mcp:`); give each app or environment that shares a Redis database its own prefix.
 - **`max_sessions` is soft:** The count and the insert are not atomic, so concurrent creates on several workers can overshoot slightly.
 - **`max_sessions_per_caller` is strict on standalone Redis:** A binding never succeeds past the limit, though a concurrent binding can be refused even when it would have fit. On Redis Cluster the limit is soft, and concurrent bindings can overshoot slightly.
-- **ACL:** A command the Redis ACL denies fails with `-32603`. An ACL that blocks the sorted-set commands needs both `max_sessions` and `max_sessions_per_caller` set to `None` (the default `max_sessions_per_caller` is already `None` when `max_sessions` is `None`). Keys and commands are listed in [Redis ACL](operations.md#redis-acl).
+- **ACL:** A command the Redis ACL denies fails with `-32603`. The store always sends `ZADD`, `ZRANGEBYSCORE`, `ZREM`, and `ZREMRANGEBYSCORE`, plus `ZCOUNT` only with `max_sessions` set and `ZCARD` only with a per-caller limit; allow all six whatever the limits. Keys and commands are listed in [Redis ACL](operations.md#redis-acl).
 
 #### How RedisSessionStore Keeps Sessions
 
@@ -102,20 +102,23 @@ You need this section only to operate or debug the Redis data.
 - **Writes:** `create()` and `update()` write the session with `SET key value EX ttl`, so the key always carries its TTL.
 - **Reads:** `get()` sends no `SET`. One pipeline refreshes the TTL with `EXPIRE`, which does not create a missing key, so it does not overwrite a concurrent `update()` or recreate a deleted session. When `EXPIRE` finds the key gone, it removes the index and owner entries it just added and returns `None`.
 - **`last_activity`:** The stored value is the time of the last `create()` or `update()`. `get()` returns a `Session` whose `last_activity` is the current time.
-- **Session index:** With `max_sessions` set, the store keeps a sorted set at `mcp:session-index`, scored by each key's expiry time, and `get()` refreshes the score. `create()` prunes expired entries, counts the rest, and rejects a new session at the cap. `max_sessions=None` skips the index.
+- **Session index:** The store always keeps a sorted set at `mcp:session-index`, scored by each key's expiry time, and `get()`, `update()`, and `add_subscription()` refresh the score. `list_sessions()` reads it, so it never scans the keyspace. `create()` prunes entries past a 60 second grace window and, with `max_sessions` set, counts the unexpired entries and rejects a new session at the cap.
+- **Subscriber index:** One sorted set per subscribed URI at `mcp:session-subscribers:{sha256(uri)}`, scored the same way, backs `find_subscribers()`.
+- **Supersets:** The index sets are checked against the session records. `list_sessions()` and `find_subscribers()` return only sessions whose key still exists (and, for `find_subscribers()`, whose record lists the URI), so a stale entry is never returned. Workers on 0.9.0 and earlier never write the subscriber sets, and write the session index only when `max_sessions` is set (the default; 0.5.0 and earlier never). During a rolling upgrade, `find_subscribers()` can omit a session whose subscriptions only old workers changed, and `list_sessions()` can omit a session that only old workers running with `max_sessions=None` created or refreshed. Both last until an upgraded worker's `get()` or `update()` of that session, at most one session TTL after the last old worker stops.
 - **Owner index:** `max_sessions_per_caller` keeps one sorted set per owner at `mcp:session-owner:{sha256(owner)}` (`mcp:session-owner:anonymous` for an anonymous caller), scored by key expiry. The first `update()` of a session binds it, and a new binding past the limit removes the session and fails with `-32000`.
-- **Atomic binding:** On standalone Redis the prune, `ZADD`, and `ZCARD` run in one `MULTI`/`EXEC` transaction. A binding that takes the owner past the limit is removed and refused. The refused entry counts until it is removed (one more round trip). On Redis Cluster the pipelines are not transactional.
+- **Atomic binding:** On standalone Redis the prune, `ZADD`, and `ZCARD` run in one `MULTI`/`EXEC` transaction. A binding that takes the owner past the limit is removed and refused. The refused entry counts until it is removed. On Redis Cluster the pipelines are not transactional.
 - **Older sessions:** `get()` adds a session to its owner set, so sessions created before the limit existed are counted on first read. A `get()` before a session's first `update()` therefore binds it without the limit check, and that `update()` is not refused. The router always calls `update()` right after `create()`, so its own flows are not affected.
-- **Deletes:** `delete()` first reads the session to find its owner and removes the owner entry before deleting the key, two extra round trips. A record whose owner cannot be read is still deleted.
+- **Deletes:** `delete()` always reads the session first to find its subscribed URIs and, with a per-caller limit, its owner; removes those entries; deletes the session and queue keys; then removes the session-index entry. A record whose owner cannot be read is still deleted.
 
 ### Custom SessionStore
 
-Implement the `SessionStore` ABC with its 9 abstract async methods: `create`, `get`, `peek`, `update`, `delete`, `enqueue_message`, `dequeue_messages`, `list_sessions`, `find_subscribers`. See [SessionStore](reference.md#optional-methods).
+Implement the `SessionStore` ABC with its 9 abstract async methods: `create`, `get`, `peek`, `update`, `delete`, `enqueue_message`, `dequeue_messages`, `list_sessions`, `find_subscribers`. A store whose `get()` or `update()` can suspend between the read and the write must override both with an atomic step; the defaults keep the guarantee only when `get()` and `update()` never suspend between the read and the write. See [SessionStore](reference.md#optional-methods). The `SessionStore` docstring lists the guarantees, and `SESSION_STORE_CHECKS` runs one check for each; see [Testing a custom store](testing.md#testing-a-custom-store).
 
 - **`peek()`:** Must return the session like `get()` (`None` when absent or expired) without refreshing its activity or TTL. The router uses it before the owner check, so a non-owner cannot keep another caller's session alive.
 - **`update()`:** Must persist `Session.owner`. A store that drops it fails `initialize` with `-32603`.
 - **Size check:** `initialize` rejects `clientInfo` plus `capabilities` over 16,384 bytes of compact JSON with `-32602` before the store is called.
-- **Subscriptions:** `add_subscription()` and `remove_subscription()` are optional. Their defaults use `get()` and `update()`, so a store shared across workers should override both with an atomic step (a compare-and-set, Lua script, or transaction). Otherwise concurrent `resources/subscribe` calls can lose a uri and overshoot the 100-subscription limit.
+- **`wait_for_messages()`:** Optional. The router calls it to wait for the next queued message on a stream. The default returns queued messages at once, then polls `dequeue_messages()` once a second until the timeout. Override it only if the backend can wake a waiter sooner. It must not return an empty list before the timeout, and a message enqueued during the wait must not be lost unless the call is cancelled after it has taken messages off the queue. The router cancels a pending wait only when the stream ends. If the store raises, an SSE stream logs the error and retries on the next tick; a `subscriptions/listen` stream ends with an error frame carrying an `MCPError`'s code and message, or `-32603` "Internal error" for any other exception.
+- **Subscriptions:** `add_subscription()` and `remove_subscription()` are optional. Their defaults use `get()` and `update()`, so a store whose `get()` or `update()` can suspend between the read and the write must override both with an atomic step; the defaults keep the guarantee only when `get()` and `update()` never suspend between the read and the write (an atomic step is a compare-and-set, Lua script, or transaction). Otherwise concurrent `resources/subscribe` calls can lose a uri and overshoot the 100-subscription limit. The contract suite checks that concurrent changes are kept.
 
 **Task records** are not session data. The tasks extension keeps them in a separate `TaskStore`; see [Task stores](tasks.md#task-stores).
 
@@ -156,7 +159,7 @@ Set `connection_id` only from a credential the validator has verified. An unveri
 - **Empty values:** Empty-string `oauth_client_id` and `connection_id` count as unset, here and for the identifier passed to `SessionCallbacks.creator`.
 - **Anonymous sessions:** A session has no owner when the validator accepts a request with no Bearer token or `X-API-Key` and sets neither identifier. Only an anonymous caller can use it; an authenticated caller gets 404, the same as for another caller's session.
 - **Per-caller limits:** Each identity has its own `max_sessions_per_caller` count; see [Expiry and Limits](#expiry-and-limits).
-- **Store contract:** A `session_store` must return `Session.owner` from `get()` after `update()`. If the owner does not round-trip, the router deletes the new session and `initialize` fails with `-32603`.
+- **Store contract:** A `session_store` must return `Session.owner` from `get()` after `update()`. If the owner does not round-trip, the router deletes the new session and `initialize` fails with `-32603`. This is the second guarantee in the `SessionStore` docstring, and `check_update_persists_every_field` tests it.
 - **Client replies:** JSON-RPC replies from a different caller than the session owner (`session_store` or callback sessions) are ignored (the response is still 202).
 
 ### Callback Sessions
@@ -177,9 +180,9 @@ router = MCPRouter(
 
 ## Message Queue
 
-Each session has a bounded message queue (1,000 messages max). Enqueue silently drops messages when the queue is full. Dequeue returns all messages and clears the queue atomically.
+Each session has a bounded message queue (1,000 messages max). Enqueue silently drops messages when the queue is full. Dequeue returns all messages and clears the queue atomically, and under concurrent dequeues each message is returned exactly once. Any store must keep these guarantees; the contract suite checks them.
 
-With `RedisSessionStore`, `enqueue_message` runs one `EVAL` script on `mcp:queue:{id}`. Below 1,000 messages it runs `LPUSH` and `EXPIRE` and returns 1; otherwise it pushes nothing, returns 0, and the store logs the drop. It needs `EVAL` in the ACL; see [Redis ACL](operations.md#redis-acl).
+`RedisSessionStore` is one implementation: `enqueue_message` runs one `EVAL` script on `mcp:queue:{id}`. Below 1,000 messages it runs `LPUSH` and `EXPIRE` and returns 1; otherwise it pushes nothing, returns 0, and the store logs the drop. It needs `EVAL` in the ACL; see [Redis ACL](operations.md#redis-acl).
 
 ## Application Events over Legacy SSE
 
@@ -232,7 +235,7 @@ A `2026-07-28` client has no session, so it opens a `subscriptions/listen` strea
 - **Ack:** The first frame is `notifications/subscriptions/acknowledged`, listing what the server honors. A feature the server does not offer is dropped from the ack.
 - **Tagging:** Every frame carries `_meta["io.modelcontextprotocol/subscriptionId"]` equal to the request id.
 - **Triggering:** `notify_tools_list_changed()`, `notify_resources_list_changed()`, `notify_prompts_list_changed()`, and `notify_resource_updated(uri)` reach matching streams.
-- **Polling latency:** The stream polls its session queue once per second, so notifications can arrive about a second after the `notify_*` call.
+- **Polling latency:** The stream waits on its session queue with `SessionStore.wait_for_messages()`. Both bundled stores use the default, which polls once a second, so notifications can arrive about a second after the `notify_*` call. A custom store can override the method to wake sooner.
 - **Stream cap:** Each caller may hold `StatelessConfig.max_listen_streams_per_caller` streams (default 10, per worker); beyond that the request returns HTTP 429. Legacy GET streams (store-backed or callback-mode) share the same per-caller count; over the limit a legacy GET returns 429 with `{"error": "too_many_streams"}`. Requires `session_store` or `session_callbacks`; an explicitly set value with neither raises `ValueError`.
 - **Shutdown:** When the router's shutdown event is set the stream ends with a `complete` result. A disconnect or an expired session also ends it, and the internal session is deleted. Under uvicorn, lifespan shutdown runs after connections drain, so set `--timeout-graceful-shutdown` (or signal shutdown before the drain) for listen streams to close promptly.
 - **Sessions:** Each stream appears in `list_sessions()` with `protocol_version` `2026-07-28`.

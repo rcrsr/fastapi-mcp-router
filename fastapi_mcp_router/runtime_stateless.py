@@ -186,6 +186,25 @@ async def _discard_listen_session(store: SessionStore, session_id: str) -> None:
         logger.exception("Failed to delete listen session")
 
 
+async def _wait_for_tick(store: SessionStore, session_id: str) -> list[dict]:
+    """Wait up to one listen tick for queued messages; an early empty return sleeps out the tick.
+
+    The sleep keeps a store whose wait returns at once from spinning the stream.
+
+    Args:
+        store: The session store.
+        session_id: Listen session to wait on.
+
+    Returns:
+        The queued messages, or an empty list when the tick passed without any.
+    """
+    started = time.monotonic()
+    messages = await store.wait_for_messages(session_id, _LISTEN_POLL_SECONDS)
+    if not messages:
+        await asyncio.sleep(max(0.0, _LISTEN_POLL_SECONDS - (time.monotonic() - started)))
+    return messages
+
+
 class _StatelessRuntime(_MethodsRuntime):
     """Stateless layer: 2026-07-28 request handling and subscriptions/listen streams."""
 
@@ -609,17 +628,22 @@ class _StatelessRuntime(_MethodsRuntime):
                 del state.task_feed[:]
                 for frame in state.frames_for(pending_tasks):
                     yield frame
-                for frame in state.frames_for(await state.store.dequeue_messages(state.listen_id)):
+                for frame in state.frames_for(await _wait_for_tick(state.store, state.listen_id)):
                     yield frame
                 if time.monotonic() - last_keepalive >= refresh_seconds:
                     last_keepalive = time.monotonic()
                     if await state.store.get(state.listen_id) is None:
                         break
                     yield ": keepalive\n\n"
-                await asyncio.sleep(_LISTEN_POLL_SECONDS)
         except MCPError as e:
             logger.warning("Listen stream ended by store error: %.80r (code: %s)", e.message, e.code)
             yield state.frame({"jsonrpc": "2.0", "id": request_id, "error": {"code": e.code, "message": e.message}})
+            return
+        except Exception:
+            logger.exception("Listen stream ended by unexpected store error")
+            yield state.frame(
+                {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": "Internal error"}}
+            )
             return
         yield state.frame(
             {

@@ -11,6 +11,7 @@ import pytest
 
 from fastapi_mcp_router import RedisTaskStore, TaskRecord, TaskStatus
 from fastapi_mcp_router import redis_task_store as redis_task_store_module
+from tests.store_doubles import RecordingRedis, all_keys
 
 NOW = 1_000_000.0
 TS = "2026-01-01T00:00:00.000Z"
@@ -138,7 +139,7 @@ async def test_key_names_follow_pinned_layout_without_raw_owner() -> None:
     await store.create(make_record("t1", owner="alice", status="completed"), 5)
     await store.create(make_record("t2", owner=None), 5)
     digest = hashlib.sha256(b"alice").hexdigest()
-    keys = {key.decode() if isinstance(key, bytes) else key for key in await client.keys("*")}
+    keys = await all_keys(client)
     assert keys == {
         "mcp:task:t1",
         "mcp:task:t2",
@@ -164,31 +165,17 @@ async def test_update_with_forged_owner_writes_only_stored_owner_keys() -> None:
     assert await client.lrange(f"mcp:task-finished:{alice}", 0, -1) == [b"t"]
 
 
-class _CountingRedis:
-    def __init__(self) -> None:
-        self._client = fakeredis.FakeAsyncRedis()
-        self.calls: list[str] = []
-
-    async def eval(self, script: str, numkeys: int, *keys_and_args: str | int) -> object:
-        self.calls.append("eval")
-        return await self._client.eval(script, numkeys, *keys_and_args)
-
-    async def hgetall(self, name: str) -> dict[str | bytes, str | bytes]:
-        self.calls.append("hgetall")
-        return await self._client.hgetall(name)
-
-
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_update_issues_single_eval() -> None:
-    client = _CountingRedis()
+    client = RecordingRedis()
     store = RedisTaskStore(client)
     await store.create(make_record("t"), 5)
     base = await store.get("t")
     assert base is not None
-    client.calls.clear()
+    client.commands.clear()
     await store.update(replace(base, status="completed"))
-    assert client.calls == ["eval"]
+    assert client.commands == ["eval"]
 
 
 @pytest.mark.unit
@@ -298,3 +285,75 @@ async def test_get_ignores_unknown_field_in_stored_record() -> None:
     loaded = await store.get("t1")
 
     assert loaded == make_record("t1")
+
+
+async def _run_task_lifecycle(store: RedisTaskStore) -> None:
+    for task_id in ("t1", "t2", "t3"):
+        assert await store.create(make_record(task_id), 1)
+        await finish(store, task_id)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_default_key_prefix_yields_exact_legacy_keys_after_lifecycle() -> None:
+    client = fakeredis.FakeAsyncRedis()
+    store = RedisTaskStore(client)
+
+    await _run_task_lifecycle(store)
+
+    digest = hashlib.sha256(b"alice").hexdigest()
+    assert await all_keys(client) == {
+        "mcp:task:t2",
+        "mcp:task:t3",
+        f"mcp:task-owner:{digest}",
+        f"mcp:task-finished:{digest}",
+    }
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_custom_key_prefix_leaves_no_default_prefixed_key() -> None:
+    client = fakeredis.FakeAsyncRedis()
+    store = RedisTaskStore(client, key_prefix="app1:")
+
+    await _run_task_lifecycle(store)
+
+    digest = hashlib.sha256(b"alice").hexdigest()
+    assert await all_keys(client) == {
+        "app1:task:t2",
+        "app1:task:t3",
+        f"app1:task-owner:{digest}",
+        f"app1:task-finished:{digest}",
+    }
+    assert await store.get("t3") is not None
+    assert await store.get("t1") is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_two_key_prefixes_on_one_redis_have_separate_caps_and_eviction(server: fakeredis.FakeServer) -> None:
+    client = fakeredis.FakeAsyncRedis(server=server)
+    first = RedisTaskStore(client, key_prefix="a:")
+    second = RedisTaskStore(client, key_prefix="b:")
+    assert await second.create(make_record("b1"), 1)
+    await finish(second, "b1")
+
+    assert await first.create(make_record("a1"), 1)
+    assert not await first.create(make_record("a2"), 1)
+    assert await second.create(make_record("b2"), 1)
+    await finish(first, "a1")
+    for task_id in ("a3", "a4"):
+        assert await first.create(make_record(task_id), 1)
+        await finish(first, task_id)
+
+    assert await first.get("a1") is None
+    assert await second.get("b1") is not None
+    assert await first.get("b1") is None
+    assert await second.get("a3") is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bad", ["", " ", "a b", "\t", "a*", "a?", "a[", "a]", None, 1])
+def test_init_rejects_invalid_key_prefix(bad: object) -> None:
+    with pytest.raises(ValueError, match=r"RedisTaskStore\.key_prefix must be"):
+        RedisTaskStore(fakeredis.FakeAsyncRedis(), key_prefix=bad)  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]

@@ -9,6 +9,7 @@ from dataclasses import replace
 from typing import Final, Protocol, cast, get_args
 
 from fastapi_mcp_router.exceptions import TaskExistsError
+from fastapi_mcp_router.redis_session_store import _text, _validate_key_prefix
 from fastapi_mcp_router.tasks import TaskRecord, TaskStatus, TaskStore
 
 try:
@@ -19,9 +20,6 @@ except ImportError:
 _KEY_GRACE_SECONDS: Final = 60
 """Seconds a Redis key outlives its record's ``expires_at``; reads still treat the record as gone."""
 _TASK_STATUSES: Final = frozenset(get_args(TaskStatus))
-_TASK_KEY_PREFIX: Final = "mcp:task:"
-_OWNER_KEY_PREFIX: Final = "mcp:task-owner:"
-_FINISHED_KEY_PREFIX: Final = "mcp:task-finished:"
 
 # Shared Lua helper: give the owner and finished keys a Redis expiry just past the latest
 # record expiry in the owner set. Expects `now` (seconds) and `grace` (ms) as locals.
@@ -125,10 +123,6 @@ class _AsyncRedisClient(Protocol):
     def hgetall(self, name: str) -> Awaitable[dict[str | bytes, str | bytes]]: ...
 
 
-def _text(value: str | bytes) -> str:
-    return value.decode() if isinstance(value, bytes) else value
-
-
 def _owner_digest(owner: str | None) -> str:
     if owner is None:
         return "anonymous"
@@ -190,16 +184,16 @@ def _mutable_fields(record: TaskRecord) -> list[str]:
 class RedisTaskStore(TaskStore):
     """Redis-backed TaskStore shared by every worker that uses the same Redis.
 
-    Each record is a Redis hash at ``mcp:task:{task_id}`` holding its fields as strings
+    Each record is a Redis hash at ``{key_prefix}task:{task_id}`` holding its fields as strings
     (JSON for owner, input_requests, input_responses, result, and error), plus an
     ``owner_digest`` field holding the digest that names the owner's keys. Two structures
     per owner, named by ``sha256(owner)`` (the literal ``anonymous`` for owner None, so
     anonymous callers share one set), hold the bookkeeping, and raw owner strings never
     appear in key names:
 
-    - ``mcp:task-owner:{digest}``: sorted set of the owner's task ids scored by
+    - ``{key_prefix}task-owner:{digest}``: sorted set of the owner's task ids scored by
       ``expires_at``. Its size is the number of records the owner holds.
-    - ``mcp:task-finished:{digest}``: list of the owner's terminal task ids in finish
+    - ``{key_prefix}task-finished:{digest}``: list of the owner's terminal task ids in finish
       order. Non-terminal count is the set size minus the list length.
 
     ``create`` is one ``EVAL``: it purges the owner's expired records, rejects a live
@@ -215,9 +209,10 @@ class RedisTaskStore(TaskStore):
     also gets a Redis expiry a fixed grace margin past the latest record expiry, so
     abandoned keys cannot accumulate; ``update`` never changes the record key's expiry.
 
-    Keys use fixed prefixes with no namespace parameter, so every app or environment
-    that shares a Redis database shares one keyspace: give each its own Redis database
-    or ACL key pattern.
+    Every key name starts with ``key_prefix`` (default ``mcp:``). Stores with different
+    prefixes on one Redis share no keys, caps, or retention; stores with the same prefix
+    share one keyspace, so give each app or environment that shares a Redis database its
+    own prefix.
 
     With ``max_active=None`` nothing bounds retention except the TTL, and ``create``
     purges the owner's expired records in full on every call, so its cost grows with the
@@ -242,26 +237,32 @@ class RedisTaskStore(TaskStore):
         config = TaskConfig(store=RedisTaskStore(client))
     """
 
-    def __init__(self, redis_client: object) -> None:
+    def __init__(self, redis_client: object, *, key_prefix: str = "mcp:") -> None:
         """Initialize with an existing async Redis connection.
 
         Args:
             redis_client: A ``redis.asyncio.Redis`` instance (already connected); either
                 ``decode_responses`` setting works.
+            key_prefix: Prefix of every key the store writes. Must be a non-empty str
+                with no whitespace and none of ``*?[]``.
 
         Raises:
             RuntimeError: If redis.asyncio is not installed.
+            ValueError: If key_prefix is not a valid prefix.
         """
         if _aioredis_runtime is None:
             raise RuntimeError(
                 "redis-py is required for RedisTaskStore. Install it with: pip install 'fastapi-mcp-router[redis]'"
             )
+        validated = _validate_key_prefix("RedisTaskStore", key_prefix)
         self._redis: _AsyncRedisClient = cast("_AsyncRedisClient", redis_client)
+        self._task_prefix = f"{validated}task:"
+        self._owner_prefix = f"{validated}task-owner:"
+        self._finished_prefix = f"{validated}task-finished:"
 
-    @staticmethod
-    def _keys(task_id: str, owner: str | None) -> tuple[str, str, str]:
+    def _keys(self, task_id: str, owner: str | None) -> tuple[str, str, str]:
         digest = _owner_digest(owner)
-        return f"{_TASK_KEY_PREFIX}{task_id}", f"{_OWNER_KEY_PREFIX}{digest}", f"{_FINISHED_KEY_PREFIX}{digest}"
+        return f"{self._task_prefix}{task_id}", f"{self._owner_prefix}{digest}", f"{self._finished_prefix}{digest}"
 
     async def create(self, record: TaskRecord, max_active: int | None) -> bool:
         """Store the record at revision 0 in one script; see ``TaskStore.create``."""
@@ -290,7 +291,7 @@ class RedisTaskStore(TaskStore):
             _KEY_GRACE_SECONDS * 1000,
             stored.task_id,
             repr(float(stored.expires_at)),
-            _TASK_KEY_PREFIX,
+            self._task_prefix,
             *fields,
         )
         if outcome == -1:
@@ -299,7 +300,7 @@ class RedisTaskStore(TaskStore):
 
     async def get(self, task_id: str) -> TaskRecord | None:
         """Return the record with one read; see ``TaskStore.get``."""
-        raw = await self._redis.hgetall(f"{_TASK_KEY_PREFIX}{task_id}")
+        raw = await self._redis.hgetall(f"{self._task_prefix}{task_id}")
         if not raw:
             return None
         record = _to_record(raw)
@@ -310,13 +311,13 @@ class RedisTaskStore(TaskStore):
         outcome = await self._redis.eval(
             _UPDATE_SCRIPT,
             1,
-            f"{_TASK_KEY_PREFIX}{record.task_id}",
+            f"{self._task_prefix}{record.task_id}",
             repr(time.time()),
             _KEY_GRACE_SECONDS * 1000,
             record.revision,
             record.task_id,
-            _OWNER_KEY_PREFIX,
-            _FINISHED_KEY_PREFIX,
+            self._owner_prefix,
+            self._finished_prefix,
             *_mutable_fields(record),
         )
         if not isinstance(outcome, list):

@@ -26,7 +26,7 @@ fastapi-mcp-router adds the Model Context Protocol (MCP) to a FastAPI app. Start
 | Page | Read it when you want to |
 |------|--------------------------|
 | [Authentication and Access Control](auth.md) | Validate credentials, hide tools per request, and rate limit |
-| [Testing Your Tools](testing.md) | Call a tool from a test with `tool_call_request()` on any protocol version |
+| [Testing Your Tools](testing.md) | Call a tool from a test with `tool_call_request()` on any protocol version, and check a custom session or task store against the contract suite |
 | [Deployment and Operations](operations.md) | Deploy to Lambda or several workers, shut down cleanly, and trace with OpenTelemetry |
 
 ## Look things up
