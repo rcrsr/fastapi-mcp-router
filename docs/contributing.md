@@ -57,6 +57,7 @@ bash conformance/run.sh
 - **Bug fixes start with a failing regression test:** a unit test in `tests/test_registry.py` for `registry.py`, an integration test for `router.py`.
 - **Tests:** Write flat `test_verb_noun_scenario` functions, not test classes. Mark async tests with `@pytest.mark.asyncio`.
 - **Docs:** Update the page in [docs/](README.md) that covers the behavior. `tests/test_docs.py` checks every relative link and anchor, and that every public export appears in [docs/reference.md](reference.md).
+- **Store guarantees:** A guarantee of `SessionStore` or `TaskStore` lives in the base class docstring, and each bullet there names the contract check that tests it. Change the bullet and its check together; a test enforces that the two match one to one. A guarantee no check covers is not part of the interface; a method docstring may also state a requirement no black-box check can observe, such as `peek()` not counting as activity, and that requirement binds every store.
 - **Changelog:** Add an entry under `## [Unreleased]` in [CHANGELOG.md](../CHANGELOG.md). Mark breaking changes `BREAKING` and include a migration note. Before 1.0, renamed or removed API gets no deprecation shim.
 
 [CLAUDE.md](../CLAUDE.md) holds the full project conventions, written for coding agents.

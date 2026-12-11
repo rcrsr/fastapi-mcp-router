@@ -5,26 +5,19 @@ in-memory store, and RedisSessionStore under concurrent subscribes.
 """
 
 import asyncio
+import json
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from types import TracebackType
 from unittest.mock import patch
 
-import fakeredis
 import pytest
 
 from fastapi_mcp_router import InMemorySessionStore, SessionStore, SubscriptionResult
 from fastapi_mcp_router.exceptions import MCPError
-from fastapi_mcp_router.session_store import RedisSessionStore, Session
-
-
-class _YieldingRedis(fakeredis.FakeAsyncRedis):
-    """FakeAsyncRedis whose GET yields to the event loop, so concurrent callers interleave like on a network."""
-
-    async def get(self, name, **kwargs):
-        value = await super().get(name, **kwargs)
-        await asyncio.sleep(0)
-        return value
+from fastapi_mcp_router.redis_session_store import RedisSessionStore
+from fastapi_mcp_router.session_store import Session
+from tests.store_doubles import YieldingRedis
 
 
 class _MinimalStore(SessionStore):
@@ -65,13 +58,13 @@ class _MinimalStore(SessionStore):
 
 
 @pytest.fixture(name="redis_client")
-def redis_client_fixture() -> _YieldingRedis:
-    return _YieldingRedis(decode_responses=True)
+def redis_client_fixture() -> YieldingRedis:
+    return YieldingRedis(decode_responses=True)
 
 
 @pytest.fixture(name="redis_store")
-def redis_store_fixture(redis_client: _YieldingRedis) -> Iterator[RedisSessionStore]:
-    with patch("fastapi_mcp_router.session_store._aioredis_runtime", new=object()):
+def redis_store_fixture(redis_client: YieldingRedis) -> Iterator[RedisSessionStore]:
+    with patch("fastapi_mcp_router.redis_session_store._aioredis_runtime", new=object()):
         yield RedisSessionStore(redis_client=redis_client, ttl_seconds=7200)
 
 
@@ -253,6 +246,22 @@ async def test_add_subscription_redis_concurrent_subscribes_keep_every_uri(redis
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_add_subscription_redis_already_subscribed_restores_lost_uri_entry(
+    redis_store: RedisSessionStore, redis_client: YieldingRedis
+):
+    session = await redis_store.create("2025-11-25", {}, {})
+    uri = "file:///a"
+    await redis_store.add_subscription(session.session_id, uri)
+    await redis_client.zrem(redis_store._subscriber_key(uri), session.session_id)
+
+    result = await redis_store.add_subscription(session.session_id, uri)
+
+    assert result is SubscriptionResult.ALREADY_SUBSCRIBED
+    assert await redis_store.find_subscribers(uri) == [session.session_id]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_add_subscription_redis_concurrent_subscribes_never_exceed_cap(redis_store: RedisSessionStore):
     session = await redis_store.create("2025-11-25", {}, {})
 
@@ -287,8 +296,51 @@ async def test_remove_subscription_redis_concurrent_with_subscribe_keeps_other_u
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_remove_subscription_redis_concurrent_with_subscribe_loses_new_uri_without_compare_and_set(
+    redis_store: RedisSessionStore,
+):
+    """Harness control: with the compare-and-set replaced by a plain write, a forced lost update shows.
+
+    This validates the interleaving harness, not the production compare-and-set. Events fix the order
+    on every Python version: both callers read the old record before either writes, the subscribe
+    writes first, and the unsubscribe overwrites it, so the new URI is lost.
+    """
+    remover_read = asyncio.Event()
+    adder_wrote = asyncio.Event()
+
+    async def plain_set(self: RedisSessionStore, session_id: str, raw: str, record: dict) -> bool:
+        is_add = "file:///new" in record["subscriptions"]
+        if is_add:
+            await remover_read.wait()
+        else:
+            remover_read.set()
+            await adder_wrote.wait()
+        await self._redis.set(self._session_key(session_id), json.dumps(record))  # ty: ignore[missing-attribute]
+        if is_add:
+            adder_wrote.set()
+        return True
+
+    session = await redis_store.create("2025-11-25", {}, {})
+    await redis_store.add_subscription(session.session_id, "file:///old", 100)
+
+    with patch.object(RedisSessionStore, "_swap_record", plain_set):
+        await asyncio.wait_for(
+            asyncio.gather(
+                redis_store.remove_subscription(session.session_id, "file:///old"),
+                redis_store.add_subscription(session.session_id, "file:///new", 100),
+            ),
+            timeout=5,
+        )
+
+    stored = await redis_store.peek(session.session_id)
+    assert stored is not None
+    assert stored.subscriptions == set()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_add_subscription_redis_refreshes_ttl_and_keeps_record_fields(
-    redis_store: RedisSessionStore, redis_client: _YieldingRedis
+    redis_store: RedisSessionStore, redis_client: YieldingRedis
 ):
     session = await redis_store.create("2025-11-25", {"name": "c"}, {"x": [1, []]})
 

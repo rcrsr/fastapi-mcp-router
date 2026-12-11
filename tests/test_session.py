@@ -10,6 +10,8 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+import fastapi_mcp_router
+import fastapi_mcp_router.redis_session_store as redis_session_store_module
 import fastapi_mcp_router.session as session_module
 import fastapi_mcp_router.session_store as session_store_module
 from fastapi_mcp_router import InMemorySessionStore, SessionStore
@@ -500,6 +502,33 @@ async def test_progress_send_replaces_session_queue_and_keeps_int_token() -> Non
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("name", ["Session", "SessionStore", "InMemorySessionStore", "RedisSessionStore"])
+@pytest.mark.parametrize("name", ["Session", "SessionStore", "InMemorySessionStore"])
 def test_reexport_session_store_names_are_identical(name: str) -> None:
     assert getattr(session_module, name) is getattr(session_store_module, name)
+
+
+@pytest.mark.unit
+def test_reexport_redis_session_store_is_identical_across_modules() -> None:
+    owner = redis_session_store_module.RedisSessionStore
+    assert session_module.RedisSessionStore is owner
+    assert fastapi_mcp_router.RedisSessionStore is owner
+
+
+@pytest.mark.asyncio
+@pytest.mark.unit
+async def test_wait_for_messages_leaves_final_window_message_for_next_call() -> None:
+    """A message enqueued in the final window is not polled; the next call returns it."""
+    store = _make_store()
+    session = await _create_session(store)
+
+    async def enqueue_midway() -> None:
+        await asyncio.sleep(0.05)
+        await store.enqueue_message(session.session_id, {"method": "late"})
+
+    enqueuer = asyncio.create_task(enqueue_midway())
+    first = await store.wait_for_messages(session.session_id, 0.1)
+    await enqueuer
+    second = await store.wait_for_messages(session.session_id, 0)
+
+    assert first == []
+    assert second == [{"method": "late"}]

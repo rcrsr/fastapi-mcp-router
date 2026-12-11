@@ -147,3 +147,38 @@ The result carries `inputRequests` and a signed `requestState`; repeat the call 
 ## Mapped header arguments
 
 For a tool with an `x-mcp-header` argument, add the `Mcp-Param-<Name>` header to the returned `headers` yourself; the builder does not know the tool. A missing or different header is rejected with HTTP 400 (see [Tools](tools.md#x-mcp-header-tools)).
+
+## Testing a custom store
+
+A custom `SessionStore` or `TaskStore` is checked against the guarantees its base class states, not against a particular backend. The contract suite has one check per guarantee: `SESSION_STORE_CHECKS` and `TASK_STORE_CHECKS`. A check takes a harness, builds a store through it, creates only records of its own, so it needs no empty database, and raises `AssertionError` naming the guarantee and the observed value. The suite imports no test framework, so any runner can drive it, and the checks are listed in the [API Reference](reference.md#session_store_checks).
+
+`SessionStoreHarness` takes `make_store`, a coroutine function that returns a ready store, and `expire`, a coroutine function that ends one session's lifetime the way your backend's own expiry would. `TaskStoreHarness` takes only `make_store`. The block below runs every session check against `InMemorySessionStore`, which expires a session `ttl_seconds` after its last use. Its `expire` sleeps past that TTL:
+
+```python
+import asyncio
+
+from fastapi_mcp_router import (
+    SESSION_STORE_CHECKS,
+    InMemorySessionStore,
+    SessionStore,
+    SessionStoreHarness,
+)
+
+
+async def make_store() -> SessionStore:
+    return InMemorySessionStore(ttl_seconds=1)
+
+
+async def expire(store: SessionStore, session_id: str) -> None:
+    await asyncio.sleep(1.1)
+
+
+def test_session_store_contract() -> None:
+    harness = SessionStoreHarness(make_store=make_store, expire=expire)
+    for check in SESSION_STORE_CHECKS:
+        asyncio.run(check(harness))
+```
+
+Only the expiry check calls `expire`, and it waits in real time, so keep checks that need it few. In your own suite, run each check as its own test, so a failure names the guarantee. With pytest, decorate one async test with `@pytest.mark.asyncio` and `@pytest.mark.parametrize("check", SESSION_STORE_CHECKS, ids=lambda c: c.__name__)`, and have it await `check(SessionStoreHarness(...))`. The check name becomes the test id.
+
+The task checks work the same way with `TASK_STORE_CHECKS` and `TaskStoreHarness(make_store=make_my_store)`. Each check uses fresh ids, so it does not need an empty database. Task checks finish their anonymous records; other records, anonymously bound sessions included, stay until they expire and count toward a shared backend's limits until then. Run the suite under its own namespace (for the Redis stores, a dedicated `key_prefix`). Both suites are Provisional; see [Stability](stability.md#provisional-features).

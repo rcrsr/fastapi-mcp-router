@@ -68,7 +68,7 @@ A handler becomes a task only by calling `await ctx.start_task()`. A handler tha
 
 Task records live in a `TaskStore`. Each router creates an `InMemoryTaskStore` by default. Pass `tasks=TaskConfig(store=...)` to keep records elsewhere; it requires the tasks extension in `extensions`, otherwise `ValueError`.
 
-A store implements `create`, `get`, and `update` (compare-and-set on `TaskRecord.revision`); see the [reference](reference.md#taskstore). `create` raises `TaskExistsError` for a duplicate `task_id`. `TaskStatus` is exported for typing records.
+A store implements `create`, `get`, and `update` (compare-and-set on `TaskRecord.revision`); see the [reference](reference.md#taskstore). `create` raises `TaskExistsError` for a live duplicate `task_id` and leaves the stored record unchanged. `TaskStatus` is exported for typing records.
 
 **Default in-memory store:**
 
@@ -83,7 +83,7 @@ A store implements `create`, `get`, and `update` (compare-and-set on `TaskRecord
 - `notifications/tasks` frames reach only streams on the worker that wrote or observed the change. The handler's worker also pushes the remote cancels and answers it picks up.
 - `TaskConfig.max_per_caller` is enforced across workers.
 
-**Redis store:** `RedisTaskStore(client)` takes a `redis.asyncio.Redis` and is the shared store the library provides. Install it with the `redis` extra. It needs standalone Redis 4.0 or later; Cluster is not supported. It keeps the cap and retention bound across workers, and Redis errors propagate unchanged. Key patterns and ACL commands are under [Redis ACL](operations.md#redis-acl).
+**Redis store:** `RedisTaskStore(client)` takes a `redis.asyncio.Redis` and is the shared store the library provides. Install it with the `redis` extra. It needs standalone Redis 4.0 or later; Cluster is not supported. It keeps the cap and retention bound across workers, and Redis errors propagate unchanged. Pass `key_prefix` (default `mcp:`) to give each app or environment that shares a Redis database its own keys. Key patterns and ACL commands are under [Redis ACL](operations.md#redis-acl).
 
 ```python
 import redis.asyncio as aioredis
@@ -97,7 +97,7 @@ router = MCPRouter(
 )
 ```
 
-The store holds owner identity, task inputs, and tool results in plaintext until `expires_at` plus 60 s, so Redis needs TLS (`rediss://`) and authentication or ACLs. The keyspace has fixed prefixes and is shared, so give each app or environment its own Redis database or ACL key pattern. Task `result` and `error` values must be JSON-strict (`NaN` and infinity raise `ValueError` from `update`, unlike `InMemoryTaskStore`). With `max_per_caller=None`, `create` purges all of an owner's expired records in one uncapped script run; see [Redis ACL](operations.md#redis-acl).
+The store holds owner identity, task inputs, and tool results in plaintext until `expires_at` plus 60 s, so Redis needs TLS (`rediss://`) and authentication or ACLs. The keyspace is shared per `key_prefix`, so give each app or environment its own `key_prefix` (or Redis database); see [Redis ACL](operations.md#redis-acl). Task `result` and `error` values must be JSON-strict (`NaN` and infinity raise `ValueError` from `update`, unlike `InMemoryTaskStore`). With `max_per_caller=None`, `create` purges all of an owner's expired records in one uncapped script run.
 
 **Ownership:** A task is bound to its caller, using the [Session Ownership](sessions.md#session-ownership) identity rules. Custom stores persist the owner, which may be a token digest, so treat it as sensitive. Anonymous callers share one owner and can read and cancel each other's tasks; the router logs a warning once when it creates such a task. Set `request.state.connection_id` or `request.state.oauth_client_id` in the `auth_validator` to isolate them (see [Session Ownership](sessions.md#session-ownership)).
 

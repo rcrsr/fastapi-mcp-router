@@ -6,9 +6,9 @@ ElicitationManager (server-to-client elicitation requests), MCPLoggingHandler
 (log messages to connected clients), and ToolContext (the per-request context
 handed to tool handlers).
 
-The session stores (Session, SessionStore, InMemorySessionStore,
-RedisSessionStore) are defined in session_store.py and re-exported here; see
-that module for their API and usage.
+The session stores (Session, SessionStore, InMemorySessionStore) are defined in session_store.py
+and RedisSessionStore in redis_session_store.py; all are re-exported here. See
+those modules for their API and usage.
 """
 
 import asyncio
@@ -19,9 +19,9 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from fastapi_mcp_router.exceptions import MCPError
+from fastapi_mcp_router.redis_session_store import RedisSessionStore as RedisSessionStore
 from fastapi_mcp_router.session_store import _DEFAULT_MAX_SESSIONS
 from fastapi_mcp_router.session_store import InMemorySessionStore as InMemorySessionStore
-from fastapi_mcp_router.session_store import RedisSessionStore as RedisSessionStore
 from fastapi_mcp_router.session_store import Session as Session
 from fastapi_mcp_router.session_store import SessionStore as SessionStore
 from fastapi_mcp_router.tasks import _validate_elicitation_response

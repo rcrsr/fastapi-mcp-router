@@ -17,7 +17,9 @@ task that drives the infinite streaming generator.
 import asyncio
 import contextlib
 import json
-from collections.abc import AsyncGenerator, MutableMapping
+import logging
+import time
+from collections.abc import AsyncGenerator, Callable, MutableMapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
@@ -31,17 +33,26 @@ from starlette.requests import ClientDisconnect
 
 from fastapi_mcp_router import (
     InMemorySessionStore,
+    MCPRouter,
     MCPToolRegistry,
     SessionCallbacks,
     StatelessConfig,
     create_mcp_router,
 )
 from fastapi_mcp_router.exceptions import MCPError
+from fastapi_mcp_router.runtime_sse import (
+    _EventFeed,
+    _keep_session_alive,
+    _refresh_session,
+    _StoreFailures,
+    _StoreFeed,
+)
 from fastapi_mcp_router.session_store import Session
 from fastapi_mcp_router.streams import _CleanupStreamingResponse
 from fastapi_mcp_router.telemetry import log_tag
 from fastapi_mcp_router.types import EventSubscriber, McpSessionData
 from tests.conftest import SseCapture, bearer_identity
+from tests.store_doubles import EarlyWaitSessionStore, PushSessionStore
 
 # ---------------------------------------------------------------------------
 # Stateful session_client fixture
@@ -605,18 +616,24 @@ async def test_store_stream_idle_subscriber_still_delivers_later_event(monkeypat
 
 
 # ---------------------------------------------------------------------------
-# Resilience: non-MCPError from dequeue_messages yields event: error payload
+# Resilience: non-MCPError from dequeue_messages is logged and retried; five in a row end the stream
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_sse_stream_yields_error_event_on_fatal_failure() -> None:
-    """SSE stream yields event: error with JSON-RPC payload on non-MCPError exception."""
+async def test_sse_stream_retries_non_mcp_error_from_store_without_an_error_event(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A non-MCPError raised by the store is logged and retried; the stream sends no error event."""
     app, _store = _build_store_app()
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _init_store_session(client)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_POLL_SECONDS", 0.1)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_MAX_STORE_FAILURES", 10_000)
+    caplog.set_level(logging.WARNING, logger="fastapi_mcp_router.router")
 
     async def fatal_dequeue(self: InMemorySessionStore, sid: str) -> list[dict]:
         raise RuntimeError("unexpected failure")
@@ -624,24 +641,14 @@ async def test_sse_stream_yields_error_event_on_fatal_failure() -> None:
     with patch.object(InMemorySessionStore, "dequeue_messages", fatal_dequeue):
         capture = await _run_sse_capture(
             app,
-            headers={
-                "Authorization": "Bearer test-token",
-                "Mcp-Session-Id": session_id,
-            },
+            headers={"Authorization": "Bearer test-token", "Mcp-Session-Id": session_id},
             settle_seconds=1.5,
         )
 
     assert capture.status_code == 200
-    body = "".join(capture.chunks)
-    assert "event: error" in body
-    for line in body.split("\n"):
-        if line.startswith("data: ") and "-32603" in line:
-            payload = json.loads(line[len("data: ") :])
-            assert payload["jsonrpc"] == "2.0"
-            assert payload["error"]["code"] == -32603
-            break
-    else:
-        pytest.fail("No JSON-RPC error data line found in SSE stream")
+    assert "event: error" not in "".join(capture.chunks)
+    failures = [r for r in caplog.records if "wait_for_messages failed" in r.getMessage() and r.exc_info]
+    assert len(failures) >= 2
 
 
 # ---------------------------------------------------------------------------
@@ -709,10 +716,11 @@ async def test_store_stream_ends_when_session_deleted(
 
 @pytest.mark.asyncio
 @pytest.mark.integration
+@pytest.mark.parametrize("error", [MCPError(code=-32603, message="transient"), ConnectionError("down")])
 async def test_store_stream_survives_session_refresh_error(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, error: Exception
 ) -> None:
-    """A store MCPError during the session refresh is logged and retried, not sent to the client."""
+    """A store error during the session refresh is logged and retried, not sent to the client."""
     app, store = _build_store_app()
     monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_POLL_SECONDS", 0.01)
     transport = httpx2.ASGITransport(app=app)
@@ -731,7 +739,7 @@ async def test_store_stream_survives_session_refresh_error(
                 calls_after_failure += 1
             elif armed:
                 failed.set()
-                raise MCPError(code=-32603, message="transient")
+                raise error
             return await original_get(sid)
 
         monkeypatch.setattr(store, "get", flaky_get)
@@ -1244,3 +1252,322 @@ async def test_callback_stream_over_the_cap_creates_no_session() -> None:
     assert len(sessions_after_first) == 1
     assert getter_calls == getter_calls_after_first
     assert sessions == sessions_after_first
+
+
+# ---------------------------------------------------------------------------
+# The legacy store stream waits through the store's wait_for_messages hook
+# ---------------------------------------------------------------------------
+
+
+def _build_router_app(store: InMemorySessionStore) -> tuple[FastAPI, MCPRouter]:
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        return bearer_token is not None
+
+    router = MCPRouter(session_store=store, auth_validator=auth_validator, legacy_sse=True)
+    app = FastAPI()
+    app.include_router(router, prefix="/mcp")
+    return app, router
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_store_stream_wakes_on_store_push_without_dequeue_polling(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = PushSessionStore()
+    app, router = _build_router_app(store)
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        session_id = await _init_store_session(client)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_POLL_SECONDS", 30.0)
+    capture = SseCapture(app)
+
+    async def notify_soon() -> None:
+        await asyncio.sleep(0.1)
+        await router.notify_tools_list_changed()
+
+    notifier = asyncio.create_task(notify_soon())
+    await _run_sse_capture_with(
+        capture,
+        {"Authorization": "Bearer test-token", "Mcp-Session-Id": session_id},
+        settle_seconds=5.0,
+        until=lambda: "notifications/tools/list_changed" in "".join(capture.chunks),
+    )
+    await notifier
+
+    assert "notifications/tools/list_changed" in "".join(capture.chunks)
+    assert store.waits >= 1
+    assert store.dequeues == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+@pytest.mark.parametrize("error", [None, MCPError(-32000, "wait down"), ConnectionError("down")])
+async def test_store_stream_waits_about_once_per_tick_when_wait_returns_early(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, error: Exception | None
+) -> None:
+    store = EarlyWaitSessionStore(error)
+    app, _router = _build_router_app(store)
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        session_id = await _init_store_session(client)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_POLL_SECONDS", 0.05)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_MAX_STORE_FAILURES", 10_000)
+    caplog.set_level(logging.WARNING, logger="fastapi_mcp_router.router")
+
+    tick, settle = 0.05, 1.0
+    started = time.monotonic()
+    await _run_sse_capture(
+        app, {"Authorization": "Bearer test-token", "Mcp-Session-Id": session_id}, settle_seconds=settle
+    )
+    elapsed_ticks = (time.monotonic() - started) / tick
+
+    assert elapsed_ticks // 2 <= store.waits <= elapsed_ticks + 3
+    if error is not None:
+        failures = [
+            r
+            for r in caplog.records
+            if r.name == "fastapi_mcp_router.router" and "wait_for_messages failed" in r.getMessage()
+        ]
+        assert failures
+        if not isinstance(error, MCPError):
+            assert all(r.exc_info for r in failures)
+        else:
+            assert all(r.exc_info is None for r in failures)
+
+
+async def _run_sse_capture_with(
+    capture: SseCapture, headers: dict[str, str], *, settle_seconds: float, until: Callable[[], bool]
+) -> None:
+    """Drive a GET /mcp through an existing capture until until() is true or settle_seconds elapse, then cancel it."""
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=capture), base_url="http://test") as client:
+        task = asyncio.create_task(client.get("/mcp", headers=headers))
+        deadline = time.monotonic() + settle_seconds
+        while not until() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.unit
+async def test_store_feed_default_wait_keeps_tick_length_across_ticks() -> None:
+    """With the default wait, each idle tick lasts a full tick, so keepalive spacing is ticks * tick."""
+    store = InMemorySessionStore()
+    feed = _StoreFeed(store, "s", _EventFeed(None))
+    tick = 0.2
+    durations = []
+
+    for _ in range(4):
+        started = time.monotonic()
+        event, messages = await feed.next_tick(tick)
+        durations.append(time.monotonic() - started)
+        assert event is None
+        assert messages == []
+    await feed.close()
+
+    assert all(d >= tick * 0.9 for d in durations), durations
+    assert sum(durations) < tick * 4 * 2
+
+
+class _GatedWaitStore(InMemorySessionStore):
+    """Store whose wait blocks on an event, then returns one message it has taken."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.release = asyncio.Event()
+        self.armed = False
+        self.on_armed_get: asyncio.Event | None = None
+
+    async def wait_for_messages(self, session_id: str, timeout: float) -> list[dict]:
+        await self.release.wait()
+        return [{"jsonrpc": "2.0", "method": "notifications/taken"}]
+
+    async def get(self, session_id: str) -> Session | None:
+        if self.armed and not self.release.is_set():
+            self.release.set()
+            for _ in range(5):
+                await asyncio.sleep(0)
+            if self.on_armed_get is not None:
+                self.on_armed_get.set()
+        return await super().get(session_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.unit
+async def test_store_feed_cancel_pending_returns_messages_a_completed_wait_took() -> None:
+    store = _GatedWaitStore()
+    feed = _StoreFeed(store, "s", _EventFeed(None))
+    await feed.next_tick(0.01)
+    store.release.set()
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+    delivered = await feed.cancel_pending()
+    again = await feed.cancel_pending()
+    await feed.close()
+
+    assert delivered == [{"jsonrpc": "2.0", "method": "notifications/taken"}]
+    assert again == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.unit
+async def test_store_feed_cancel_pending_cancels_unfinished_wait_and_returns_nothing() -> None:
+    store = _GatedWaitStore()
+    feed = _StoreFeed(store, "s", _EventFeed(None))
+    await feed.next_tick(0.01)
+    pending = feed.pending
+
+    delivered = await feed.cancel_pending()
+    await feed.close()
+
+    assert delivered == []
+    assert pending is not None
+    assert pending.cancelled()
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_store_stream_delivers_taken_messages_before_server_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = _GatedWaitStore()
+    shutdown_event = asyncio.Event()
+    store.on_armed_get = shutdown_event
+
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        return bearer_token is not None
+
+    router = create_mcp_router(
+        MCPToolRegistry(),
+        session_store=store,
+        auth_validator=auth_validator,
+        legacy_sse=True,
+        shutdown_event=shutdown_event,
+    )
+    app = FastAPI()
+    app.include_router(router, prefix="/mcp")
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        session_id = await _init_store_session(client)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_POLL_SECONDS", 0.01)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._session_refresh_seconds", lambda _store, _ceiling: 0)
+
+    async def arm_soon() -> None:
+        await asyncio.sleep(0.1)
+        store.armed = True
+
+    armer = asyncio.create_task(arm_soon())
+    capture = await _run_sse_capture(
+        app, {"Authorization": "Bearer test-token", "Mcp-Session-Id": session_id}, settle_seconds=0.5
+    )
+    await armer
+
+    body = "".join(capture.chunks)
+    assert "notifications/taken" in body, body
+    assert body.index("notifications/taken") < body.index(": server-shutdown"), body
+    assert "id: 1\nevent: message" in body
+
+
+class _AlwaysFailingWaitStore(InMemorySessionStore):
+    """Store whose wait and get always raise."""
+
+    async def wait_for_messages(self, session_id: str, timeout: float) -> list[dict]:
+        raise ConnectionError("down")
+
+    async def get(self, session_id: str) -> Session | None:
+        raise ConnectionError("down")
+
+
+@pytest.mark.asyncio
+@pytest.mark.unit
+async def test_store_feed_raises_after_consecutive_wait_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A transient wait failure is retried; the failure that reaches the cap is raised."""
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_MAX_STORE_FAILURES", 3)
+    feed = _StoreFeed(_AlwaysFailingWaitStore(), "sid", _EventFeed(None))
+
+    assert await feed.next_tick(0.01) == (None, [])
+    assert await feed.next_tick(0.01) == (None, [])
+    with pytest.raises(ConnectionError):
+        await feed.next_tick(0.01)
+    await feed.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.unit
+async def test_store_feed_resets_failure_count_on_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A successful wait clears the consecutive-failure count."""
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_MAX_STORE_FAILURES", 2)
+    store = _AlwaysFailingWaitStore()
+    feed = _StoreFeed(store, "sid", _EventFeed(None))
+    await feed.next_tick(0.01)
+    assert feed.failures.count == 1
+    monkeypatch.setattr(_AlwaysFailingWaitStore, "wait_for_messages", InMemorySessionStore.wait_for_messages)
+    await feed.next_tick(0.01)
+
+    assert feed.failures.count == 0
+    await feed.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.unit
+async def test_refresh_session_raises_after_consecutive_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The refresh failure that reaches the cap is raised."""
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_MAX_STORE_FAILURES", 2)
+    store = _AlwaysFailingWaitStore()
+    failures = _StoreFailures()
+
+    assert await _refresh_session(store, "sid", failures) is True
+    with pytest.raises(ConnectionError):
+        await _refresh_session(store, "sid", failures)
+
+
+@pytest.mark.asyncio
+@pytest.mark.unit
+async def test_keep_session_alive_ends_after_consecutive_refresh_failures(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A permanently broken store ends the keepalive task with the last error, logged, instead of retrying forever."""
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_MAX_STORE_FAILURES", 3)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._session_refresh_seconds", lambda store, default: 0.001)
+
+    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"), pytest.raises(ConnectionError):
+        await asyncio.wait_for(_keep_session_alive(_AlwaysFailingWaitStore(), "sid"), timeout=2)
+
+    assert any("keepalive" in r.getMessage() and "3 consecutive" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.unit
+async def test_store_feed_close_does_not_raise_at_failure_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Teardown of a completed failing wait at the cap logs instead of raising, so feed cleanup still runs."""
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_MAX_STORE_FAILURES", 1)
+    feed = _StoreFeed(_AlwaysFailingWaitStore(), "sid", _EventFeed(None))
+    feed.pending = asyncio.ensure_future(feed.store.wait_for_messages("sid", 0.01))
+    await asyncio.wait({feed.pending})
+
+    assert await feed.cancel_pending() == []
+    await feed.close()
+
+    assert feed.pending is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_sse_stream_ends_with_error_event_after_persistent_store_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A store that keeps failing ends the SSE stream with the error event."""
+    app, _store = _build_store_app()
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        session_id = await _init_store_session(client)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_POLL_SECONDS", 0.01)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_MAX_STORE_FAILURES", 3)
+
+    async def failing_dequeue(self: InMemorySessionStore, sid: str) -> list[dict]:
+        raise RuntimeError("store down")
+
+    with patch.object(InMemorySessionStore, "dequeue_messages", failing_dequeue):
+        capture = await _run_sse_capture(
+            app,
+            headers={"Authorization": "Bearer test-token", "Mcp-Session-Id": session_id},
+            settle_seconds=1.0,
+        )
+
+    assert "event: error" in "".join(capture.chunks)

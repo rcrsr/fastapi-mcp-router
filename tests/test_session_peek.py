@@ -11,7 +11,8 @@ from fastapi import FastAPI, Request
 
 from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, create_mcp_router
 from fastapi_mcp_router.exceptions import MCPError
-from fastapi_mcp_router.session_store import RedisSessionStore, Session, SessionStore
+from fastapi_mcp_router.redis_session_store import RedisSessionStore
+from fastapi_mcp_router.session_store import Session, SessionStore
 
 
 @pytest.fixture(name="redis_store")
@@ -21,7 +22,7 @@ def redis_store_fixture() -> tuple[RedisSessionStore, MagicMock]:
     redis.get = AsyncMock(return_value=None)
     redis.set = AsyncMock(return_value=True)
     redis.expire = AsyncMock(return_value=True)
-    with patch("fastapi_mcp_router.session_store._aioredis_runtime", new=object()):
+    with patch("fastapi_mcp_router.redis_session_store._aioredis_runtime", new=object()):
         return RedisSessionStore(redis_client=redis), redis
 
 

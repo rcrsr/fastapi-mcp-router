@@ -39,7 +39,7 @@ To find uses early, run your tests with `-W error::DeprecationWarning`.
 
 ## Redis data
 
-Redis key names and the way owner identity is derived and hashed are covered. The key list and the commands each store needs are in [Redis ACL](operations.md#redis-acl).
+Redis key names and the way owner identity is derived and hashed are covered. Key names depend on `key_prefix`, and the default names (`mcp:` plus the key type) are the covered ones. The key list and the commands each store needs are in [Redis ACL](operations.md#redis-acl).
 
 A minor may add fields to a stored record. Readers ignore fields they do not know. Removing, renaming, or retyping a field is breaking.
 
@@ -59,7 +59,7 @@ A minor may tighten a security default, or add a default-on check, only to fix a
 
 ## Provisional features
 
-Some features implement spec text that is not final. They are marked Provisional in the [API Reference](reference.md) and listed here.
+Some features implement spec text that is not final, or add new public surface whose shape may still change. They are marked Provisional in the [API Reference](reference.md) and listed here.
 
 A minor release may change a provisional feature. The change is marked BREAKING and has a migration note. There is no runtime warning. A feature becomes stable in the first minor release after its spec text is final.
 
@@ -73,6 +73,8 @@ Provisional at 1.0 is the tasks extension:
 - `InMemoryTaskStore`
 - `RedisTaskStore`
 - `TaskExistsError`
+- `TaskStoreHarness`
+- `TASK_STORE_CHECKS`
 - `ToolContext.start_task()`
 - `task_support`
 
@@ -80,9 +82,18 @@ The Provisional rule wins over the Redis data and wire behavior rules for the ta
 
 See [Tasks](tasks.md).
 
+Provisional at 1.0 is also the session store contract suite:
+
+- `SessionStoreHarness`
+- `SESSION_STORE_CHECKS`
+
+See [Testing a custom store](testing.md#testing-a-custom-store).
+
 ## Extension base classes
 
-`SessionStore`, `TaskStore`, and `ResourceProvider` are meant to be subclassed. A minor release may add a method to them only with a default implementation. A new abstract method or a stricter contract is breaking.
+`SessionStore`, `TaskStore`, and `ResourceProvider` are meant to be subclassed. A minor release may add a method to them only with a default implementation; `SessionStore.wait_for_messages()` has one. A new abstract method or a stricter contract is breaking.
+
+`SessionStoreHarness`, `SESSION_STORE_CHECKS`, `TaskStoreHarness`, and `TASK_STORE_CHECKS` are Provisional; see [Provisional features](#provisional-features). A minor release may add a check to a tuple only for a guarantee the store docstring already states. Check function names are test ids, so renaming one can change your test report but not the guarantee.
 
 ## Telemetry
 

@@ -31,6 +31,7 @@ from fastapi_mcp_router import (
 from fastapi_mcp_router import tasks as tasks_module
 from fastapi_mcp_router.session_store import Session
 from fastapi_mcp_router.tasks import _TASK_TTL_MS
+from tests.store_doubles import EarlyWaitSessionStore, PushSessionStore
 
 AUTH = {"X-API-Key": "test-key"}
 VERSION = "2026-07-28"
@@ -887,17 +888,25 @@ async def test_deleting_the_session_ends_the_stream_with_a_complete_result(monke
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_store_error_mid_stream_ends_with_a_json_rpc_error_frame() -> None:
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (MCPError(-32000, "queue down"), {"code": -32000, "message": "queue down"}),
+        (ConnectionError("redis://secret-host:6379 refused"), {"code": -32603, "message": "Internal error"}),
+    ],
+)
+async def test_store_error_mid_stream_ends_with_a_json_rpc_error_frame(error: Exception, expected: dict) -> None:
     store = _FailingListenStore()
     _, app, _ = _build(custom_store=store)
-    store.dequeue_error = MCPError(-32000, "queue down")
+    store.dequeue_error = error
     stream = _start_stream(app, _listen_body({"toolsListChanged": True}, "e"))
 
     await stream.wait_done()
 
     last = stream.frames[-1]
     assert last["id"] == "e"
-    assert last["error"] == {"code": -32000, "message": "queue down"}
+    assert last["error"] == expected
+    assert not any("secret-host" in json.dumps(frame) for frame in stream.frames)
 
 
 # --- completion and regressions -----------------------------------------------
@@ -1528,3 +1537,66 @@ async def test_listen_oversized_resource_uri_is_rejected_without_echo() -> None:
     assert error["code"] == -32602
     assert "ZZZZZZZZ" not in response.text
     assert await store.list_sessions() == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_listen_stream_wakes_on_store_push_without_dequeue_polling(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("fastapi_mcp_router.runtime_stateless._LISTEN_POLL_SECONDS", 30.0)
+    store = PushSessionStore()
+    mcp, app, _ = _build(custom_store=store)
+
+    async with _listening(mcp, app, {"toolsListChanged": True}) as stream:
+        await asyncio.sleep(0.05)
+        await mcp.notify_tools_list_changed()
+        await asyncio.wait_for(stream.wait_frames(2), timeout=5.0)
+        monkeypatch.setattr("fastapi_mcp_router.runtime_stateless._LISTEN_POLL_SECONDS", 0.01)
+        for session_id in await store.list_sessions():
+            store.wake(session_id).set()
+
+    assert stream.frames[1]["method"] == "notifications/tools/list_changed"
+    assert store.waits >= 1
+    assert store.dequeues == 0
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_listen_stream_waits_about_once_per_tick_when_wait_returns_early(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("fastapi_mcp_router.runtime_stateless._LISTEN_POLL_SECONDS", 0.05)
+    store = EarlyWaitSessionStore(None)
+    mcp, app, _ = _build(custom_store=store)
+
+    async with _listening(mcp, app, {"toolsListChanged": True}):
+        started = time.monotonic()
+        waits_before = store.waits
+        await asyncio.sleep(0.5)
+        elapsed_ticks = (time.monotonic() - started) / 0.05
+        waits = store.waits - waits_before
+
+    assert elapsed_ticks // 2 <= waits <= elapsed_ticks + 3
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (MCPError(-32000, "wait down"), {"code": -32000, "message": "wait down"}),
+        (ConnectionError("redis://secret-host refused"), {"code": -32603, "message": "Internal error"}),
+    ],
+)
+async def test_listen_stream_ends_with_error_frame_when_wait_raises(
+    monkeypatch: pytest.MonkeyPatch, error: Exception, expected: dict[str, object]
+) -> None:
+    monkeypatch.setattr("fastapi_mcp_router.runtime_stateless._LISTEN_POLL_SECONDS", 0.05)
+    store = EarlyWaitSessionStore(error)
+    _mcp, app, _ = _build(custom_store=store)
+    stream = _start_stream(app, _listen_body({"toolsListChanged": True}))
+
+    await stream.wait_done()
+
+    assert store.waits == 1
+    assert stream.frames[-1]["error"] == expected
+    assert "secret-host" not in json.dumps(stream.frames)

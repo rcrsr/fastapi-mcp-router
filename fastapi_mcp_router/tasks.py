@@ -99,6 +99,38 @@ class TaskStore(ABC):
     are async to allow I/O-bound backends (Redis, database) without interface
     changes. Backend exceptions propagate to the caller.
 
+    Guarantees:
+        Every guarantee below is executable: ``fastapi_mcp_router.TASK_STORE_CHECKS`` holds one
+        check per bullet, named in it. Run them against a custom store (see ``TaskStoreHarness``).
+
+        - ``check_create_round_trips_every_field``: create stores the record at revision 0, and
+          get returns an equal record, every field round-tripping. A get right after create sees
+          the write (read-your-writes).
+        - ``check_live_duplicate_id_raises``: creating a live duplicate id raises
+          ``TaskExistsError`` and leaves the stored record unchanged.
+        - ``check_cap_counts_only_non_terminal_per_owner``: with ``max_active`` set, create
+          returns False and stores nothing when the owner holds that many non-terminal records;
+          terminal records do not count, anonymous callers share one count, and owners are
+          independent.
+        - ``check_concurrent_creates_stop_at_cap``: concurrent creates at the cap store exactly up
+          to the cap.
+        - ``check_retention_evicts_terminal_in_finish_order``: an owner keeps at most
+          ``2 * max_active`` records, evicting its terminal records in finish order (the order in which the
+          store applied the terminal updates) and never a non-terminal one.
+        - ``check_expired_record_is_absent``: a record whose ``expires_at`` has passed is absent:
+          get and update return None, it does not count toward the cap, and its id is reusable.
+        - ``check_update_is_compare_and_set``: update with a stale revision returns None; success
+          returns revision + 1 with only the six mutable fields changed, and owner, created_at,
+          and expires_at never change. A get after a successful update returns it
+          (read-your-writes).
+        - ``check_terminal_record_never_changes``: a terminal record never changes.
+        - ``check_concurrent_updates_one_wins``: of concurrent updates at the same revision,
+          exactly one wins.
+        - ``check_records_never_alias_stored_state``: returned records and created inputs never
+          alias stored state.
+        - ``check_cancelled_create_is_all_or_nothing``: a cancelled create is either fully visible
+          or never stored, and never holds a cap slot invisibly.
+
     Example::
 
         class MyTaskStore(TaskStore):
@@ -110,7 +142,7 @@ class TaskStore(ABC):
     async def create(self, record: TaskRecord, max_active: int | None) -> bool:
         """Store a new record, enforcing the per-owner active-task cap.
 
-        Atomically drops expired records first. When ``max_active`` is set and the owner
+        Expired records are absent and do not count. When ``max_active`` is set and the owner
         already holds that many non-terminal records, nothing is stored. Anonymous callers
         share one count. Otherwise the record is stored at revision 0 and the retention
         bound applies: at most ``2 * max_active`` records per owner are kept, evicting that

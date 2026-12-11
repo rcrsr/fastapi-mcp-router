@@ -211,11 +211,11 @@ Without the tasks extension, `taskIds` is ignored like any unknown key.
 - **Task frames:** After the acknowledgement, the stream sends one `notifications/tasks` snapshot per agreed task, then one per later status change.
 - **Tagging:** Every frame carries `_meta["io.modelcontextprotocol/subscriptionId"]` equal to the request id.
 - **Keepalive:** The stream sends `: keepalive` comments every 30 seconds, or every half store TTL when that is shorter. They also refresh the session TTL.
-- **Store error:** A store error mid-stream ends it with a JSON-RPC error frame.
+- **Store error:** A store error mid-stream ends it with a JSON-RPC error frame: the `MCPError`'s code and message, or `-32603` "Internal error" for any other exception (the exception text is logged, never sent).
 - **Normal end:** The stream ends with a `complete` result when the router's shutdown event is set or the session expires.
 - **Disconnect:** When the client disconnects, the stream just ends (no frame is sent) and the session is deleted.
 
-Each stream creates a `2026-07-28` session in the store, owned by the caller, and deletes it when the stream ends. It appears in `SessionStore.list_sessions()` and is told apart from stateful sessions by `protocol_version`. The router polls the session queue once per second, so delivery can lag a `notify_*` call by about one second.
+Each stream creates a `2026-07-28` session in the store, owned by the caller, and deletes it when the stream ends. It appears in `SessionStore.list_sessions()` and is told apart from stateful sessions by `protocol_version`. The router waits on the session queue with `SessionStore.wait_for_messages()`; the bundled stores poll once a second, so delivery can lag a `notify_*` call by about one second.
 
 ## x-mcp-header Rules
 

@@ -1,4 +1,4 @@
-"""Contract tests for fastapi_mcp_router.session_store.RedisSessionStore.
+"""Unit tests for RedisSessionStore; guarantee checks are in tests/test_store_contract.py.
 
 Tests cover:
 - AC-72: redis.asyncio is an optional dependency; missing redis raises on instantiation
@@ -6,9 +6,11 @@ Tests cover:
 - AC-84 / EC-27: Redis connection failure raises MCPError -32603
 """
 
+import asyncio
 import hashlib
 import json
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -20,7 +22,9 @@ from fastapi import FastAPI
 
 from fastapi_mcp_router import MCPRouter
 from fastapi_mcp_router.exceptions import MCPError
-from fastapi_mcp_router.session_store import _QUEUE_MAX, _UNSET, RedisSessionStore, Session
+from fastapi_mcp_router.redis_session_store import RedisSessionStore
+from fastapi_mcp_router.session_store import _QUEUE_MAX, _UNSET, Session, SubscriptionResult
+from tests.store_doubles import RecordingRedis, YieldingRedis, all_keys, expire_redis_session
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -31,8 +35,8 @@ def _make_redis_mock() -> MagicMock:
     """Build a MagicMock that mimics the redis.asyncio.Redis interface.
 
     Three groups of mocks:
-    - Awaited client methods the store calls: get, delete, eval, mget, zcard,
-      zremrangebyscore, zrem.
+    - Awaited client methods the store calls: get, delete, eval, zcount,
+      zrangebyscore, zremrangebyscore, zrem.
     - Pipeline methods: pipeline() returns a synchronous MagicMock whose
       methods only queue commands (not awaited); execute is the AsyncMock.
     - Guard-only AsyncMocks: set, expire, llen, lpush. The store must not call
@@ -47,8 +51,8 @@ def _make_redis_mock() -> MagicMock:
     redis.llen = AsyncMock(return_value=0)
     redis.lpush = AsyncMock(return_value=1)
     redis.eval = AsyncMock(return_value=1)
-    redis.mget = AsyncMock(return_value=[])
-    redis.zcard = AsyncMock(return_value=0)
+    redis.zcount = AsyncMock(return_value=0)
+    redis.zrangebyscore = AsyncMock(return_value=[])
     redis.zremrangebyscore = AsyncMock(return_value=0)
     redis.zrem = AsyncMock(return_value=1)
 
@@ -60,6 +64,8 @@ def _make_redis_mock() -> MagicMock:
     pipe.zadd = MagicMock()
     pipe.zremrangebyscore = MagicMock()
     pipe.zcard = MagicMock()
+    pipe.exists = MagicMock()
+    pipe.get = MagicMock()
     pipe.zrem = MagicMock()
     pipe.execute = AsyncMock(return_value=[True, 1, True, 1, True])
     redis.pipeline = MagicMock(return_value=pipe)
@@ -82,7 +88,7 @@ def _make_store(
     kwargs: dict[str, object] = {}
     if max_sessions_per_caller is not _UNSET:
         kwargs["max_sessions_per_caller"] = max_sessions_per_caller
-    with patch("fastapi_mcp_router.session_store._aioredis_runtime", new=object()):
+    with patch("fastapi_mcp_router.redis_session_store._aioredis_runtime", new=object()):
         store = RedisSessionStore(redis_client=redis_mock, ttl_seconds=ttl_seconds, max_sessions=max_sessions, **kwargs)  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]
     return store, redis_mock
 
@@ -120,7 +126,7 @@ def test_instantiating_redis_store_without_redis_raises_runtime_error():
     """
     redis_mock = _make_redis_mock()
     with (
-        patch("fastapi_mcp_router.session_store._aioredis_runtime", new=None),
+        patch("fastapi_mcp_router.redis_session_store._aioredis_runtime", new=None),
         pytest.raises(RuntimeError, match="redis-py is required"),
     ):
         RedisSessionStore(redis_client=redis_mock)
@@ -225,7 +231,7 @@ async def test_get_never_rewrites_session():
 
     pipe = _pipe(redis_mock)
     pipe.set.assert_not_called()
-    pipe.expire.assert_called_once_with(f"mcp:session:{session.session_id}", 7200)
+    pipe.expire.assert_any_call(f"mcp:session:{session.session_id}", 7200)
     assert pipe.execute.await_count == 1
     assert result is not None
     assert abs((datetime.now(UTC) - result.last_activity).total_seconds()) < 5
@@ -302,7 +308,7 @@ async def test_delete_calls_redis_delete_with_both_keys():
 
     await store.delete(session_id)
 
-    redis_mock.delete.assert_called_once_with(
+    _pipe(redis_mock).delete.assert_called_once_with(
         f"mcp:session:{session_id}",
         f"mcp:queue:{session_id}",
     )
@@ -336,7 +342,7 @@ async def test_enqueue_message_runs_one_capped_push_script():
 async def test_enqueue_message_script_caps_queue_in_redis_semantics(caplog: pytest.LogCaptureFixture):
     """Running the capped-push script on a Lua-capable Redis keeps 1,000 messages and reports the drop."""
     redis_client = fakeredis.FakeAsyncRedis(decode_responses=True)
-    with patch("fastapi_mcp_router.session_store._aioredis_runtime", new=object()):
+    with patch("fastapi_mcp_router.redis_session_store._aioredis_runtime", new=object()):
         store = RedisSessionStore(redis_client=redis_client, ttl_seconds=7200)
 
     for index in range(_QUEUE_MAX):
@@ -410,13 +416,14 @@ async def test_dequeue_messages_uses_pipeline():
     """dequeue_messages() calls pipeline() for atomic LRANGE+DEL (AC-71)."""
     store, redis_mock = _make_store()
     pipe = redis_mock.pipeline.return_value
-    pipe.execute = AsyncMock(return_value=[[], 0])
+    pipe.execute = AsyncMock(return_value=[[], 0, 1])
 
     await store.dequeue_messages("sess-1")
 
     redis_mock.pipeline.assert_called_once()
     pipe.lrange.assert_called_once_with("mcp:queue:sess-1", 0, -1)
     pipe.delete.assert_called_once_with("mcp:queue:sess-1")
+    pipe.exists.assert_called_once_with("mcp:session:sess-1")
     pipe.execute.assert_called_once()
 
 
@@ -426,7 +433,7 @@ async def test_dequeue_messages_returns_empty_list_for_empty_queue():
     """dequeue_messages() returns [] when the Redis list is empty (AC-71)."""
     store, redis_mock = _make_store()
     pipe = redis_mock.pipeline.return_value
-    pipe.execute = AsyncMock(return_value=[[], 0])
+    pipe.execute = AsyncMock(return_value=[[], 0, 1])
 
     result = await store.dequeue_messages("sess-1")
 
@@ -447,7 +454,7 @@ async def test_dequeue_messages_deserializes_messages():
     # LPUSH prepends: msg2 was pushed after msg1, so LRANGE returns [msg2_raw, msg1_raw]
     raw = [json.dumps(msg2).encode(), json.dumps(msg1).encode()]
     pipe = redis_mock.pipeline.return_value
-    pipe.execute = AsyncMock(return_value=[raw, 1])
+    pipe.execute = AsyncMock(return_value=[raw, 1, 1])
 
     result = await store.dequeue_messages("sess-1")
 
@@ -472,11 +479,12 @@ async def test_dequeue_messages_retries_on_transient_failure():
             [
                 [json.dumps({"method": "ping"}).encode()],
                 1,
+                1,
             ],
         ]
     )
 
-    with patch("fastapi_mcp_router.session_store.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+    with patch("fastapi_mcp_router.redis_session_store.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
         result = await store.dequeue_messages("sess-1")
 
     assert result == [{"method": "ping"}]
@@ -493,7 +501,7 @@ async def test_dequeue_messages_redis_failure_raises_mcp_error():
     pipe.execute = AsyncMock(side_effect=ConnectionError("Redis unavailable"))
 
     with (
-        patch("fastapi_mcp_router.session_store.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+        patch("fastapi_mcp_router.redis_session_store.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
         pytest.raises(MCPError) as exc_info,
     ):
         await store.dequeue_messages("sess-1")
@@ -504,150 +512,542 @@ async def test_dequeue_messages_redis_failure_raises_mcp_error():
 
 
 # ---------------------------------------------------------------------------
-# list_sessions() / find_subscribers() — SCAN-based key enumeration
+# list_sessions() / find_subscribers() — reverse index, no keyspace scan
 # ---------------------------------------------------------------------------
 
-
-def _make_scan_iter(keys: list[str]):
-    """Build an async generator matching redis.asyncio scan_iter's signature."""
-
-    async def scan_iter(match: str | None = None):
-        for key in keys:
-            yield key
-
-    return scan_iter
+_INDEX_TTL = 100
+_INDEX_GRACE = 60
 
 
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_list_sessions_returns_ids_from_scan():
-    """list_sessions() strips the key prefix from each SCAN-matched key."""
-    store, redis_mock = _make_store()
-    redis_mock.scan_iter = _make_scan_iter(["mcp:session:aaa", "mcp:session:bbb"])
+def _indexed_store(**kwargs: object) -> tuple[RedisSessionStore, RecordingRedis]:
+    redis = RecordingRedis()
+    return RedisSessionStore(redis, ttl_seconds=_INDEX_TTL, key_prefix="t:", **kwargs), redis  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]
 
-    ids = await store.list_sessions()
 
-    assert set(ids) == {"aaa", "bbb"}
+def _uri_key(uri: str) -> str:
+    return f"t:session-subscribers:{hashlib.sha256(uri.encode()).hexdigest()}"
+
+
+async def _subscribed_session(store: RedisSessionStore, *uris: str) -> Session:
+    session = await store.create("2025-06-18", {}, {})
+    session.subscriptions.update(uris)
+    await store.update(session)
+    return session
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_find_subscribers_returns_only_matching_sessions():
-    """find_subscribers(uri) batch-reads scanned sessions via MGET and filters by subscriptions."""
-    store, redis_mock = _make_store()
-    subscribed = _make_session("sess-sub")
-    subscribed.subscriptions.add("file:///a.txt")
-    other = _make_session("sess-other")
-    other.subscriptions.add("file:///b.txt")
-    redis_mock.scan_iter = _make_scan_iter(["mcp:session:sess-sub", "mcp:session:sess-other"])
-    redis_mock.mget = AsyncMock(
-        return_value=[
-            _serialize_session(store, subscribed),
-            _serialize_session(store, other),
-        ]
-    )
+async def test_session_lifecycle_never_scans_or_batch_reads_keys():
+    """No operation enumerates the keyspace, and no Lua script touches an index key."""
+    store, redis = _indexed_store()
+    session = await _subscribed_session(store, "file:///a")
+    await store.get(session.session_id)
+    await store.add_subscription(session.session_id, "file:///b")
+    await store.remove_subscription(session.session_id, "file:///b")
+    await store.enqueue_message(session.session_id, {"method": "ping"})
+    await store.list_sessions()
+    await store.find_subscribers("file:///a")
+    await store.delete(session.session_id)
 
-    ids = await store.find_subscribers("file:///a.txt")
-
-    assert ids == ["sess-sub"]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_find_subscribers_returns_empty_list_when_no_matches():
-    """find_subscribers(uri) returns [] when no scanned session subscribes to uri."""
-    store, redis_mock = _make_store()
-    redis_mock.scan_iter = _make_scan_iter([])
-
-    ids = await store.find_subscribers("file:///nonexistent.txt")
-
-    assert ids == []
-    redis_mock.mget.assert_not_called()
+    assert not {"scan", "scan_iter", "mget", "keys"} & set(redis.commands)
+    assert redis.scripts
+    index_prefixes = ("t:session-index", "t:session-subscribers:")
+    assert redis.script_keys
+    for numkeys, keys in redis.script_keys:
+        assert numkeys == 1
+        assert not str(keys[0]).startswith(index_prefixes)
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_find_subscribers_batches_reads_with_single_mget_call():
-    """find_subscribers(uri) issues exactly one MGET round-trip regardless of matched key count.
+async def test_find_subscribers_ignores_expired_members_without_writing_prune():
+    """A member scored before the grace window is not returned, and the read issues no prune."""
+    store, redis = _indexed_store()
+    session = await _subscribed_session(store, "file:///a")
+    key = _uri_key("file:///a")
+    await redis.client.zadd(key, {"ancient": time.time() - _INDEX_GRACE - 10})
+    start = len(redis.commands)
 
-    This is the batching regression guard: a per-key GET loop would call
-    redis.get() once per scanned key; the batched implementation must call
-    redis.mget() exactly once, with zero calls to redis.get().
+    assert await store.find_subscribers("file:///a") == [session.session_id]
+
+    assert "zremrangebyscore" not in redis.commands[start:]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["get", "peek"])
+async def test_read_session_with_corrupt_record_raises_internal_error(method: str):
+    """A garbage record under the session key surfaces as a sanitized -32603, not a raw decode error."""
+    store, redis = _indexed_store()
+    await redis.client.set("t:session:bad", "not-json{")
+
+    with pytest.raises(MCPError) as exc_info:
+        await getattr(store, method)("bad")
+
+    assert exc_info.value.code == -32603
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_list_sessions_ignores_unrelated_keys_and_other_prefix():
+    """Only indexed sessions of this prefix are listed; a stray session key and a neighbour are not."""
+    store, redis = _indexed_store()
+    other = RedisSessionStore(redis, key_prefix="other:")
+    mine = await store.create("2025-06-18", {}, {})
+    await other.create("2025-06-18", {}, {})
+    await redis.client.set("t:session:ghost", store._serialize(_make_session("ghost")))
+    await redis.client.set("t:queue:x", "1")
+
+    assert await store.list_sessions() == [mine.session_id]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_find_subscribers_reads_only_candidate_records():
+    """Looking up subscribers of one URI reads only that URI's records, however many sessions are live."""
+    store, redis = _indexed_store(max_sessions=None, max_sessions_per_caller=None)
+    target = "file:///target"
+    expected = [(await _subscribed_session(store, target)).session_id for _ in range(2)]
+    for i in range(198):
+        await _subscribed_session(store, *([f"file:///other-{i % 7}"] if i % 3 else []))
+    assert len(await store.list_sessions()) == 200
+    start = len(redis.commands)
+
+    found = await store.find_subscribers(target)
+
+    issued = redis.commands[start:]
+    assert sorted(found) == sorted(expected)
+    assert issued.count("get") <= 2
+    assert not {"mget", "scan", "scan_iter", "keys"} & set(issued)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_list_sessions_command_count_ignores_unrelated_keys():
+    """list_sessions issues the same number of commands however many unrelated keys share the Redis."""
+    store, redis = _indexed_store(max_sessions=None, max_sessions_per_caller=None)
+    session = await store.create("2025-06-18", {}, {})
+    start = len(redis.commands)
+    before = await store.list_sessions()
+    baseline = len(redis.commands) - start
+    assert not {"scan", "scan_iter", "keys", "mget"} & set(redis.commands[start:])
+    neighbour = RedisSessionStore(redis.client, key_prefix="other:", max_sessions=None, max_sessions_per_caller=None)  # type: ignore[arg-type]
+    for i in range(1000):
+        await redis.client.set(f"unrelated:{i}", "x")
+    for _ in range(100):
+        await neighbour.create("2025-06-18", {}, {})
+    start = len(redis.commands)
+
+    after = await store.list_sessions()
+
+    assert len(redis.commands) - start == baseline
+    assert not {"scan", "scan_iter", "keys", "mget"} & set(redis.commands[start:])
+    assert after == before == [session.session_id]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_index_entries_written_with_expiry_when_caps_are_off():
+    """The index and URI set exist, with ttl plus grace expiry, even with both caps disabled."""
+    store, redis = _indexed_store(max_sessions=None, max_sessions_per_caller=None)
+
+    session = await _subscribed_session(store, "file:///a")
+
+    assert await redis.client.zscore("t:session-index", session.session_id) is not None
+    assert await redis.client.zscore(_uri_key("file:///a"), session.session_id) is not None
+    for key in ("t:session-index", _uri_key("file:///a")):
+        assert _INDEX_TTL < await redis.client.ttl(key) <= _INDEX_TTL + _INDEX_GRACE
+    assert await store.list_sessions() == [session.session_id]
+    assert await store.find_subscribers("file:///a") == [session.session_id]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_backfills_index_for_session_written_without_it():
+    """A record SET by a worker that wrote no index entry (0.9.0 with max_sessions=None).
+
+    It is unlisted until get() heals the index and URI sets.
     """
-    store, redis_mock = _make_store()
-    subscribed = _make_session("sess-sub")
-    subscribed.subscriptions.add("file:///a.txt")
-    other = _make_session("sess-other")
-    third = _make_session("sess-third")
-    redis_mock.scan_iter = _make_scan_iter(["mcp:session:sess-sub", "mcp:session:sess-other", "mcp:session:sess-third"])
-    redis_mock.mget = AsyncMock(
-        return_value=[
-            _serialize_session(store, subscribed),
-            _serialize_session(store, other),
-            _serialize_session(store, third),
-        ]
-    )
+    store, redis = _indexed_store()
+    legacy = _make_session("legacy")
+    legacy.subscriptions.add("file:///a")
+    await redis.client.set("t:session:legacy", store._serialize(legacy), ex=_INDEX_TTL)
+    assert await store.list_sessions() == []
+    assert await store.find_subscribers("file:///a") == []
 
-    ids = await store.find_subscribers("file:///a.txt")
+    await store.get("legacy")
 
-    assert ids == ["sess-sub"]
-    redis_mock.mget.assert_called_once_with(
-        ["mcp:session:sess-sub", "mcp:session:sess-other", "mcp:session:sess-third"]
-    )
-    redis_mock.get.assert_not_called()
+    assert await store.list_sessions() == ["legacy"]
+    assert await store.find_subscribers("file:///a") == ["legacy"]
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_find_subscribers_skips_key_that_expires_between_scan_and_mget():
-    """A key present in SCAN but expired by the time MGET runs yields None and is skipped.
+async def test_list_sessions_omits_session_whose_key_expired():
+    """A session still in the index but gone from Redis is not listed."""
+    store, redis = _indexed_store()
+    gone = await store.create("2025-06-18", {}, {})
+    kept = await store.create("2025-06-18", {}, {})
+    await redis.client.delete(store._session_key(gone.session_id))
 
-    MGET returns None for any key that no longer exists, matching Redis's
-    documented behavior for missing keys in a bulk read.
-    """
-    store, redis_mock = _make_store()
-    subscribed = _make_session("sess-sub")
-    subscribed.subscriptions.add("file:///a.txt")
-    redis_mock.scan_iter = _make_scan_iter(["mcp:session:sess-sub", "mcp:session:sess-expired"])
-    redis_mock.mget = AsyncMock(return_value=[_serialize_session(store, subscribed), None])
-
-    ids = await store.find_subscribers("file:///a.txt")
-
-    assert ids == ["sess-sub"]
+    assert await store.list_sessions() == [kept.session_id]
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_find_subscribers_batches_mget_when_key_count_exceeds_chunk_size():
-    """find_subscribers(uri) issues one MGET per chunk instead of a single
-    MGET spanning the entire keyspace, bounding peak memory during a scan
-    over more sessions than fit in one chunk."""
-    from fastapi_mcp_router.session_store import _SCAN_MGET_CHUNK_SIZE
+async def test_find_subscribers_omits_expired_session_and_removes_stale_candidate():
+    """A candidate whose record is gone is not returned and leaves the URI set."""
+    store, redis = _indexed_store()
+    gone = await _subscribed_session(store, "file:///a")
+    kept = await _subscribed_session(store, "file:///a")
+    await redis.client.delete(store._session_key(gone.session_id))
 
-    store, redis_mock = _make_store()
-    subscribed = _make_session("sess-sub")
-    subscribed.subscriptions.add("file:///a.txt")
-    other = _make_session("sess-other")
+    assert await store.find_subscribers("file:///a") == [kept.session_id]
+    assert await redis.client.zscore(_uri_key("file:///a"), gone.session_id) is None
 
-    key_count = _SCAN_MGET_CHUNK_SIZE + 1
-    keys = [f"mcp:session:sess-{i}" for i in range(key_count - 1)] + ["mcp:session:sess-sub"]
-    redis_mock.scan_iter = _make_scan_iter(keys)
 
-    async def fake_mget(batch_keys: list[str]) -> list[str | None]:
-        return [
-            _serialize_session(store, subscribed) if k == "mcp:session:sess-sub" else _serialize_session(store, other)
-            for k in batch_keys
-        ]
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_find_subscribers_skips_session_whose_record_dropped_the_uri():
+    """The record is authoritative: an index entry for a URI the record no longer lists is ignored."""
+    store, _ = _indexed_store()
+    session = await _subscribed_session(store, "file:///a")
+    session.subscriptions.clear()
+    await store.update(session)
 
-    redis_mock.mget = AsyncMock(side_effect=fake_mget)
+    assert await store.find_subscribers("file:///a") == []
 
-    ids = await store.find_subscribers("file:///a.txt")
 
-    assert ids == ["sess-sub"]
-    assert redis_mock.mget.call_count == 2
-    first_call_keys, second_call_keys = (call.args[0] for call in redis_mock.mget.call_args_list)
-    assert len(first_call_keys) == _SCAN_MGET_CHUNK_SIZE
-    assert len(second_call_keys) == 1
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_delete_removes_index_and_subscriber_entries():
+    """After delete the session is in neither the session index nor any URI set."""
+    store, redis = _indexed_store()
+    session = await _subscribed_session(store, "file:///a", "file:///b")
+
+    await store.delete(session.session_id)
+
+    assert await redis.client.zscore("t:session-index", session.session_id) is None
+    for uri in ("file:///a", "file:///b"):
+        assert await redis.client.zscore(_uri_key(uri), session.session_id) is None
+    assert await store.list_sessions() == []
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_session_is_absent_from_reads_after_ttl_while_index_entry_lingers():
+    """After the key expires, reads exclude the session even though its index entry is within grace."""
+    store, _ = _indexed_store()
+    session = await _subscribed_session(store, "file:///a")
+
+    await expire_redis_session(store, session.session_id)
+
+    assert await store.list_sessions() == []
+    assert await store.find_subscribers("file:///a") == []
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_touch_of_vanished_session_removes_every_entry_it_added():
+    """get()'s refresh of a key that vanished leaves no index, URI or owner entry behind."""
+    store, redis = _indexed_store(max_sessions_per_caller=5)
+    session = await _subscribed_session(store, "file:///a")
+    session.owner = "alice"
+    await store.update(session)
+    await redis.client.delete(store._session_key(session.session_id))
+
+    assert await store._touch_session(session) is False
+
+    for key in ("t:session-index", _uri_key("file:///a"), store._owner_key("alice")):
+        assert await redis.client.zscore(key, session.session_id) is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_add_uri_entry_of_vanished_session_leaves_no_entry():
+    """Re-adding a URI entry for a session whose key vanished removes the entries it just wrote."""
+    store, redis = _indexed_store()
+    session = await store.create("2025-06-18", {}, {})
+    await redis.client.delete(store._session_key(session.session_id))
+
+    await store._add_uri_entry(session.session_id, "file:///a")
+
+    for key in ("t:session-index", _uri_key("file:///a")):
+        assert await redis.client.zscore(key, session.session_id) is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_settle_of_removed_uri_for_vanished_session_leaves_no_index_entry():
+    """A delete landing after the record read must not leave a refreshed index entry holding a slot."""
+    store, redis = _indexed_store()
+    session = await store.create("2025-06-18", {}, {})
+    real_get = redis.client.get
+
+    async def get_then_vanish(name: str) -> str | bytes | None:
+        raw = await real_get(name)
+        await redis.client.delete(store._session_key(session.session_id))
+        return raw
+
+    with patch.object(redis, "get", get_then_vanish):
+        await store._settle_uri_entry(session.session_id, None, "file:///a")
+
+    assert await redis.client.zscore("t:session-index", session.session_id) is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_add_subscription_racing_delete_frees_max_sessions_slot():
+    """A delete landing between the swap and the settle leaves no index entry holding a slot."""
+    store = RedisSessionStore(
+        YieldingRedis(decode_responses=True),
+        ttl_seconds=_INDEX_TTL,
+        key_prefix="t:",
+        max_sessions=1,
+        max_sessions_per_caller=None,
+    )
+    session = await store.create("2025-06-18", {}, {})
+    real_swap = RedisSessionStore._swap_record
+
+    async def swap_then_delete(self: RedisSessionStore, session_id: str, raw: str, record: dict) -> bool:
+        applied = await real_swap(self, session_id, raw, record)
+        await self.delete(session_id)
+        return applied
+
+    with patch.object(RedisSessionStore, "_swap_record", swap_then_delete):
+        result = await store.add_subscription(session.session_id, "file:///a")
+
+    assert result is SubscriptionResult.ADDED
+    assert await store._redis.zscore("t:session-index", session.session_id) is None  # ty: ignore[missing-attribute]
+    assert await store._redis.zscore(_uri_key("file:///a"), session.session_id) is None  # ty: ignore[missing-attribute]
+    assert await store.create("2025-06-18", {}, {}) is not None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_add_uri_entry_checks_session_key_after_indexing():
+    """The existence check is queued after the index adds, so it observes any delete that preceded them."""
+    store, redis = _indexed_store()
+    session = await store.create("2025-06-18", {}, {})
+    redis.commands.clear()
+
+    await store._add_uri_entry(session.session_id, "file:///a")
+
+    last_zadd = max(i for i, name in enumerate(redis.commands) if name == "zadd")
+    assert redis.commands.index("exists") > last_zadd
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_add_subscription_indexes_uri_before_compare_and_set():
+    """The URI entry is written before the CAS script, so the session is findable once ADDED returns."""
+    store, redis = _indexed_store()
+    session = await store.create("2025-06-18", {}, {})
+    redis.commands.clear()
+
+    result = await store.add_subscription(session.session_id, "file:///a")
+
+    assert result is SubscriptionResult.ADDED
+    assert redis.commands.index("zadd") < redis.commands.index("eval")
+    assert await store.find_subscribers("file:///a") == [session.session_id]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_remove_subscription_removes_uri_entry_after_compare_and_set():
+    """The URI entry is removed after the CAS script, so a failed CAS never unindexes a live subscription."""
+    store, redis = _indexed_store()
+    session = await _subscribed_session(store, "file:///a")
+    redis.commands.clear()
+
+    await store.remove_subscription(session.session_id, "file:///a")
+
+    assert redis.commands.index("eval") < redis.commands.index("zrem")
+    assert await redis.client.zscore(_uri_key("file:///a"), session.session_id) is None
+
+
+class _HoldingRedis:
+    """fakeredis client that parks the first call of one command until released."""
+
+    def __init__(self, held_command: str) -> None:
+        self.client = fakeredis.FakeAsyncRedis()
+        self._held_command = held_command
+        self._held = False
+        self.reached = asyncio.Event()
+        self.release = asyncio.Event()
+
+    def rearm(self) -> None:
+        """Hold the next call of the command again, discarding the earlier hold."""
+        self._held = False
+        self.reached.clear()
+
+    def __getattr__(self, name: str) -> object:
+        attr = getattr(self.client, name)
+        if name != self._held_command or not callable(attr):
+            return attr
+
+        async def hold_first(*args: object, **kwargs: object) -> object:
+            if not self._held:
+                self._held = True
+                self.reached.set()
+                await self.release.wait()
+            return await attr(*args, **kwargs)
+
+        return hold_first
+
+
+async def _assert_uri_listed_and_indexed(store: RedisSessionStore, redis: _HoldingRedis, session_id: str, uri: str):
+    record = json.loads(await redis.client.get(f"t:session:{session_id}") or b"")
+    assert record["subscriptions"] == [uri]
+    assert await store.find_subscribers(uri) == [session_id]
+    assert await redis.client.zscore(_uri_key(uri), session_id) is not None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_subscriber_entry_survives_add_between_remove_swap_and_unindex():
+    """An add that lands after a remove's compare-and-set but before its un-index keeps the URI indexed."""
+    uri = "file:///raced"
+    redis = _HoldingRedis("zrem")
+    store = RedisSessionStore(redis, ttl_seconds=_INDEX_TTL, key_prefix="t:")  # type: ignore[arg-type]
+    session = await store.create("2025-06-18", {}, {})
+    await store.add_subscription(session.session_id, uri)
+    redis.rearm()
+
+    remove = asyncio.create_task(store.remove_subscription(session.session_id, uri))
+    try:
+        await asyncio.wait_for(redis.reached.wait(), 5)
+        await store.add_subscription(session.session_id, uri)
+        redis.release.set()
+        await remove
+    finally:
+        remove.cancel()
+
+    await _assert_uri_listed_and_indexed(store, redis, session.session_id, uri)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_subscriber_entry_survives_remove_between_add_index_and_swap():
+    """A remove that lands after an add's indexing but before its compare-and-set keeps the URI indexed."""
+    uri = "file:///raced"
+    redis = _HoldingRedis("eval")
+    store = RedisSessionStore(redis, ttl_seconds=_INDEX_TTL, key_prefix="t:")  # type: ignore[arg-type]
+    session = await store.create("2025-06-18", {}, {})
+    session_key = f"t:session:{session.session_id}"
+    original = json.loads(await redis.client.get(session_key) or b"")
+    listed = {**original, "subscriptions": [uri]}
+
+    add = asyncio.create_task(store.add_subscription(session.session_id, uri))
+    try:
+        await asyncio.wait_for(redis.reached.wait(), 5)
+        await redis.client.set(session_key, json.dumps(listed))
+        frozen = MagicMock()
+        frozen.now.return_value.isoformat.return_value = original["last_activity"]
+        with patch("fastapi_mcp_router.redis_session_store.datetime", frozen):
+            await store.remove_subscription(session.session_id, uri)
+        redis.release.set()
+        await add
+    finally:
+        add.cancel()
+
+    await _assert_uri_listed_and_indexed(store, redis, session.session_id, uri)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_find_subscribers_skips_corrupt_record_and_returns_others(caplog: pytest.LogCaptureFixture):
+    """A candidate whose record cannot be parsed is skipped with a warning; other subscribers are returned."""
+    store, redis = _indexed_store()
+    good = await _subscribed_session(store, "file:///a")
+    await redis.client.set("t:session:bad", "{not json")
+    await redis.client.zadd(_uri_key("file:///a"), {"bad": time.time() + 100})
+
+    with caplog.at_level(logging.WARNING):
+        found = await store.find_subscribers("file:///a")
+
+    assert found == [good.session_id]
+    assert "Skipping unreadable session record" in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_prunes_expired_members_from_subscribed_uri_set():
+    """Refreshing a live subscriber trims members scored before the grace window from its URI set."""
+    store, redis = _indexed_store()
+    session = await _subscribed_session(store, "file:///a")
+    key = _uri_key("file:///a")
+    await redis.client.zadd(key, {"ancient": time.time() - _INDEX_GRACE - 10})
+
+    await store.get(session.session_id)
+
+    assert await redis.client.zscore(key, "ancient") is None
+    assert await redis.client.zscore(key, session.session_id) is not None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_remove_subscription_refreshes_session_index_score():
+    """Removing a subscription renews the session-index score along with the key TTL."""
+    store, redis = _indexed_store()
+    session = await _subscribed_session(store, "file:///a", "file:///b")
+    await redis.client.zadd("t:session-index", {session.session_id: time.time() + 1})
+
+    await store.remove_subscription(session.session_id, "file:///a")
+
+    score = await redis.client.zscore("t:session-index", session.session_id)
+    assert score is not None
+    assert score > time.time() + _INDEX_TTL - 10
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_candidate_lookups_pipeline_in_bounded_chunks():
+    """list_sessions and find_subscribers check candidates in pipelines of at most 500."""
+    store, redis = _indexed_store(max_sessions=None, max_sessions_per_caller=None)
+    expires = time.time() + 100
+    ids = [f"s{i}" for i in range(1200)]
+    for name in ("t:session-index", _uri_key("file:///a")):
+        await redis.client.zadd(name, {sid: expires for sid in ids})
+    sizes: list[int] = []
+    real_pipeline = redis.client.pipeline
+
+    def recording_pipeline() -> object:
+        pipe = real_pipeline()
+        real_execute = pipe.execute
+
+        async def execute() -> list[object]:
+            sizes.append(len(pipe.command_stack))
+            return await real_execute()
+
+        vars(pipe)["execute"] = execute
+        return pipe
+
+    with patch.object(redis.client, "pipeline", recording_pipeline):
+        await store.list_sessions()
+        await store.find_subscribers("file:///a")
+
+    assert sizes
+    assert max(sizes) <= 500
+    assert sum(sizes) == 2400
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_counts_only_unexpired_index_members_and_prunes_past_grace():
+    """Members expired within grace do not count toward the cap; members older than grace are pruned."""
+    store, redis = _indexed_store(max_sessions=2, max_sessions_per_caller=1)
+    now = time.time()
+    await redis.client.zadd("t:session-index", {"expired-in-grace": now - 30, "ancient": now - 3600})
+    await store.create("2025-06-18", {}, {})
+    await store.create("2025-06-18", {}, {})
+
+    with pytest.raises(MCPError) as exc_info:
+        await store.create("2025-06-18", {}, {})
+
+    assert exc_info.value.code == -32000
+    assert await redis.client.zscore("t:session-index", "ancient") is None
+    assert await redis.client.zscore("t:session-index", "expired-in-grace") is not None
 
 
 _REDIS_HOST_ERROR = "Error 111 connecting to redis-prod.internal:6379."
@@ -677,10 +1077,6 @@ def _arrange_failure(
     session = _make_session()
     serialized = store._serialize(session)
 
-    async def failing_scan_iter(match: str | None = None):
-        raise failure
-        yield  # pragma: no cover - unreachable, satisfies generator syntax
-
     match operation:
         case "create":
             _pipe(redis_mock).execute = AsyncMock(side_effect=failure)
@@ -699,7 +1095,7 @@ def _arrange_failure(
             _pipe(redis_mock).execute = AsyncMock(side_effect=failure)
             return (lambda: store.update(session)), failure
         case "delete":
-            redis_mock.delete = AsyncMock(side_effect=failure)
+            _pipe(redis_mock).execute = AsyncMock(side_effect=failure)
             return (lambda: store.delete("sess-1")), failure
         case "enqueue":
             redis_mock.eval = AsyncMock(side_effect=failure)
@@ -712,11 +1108,10 @@ def _arrange_failure(
             redis_mock.pipeline.return_value.execute = AsyncMock(side_effect=failure)
             return (lambda: store.dequeue_messages("sess-1")), failure
         case "list_sessions":
-            redis_mock.scan_iter = failing_scan_iter
+            redis_mock.zrangebyscore = AsyncMock(side_effect=failure)
             return (lambda: store.list_sessions()), failure
         case "find_subscribers":
-            redis_mock.scan_iter = _make_scan_iter(["mcp:session:sess-1"])
-            redis_mock.mget = AsyncMock(side_effect=failure)
+            redis_mock.zrangebyscore = AsyncMock(side_effect=failure)
             return (lambda: store.find_subscribers("file:///a.txt")), failure
     raise AssertionError(operation)
 
@@ -731,7 +1126,7 @@ async def test_redis_failure_raises_sanitized_mcp_error_and_logs(operation: str,
 
     with (
         caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.session"),
-        patch("fastapi_mcp_router.session_store.asyncio.sleep", new_callable=AsyncMock),
+        patch("fastapi_mcp_router.redis_session_store.asyncio.sleep", new_callable=AsyncMock),
         pytest.raises(MCPError) as exc_info,
     ):
         await call()
@@ -754,7 +1149,7 @@ async def test_initialize_redis_failure_response_hides_redis_host():
     """A failing Redis store surfaces a JSON-RPC error without the Redis host."""
     redis_mock = _make_redis_mock()
     _pipe(redis_mock).execute = AsyncMock(side_effect=ConnectionError(_REDIS_HOST_ERROR))
-    with patch("fastapi_mcp_router.session_store._aioredis_runtime", new=object()):
+    with patch("fastapi_mcp_router.redis_session_store._aioredis_runtime", new=object()):
         store = RedisSessionStore(redis_client=redis_mock)
     app = FastAPI()
     app.include_router(MCPRouter(session_store=store), prefix="/mcp")
@@ -835,7 +1230,7 @@ async def test_update_saves_owner():
 @pytest.mark.asyncio
 async def test_create_at_cap_raises_too_many_sessions_without_set():
     store, redis_mock = _make_store(max_sessions=2)
-    redis_mock.zcard.return_value = 2
+    redis_mock.zcount.return_value = 2
 
     with pytest.raises(MCPError) as exc_info:
         await store.create("2025-06-18", {}, {})
@@ -856,31 +1251,32 @@ async def test_create_below_cap_prunes_counts_sets_then_indexes_with_ttl_score()
         getattr(_pipe(redis_mock), name).side_effect = lambda *a, _n=name, **k: order.append(_n)
     _pipe(redis_mock).execute.side_effect = lambda *a, **k: order.append("execute")
 
-    async def _zcard(*args: object) -> int:
-        order.append("zcard")
+    async def _zcount(*args: object) -> int:
+        order.append("zcount")
         return 1
 
-    redis_mock.zcard.side_effect = _zcard
+    redis_mock.zcount.side_effect = _zcount
 
-    with patch("fastapi_mcp_router.session_store.time.time", return_value=1000.0):
+    with patch("fastapi_mcp_router.redis_session_store.time.time", return_value=1000.0):
         session = await store.create("2025-06-18", {}, {})
 
-    assert order == ["zremrangebyscore", "zcard", "set", "zadd", "execute"]
+    assert order == ["zremrangebyscore", "zcount", "set", "zadd", "execute"]
     index_key = _pipe(redis_mock).zadd.call_args.args[0]
-    assert redis_mock.zremrangebyscore.await_args.args == (index_key, "-inf", 1000.0)
+    assert redis_mock.zremrangebyscore.await_args.args == (index_key, "-inf", 940.0)
+    assert redis_mock.zcount.await_args.args == (index_key, 1000.0, "+inf")
     assert _pipe(redis_mock).zadd.call_args.args == (index_key, {session.session_id: 1100.0})
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_create_without_cap_makes_no_index_calls():
+async def test_create_without_cap_indexes_and_prunes_but_never_counts():
     store, redis_mock = _make_store(max_sessions=None)
 
     await store.create("2025-06-18", {}, {})
 
-    _pipe(redis_mock).zadd.assert_not_called()
-    redis_mock.zcard.assert_not_awaited()
-    redis_mock.zremrangebyscore.assert_not_awaited()
+    _pipe(redis_mock).zadd.assert_called_once()
+    redis_mock.zcount.assert_not_awaited()
+    redis_mock.zremrangebyscore.assert_awaited_once()
     redis_mock.zrem.assert_not_awaited()
 
 
@@ -907,7 +1303,7 @@ async def test_get_rescores_index_after_expire_at_patched_time():
     order = _record_call_order(redis_mock, ("set", "expire", "zadd"))
     _pipe(redis_mock).execute.return_value = [True, 1]
 
-    with patch("fastapi_mcp_router.session_store.time.time", return_value=2000.0):
+    with patch("fastapi_mcp_router.redis_session_store.time.time", return_value=2000.0):
         await store.get(session.session_id)
 
     index_key = store._index_key()
@@ -922,7 +1318,7 @@ async def test_update_rescores_index_after_expire_at_patched_time():
     session, _ = _make_old_serialized_session(store)
     order = _record_call_order(redis_mock, ("set", "expire", "zadd"))
 
-    with patch("fastapi_mcp_router.session_store.time.time", return_value=2000.0):
+    with patch("fastapi_mcp_router.redis_session_store.time.time", return_value=2000.0):
         await store.update(session)
 
     _pipe(redis_mock).zadd.assert_called_once_with(store._index_key(), {session.session_id: 2100.0})
@@ -931,7 +1327,7 @@ async def test_update_rescores_index_after_expire_at_patched_time():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_get_and_update_without_cap_make_no_index_calls():
+async def test_get_and_update_without_cap_index_but_never_count_or_prune():
     store, redis_mock = _make_store(max_sessions=None)
     session, serialized = _make_old_serialized_session(store)
     redis_mock.get.return_value = serialized
@@ -939,8 +1335,8 @@ async def test_get_and_update_without_cap_make_no_index_calls():
     await store.get(session.session_id)
     await store.update(session)
 
-    _pipe(redis_mock).zadd.assert_not_called()
-    redis_mock.zcard.assert_not_awaited()
+    assert _pipe(redis_mock).zadd.call_count == 2
+    redis_mock.zcount.assert_not_awaited()
     redis_mock.zremrangebyscore.assert_not_awaited()
     redis_mock.zrem.assert_not_awaited()
 
@@ -963,24 +1359,24 @@ async def test_delete_removes_session_from_index():
 
     await store.delete("abc")
 
-    assert redis_mock.zrem.await_args.args[1] == "abc"
+    _pipe(redis_mock).zrem.assert_called_once_with("mcp:session-index", "abc")
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_delete_without_cap_makes_no_index_calls():
+async def test_delete_without_cap_still_removes_index_entry():
     store, redis_mock = _make_store(max_sessions=None)
 
     await store.delete("abc")
 
-    redis_mock.zrem.assert_not_awaited()
+    _pipe(redis_mock).zrem.assert_called_once_with("mcp:session-index", "abc")
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_create_wraps_index_failure_as_sanitized_redis_error():
     store, redis_mock = _make_store()
-    redis_mock.zcard.side_effect = ConnectionError("redis://10.0.0.5:6379 down")
+    redis_mock.zcount.side_effect = ConnectionError("redis://10.0.0.5:6379 down")
 
     with pytest.raises(MCPError) as exc_info:
         await store.create("2025-06-18", {}, {})
@@ -994,17 +1390,10 @@ async def test_create_wraps_index_failure_as_sanitized_redis_error():
 @pytest.mark.parametrize("bad", [0, -1, True, "5", 1.5])
 def test_init_rejects_invalid_max_sessions(bad: object):
     with (
-        patch("fastapi_mcp_router.session_store._aioredis_runtime", new=object()),
+        patch("fastapi_mcp_router.redis_session_store._aioredis_runtime", new=object()),
         pytest.raises(ValueError, match=r"RedisSessionStore\.max_sessions must be a positive int or None\."),
     ):
         RedisSessionStore(redis_client=_make_redis_mock(), max_sessions=bad)  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]
-
-
-@pytest.mark.unit
-def test_session_index_key_is_outside_scan_namespace():
-    store, _ = _make_store()
-
-    assert not store._index_key().startswith("mcp:session:")
 
 
 # ---------------------------------------------------------------------------
@@ -1130,7 +1519,7 @@ async def test_update_binding_pipelines_are_transactional():
     assert redis_mock.pipeline.call_args_list == [call(), call()]
     names = [c[0] for c in pipe.mock_calls]
     bind = names[: names.index("execute")]
-    assert bind == ["set", "zadd", "zremrangebyscore", "zadd", "zcard", "expire"]
+    assert bind == ["set", "zadd", "expire", "zremrangebyscore", "zadd", "zcard", "expire"]
 
 
 @pytest.mark.unit
@@ -1149,16 +1538,17 @@ async def test_update_accepts_new_binding_at_limit():
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_update_refuses_over_limit_without_max_sessions():
-    """Without the index, the shorter pipeline still refuses and cleanup skips the index."""
+    """With max_sessions unset, the refusal still removes the owner entry and the index entry."""
     store, redis_mock = _make_store(max_sessions=None, max_sessions_per_caller=3)
     pipe = _pipe(redis_mock)
-    pipe.execute.side_effect = [[True, 0, 1, 4, True], [1, 1]]
+    pipe.execute.side_effect = [_bind_results(1, 4), [1, 1]]
 
     with pytest.raises(MCPError) as excinfo:
         await store.update(_owned_session("alice", "sid-5"))
 
     assert excinfo.value.code == -32000
-    pipe.zrem.assert_called_once_with(_owner_key("alice"), "sid-5")
+    pipe.zrem.assert_any_call(_owner_key("alice"), "sid-5")
+    pipe.zrem.assert_any_call("mcp:session-index", "sid-5")
 
 
 @pytest.mark.unit
@@ -1250,8 +1640,9 @@ async def test_delete_gets_owner_then_removes_owner_entry():
     await store.delete("sid-3")
 
     redis_mock.get.assert_awaited_once_with("mcp:session:sid-3")
-    redis_mock.zrem.assert_any_await(_owner_key("alice"), "sid-3")
-    redis_mock.zrem.assert_any_await("mcp:session-index", "sid-3")
+    pipe = _pipe(redis_mock)
+    pipe.zrem.assert_any_call(_owner_key("alice"), "sid-3")
+    pipe.zrem.assert_any_call("mcp:session-index", "sid-3")
 
 
 @pytest.mark.unit
@@ -1263,8 +1654,8 @@ async def test_delete_absent_session_sends_no_owner_zrem():
 
     await store.delete("gone")
 
-    redis_mock.delete.assert_awaited_once()
-    assert _owner_calls(redis_mock.zrem.call_args_list) == []
+    _pipe(redis_mock).delete.assert_called_once()
+    assert _owner_calls(_pipe(redis_mock).zrem.call_args_list) == []
 
 
 @pytest.mark.unit
@@ -1277,8 +1668,8 @@ async def test_delete_unreadable_record_still_deletes_and_skips_owner_zrem(raw: 
 
     await store.delete("sid-7")
 
-    redis_mock.delete.assert_awaited_once_with("mcp:session:sid-7", "mcp:queue:sid-7")
-    assert _owner_calls(redis_mock.zrem.call_args_list) == []
+    _pipe(redis_mock).delete.assert_called_once_with("mcp:session:sid-7", "mcp:queue:sid-7")
+    assert _owner_calls(_pipe(redis_mock).zrem.call_args_list) == []
 
 
 @pytest.mark.unit
@@ -1290,50 +1681,39 @@ async def test_delete_reads_owner_from_record_deserialize_rejects():
 
     await store.delete("sid-8")
 
-    redis_mock.zrem.assert_any_await(_owner_key("alice"), "sid-8")
-    redis_mock.delete.assert_awaited_once()
+    _pipe(redis_mock).zrem.assert_any_call(_owner_key("alice"), "sid-8")
+    _pipe(redis_mock).delete.assert_called_once()
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_delete_owner_zrem_failure_keeps_session_key():
-    """If the owner ZREM fails, delete() raises -32603 before deleting the session key."""
+async def test_delete_pipeline_failure_raises_without_separate_deletes():
+    """If the delete pipeline fails, delete() raises -32603 and issues no standalone DEL or ZREM."""
     store, redis_mock = _make_store()
     redis_mock.get.return_value = store._serialize(_owned_session("alice", "sid-9"))
-    redis_mock.zrem = AsyncMock(side_effect=ConnectionError("down"))
+    _pipe(redis_mock).execute = AsyncMock(side_effect=ConnectionError("down"))
 
     with pytest.raises(MCPError) as excinfo:
         await store.delete("sid-9")
 
     assert excinfo.value.code == -32603
     redis_mock.delete.assert_not_awaited()
+    redis_mock.zrem.assert_not_awaited()
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_limit_none_sends_no_owner_commands_and_no_delete_get():
-    """With the limit disabled, write paths touch no owner key and delete() does not GET."""
+async def test_limit_none_sends_no_owner_commands():
+    """With the limit disabled, write paths and delete() touch no owner key."""
     store, redis_mock = _make_store(max_sessions_per_caller=None)
     pipe = _pipe(redis_mock)
     redis_mock.get.return_value = store._serialize(_owned_session("alice", "sid-4"))
 
     await store.update(_owned_session("alice", "sid-4"))
     await store.get("sid-4")
-    redis_mock.get.reset_mock()
     await store.delete("sid-4")
 
-    redis_mock.get.assert_not_called()
     assert _owner_calls(pipe.method_calls) == []
-    assert _owner_calls(redis_mock.zrem.call_args_list) == []
-
-
-@pytest.mark.unit
-def test_owner_key_prefix_never_matches_session_scan():
-    """Owner keys must not start with mcp:session: so session SCANs skip them."""
-    store, _ = _make_store()
-
-    assert not store._owner_key("alice").startswith("mcp:session:")
-    assert not store._owner_key(None).startswith("mcp:session:")
 
 
 @pytest.mark.unit
@@ -1341,7 +1721,7 @@ def test_owner_key_prefix_never_matches_session_scan():
 async def test_get_ignores_unknown_field_in_stored_record() -> None:
     """A record written by a newer version with an extra field still reads correctly."""
     redis_client = fakeredis.FakeAsyncRedis(decode_responses=True)
-    with patch("fastapi_mcp_router.session_store._aioredis_runtime", new=object()):
+    with patch("fastapi_mcp_router.redis_session_store._aioredis_runtime", new=object()):
         store = RedisSessionStore(redis_client=redis_client)
     created = await store.create("2025-11-25", {"name": "c"}, {})
     key = f"mcp:session:{created.session_id}"
@@ -1354,3 +1734,78 @@ async def test_get_ignores_unknown_field_in_stored_record() -> None:
     assert loaded is not None
     assert loaded.session_id == created.session_id
     assert loaded.client_info == {"name": "c"}
+
+
+async def _run_session_lifecycle(store: RedisSessionStore) -> Session:
+    session = await store.create("2025-11-25", {"name": "c"}, {})
+    session.owner = "alice"
+    await store.update(session)
+    await store.add_subscription(session.session_id, "file:///a.txt")
+    await store.enqueue_message(session.session_id, {"jsonrpc": "2.0", "method": "ping"})
+    assert await store.get(session.session_id) is not None
+    return session
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_default_key_prefix_yields_exact_legacy_keys_after_lifecycle() -> None:
+    client = fakeredis.FakeAsyncRedis(decode_responses=True)
+    store = RedisSessionStore(redis_client=client)
+
+    session = await _run_session_lifecycle(store)
+
+    digest = hashlib.sha256(b"alice").hexdigest()
+    uri_digest = hashlib.sha256(b"file:///a.txt").hexdigest()
+    assert await all_keys(client) == {
+        f"mcp:session:{session.session_id}",
+        f"mcp:queue:{session.session_id}",
+        "mcp:session-index",
+        f"mcp:session-owner:{digest}",
+        f"mcp:session-subscribers:{uri_digest}",
+    }
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_custom_key_prefix_leaves_no_default_prefixed_key() -> None:
+    client = fakeredis.FakeAsyncRedis(decode_responses=True)
+    store = RedisSessionStore(redis_client=client, key_prefix="app1:")
+
+    session = await _run_session_lifecycle(store)
+
+    digest = hashlib.sha256(b"alice").hexdigest()
+    uri_digest = hashlib.sha256(b"file:///a.txt").hexdigest()
+    assert await all_keys(client) == {
+        f"app1:session:{session.session_id}",
+        f"app1:queue:{session.session_id}",
+        "app1:session-index",
+        f"app1:session-owner:{digest}",
+        f"app1:session-subscribers:{uri_digest}",
+    }
+    assert store._owner_key(None) == "app1:session-owner:anonymous"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_two_key_prefixes_on_one_redis_are_isolated() -> None:
+    client = fakeredis.FakeAsyncRedis(decode_responses=True)
+    first = RedisSessionStore(redis_client=client, key_prefix="a:", max_sessions=1, max_sessions_per_caller=None)
+    second = RedisSessionStore(redis_client=client, key_prefix="b:", max_sessions=1, max_sessions_per_caller=None)
+
+    own = await first.create("2025-11-25", {}, {})
+    other = await second.create("2025-11-25", {}, {})
+
+    assert await first.list_sessions() == [own.session_id]
+    assert await second.list_sessions() == [other.session_id]
+    assert await first.get(other.session_id) is None
+    assert await first.add_subscription(other.session_id, "file:///x") is SubscriptionResult.SESSION_NOT_FOUND
+    assert await second.find_subscribers("file:///x") == []
+    await first.delete(other.session_id)
+    assert await second.get(other.session_id) is not None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bad", ["", " ", "a b", "\t", "a*", "a?", "a[", "a]", "a\\b", None, 1])
+def test_init_rejects_invalid_key_prefix(bad: object) -> None:
+    with pytest.raises(ValueError, match=r"RedisSessionStore\.key_prefix must be"):
+        RedisSessionStore(redis_client=fakeredis.FakeAsyncRedis(), key_prefix=bad)  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]

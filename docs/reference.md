@@ -11,6 +11,7 @@ Reference for every public export of `fastapi_mcp_router`. These names are the p
 | Content blocks | [`TextContent`](#textcontent), [`ImageContent`](#imagecontent), [`AudioContent`](#audiocontent), [`ResourceLinkContent`](#resourcelinkcontent), [`EmbeddedResource`](#embeddedresource) |
 | Errors | [`MCPError`](#mcperror), [`ToolError`](#toolerror), [`TaskExistsError`](#taskexistserror) |
 | Session and task stores | [`SessionStore`](#sessionstore), [`InMemorySessionStore`](#inmemorysessionstore), [`RedisSessionStore`](#redissessionstore), [`Session`](#session), [`McpSessionData`](#mcpsessiondata), [`SubscriptionResult`](#subscriptionresult), [`TaskStore`](#taskstore), [`InMemoryTaskStore`](#inmemorytaskstore), [`RedisTaskStore`](#redistaskstore), [`TaskRecord`](#taskrecord), [`TaskStatus`](#taskstatus) |
+| Store contract checks | [`SessionStoreHarness`](#sessionstoreharness), [`SESSION_STORE_CHECKS`](#session_store_checks), [`TaskStoreHarness`](#taskstoreharness), [`TASK_STORE_CHECKS`](#task_store_checks) |
 | Callback types | [`AuthValidator`](#authvalidator), [`ToolFilter`](#toolfilter), [`ScopeReader`](#scopereader), [`EventSubscriber`](#eventsubscriber) |
 | Session callbacks | [`SessionCallbacks`](#sessioncallbacks) |
 | Pagination helpers | [`encode_cursor()`](#encode_cursor), [`paginate()`](#paginate) |
@@ -1181,26 +1182,29 @@ async SessionStore.find_subscribers(uri: str) -> list[str]
 | `peek` | Returns session or `None` like `get` without updating `last_activity` or the TTL. Abstract: implement it as a read-only lookup. The router uses it before the owner check so a non-owner cannot keep another caller's session alive |
 | `update` | Persists changes to an existing session. A built-in store with a per-caller limit raises `MCPError` `-32000` here when the owner is at the limit; this can occur only when `update()` stores an unbound session: its first `update()` after `create()`, or one that was deleted or expired after the request read it (for example, with a store using the default `add_subscription()`, `resources/subscribe` racing a `DELETE`; `InMemorySessionStore` and `RedisSessionStore` do not call `update()` there) |
 | `delete` | Removes a session |
-| `enqueue_message` | Appends to queue (max 1000; silently drops if full) |
-| `dequeue_messages` | Returns all messages and clears queue atomically |
+| `enqueue_message` | Appends to queue (max 1000; silently drops if full; a message for an absent session is never returned by a later read) |
+| `dequeue_messages` | Returns all messages and clears queue atomically; returns `[]` when the session is absent or expired |
 | `list_sessions` | Returns the ids of all live (non-expired) sessions. Backs `MCPRouter.notify_tools_list_changed()` / `notify_resources_list_changed()` / `notify_prompts_list_changed()`, which enqueue a notification onto every id this returns. Includes `subscriptions/listen` sessions (distinguish by `protocol_version`) |
 | `find_subscribers` | Returns the ids of live sessions whose subscriptions set contains `uri`. Backs `MCPRouter.notify_resource_updated(uri)` |
 
 ### Optional Methods
 
 ```python
+async SessionStore.wait_for_messages(session_id: str, timeout: float) -> list[dict]
 async SessionStore.add_subscription(session_id: str, uri: str, max_subscriptions: int = 100) -> SubscriptionResult
 async SessionStore.remove_subscription(session_id: str, uri: str) -> bool
 ```
 
-`resources/subscribe` and `resources/unsubscribe` call these instead of editing a `Session` and calling `update()`. They are not abstract: the defaults call `get()`, change `subscriptions`, and call `update()`, which loses a concurrent change on a store whose `update()` replaces the whole record. Override both with an atomic step on a store shared across workers.
+`wait_for_messages` returns the queued messages, waiting up to `timeout` seconds for one to arrive. The router calls it on every stream tick in place of `dequeue_messages`. The default dequeues at once, then polls `dequeue_messages` once a second until the deadline; both bundled stores use it, so delivery can lag a `notify_*` call by about a second. A store with a push channel may override it to wake sooner. It must not return `[]` before the timeout, a message enqueued during the wait is returned by that call or the next wait or dequeue and is never lost unless the call is cancelled after it has taken messages off the queue, and a `timeout` of zero or less checks once without blocking. The router cancels a pending wait only when the stream ends. If the store raises, an SSE stream logs a warning, with the traceback for any exception other than `MCPError`, and retries on the next tick, and five consecutive failures end the stream with an `event: error` frame; a `subscriptions/listen` stream ends with an error frame carrying an `MCPError`'s code and message, or `-32603` "Internal error" for any other exception.
+
+`resources/subscribe` and `resources/unsubscribe` call these instead of editing a `Session` and calling `update()`. They are not abstract: the defaults call `get()`, change `subscriptions`, and call `update()`, which loses a concurrent change on a store whose `update()` replaces the whole record. A store whose `get()` or `update()` can suspend between the read and the write must override both with an atomic step; the defaults keep the guarantee only when `get()` and `update()` never suspend between the read and the write.
 
 | Method | Description |
 |--------|-------------|
 | `add_subscription` | Adds `uri` unless the session already holds `max_subscriptions`. Returns `SubscriptionResult`; the router answers `LIMIT_REACHED` with `-32602` "Subscription limit exceeded (max 100)" |
 | `remove_subscription` | Removes `uri`. Returns `False` when the session is absent or expired, `True` otherwise, including when `uri` was not subscribed |
 
-`RedisSessionStore` overrides both with a compare-and-set Lua script on the session key, retrying when another writer changed the record first, and refreshes the key TTL. `InMemorySessionStore` overrides both too: it edits under its lock and never revives a deleted or expired session (it returns `SESSION_NOT_FOUND` / `False`). Only a custom store using the default `SessionStore` methods can re-store such a session through `update()`. The Redis override makes at most 20 attempts, sleeping a short randomized backoff (growing per attempt, capped at 10 ms) between them, then raises `MCPError(-32603)`. It does not refresh the session index or owner entries, so a direct caller should call `get()` first, as the router does. `resources/unsubscribe` is idempotent for a uri that is not subscribed (it returns `{}`), but like `resources/subscribe` it returns `-32602` "Session not found" when the session vanishes mid-call.
+`RedisSessionStore` overrides both with a compare-and-set Lua script on the session key, retrying when another writer changed the record first, and refreshes the key TTL. `InMemorySessionStore` overrides both too: it edits under its lock and never revives a deleted or expired session (it returns `SESSION_NOT_FOUND` / `False`). Only a custom store using the default `SessionStore` methods can re-store such a session through `update()`. The Redis override makes at most 20 attempts, sleeping a short randomized backoff (growing per attempt, capped at 10 ms) between them, then raises `MCPError(-32603)`. `add_subscription()` also refreshes the session-index entry and its own URI entry, including when it returns `ALREADY_SUBSCRIBED`; if the session key is gone by then, it removes both entries again; neither method refreshes the owner entry, so a direct caller should call `get()` first, as the router does. `resources/unsubscribe` is idempotent for a uri that is not subscribed (it returns `{}`), but like `resources/subscribe` it returns `-32602` "Session not found" when the session vanishes mid-call.
 
 ### SubscriptionResult
 
@@ -1279,7 +1283,7 @@ async TaskStore.update(record: TaskRecord) -> TaskRecord | None
 
 | Method | Description |
 |--------|-------------|
-| `create` | Atomically drops expired records, then stores a new record at revision 0. When `max_active` is set and the record's owner already holds that many non-terminal records (anonymous callers share one count), nothing is stored and it returns `False`. Otherwise it returns `True` and enforces the retention bound: at most `2 * max_active` records per owner, evicting that owner's terminal records in finish order, never a non-terminal one. With `max_active=None` nothing bounds retention except the TTL. Raises `TaskExistsError` (a `ValueError` subclass) if the `task_id` already exists; the router re-raises it untouched, while any other exception is treated as a possibly partial write and the record is cancelled. If cancelled, the record must be either visible to a subsequent `get` or never stored |
+| `create` | Stores a new record at revision 0; expired records are absent and do not count. When `max_active` is set and the record's owner already holds that many non-terminal records (anonymous callers share one count), nothing is stored and it returns `False`. Otherwise it returns `True` and enforces the retention bound: at most `2 * max_active` records per owner, evicting that owner's terminal records in finish order (the order in which the store applied the terminal updates), never a non-terminal one. With `max_active=None` nothing bounds retention except the TTL. Creating a live duplicate id raises `TaskExistsError` (a `ValueError` subclass) and leaves the stored record unchanged; the router re-raises it untouched, while any other exception is treated as a possibly partial write and the record is cancelled. If cancelled, the record must be either visible to a subsequent `get` or never stored |
 | `get` | Returns a copy of the record, or `None` when absent or expired (`now >= expires_at`). No owner check. The worker running a task polls it about once per second for that task, so keep it cheap. A read after a successful `create` or `update` must see that write: two consecutive `None` reads make the worker cancel its running handler |
 | `update` | Compare-and-set on `record.revision`. Replaces only `status`, `last_updated_at`, `input_requests`, `input_responses`, `result`, and `error`. Returns the stored record at `revision + 1`, or `None` when the record is absent, expired, terminal, or the revision differs. A terminal record is never changed |
 
@@ -1302,6 +1306,60 @@ router = MCPRouter(
 
 A shared store shares task state, so any worker can serve `tasks/get`, `tasks/update`, and `tasks/cancel`. The worker running the handler picks up a change within about 1 s by polling `get`, and pushes `notifications/tasks` for it to its own streams; a serving worker pushes its own writes to its own streams.
 
+## TaskStoreHarness
+
+**Provisional.** `TaskStoreHarness` and `TASK_STORE_CHECKS` may change in a minor release. See [Stability](stability.md#provisional-features).
+
+```python
+from fastapi_mcp_router import TaskStoreHarness
+```
+
+Frozen, keyword-only dataclass handed to each contract check. Its one field, `make_store: Callable[[], Awaitable[TaskStore]]`, builds the store under test.
+
+## TASK_STORE_CHECKS
+
+**Provisional.** See [TaskStoreHarness](#taskstoreharness).
+
+```python
+from fastapi_mcp_router import TASK_STORE_CHECKS
+```
+
+Tuple of async callables, one per guarantee listed in the `TaskStore` docstring. Each takes a `TaskStoreHarness` and raises `AssertionError` naming the guarantee and the observed value. Checks create only their own records, so they need no empty database. Task checks finish their anonymous records; other records stay until they expire. Records that stay count toward a shared backend's limits until they expire, so run the suite under its own namespace (for the Redis stores, a dedicated `key_prefix`). Run them against a custom store:
+
+```python
+@pytest.mark.asyncio
+@pytest.mark.parametrize("check", TASK_STORE_CHECKS, ids=lambda c: c.__name__)
+async def test_store_meets_contract(check):
+    await check(TaskStoreHarness(make_store=make_my_store))
+```
+
+## SessionStoreHarness
+
+**Provisional.** `SessionStoreHarness` and `SESSION_STORE_CHECKS` may change in a minor release. See [Stability](stability.md#provisional-features).
+
+```python
+from fastapi_mcp_router import SessionStoreHarness
+```
+
+Frozen, keyword-only dataclass handed to each contract check. `make_store: Callable[[], Awaitable[SessionStore]]` builds the store under test. `expire: Callable[[SessionStore, str], Awaitable[None]]` ends one session's lifetime the way the backend's own expiry would.
+
+## SESSION_STORE_CHECKS
+
+**Provisional.** See [SessionStoreHarness](#sessionstoreharness).
+
+```python
+from fastapi_mcp_router import SESSION_STORE_CHECKS
+```
+
+Tuple of async callables, one per guarantee listed in the `SessionStore` docstring. Each takes a `SessionStoreHarness` and raises `AssertionError` naming the guarantee and the observed value. Checks create only their own sessions, so they need no empty database. Sessions stay until they expire. Records that stay (anonymously bound sessions included) count toward a shared backend's limits until they expire, so run the suite under its own namespace (for the Redis stores, a dedicated `key_prefix`). Run them against a custom store:
+
+```python
+@pytest.mark.asyncio
+@pytest.mark.parametrize("check", SESSION_STORE_CHECKS, ids=lambda c: c.__name__)
+async def test_store_meets_contract(check):
+    await check(SessionStoreHarness(make_store=make_my_store, expire=expire_session))
+```
+
 ## InMemoryTaskStore
 
 **Provisional.** This follows non-final spec text and may change in a minor release. See [Stability](stability.md#provisional-features).
@@ -1322,7 +1380,13 @@ It holds no asyncio primitives and its methods never suspend, so each call is at
 from fastapi_mcp_router import RedisTaskStore
 ```
 
-`TaskStore` backed by Redis, shared by every worker that uses the same Redis. Constructor: `RedisTaskStore(redis_client: object)`, where the argument is a `redis.asyncio.Redis` (either `decode_responses` setting). Raises `RuntimeError` when redis-py is not installed (`pip install 'fastapi-mcp-router[redis]'`).
+`TaskStore` backed by Redis, shared by every worker that uses the same Redis. It is a reference implementation of the `TaskStore` guarantees. Constructor: `RedisTaskStore(redis_client: object, *, key_prefix: str = "mcp:")`. Raises `RuntimeError` when redis-py is not installed (`pip install 'fastapi-mcp-router[redis]'`).
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `redis_client` | required | A `redis.asyncio.Redis` (either `decode_responses` setting) |
+| `key_prefix` | `"mcp:"` | Start of every key name. Stores with different prefixes on one Redis share no keys, caps, or retention, provided no prefix is a prefix of another (`mcp:` and `mcp:session:` alias). Raises `ValueError` unless a non-empty `str` without whitespace, a backslash, or any of `*?[]` |
+
 
 `create` and `update` are one `EVAL` each, so the cap, the retention bound, and the revision check hold across workers; `get` is one `HGETALL`. Expiry uses the worker clock (`now >= expires_at`), and every key also gets a Redis expiry a fixed margin after the record expires. `update` ignores `record.owner`, as `TaskStore.update` requires; the owner keys come from the stored record. Requires standalone Redis 4.0 or later; Redis Cluster is not supported. Redis exceptions propagate unchanged. Keys and ACL commands are under [Redis ACL](operations.md#redis-acl).
 
@@ -1498,6 +1562,8 @@ RedisSessionStore(
     ttl_seconds: int = 7200,
     max_sessions: int | None = 10_000,
     max_sessions_per_caller: int | None = <derived>,
+    *,
+    key_prefix: str = "mcp:",
 )
 ```
 
@@ -1506,8 +1572,9 @@ RedisSessionStore(
 | `ttl_seconds` | `7200` | Seconds of inactivity before the session key expires |
 | `max_sessions` | `10000` | Maximum live sessions; `None` is unlimited. Raises `ValueError` unless a positive `int` or `None` (a `bool` is rejected) |
 | `max_sessions_per_caller` | `max(1, max_sessions // 10)` (`None` when `max_sessions` is `None`) | Maximum live sessions per caller across workers; pass `None` to opt out. Same `ValueError` rules as [`InMemorySessionStore`](#inmemorysessionstore); binding semantics are in [Session Stores](sessions.md#session-stores) |
+| `key_prefix` | `"mcp:"` | Start of every key name. Stores with different prefixes on one Redis share no keys, caps, or sessions, provided no prefix is a prefix of another (`mcp:` and `mcp:session:` alias). Changing it on a live deployment abandons the existing sessions until they expire. Raises `ValueError` unless a non-empty `str` without whitespace, a backslash, or any of `*?[]` |
 
-Requires `redis.asyncio` (install `redis` package). Keys: `mcp:session:{id}`, `mcp:queue:{id}`, one sorted set per owner at `mcp:session-owner:{sha256(owner)}` (`mcp:session-owner:anonymous` for an anonymous caller) when a per-caller limit applies, and, when `max_sessions` is set, the sorted set `mcp:session-index` that scores each session id by its key's expiry time. `create()` and `update()` write with `SET key value EX ttl`. `get()` sends no `SET`: one pipeline refreshes the TTL with `EXPIRE`, which does not create a missing key, so it does not overwrite a concurrent `update()` or recreate a deleted session; when `EXPIRE` finds the key gone, it removes the index and owner entries it just added and returns `None`. With `max_sessions` set, the same pipeline sends the index `ZADD`. `None` for `max_sessions` skips the index. `enqueue_message` runs one `EVAL` script on `mcp:queue:{id}`: below 1,000 messages it runs `LPUSH` and `EXPIRE` and returns 1; otherwise it pushes nothing, returns 0, and the store logs the drop. A command the Redis ACL denies raises `MCPError(-32603)`; see [Redis ACL](operations.md#redis-acl). `create()` prunes expired index entries, counts the rest, and raises `MCPError(-32000, "Too many active sessions")` at the cap. The cap is soft: the count and the insert are not atomic, so concurrent creates can overshoot slightly. With `max_sessions` set (the default), or `max_sessions_per_caller` not `None`, the store sends sorted-set commands, so an ACL that blocks them needs both set to `None`; otherwise `create()`, `get()`, `update()`, and `delete()` raise `MCPError(-32603)` and every `initialize` fails. Keys and commands are listed in [Redis ACL](operations.md#redis-acl). With a per-caller limit, `get()` adds the session to its owner set, `update()` raises `MCPError(-32000)` at the limit (binding semantics: see [Session Ownership](sessions.md#session-ownership)), and `delete()` first makes an extra `GET` to find the owner and removes the owner entry before deleting the key (two extra round trips; a record whose owner cannot be read is still deleted). The per-caller limit is strict on standalone Redis (a binding never succeeds past it, though a concurrent binding can be refused even when it would have fit) and soft on Redis Cluster, where concurrent bindings can overshoot slightly.
+Requires `redis.asyncio` (install `redis` package). It is a reference implementation of the `SessionStore` guarantees. **Known limits:** the rolling-upgrade window described under `list_sessions()` and `find_subscribers()` below is a temporary exception to `check_list_sessions_has_live_sessions` and `check_find_subscribers_matches_exact_uri`. Keys, shown with the default `key_prefix`: `mcp:session:{id}`, `mcp:queue:{id}`, the sorted set `mcp:session-index` that scores each session id by its key's expiry time, one sorted set per subscribed URI at `mcp:session-subscribers:{sha256(uri)}`, and, when a per-caller limit applies, one sorted set per owner at `mcp:session-owner:{sha256(owner)}` (`mcp:session-owner:anonymous` for an anonymous caller). The index and subscriber sets are written whether or not `max_sessions` is set. `create()` and `update()` write with `SET key value EX ttl`. `get()` sends no `SET`: one pipeline refreshes the TTL with `EXPIRE`, which does not create a missing key, so it does not overwrite a concurrent `update()` or recreate a deleted session; when `EXPIRE` finds the key gone, it removes the index and owner entries it just added and returns `None`. `enqueue_message` runs one `EVAL` script on `mcp:queue:{id}`: below 1,000 messages it runs `LPUSH` and `EXPIRE` and returns 1; otherwise it pushes nothing, returns 0, and the store logs the drop. `dequeue_messages` returns `[]` and deletes the queue once the session key is gone. A command the Redis ACL denies raises `MCPError(-32603)`; see [Redis ACL](operations.md#redis-acl). `create()` prunes index entries past a 60 second grace window and, with `max_sessions` set, counts the unexpired entries and raises `MCPError(-32000, "Too many active sessions")` at the cap. The cap is soft: the count and the insert are not atomic, so concurrent creates can overshoot slightly. The store always sends `ZADD`, `ZRANGEBYSCORE`, `ZREM`, and `ZREMRANGEBYSCORE`, plus `ZCOUNT` only with `max_sessions` set and `ZCARD` only with a per-caller limit; allow all six in the ACL whatever the limits. Keys and commands are listed in [Redis ACL](operations.md#redis-acl). With a per-caller limit, `get()` adds the session to its owner set, `update()` raises `MCPError(-32000)` at the limit (binding semantics: see [Session Ownership](sessions.md#session-ownership)), and `delete()` always reads the session first to find its subscribed URIs and, with a per-caller limit, its owner; then deletes the session and queue keys and removes the owner, URI-set and session-index entries in one pipeline (one `MULTI`/`EXEC` transaction on standalone Redis), so a failure leaves the session and its entries together. A record whose owner cannot be read is still deleted. The per-caller limit is strict on standalone Redis (a binding never succeeds past it, though a concurrent binding can be refused even when it would have fit) and soft on Redis Cluster, where concurrent bindings can overshoot slightly.
 
 ### RedisSessionStore.list_sessions() / find_subscribers()
 
@@ -1516,7 +1583,7 @@ async RedisSessionStore.list_sessions() -> list[str]
 async RedisSessionStore.find_subscribers(uri: str) -> list[str]
 ```
 
-`list_sessions()` enumerates the `mcp:session:*` namespace via non-blocking `SCAN` (not `KEYS`) and returns every matched id; Redis TTL-based expiration means only unexpired keys exist, so no live/expired filtering is needed. `find_subscribers(uri)` scans the same namespace, fetches and deserializes each session, and returns the ids whose `subscriptions` set contains `uri` — an O(n) operation over the live session count. Both raise `MCPError(-32603)` on Redis errors. Sessions created by `subscriptions/listen` streams appear in this list too; distinguish them by `protocol_version` (`2026-07-28`).
+`list_sessions()` reads the candidate ids from `{prefix}session-index` with `ZRANGEBYSCORE` and returns only those whose session key still exists, so it never scans the keyspace. `find_subscribers(uri)` reads the candidates from the URI's subscriber set and returns only the ids whose session key still exists and whose record lists `uri`. The sets are supersets checked against the records, so an expired or deleted session is never returned. Workers on 0.9.0 and earlier never write the subscriber sets, and write the session index only when `max_sessions` is set (the default; 0.5.0 and earlier never). During a rolling upgrade, `find_subscribers()` can omit a session whose subscriptions only old workers changed, and `list_sessions()` can omit a session that only old workers running with `max_sessions=None` created or refreshed. Both last until an upgraded worker's `get()` or `update()` of that session, at most one session TTL after the last old worker stops. Both raise `MCPError(-32603)` on Redis errors. Sessions created by `subscriptions/listen` streams appear in this list too; distinguish them by `protocol_version` (`2026-07-28`).
 
 ## ResourceTemplate
 

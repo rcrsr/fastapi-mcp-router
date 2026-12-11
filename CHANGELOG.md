@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Store contract suite:** `SessionStoreHarness`, `SESSION_STORE_CHECKS`, `TaskStoreHarness`, and `TASK_STORE_CHECKS` are importable from `fastapi_mcp_router`. A custom `SessionStore` or `TaskStore` author runs the checks against their subclass to verify the guarantees stated in the base class docstrings. See [Testing](docs/testing.md). ([#126](https://github.com/rcrsr/fastapi-mcp-router/pull/126))
+- **`SessionStore.wait_for_messages()`:** A non-abstract method that dequeues queued messages for a session, waiting up to a timeout when the queue is empty. The default polls `dequeue_messages()`, so existing custom stores keep working; override it to block on the backend. The SSE and `subscriptions/listen` streams use it. ([#126](https://github.com/rcrsr/fastapi-mcp-router/pull/126))
+- **`key_prefix`:** `RedisSessionStore` and `RedisTaskStore` take `key_prefix` (default `mcp:`), the start of every key name, so apps and environments sharing one Redis database stay apart. Prefixes that share a Redis database must not be prefixes of one another. A prefix must be a non-empty string without whitespace, a backslash, or any of `*?[]`, or the constructor raises `ValueError`. See [Redis ACL](docs/operations.md#redis-acl). ([#126](https://github.com/rcrsr/fastapi-mcp-router/pull/126))
+
+### Changed
+
+- **BREAKING: Redis session store sends sorted-set commands always:** `RedisSessionStore` always writes the session index and a per-URI subscriber set, so `ZADD`, `ZRANGEBYSCORE`, `ZREM`, and `ZREMRANGEBYSCORE` are always sent, `ZCOUNT` only with `max_sessions` set, and `ZCARD` only with a per-caller limit. The always-sent four are sent even when `max_sessions` and `max_sessions_per_caller` are `None`. It always writes `{prefix}session-index` beside the new key pattern `{prefix}session-subscribers:*`, sends `EXISTS`, and no longer runs `SCAN` or `MGET`. Migration: before upgrading, allow the patterns `{prefix}session-index` and `{prefix}session-subscribers:*` and the commands `EXISTS` and the sorted-set commands in the Redis ACL. An ACL that relied on `max_sessions=None` to avoid sorted-set commands now fails with `-32603`. See [Redis ACL](docs/operations.md#redis-acl). ([#126](https://github.com/rcrsr/fastapi-mcp-router/pull/126))
+- **BREAKING: `RedisSessionStore` is no longer in `session_store`:** The class moved to its own module, so `fastapi_mcp_router.session_store.RedisSessionStore` no longer exists. Migration: `from fastapi_mcp_router import RedisSessionStore`. No shim. ([#126](https://github.com/rcrsr/fastapi-mcp-router/pull/126))
+- **Session index expires:** The `{prefix}session-index` sorted set now expires with the sessions it lists instead of living until deleted. ([#126](https://github.com/rcrsr/fastapi-mcp-router/pull/126))
+- **Rolling-upgrade window:** Workers on 0.9.0 and earlier never write the subscriber sets, and write the session index only when `max_sessions` is set (the default; 0.5.0 and earlier never). During a rolling upgrade, `find_subscribers()` can omit a session whose subscriptions only old workers changed, and `list_sessions()` can omit a session that only old workers running with `max_sessions=None` created or refreshed. Both last until an upgraded worker's `get()` or `update()` of that session, at most one session TTL after the last old worker stops. A broadcast or resource update can miss that session during the window. See [Operations](docs/operations.md). ([#126](https://github.com/rcrsr/fastapi-mcp-router/pull/126))
+- **BREAKING: Guarantees in the base classes:** The `SessionStore` and `TaskStore` docstrings state the guarantees a store must keep, and the contract suite checks them. Migration: run `SESSION_STORE_CHECKS` and `TASK_STORE_CHECKS` against your custom store; a store whose `get()` or `update()` can suspend between the read and the write must override both with an atomic step; the defaults keep the guarantee only when `get()` and `update()` never suspend between the read and the write; `wait_for_messages()` must not return early. See [Stability](docs/stability.md). ([#126](https://github.com/rcrsr/fastapi-mcp-router/pull/126))
+
+### Fixed
+
+- **Queued messages of an ended session:** both stores' `dequeue_messages()` return `[]` once a session is deleted or expired, and a message `enqueue_message()` pushes for an absent or expired session is never returned by a later read. Before, `InMemorySessionStore` queued to an expired session until swept, and `RedisSessionStore` returned a queue that outlived its session or was pushed for an absent id. ([#126](https://github.com/rcrsr/fastapi-mcp-router/pull/126))
+- **Store errors on streams:** A `subscriptions/listen` stream whose store raises something other than `MCPError` now ends with a `-32603` "Internal error" frame instead of dropping, and an SSE stream retries such an error on the next tick instead of ending, until five consecutive failures end it with an `event: error` frame. ([#126](https://github.com/rcrsr/fastapi-mcp-router/pull/126))
+
 ## [0.9.0] - 2026-12-09
 
 ### Added
