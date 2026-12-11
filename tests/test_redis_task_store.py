@@ -353,7 +353,7 @@ async def test_two_key_prefixes_on_one_redis_have_separate_caps_and_eviction(ser
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("bad", ["", " ", "a b", "\t", "a*", "a?", "a[", "a]", None, 1])
+@pytest.mark.parametrize("bad", ["", " ", "a b", "\t", "a*", "a?", "a[", "a]", "a\\b", None, 1])
 def test_init_rejects_invalid_key_prefix(bad: object) -> None:
     with pytest.raises(ValueError, match=r"RedisTaskStore\.key_prefix must be"):
         RedisTaskStore(fakeredis.FakeAsyncRedis(), key_prefix=bad)  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]

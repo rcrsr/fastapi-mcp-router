@@ -7,6 +7,7 @@ database is flushed before and after every test, so point REDIS_URL at a dedicat
 import asyncio
 import hashlib
 import os
+import re
 import time
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
@@ -251,7 +252,9 @@ async def test_session_reads_and_writes_issue_no_scan_or_mget(client: aioredis.R
     assert recording.commands
     assert not {"scan", "scan_iter", "keys", "mget"} & set(recording.commands)
     assert recording.scripts
-    assert not any(word in script.upper() for script in recording.scripts for word in ("'SCAN'", "'KEYS'", "'MGET'"))
+    assert not any(
+        re.search(r"""call\(\s*['"](scan|keys|mget)['"]""", script, re.IGNORECASE) for script in recording.scripts
+    )
 
 
 @pytest.mark.asyncio
@@ -300,6 +303,77 @@ async def test_session_get_backfills_index_for_raw_written_record(client: aiored
 
     assert await store.list_sessions() == [session.session_id]
     assert await store.find_subscribers("file:///a") == [session.session_id]
+
+
+@pytest.mark.asyncio
+async def test_session_stores_with_different_prefixes_on_one_database_stay_separate(client: aioredis.Redis) -> None:
+    store_a = RedisSessionStore(
+        client, key_prefix="tenant-a:", max_sessions=2, max_sessions_per_caller=1, ttl_seconds=100
+    )
+    store_b = RedisSessionStore(
+        client, key_prefix="tenant-b:", max_sessions=2, max_sessions_per_caller=1, ttl_seconds=100
+    )
+    first_a = await store_a.create("2025-11-25", {}, {})
+    first_a.owner = "alice"
+    await store_a.update(first_a)
+    await store_a.create("2025-11-25", {}, {})
+
+    # Store A is at both caps; store B, on the same database, still has room and its own counts.
+    first_b = await store_b.create("2025-11-25", {}, {})
+    first_b.owner = "alice"
+    await store_b.update(first_b)
+    second_b = await store_b.create("2025-11-25", {}, {})
+    second_b.owner = "alice"
+    with pytest.raises(MCPError) as per_caller:
+        await store_b.update(second_b)
+
+    assert per_caller.value.code == -32000
+    assert await store_a.get(first_b.session_id) is None
+    assert await store_b.get(first_a.session_id) is None
+    assert first_a.session_id in await store_a.list_sessions()
+    assert first_b.session_id not in await store_a.list_sessions()
+    assert await store_b.list_sessions() == [first_b.session_id]
+
+    with pytest.raises(MCPError) as at_cap:
+        await store_a.create("2025-11-25", {}, {})
+    assert at_cap.value.code == -32000
+
+    await store_a.delete(first_a.session_id)
+    assert await store_b.get(first_b.session_id) is not None
+    assert await store_b.list_sessions() == [first_b.session_id]
+
+
+@pytest.mark.asyncio
+async def test_task_stores_with_different_prefixes_on_one_database_stay_separate(client: aioredis.Redis) -> None:
+    store_a = RedisTaskStore(client, key_prefix="tenant-a:")
+    store_b = RedisTaskStore(client, key_prefix="tenant-b:")
+    assert await store_a.create(make_record("a1"), max_active=1) is True
+
+    # Store A's per-owner cap and ids do not bleed into store B.
+    assert await store_a.create(make_record("a2"), max_active=1) is False
+    assert await store_b.create(make_record("b1"), max_active=1) is True
+    assert await store_b.get("a1") is None
+    assert await store_a.get("b1") is None
+    assert await store_b.create(make_record("a1"), max_active=1) is False
+    assert await store_b.create(make_record("a1", owner="bob"), max_active=1) is True
+
+    # Retention: store A evicts its oldest finished record without touching store B's.
+    for task_id in ("f1", "f2"):
+        await store_a.create(make_record(task_id, owner="carol"), max_active=1)
+        current = await store_a.get(task_id)
+        assert current is not None
+        await store_a.update(replace(current, status="completed"))
+    for task_id in ("g1", "g2"):
+        await store_b.create(make_record(task_id, owner="carol"), max_active=1)
+        current = await store_b.get(task_id)
+        assert current is not None
+        await store_b.update(replace(current, status="completed"))
+    assert await store_a.create(make_record("f3", owner="carol"), max_active=1) is True
+
+    assert await store_a.get("f1") is None
+    assert await store_a.get("f2") is not None
+    assert await store_b.get("g1") is not None
+    assert await store_b.get("g2") is not None
 
 
 @pytest.mark.asyncio

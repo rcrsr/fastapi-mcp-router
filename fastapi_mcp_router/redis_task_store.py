@@ -9,7 +9,7 @@ from dataclasses import replace
 from typing import Final, Protocol, cast, get_args
 
 from fastapi_mcp_router.exceptions import TaskExistsError
-from fastapi_mcp_router.redis_session_store import _text, _validate_key_prefix
+from fastapi_mcp_router.redis_keys import _text, _validate_key_prefix
 from fastapi_mcp_router.tasks import TaskRecord, TaskStatus, TaskStore
 
 try:
@@ -243,8 +243,10 @@ class RedisTaskStore(TaskStore):
         Args:
             redis_client: A ``redis.asyncio.Redis`` instance (already connected); either
                 ``decode_responses`` setting works.
-            key_prefix: Prefix of every key the store writes. Must be a non-empty str
-                with no whitespace and none of ``*?[]``.
+            key_prefix: Prefix of every key the store writes. Prefixes that share a Redis
+                database must not be prefixes of one another (``mcp:`` and ``mcp:task:``
+                alias). Must be a non-empty str with no whitespace, backslash, or any of
+                ``*?[]``.
 
         Raises:
             RuntimeError: If redis.asyncio is not installed.

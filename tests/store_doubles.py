@@ -168,13 +168,17 @@ class PushSessionStore(InMemorySessionStore):
 
     def __init__(self) -> None:
         super().__init__()
-        self.wake = asyncio.Event()
+        self._wakes: dict[str, asyncio.Event] = {}
         self.waits = 0
         self.dequeues = 0
 
+    def wake(self, session_id: str) -> asyncio.Event:
+        """Return the wake event of ``session_id``, creating it on first use."""
+        return self._wakes.setdefault(session_id, asyncio.Event())
+
     async def enqueue_message(self, session_id: str, message: dict) -> None:
         await super().enqueue_message(session_id, message)
-        self.wake.set()
+        self.wake(session_id).set()
 
     async def dequeue_messages(self, session_id: str) -> list[dict]:
         self.dequeues += 1
@@ -185,9 +189,10 @@ class PushSessionStore(InMemorySessionStore):
         queued = await super().dequeue_messages(session_id)
         if queued:
             return queued
-        self.wake.clear()
+        wake = self.wake(session_id)
+        wake.clear()
         with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(self.wake.wait(), timeout)
+            await asyncio.wait_for(wake.wait(), timeout)
         return await super().dequeue_messages(session_id)
 
 

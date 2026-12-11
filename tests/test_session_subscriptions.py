@@ -299,22 +299,42 @@ async def test_remove_subscription_redis_concurrent_with_subscribe_keeps_other_u
 async def test_remove_subscription_redis_concurrent_with_subscribe_loses_new_uri_without_compare_and_set(
     redis_store: RedisSessionStore,
 ):
+    """Harness control: with the compare-and-set replaced by a plain write, a forced lost update shows.
+
+    This validates the interleaving harness, not the production compare-and-set. Events fix the order
+    on every Python version: both callers read the old record before either writes, the subscribe
+    writes first, and the unsubscribe overwrites it, so the new URI is lost.
+    """
+    remover_read = asyncio.Event()
+    adder_wrote = asyncio.Event()
+
     async def plain_set(self: RedisSessionStore, session_id: str, raw: str, record: dict) -> bool:
+        is_add = "file:///new" in record["subscriptions"]
+        if is_add:
+            await remover_read.wait()
+        else:
+            remover_read.set()
+            await adder_wrote.wait()
         await self._redis.set(self._session_key(session_id), json.dumps(record))  # ty: ignore[missing-attribute]
+        if is_add:
+            adder_wrote.set()
         return True
 
     session = await redis_store.create("2025-11-25", {}, {})
     await redis_store.add_subscription(session.session_id, "file:///old", 100)
 
     with patch.object(RedisSessionStore, "_swap_record", plain_set):
-        await asyncio.gather(
-            redis_store.remove_subscription(session.session_id, "file:///old"),
-            redis_store.add_subscription(session.session_id, "file:///new", 100),
+        await asyncio.wait_for(
+            asyncio.gather(
+                redis_store.remove_subscription(session.session_id, "file:///old"),
+                redis_store.add_subscription(session.session_id, "file:///new", 100),
+            ),
+            timeout=5,
         )
 
     stored = await redis_store.peek(session.session_id)
     assert stored is not None
-    assert stored.subscriptions != {"file:///new"}
+    assert stored.subscriptions == set()
 
 
 @pytest.mark.unit

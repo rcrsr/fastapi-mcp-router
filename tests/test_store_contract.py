@@ -130,8 +130,8 @@ class _LeakyReservationTaskStore(InMemoryTaskStore):
         return stored
 
 
-# Each mutant fails the check it is keyed by; some also break other guarantees. Only the mutants in
-# test_run_task_store_checks_pass_on_mutant_except_its_own are shown to break that guarantee alone.
+# Each mutant fails the check it is keyed by; some also break other guarantees. Nothing asserts that a
+# mutant fails only its own check, so the failure test accepts any assertion message.
 _MUTANTS: dict[str, Callable[[], TaskStore]] = {
     "check_create_round_trips_every_field": _LossyCreateTaskStore,
     "check_live_duplicate_id_raises": _DuplicateAcceptingTaskStore,
@@ -409,8 +409,8 @@ class _LostRemoveSessionStore(_CopyingSessionStore):
     remove_subscription = SessionStore.remove_subscription
 
 
-# Each mutant fails the check it is keyed by; some also break other guarantees. Only the mutants in
-# test_run_task_store_checks_pass_on_mutant_except_its_own are shown to break that guarantee alone.
+# Each mutant fails the check it is keyed by; some also break other guarantees. Nothing asserts that a
+# mutant fails only its own check, so the failure test accepts any assertion message.
 _SESSION_MUTANTS: dict[str, Callable[[], SessionStore]] = {
     "check_create_returns_fresh_readable_session": _LossyCreateSessionStore,
     "check_update_persists_every_field": _OwnerDroppingSessionStore,

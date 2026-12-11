@@ -512,3 +512,21 @@ def test_reexport_redis_session_store_is_identical_across_modules() -> None:
     owner = redis_session_store_module.RedisSessionStore
     assert session_module.RedisSessionStore is owner
     assert fastapi_mcp_router.RedisSessionStore is owner
+
+
+@pytest.mark.asyncio
+@pytest.mark.unit
+async def test_wait_for_messages_returns_message_arriving_in_final_window() -> None:
+    """A message enqueued during the last (only) sleep window is returned, not dropped."""
+    store = _make_store()
+    session = await _create_session(store)
+
+    async def enqueue_midway() -> None:
+        await asyncio.sleep(0.05)
+        await store.enqueue_message(session.session_id, {"method": "late"})
+
+    enqueuer = asyncio.create_task(enqueue_midway())
+    messages = await store.wait_for_messages(session.session_id, 0.1)
+    await enqueuer
+
+    assert messages == [{"method": "late"}]

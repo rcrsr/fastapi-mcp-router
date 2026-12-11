@@ -40,7 +40,7 @@ from fastapi_mcp_router import (
     create_mcp_router,
 )
 from fastapi_mcp_router.exceptions import MCPError
-from fastapi_mcp_router.runtime_sse import _EventFeed, _StoreFeed
+from fastapi_mcp_router.runtime_sse import _EventFeed, _refresh_session, _StoreFeed
 from fastapi_mcp_router.session_store import Session
 from fastapi_mcp_router.streams import _CleanupStreamingResponse
 from fastapi_mcp_router.telemetry import log_tag
@@ -610,7 +610,7 @@ async def test_store_stream_idle_subscriber_still_delivers_later_event(monkeypat
 
 
 # ---------------------------------------------------------------------------
-# Resilience: non-MCPError from dequeue_messages yields event: error payload
+# Resilience: non-MCPError from dequeue_messages is logged and retried; five in a row end the stream
 # ---------------------------------------------------------------------------
 
 
@@ -1452,3 +1452,83 @@ async def test_store_stream_delivers_taken_messages_before_server_shutdown(monke
     assert "notifications/taken" in body, body
     assert body.index("notifications/taken") < body.index(": server-shutdown"), body
     assert "id: 1\nevent: message" in body
+
+
+class _AlwaysFailingWaitStore(InMemorySessionStore):
+    """Store whose wait and get always raise."""
+
+    async def wait_for_messages(self, session_id: str, timeout: float) -> list[dict]:
+        raise ConnectionError("down")
+
+    async def get(self, session_id: str) -> Session | None:
+        raise ConnectionError("down")
+
+
+@pytest.mark.asyncio
+@pytest.mark.unit
+async def test_store_feed_raises_after_consecutive_wait_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A transient wait failure is retried; the failure that reaches the cap is raised."""
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_MAX_STORE_FAILURES", 3)
+    feed = _StoreFeed(_AlwaysFailingWaitStore(), "sid", _EventFeed(None))
+
+    assert await feed.next_tick(0.01) == (None, [])
+    assert await feed.next_tick(0.01) == (None, [])
+    with pytest.raises(ConnectionError):
+        await feed.next_tick(0.01)
+    await feed.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.unit
+async def test_store_feed_resets_failure_count_on_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A successful wait clears the consecutive-failure count."""
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_MAX_STORE_FAILURES", 2)
+    store = _AlwaysFailingWaitStore()
+    feed = _StoreFeed(store, "sid", _EventFeed(None))
+    await feed.next_tick(0.01)
+    assert feed.failures == 1
+    monkeypatch.setattr(_AlwaysFailingWaitStore, "wait_for_messages", InMemorySessionStore.wait_for_messages)
+    await feed.next_tick(0.01)
+
+    assert feed.failures == 0
+    await feed.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.unit
+async def test_refresh_session_raises_after_consecutive_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With a counter, the refresh failure that reaches the cap is raised; without one it retries forever."""
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_MAX_STORE_FAILURES", 2)
+    store = _AlwaysFailingWaitStore()
+    failures = [0]
+
+    assert await _refresh_session(store, "sid", failures) is True
+    with pytest.raises(ConnectionError):
+        await _refresh_session(store, "sid", failures)
+    assert await _refresh_session(store, "sid") is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_sse_stream_ends_with_error_event_after_persistent_store_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A store that keeps failing ends the SSE stream with the error event."""
+    app, _store = _build_store_app()
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        session_id = await _init_store_session(client)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_POLL_SECONDS", 0.01)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_MAX_STORE_FAILURES", 3)
+
+    async def failing_dequeue(self: InMemorySessionStore, sid: str) -> list[dict]:
+        raise RuntimeError("store down")
+
+    with patch.object(InMemorySessionStore, "dequeue_messages", failing_dequeue):
+        capture = await _run_sse_capture(
+            app,
+            headers={"Authorization": "Bearer test-token", "Mcp-Session-Id": session_id},
+            settle_seconds=1.0,
+        )
+
+    assert "event: error" in "".join(capture.chunks)

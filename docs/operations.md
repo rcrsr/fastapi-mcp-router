@@ -93,7 +93,13 @@ It sends `EVAL` and `HGETALL` itself, and the update script also runs `HGETALL`.
 
 The Lua scripts read and delete keys that are not declared in `KEYS`: `create` reads and deletes other `{prefix}task:*` records when it purges expired records and evicts finished ones. The Redis user therefore needs read, write, and delete on all three key patterns (`{prefix}task:*`, `{prefix}task-owner:*`, `{prefix}task-finished:*`), not only the keys of one task.
 
-Both stores take `key_prefix` (default `mcp:`), the start of every key name. Stores with different prefixes on one Redis share no keys, caps, or retention, so give each app or environment that shares a Redis database its own prefix and match it in the ACL key patterns. A prefix must be a non-empty string without whitespace or any of `*?[]`, or the constructor raises `ValueError`. Changing `key_prefix` on a live deployment abandons the existing sessions and tasks, which are unreachable under the new prefix until they expire.
+Both stores take `key_prefix` (default `mcp:`), the start of every key name. Stores with different prefixes on one Redis share no keys, caps, or retention, so give each app or environment that shares a Redis database its own prefix and match it in the ACL key patterns. Prefixes that share a Redis database must not be prefixes of one another: keys are `{key_prefix}session:{id}` with a client-supplied id, so `mcp:` and `mcp:session:` can alias. A prefix must be a non-empty string without whitespace, a backslash, or any of `*?[]`, or the constructor raises `ValueError`. Changing `key_prefix` on a live deployment abandons the existing sessions and tasks, which are unreachable under the new prefix until they expire.
+
+Example: with `key_prefix="billing:mcp:"` on a Redis shared with other apps, this user can reach only that app's keys and only the commands both stores send or run in their scripts:
+
+```text
+ACL SETUSER billing-mcp on >change-me ~billing:mcp:* +get +set +expire +pexpire +del +exists +lrange +llen +lpush +lpop +lrem +rpush +zadd +zcard +zcount +zrangebyscore +zrevrange +zrem +zremrangebyscore +hget +hmget +hset +hgetall +multi +exec +eval
+```
 
 `RedisTaskStore` stores JSON: `NaN` and infinity in a task `result` or `error` raise `ValueError` from `update`, unlike `InMemoryTaskStore`. With `max_per_caller=None` nothing bounds retention except the TTL, and each `create` purges all of the owner's expired records in one uncapped script run, so its cost grows with the number of expired records the owner still holds. The purge is not capped because the cap accounting relies on it being complete.
 

@@ -10,7 +10,7 @@ Covers:
 
 import logging
 from typing import ClassVar
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import httpx2
 import pytest
@@ -382,7 +382,6 @@ def test_handler_bounds_levels_at_default_without_store_cap() -> None:
     """A store without max_sessions, or with None, bounds levels at 10,000."""
     store = InMemorySessionStore(max_sessions=None)
     bare_store = MagicMock(spec=SessionStore)
-    bare_store.wait_for_messages = AsyncMock(return_value=[])
     assert not hasattr(bare_store, "max_sessions")
     bare = MCPLoggingHandler(bare_store)
 

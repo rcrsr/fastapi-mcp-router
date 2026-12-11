@@ -18,6 +18,7 @@ from enum import Enum
 from typing import Protocol, runtime_checkable
 
 from fastapi_mcp_router.exceptions import MCPError
+from fastapi_mcp_router.redis_keys import _text, _validate_key_prefix
 from fastapi_mcp_router.session_store import (
     _DEFAULT_MAX_SESSIONS,
     _QUEUE_MAX,
@@ -93,29 +94,8 @@ _SUBSCRIPTION_CAS_BACKOFF_STEP_SECONDS = 0.001
 _SUBSCRIPTION_CAS_BACKOFF_MAX_SECONDS = 0.01
 # Index members stay readable this long past their score, so a clock skew or a late refresh never hides a live session.
 _INDEX_GRACE_SECONDS = 60
-_KEY_PREFIX_FORBIDDEN = frozenset("*?[]")
-
-
-def _validate_key_prefix(class_name: str, key_prefix: object) -> str:
-    """Return ``key_prefix`` when it is a usable key namespace, else raise ``ValueError``.
-
-    Args:
-        class_name: Class whose argument is validated, used in the error message.
-        key_prefix: The candidate key prefix.
-
-    Returns:
-        The validated prefix.
-
-    Raises:
-        ValueError: If the prefix is empty, not a str, or contains whitespace or any of ``*?[]``.
-    """
-    if (
-        not isinstance(key_prefix, str)
-        or not key_prefix
-        or any(ch.isspace() or ch in _KEY_PREFIX_FORBIDDEN for ch in key_prefix)
-    ):
-        raise ValueError(f"{class_name}.key_prefix must be a non-empty str without whitespace or any of '*?[]'.")
-    return key_prefix
+# Candidates checked per pipeline round trip in list_sessions and find_subscribers.
+_CANDIDATE_CHUNK_SIZE = 500
 
 
 def _redis_error(operation: str, exc: BaseException) -> MCPError:
@@ -176,8 +156,17 @@ def _stored_subscriptions(raw: str | bytes) -> list[str]:
     return [uri for uri in uris if isinstance(uri, str)] if isinstance(uris, list) else []
 
 
-def _text(value: str | bytes) -> str:
-    return value if isinstance(value, str) else value.decode()
+def _stored_record_subscriptions(session_id: str, raw: str | bytes) -> list[str]:
+    """Return a candidate record's subscriptions, or [] with a warning when it is unreadable."""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        data = None
+    uris = data.get("subscriptions", []) if isinstance(data, dict) else None
+    if isinstance(uris, list) and all(isinstance(uri, str) for uri in uris):
+        return uris
+    logger.warning("Skipping unreadable session record for %s", log_tag(session_id))
+    return []
 
 
 class RedisSessionStore(SessionStore):
@@ -282,8 +271,9 @@ class RedisSessionStore(SessionStore):
                 max(1, max_sessions // 10), or None when max_sessions is None; pass None
                 for unlimited.
             key_prefix: Prefix of every key the store writes; stores with different
-                prefixes on one Redis share nothing. Must be a non-empty str with no
-                whitespace and none of ``*?[]``.
+                prefixes on one Redis share nothing, provided no prefix is a prefix of
+                another (``mcp:`` and ``mcp:session:`` alias). Must be a non-empty str
+                with no whitespace, backslash, or any of ``*?[]``.
 
         Raises:
             RuntimeError: If redis.asyncio is not installed.
@@ -322,9 +312,18 @@ class RedisSessionStore(SessionStore):
     def _index_session(
         self, pipe: _AsyncRedisPipeline, session_id: str, uris: Iterable[str], expires_at: float
     ) -> None:
-        """Queue adds of the session to the session index and each URI set, refreshing their key expiry."""
+        """Queue adds of the session to the session index and each URI set, refreshing their key expiry.
+
+        Each URI set also drops members scored before the grace window, so a rarely-notified URI
+        does not accumulate sessions that expired without a delete.
+        """
         key_ttl = self.ttl_seconds + _INDEX_GRACE_SECONDS
-        for key in (self._index_key(), *(self._subscriber_key(uri) for uri in uris)):
+        stale_before = time.time() - _INDEX_GRACE_SECONDS
+        pipe.zadd(self._index_key(), {session_id: expires_at})
+        pipe.expire(self._index_key(), key_ttl)
+        for uri in uris:
+            key = self._subscriber_key(uri)
+            pipe.zremrangebyscore(key, "-inf", stale_before)
             pipe.zadd(key, {session_id: expires_at})
             pipe.expire(key, key_ttl)
 
@@ -592,9 +591,17 @@ class RedisSessionStore(SessionStore):
         raw = await self._redis.get(self._session_key(session_id))
         if raw is None:
             return
-        record = json.loads(raw if isinstance(raw, str) else raw.decode())
-        if removed_uri in record.get("subscriptions", []):
+        if removed_uri in _stored_subscriptions(raw):
             await self._add_uri_entry(session_id, removed_uri)
+            return
+        pipe = self._redis.pipeline()
+        pipe.zadd(self._index_key(), {session_id: time.time() + self.ttl_seconds})
+        pipe.exists(self._session_key(session_id))
+        results = await pipe.execute()
+        if not results[-1]:
+            cleanup = self._redis.pipeline()
+            self._unindex_session(cleanup, session_id, ())
+            await cleanup.execute()
 
     async def _edit_subscriptions(
         self,
@@ -692,7 +699,8 @@ class RedisSessionStore(SessionStore):
         """Remove a resource URI atomically, keeping concurrent subscription changes.
 
         Removes the URI entry after the write applies, then re-reads the record and restores the
-        entry if a concurrent ``add_subscription`` of the same URI has listed it.
+        entry if a concurrent ``add_subscription`` of the same URI has listed it. Also refreshes
+        the session-index score, matching the key TTL the write renews.
 
         Args:
             session_id: UUID4 string identifying the session.
@@ -717,10 +725,11 @@ class RedisSessionStore(SessionStore):
     async def delete(self, session_id: str) -> None:
         """Remove a session, its message queue and its index entries from Redis.
 
-        Reads the session once to find its owner and subscribed URIs, and removes the
-        owner and URI-set entries before deleting the key, so a failure leaves the
-        session intact for a retry. An absent session, or a record whose owner cannot
-        be read, skips those steps and is still deleted.
+        Reads the session once to find its owner and subscribed URIs, then deletes the session
+        and queue keys and removes the owner, URI-set and session-index entries in one pipeline
+        (one MULTI/EXEC transaction on standalone Redis), so a failure leaves the session
+        and its entries together and a retry finishes the delete. An absent session, or a record
+        whose owner cannot be read, skips the owner and URI entries and is still deleted.
 
         Args:
             session_id: UUID4 string identifying the session to delete.
@@ -730,36 +739,29 @@ class RedisSessionStore(SessionStore):
         """
         try:
             raw = await self._redis.get(self._session_key(session_id))
+            pipe = self._redis.pipeline()
+            pipe.delete(self._session_key(session_id), self._queue_key(session_id))
             if raw is not None:
                 owner = _stored_owner(raw) if self.max_sessions_per_caller is not None else _UNSET
                 if owner is not _UNSET:
-                    await self._redis.zrem(self._owner_key(owner), session_id)
-                uris = _stored_subscriptions(raw)
-                if uris:
-                    pipe = self._redis.pipeline()
-                    for uri in uris:
-                        pipe.zrem(self._subscriber_key(uri), session_id)
-                    await pipe.execute()
-            await self._redis.delete(
-                self._session_key(session_id),
-                self._queue_key(session_id),
-            )
-            await self._redis.zrem(self._index_key(), session_id)
+                    pipe.zrem(self._owner_key(owner), session_id)
+                for uri in _stored_subscriptions(raw):
+                    pipe.zrem(self._subscriber_key(uri), session_id)
+            pipe.zrem(self._index_key(), session_id)
+            await pipe.execute()
         except Exception as e:
             raise _redis_error("deleting session", e) from e
 
     async def enqueue_message(self, session_id: str, message: dict) -> None:
         """Append a message to the session's Redis list queue, dropping if full.
 
-        Silently drops the message when the queue already holds 1000 messages.
+        Silently drops the message when the queue already holds 1000 messages. A push to
+        an absent session lands in a queue no read returns, because dequeue_messages checks
+        the session first, and that queue expires after ``ttl_seconds``.
 
         Args:
             session_id: UUID4 string identifying the target session.
             message: JSON-RPC notification dict to enqueue.
-
-        A push to an absent session lands in a queue no read returns, because
-        dequeue_messages checks the session first, and that queue expires after
-        ``ttl_seconds``.
 
         Raises:
             MCPError: -32603 if the Redis operation fails.
@@ -844,11 +846,15 @@ class RedisSessionStore(SessionStore):
             candidates = await self._live_candidates(self._index_key())
             if not candidates:
                 return []
-            pipe = self._redis.pipeline()
-            for session_id in candidates:
-                pipe.exists(self._session_key(session_id))
-            present = await pipe.execute()
-            return [session_id for session_id, found in zip(candidates, present, strict=True) if found]
+            live: list[str] = []
+            for start in range(0, len(candidates), _CANDIDATE_CHUNK_SIZE):
+                chunk = candidates[start : start + _CANDIDATE_CHUNK_SIZE]
+                pipe = self._redis.pipeline()
+                for session_id in chunk:
+                    pipe.exists(self._session_key(session_id))
+                present = await pipe.execute()
+                live.extend(session_id for session_id, found in zip(chunk, present, strict=True) if found)
+            return live
         except Exception as e:
             raise _redis_error("listing sessions", e) from e
 
@@ -860,7 +866,8 @@ class RedisSessionStore(SessionStore):
         lists ``uri``. Candidates whose record is gone are removed from the set. A
         candidate whose record no longer lists ``uri`` is skipped but left in place,
         because an in-flight ``add_subscription`` indexes before it writes the record.
-        Members scored before the grace window are pruned from the set on every call.
+        Members scored before the grace window are pruned from the set on every call. A candidate
+        whose record cannot be parsed is skipped with a warning.
 
         Args:
             uri: Resource URI to search subscriptions for.
@@ -869,7 +876,7 @@ class RedisSessionStore(SessionStore):
             List of session_id strings whose subscriptions set contains uri.
 
         Raises:
-            MCPError: -32603 if the Redis operation fails or a candidate's record is unreadable.
+            MCPError: -32603 if the Redis operation fails.
         """
         key = self._subscriber_key(uri)
         try:
@@ -877,17 +884,19 @@ class RedisSessionStore(SessionStore):
             candidates = await self._live_candidates(key)
             if not candidates:
                 return []
-            pipe = self._redis.pipeline()
-            for session_id in candidates:
-                pipe.get(self._session_key(session_id))
-            records = await pipe.execute()
             subscribers: list[str] = []
             vanished: list[str] = []
-            for session_id, raw in zip(candidates, records, strict=True):
-                if raw is None:
-                    vanished.append(session_id)
-                elif uri in self._deserialize(_text(raw)).subscriptions:  # ty: ignore[invalid-argument-type]
-                    subscribers.append(session_id)
+            for start in range(0, len(candidates), _CANDIDATE_CHUNK_SIZE):
+                chunk = candidates[start : start + _CANDIDATE_CHUNK_SIZE]
+                pipe = self._redis.pipeline()
+                for session_id in chunk:
+                    pipe.get(self._session_key(session_id))
+                records = await pipe.execute()
+                for session_id, raw in zip(chunk, records, strict=True):
+                    if raw is None:
+                        vanished.append(session_id)
+                    elif uri in _stored_record_subscriptions(session_id, raw):  # ty: ignore[invalid-argument-type]
+                        subscribers.append(session_id)
             if vanished:
                 await self._redis.zrem(key, *vanished)
             return subscribers

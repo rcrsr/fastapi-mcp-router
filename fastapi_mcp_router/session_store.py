@@ -194,6 +194,9 @@ class SessionStore(ABC):
     async def update(self, session: Session) -> None:
         """Persist changes to an existing session.
 
+        An update of a deleted or expired session writes it again; the stores do not refuse
+        it, and the contract checks do not cover it.
+
         Args:
             session: Session object with updated fields to persist.
 
@@ -265,7 +268,7 @@ class SessionStore(ABC):
                 messages = await self.dequeue_messages(session_id)
                 if messages:
                     return messages
-        return []
+        return await self.dequeue_messages(session_id)
 
     @abstractmethod
     async def list_sessions(self) -> list[str]:
@@ -455,9 +458,9 @@ class InMemorySessionStore(SessionStore):
     only: state is not shared between workers and is lost on restart. Use
     RedisSessionStore for production.
 
-    Expired sessions are removed lazily by get(). create() also sweeps every
-    expired session, at most once per ttl_seconds, so sessions that are never
-    read again do not accumulate. When the store is full (max_sessions,
+    Expired sessions are removed lazily by get(), peek(), enqueue_message() and
+    dequeue_messages(). create() also sweeps every expired session, at most once
+    per ttl_seconds, so sessions that are never read again do not accumulate. When the store is full (max_sessions,
     default 10000; None disables the cap), create() sweeps immediately regardless of the interval, then raises
     MCPError (-32000) if it is still full. Every live entry counts, including
     subscriptions/listen sessions.

@@ -32,6 +32,7 @@ from dataclasses import dataclass, replace
 from fastapi_mcp_router.exceptions import TaskExistsError
 from fastapi_mcp_router.session_store import _QUEUE_MAX, Session, SessionStore, SubscriptionResult
 from fastapi_mcp_router.tasks import TaskRecord, TaskStatus, TaskStore
+from fastapi_mcp_router.telemetry import log_tag
 
 logger = logging.getLogger(__name__)
 
@@ -135,7 +136,8 @@ async def check_live_duplicate_id_raises(harness: TaskStoreHarness) -> None:
     """
     store = await harness.make_store()
     original = _record(_fresh("task"), _fresh("owner"))
-    await store.create(original, None)
+    first = await store.create(original, None)
+    _require(first is True, "create of a new record stores it and returns True", first)
     try:
         outcome = await store.create(replace(original, status="failed"), None)
     except TaskExistsError:
@@ -201,7 +203,7 @@ async def _finish_stored(store: TaskStore, task_ids: list[str]) -> Exception | N
                 continue
             await _finish(store, task_id)
         except Exception as e:
-            logger.warning("could not finish anonymous record %s", task_id, exc_info=True)
+            logger.warning("could not finish anonymous record %s", log_tag(task_id), exc_info=True)
             first_error = first_error or e
     return first_error
 
@@ -272,7 +274,8 @@ async def check_expired_record_is_absent(harness: TaskStoreHarness) -> None:
     store = await harness.make_store()
     owner, task_id = _fresh("owner"), _fresh("task")
     short = _record(task_id, owner, expires_in=_SHORT_LIFE_SECONDS)
-    await store.create(short, 1)
+    created = await store.create(short, 1)
+    _require(created is True, "create of a new record stores it and returns True", created)
     await asyncio.sleep(_SHORT_LIFE_SECONDS + _EXPIRY_SLACK_SECONDS)
     got = await store.get(task_id)
     _require(got is None, "get returns None once expires_at has passed", got)

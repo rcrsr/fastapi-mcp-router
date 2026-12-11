@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Store contract suite:** `SessionStoreHarness`, `SESSION_STORE_CHECKS`, `TaskStoreHarness`, and `TASK_STORE_CHECKS` are importable from `fastapi_mcp_router`. A custom `SessionStore` or `TaskStore` author runs the checks against their subclass to verify the guarantees stated in the base class docstrings. See [Testing](docs/testing.md). ([#126](https://github.com/rcrsr/fastapi-mcp-router/pull/126))
 - **`SessionStore.wait_for_messages()`:** A non-abstract method that dequeues queued messages for a session, waiting up to a timeout when the queue is empty. The default polls `dequeue_messages()`, so existing custom stores keep working; override it to block on the backend. The SSE and `subscriptions/listen` streams use it. ([#126](https://github.com/rcrsr/fastapi-mcp-router/pull/126))
-- **`key_prefix`:** `RedisSessionStore` and `RedisTaskStore` take `key_prefix` (default `mcp:`), the start of every key name, so apps and environments sharing one Redis database stay apart. A prefix must be a non-empty string without whitespace or any of `*?[]`, or the constructor raises `ValueError`. See [Redis ACL](docs/operations.md#redis-acl). ([#126](https://github.com/rcrsr/fastapi-mcp-router/pull/126))
+- **`key_prefix`:** `RedisSessionStore` and `RedisTaskStore` take `key_prefix` (default `mcp:`), the start of every key name, so apps and environments sharing one Redis database stay apart. Prefixes that share a Redis database must not be prefixes of one another. A prefix must be a non-empty string without whitespace, a backslash, or any of `*?[]`, or the constructor raises `ValueError`. See [Redis ACL](docs/operations.md#redis-acl). ([#126](https://github.com/rcrsr/fastapi-mcp-router/pull/126))
 
 ### Changed
 
@@ -23,8 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Queued messages of an ended session:** both stores' `dequeue_messages()` return `[]` once a session is deleted or expired, and `enqueue_message()` to an absent or expired session drops the message. Before, `InMemorySessionStore` queued to an expired session until swept, and `RedisSessionStore` returned a queue that outlived its session or was pushed for an absent id. ([#126](https://github.com/rcrsr/fastapi-mcp-router/pull/126))
-- **Store errors on streams:** A `subscriptions/listen` stream whose store raises something other than `MCPError` now ends with a `-32603` "Internal error" frame instead of dropping, and an SSE stream retries such an error on the next tick instead of ending. ([#126](https://github.com/rcrsr/fastapi-mcp-router/pull/126))
+- **Queued messages of an ended session:** both stores' `dequeue_messages()` return `[]` once a session is deleted or expired, and a message `enqueue_message()` pushes for an absent or expired session is never returned by a later read. Before, `InMemorySessionStore` queued to an expired session until swept, and `RedisSessionStore` returned a queue that outlived its session or was pushed for an absent id. ([#126](https://github.com/rcrsr/fastapi-mcp-router/pull/126))
+- **Store errors on streams:** A `subscriptions/listen` stream whose store raises something other than `MCPError` now ends with a `-32603` "Internal error" frame instead of dropping, and an SSE stream retries such an error on the next tick instead of ending, until five consecutive failures end it with an `event: error` frame. ([#126](https://github.com/rcrsr/fastapi-mcp-router/pull/126))
 
 ## [0.9.0] - 2026-12-09
 
