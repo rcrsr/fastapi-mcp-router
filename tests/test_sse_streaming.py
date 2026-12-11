@@ -40,7 +40,13 @@ from fastapi_mcp_router import (
     create_mcp_router,
 )
 from fastapi_mcp_router.exceptions import MCPError
-from fastapi_mcp_router.runtime_sse import _EventFeed, _refresh_session, _StoreFeed
+from fastapi_mcp_router.runtime_sse import (
+    _EventFeed,
+    _keep_session_alive,
+    _refresh_session,
+    _StoreFailures,
+    _StoreFeed,
+)
 from fastapi_mcp_router.session_store import Session
 from fastapi_mcp_router.streams import _CleanupStreamingResponse
 from fastapi_mcp_router.telemetry import log_tag
@@ -617,6 +623,7 @@ async def test_store_stream_idle_subscriber_still_delivers_later_event(monkeypat
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_sse_stream_retries_non_mcp_error_from_store_without_an_error_event(
+    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A non-MCPError raised by the store is logged and retried; the stream sends no error event."""
@@ -624,6 +631,8 @@ async def test_sse_stream_retries_non_mcp_error_from_store_without_an_error_even
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _init_store_session(client)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_POLL_SECONDS", 0.1)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_MAX_STORE_FAILURES", 10_000)
     caplog.set_level(logging.WARNING, logger="fastapi_mcp_router.router")
 
     async def fatal_dequeue(self: InMemorySessionStore, sid: str) -> list[dict]:
@@ -638,7 +647,8 @@ async def test_sse_stream_retries_non_mcp_error_from_store_without_an_error_even
 
     assert capture.status_code == 200
     assert "event: error" not in "".join(capture.chunks)
-    assert any("wait_for_messages failed" in r.getMessage() and r.exc_info for r in caplog.records)
+    failures = [r for r in caplog.records if "wait_for_messages failed" in r.getMessage() and r.exc_info]
+    assert len(failures) >= 2
 
 
 # ---------------------------------------------------------------------------
@@ -1298,6 +1308,7 @@ async def test_store_stream_waits_about_once_per_tick_when_wait_returns_early(
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         session_id = await _init_store_session(client)
     monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_POLL_SECONDS", 0.05)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_MAX_STORE_FAILURES", 10_000)
     caplog.set_level(logging.WARNING, logger="fastapi_mcp_router.router")
 
     tick, settle = 0.05, 1.0
@@ -1307,9 +1318,8 @@ async def test_store_stream_waits_about_once_per_tick_when_wait_returns_early(
     )
     elapsed_ticks = (time.monotonic() - started) / tick
 
-    assert 1 <= store.waits <= elapsed_ticks + 3
+    assert elapsed_ticks // 2 <= store.waits <= elapsed_ticks + 3
     if error is not None:
-        assert store.waits >= 2
         failures = [
             r
             for r in caplog.records
@@ -1486,26 +1496,55 @@ async def test_store_feed_resets_failure_count_on_success(monkeypatch: pytest.Mo
     store = _AlwaysFailingWaitStore()
     feed = _StoreFeed(store, "sid", _EventFeed(None))
     await feed.next_tick(0.01)
-    assert feed.failures == 1
+    assert feed.failures.count == 1
     monkeypatch.setattr(_AlwaysFailingWaitStore, "wait_for_messages", InMemorySessionStore.wait_for_messages)
     await feed.next_tick(0.01)
 
-    assert feed.failures == 0
+    assert feed.failures.count == 0
     await feed.close()
 
 
 @pytest.mark.asyncio
 @pytest.mark.unit
 async def test_refresh_session_raises_after_consecutive_failures(monkeypatch: pytest.MonkeyPatch) -> None:
-    """With a counter, the refresh failure that reaches the cap is raised; without one it retries forever."""
+    """The refresh failure that reaches the cap is raised."""
     monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_MAX_STORE_FAILURES", 2)
     store = _AlwaysFailingWaitStore()
-    failures = [0]
+    failures = _StoreFailures()
 
     assert await _refresh_session(store, "sid", failures) is True
     with pytest.raises(ConnectionError):
         await _refresh_session(store, "sid", failures)
-    assert await _refresh_session(store, "sid") is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.unit
+async def test_keep_session_alive_ends_after_consecutive_refresh_failures(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A permanently broken store ends the keepalive task with the last error, logged, instead of retrying forever."""
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_MAX_STORE_FAILURES", 3)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._session_refresh_seconds", lambda store, default: 0.001)
+
+    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"), pytest.raises(ConnectionError):
+        await asyncio.wait_for(_keep_session_alive(_AlwaysFailingWaitStore(), "sid"), timeout=2)
+
+    assert any("keepalive" in r.getMessage() and "3 consecutive" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.unit
+async def test_store_feed_close_does_not_raise_at_failure_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Teardown of a completed failing wait at the cap logs instead of raising, so feed cleanup still runs."""
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_MAX_STORE_FAILURES", 1)
+    feed = _StoreFeed(_AlwaysFailingWaitStore(), "sid", _EventFeed(None))
+    feed.pending = asyncio.ensure_future(feed.store.wait_for_messages("sid", 0.01))
+    await asyncio.wait({feed.pending})
+
+    assert await feed.cancel_pending() == []
+    await feed.close()
+
+    assert feed.pending is None
 
 
 @pytest.mark.asyncio

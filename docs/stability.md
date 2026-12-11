@@ -80,12 +80,14 @@ Provisional at 1.0 is the tasks extension:
 
 The Provisional rule wins over the Redis data and wire behavior rules for the tasks extension. Task Redis keys, task record fields, and tasks wire behavior may change in a minor release. Each change is marked BREAKING.
 
+See [Tasks](tasks.md).
+
 Provisional at 1.0 is also the session store contract suite:
 
 - `SessionStoreHarness`
 - `SESSION_STORE_CHECKS`
 
-See [Tasks](tasks.md).
+See [Testing a custom store](testing.md#testing-a-custom-store).
 
 ## Extension base classes
 

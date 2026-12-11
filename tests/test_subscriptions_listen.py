@@ -1567,21 +1567,28 @@ async def test_listen_stream_waits_about_once_per_tick_when_wait_returns_early(
     monkeypatch.setattr("fastapi_mcp_router.runtime_stateless._LISTEN_POLL_SECONDS", 0.05)
     store = EarlyWaitSessionStore(None)
     mcp, app, _ = _build(custom_store=store)
-    started = time.monotonic()
 
     async with _listening(mcp, app, {"toolsListChanged": True}):
+        started = time.monotonic()
+        waits_before = store.waits
         await asyncio.sleep(0.5)
         elapsed_ticks = (time.monotonic() - started) / 0.05
-        waits = store.waits
+        waits = store.waits - waits_before
 
-    assert 1 <= waits <= elapsed_ticks + 3
+    assert elapsed_ticks // 2 <= waits <= elapsed_ticks + 3
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error", [MCPError(-32000, "wait down"), ConnectionError("redis://secret-host refused")])
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (MCPError(-32000, "wait down"), {"code": -32000, "message": "wait down"}),
+        (ConnectionError("redis://secret-host refused"), {"code": -32603, "message": "Internal error"}),
+    ],
+)
 async def test_listen_stream_ends_with_error_frame_when_wait_raises(
-    monkeypatch: pytest.MonkeyPatch, error: Exception
+    monkeypatch: pytest.MonkeyPatch, error: Exception, expected: dict[str, object]
 ) -> None:
     monkeypatch.setattr("fastapi_mcp_router.runtime_stateless._LISTEN_POLL_SECONDS", 0.05)
     store = EarlyWaitSessionStore(error)
@@ -1591,8 +1598,5 @@ async def test_listen_stream_ends_with_error_frame_when_wait_raises(
     await stream.wait_done()
 
     assert store.waits == 1
-    if isinstance(error, MCPError):
-        assert "wait down" in json.dumps(stream.frames[-1])
-    else:
-        assert stream.frames[-1]["error"] == {"code": -32603, "message": "Internal error"}
-        assert "secret-host" not in json.dumps(stream.frames)
+    assert stream.frames[-1]["error"] == expected
+    assert "secret-host" not in json.dumps(stream.frames)

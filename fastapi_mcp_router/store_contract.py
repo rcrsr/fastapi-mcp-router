@@ -183,13 +183,14 @@ async def _check_anonymous_callers_share_one_count(store: TaskStore) -> None:
     body_completed = False
     try:
         for task_id in ids[:2]:
-            await store.create(_record(task_id, None), None)
+            created = await store.create(_record(task_id, None), None)
+            _require(created is True, "create of an anonymous record stores it", task_id)
         refused = await store.create(_record(ids[2], None), 1)
         _require(refused is False, "anonymous callers share one count, so two live records exceed a cap of 1", refused)
         body_completed = True
     finally:
         # Runs on any BaseException, cancellation included. The check's own failure wins: a
-        # cleanup failure after a failing body is only logged (by _finish_stored, with traceback).
+        # cleanup failure after a failing body is only logged (by _finish_stored, by exception type).
         cleanup_error = await _finish_stored(store, ids)
         if body_completed and cleanup_error is not None:
             raise cleanup_error
@@ -203,7 +204,7 @@ async def _finish_stored(store: TaskStore, task_ids: list[str]) -> Exception | N
                 continue
             await _finish(store, task_id)
         except Exception as e:
-            logger.warning("could not finish anonymous record %s", log_tag(task_id), exc_info=True)
+            logger.warning("could not finish anonymous record %s: %s", log_tag(task_id), type(e).__name__)
             first_error = first_error or e
     return first_error
 
@@ -242,16 +243,16 @@ async def check_retention_evicts_terminal_in_finish_order(harness: TaskStoreHarn
     store = await harness.make_store()
     owner, other = _fresh("owner"), _fresh("other")
     t1, t2, t3, t4, t5, o1 = (_fresh("t") for _ in range(6))
-    await store.create(_record(o1, other), 1)
+    _require(await store.create(_record(o1, other), 1) is True, "create under the cap stores", o1)
     await _finish(store, o1)
     for task_id in (t1, t2):
-        await store.create(_record(task_id, owner), 2)
+        _require(await store.create(_record(task_id, owner), 2) is True, "create under the cap stores", task_id)
     await _finish(store, t2)  # finishes first although created second
     await _finish(store, t1)
     for task_id in (t3, t4):
-        await store.create(_record(task_id, owner), 2)
+        _require(await store.create(_record(task_id, owner), 2) is True, "create under the cap stores", task_id)
     await _finish(store, t3)
-    await store.create(_record(t5, owner), 2)
+    _require(await store.create(_record(t5, owner), 2) is True, "terminal records do not count toward the cap", t5)
     held = {task_id: await store.get(task_id) is not None for task_id in (t1, t2, t3, t4, t5, o1)}
     _require(not held[t2], "the owner's earliest-finished terminal record is evicted past 2 * max_active", held)
     _require(
@@ -299,7 +300,7 @@ async def check_update_is_compare_and_set(harness: TaskStoreHarness) -> None:
     """
     store = await harness.make_store()
     task_id, owner = _fresh("task"), _fresh("owner")
-    await store.create(_record(task_id, owner), None)
+    _require(await store.create(_record(task_id, owner), None) is True, "create of a new record stores it", task_id)
     base = await store.get(task_id)
     _require(base is not None, "a created record is readable", base)
     if base is None:
@@ -339,7 +340,9 @@ async def check_terminal_record_never_changes(harness: TaskStoreHarness) -> None
     """
     store = await harness.make_store()
     task_id = _fresh("task")
-    await store.create(_record(task_id, _fresh("owner")), None)
+    _require(
+        await store.create(_record(task_id, _fresh("owner")), None) is True, "create of a new record stores it", task_id
+    )
     await _finish(store, task_id, "cancelled")
     terminal = await store.get(task_id)
     _require(terminal is not None, "a terminal record is readable", terminal)
@@ -362,7 +365,9 @@ async def check_concurrent_updates_one_wins(harness: TaskStoreHarness) -> None:
     """
     store = await harness.make_store()
     task_id = _fresh("task")
-    await store.create(_record(task_id, _fresh("owner")), None)
+    _require(
+        await store.create(_record(task_id, _fresh("owner")), None) is True, "create of a new record stores it", task_id
+    )
     base = await store.get(task_id)
     _require(base is not None, "a created record is readable", base)
     if base is None:
@@ -391,7 +396,7 @@ async def check_records_never_alias_stored_state(harness: TaskStoreHarness) -> N
     store = await harness.make_store()
     task_id = _fresh("task")
     record = replace(_record(task_id, _fresh("owner")), input_requests={"k": {"a": 1}})
-    await store.create(record, None)
+    _require(await store.create(record, None) is True, "create of a new record stores it", task_id)
     record.input_requests["k"]["a"] = 5
     first = await store.get(task_id)
     _require(

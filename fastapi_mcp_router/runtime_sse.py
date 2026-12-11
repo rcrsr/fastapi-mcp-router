@@ -127,6 +127,40 @@ class _EventFeed:
             await gen.aclose()
 
 
+class _StoreFailures:
+    """Counts consecutive store failures and logs each one that is retried."""
+
+    def __init__(self) -> None:
+        """Start with no failures."""
+        self.count = 0
+
+    def reset(self) -> None:
+        """Clear the count after a success."""
+        self.count = 0
+
+    def record(self, e: Exception, what: str, retry: str, session_id: str, *, raise_at_cap: bool = True) -> bool:
+        """Count a failure and log it unless it is to be re-raised.
+
+        Args:
+            e: The failure.
+            what: Name of the failed operation, for the log line.
+            retry: When the operation is retried, for the log line.
+            session_id: Session the failure belongs to.
+            raise_at_cap: Whether reaching ``_SSE_MAX_STORE_FAILURES`` asks the caller to re-raise.
+
+        Returns:
+            True when the caller must re-raise ``e``; False when the failure was logged.
+        """
+        self.count += 1
+        if raise_at_cap and self.count >= _SSE_MAX_STORE_FAILURES:
+            return True
+        if isinstance(e, MCPError):
+            logger.warning("%s failed for session %s, retrying %s: %.80r", what, log_tag(session_id), retry, e)
+        else:
+            logger.warning("%s failed for session %s, retrying %s", what, log_tag(session_id), retry, exc_info=True)
+        return False
+
+
 class _StoreFeed:
     """Waits on the store and an `_EventFeed` together, keeping one store wait pending across ticks.
 
@@ -136,9 +170,10 @@ class _StoreFeed:
     logged and followed by sleeping out the rest of the tick, so a store that does not block
     or keeps failing cannot spin the stream. A wait that has completed is delivered at
     shutdown; after a fatal stream error, messages it already took end with the stream.
-    ``_SSE_MAX_STORE_FAILURES`` consecutive failures re-raise the last one, which ends the
-    stream with an error event. Cancelling a wait still in flight at shutdown can lose
-    messages it had already removed from the queue (a small window).
+    ``_SSE_MAX_STORE_FAILURES`` consecutive failures make ``next_tick`` re-raise the last one,
+    which ends the stream with an error event; teardown only logs a failure.
+    Cancelling a wait still in flight at shutdown can lose messages it had already removed
+    from the queue (a small window).
     """
 
     def __init__(self, store: SessionStore, session_id: str, feed: _EventFeed) -> None:
@@ -153,7 +188,7 @@ class _StoreFeed:
         self.session_id = session_id
         self.feed = feed
         self.pending: asyncio.Future[list[dict]] | None = None
-        self.failures = 0
+        self.failures = _StoreFailures()
 
     async def next_tick(self, timeout: float) -> tuple[tuple[int, dict] | None, list[dict]]:
         """Wait up to one tick for a subscriber event or queued messages.
@@ -184,29 +219,17 @@ class _StoreFeed:
             event = await self.feed.next_event(rest)
         return event, messages
 
-    def _collect(self) -> list[dict]:
+    def _collect(self, *, raise_at_cap: bool = True) -> list[dict]:
         if self.pending is None or not self.pending.done():
             return []
         finished, self.pending = self.pending, None
         try:
             messages = finished.result()
-        except MCPError as e:
-            self.failures += 1
-            if self.failures >= _SSE_MAX_STORE_FAILURES:
+        except Exception as e:
+            if self.failures.record(e, "wait_for_messages", "next tick", self.session_id, raise_at_cap=raise_at_cap):
                 raise
-            logger.warning(
-                "wait_for_messages failed for session %s, retrying next tick: %.80r", log_tag(self.session_id), e
-            )
             return []
-        except Exception:
-            self.failures += 1
-            if self.failures >= _SSE_MAX_STORE_FAILURES:
-                raise
-            logger.warning(
-                "wait_for_messages failed for session %s, retrying next tick", log_tag(self.session_id), exc_info=True
-            )
-            return []
-        self.failures = 0
+        self.failures.reset()
         return messages
 
     async def cancel_pending(self) -> list[dict]:
@@ -216,7 +239,7 @@ class _StoreFeed:
             The messages a completed wait already took off the queue; empty when the wait was
             unfinished (it is cancelled), failed, or absent.
         """
-        messages = self._collect()
+        messages = self._collect(raise_at_cap=False)
         pending, self.pending = self.pending, None
         if pending is not None:
             pending.cancel()
@@ -269,14 +292,14 @@ def _parse_last_event_id(header: str | None, *, log: bool = False) -> int | None
     return value
 
 
-async def _refresh_session(store: SessionStore, session_id: str, failures: list[int] | None = None) -> bool:
+async def _refresh_session(store: SessionStore, session_id: str, failures: _StoreFailures) -> bool:
     """Refresh the session behind an open stream, treating a store error as a missed refresh.
 
     Args:
         store: The session store.
         session_id: Session the stream belongs to.
-        failures: One-item counter of consecutive failures, reset on success; when given,
-            the error that reaches ``_SSE_MAX_STORE_FAILURES`` is re-raised. None retries forever.
+        failures: Consecutive-failure counter, reset on success; the error that reaches
+            ``_SSE_MAX_STORE_FAILURES`` is re-raised.
 
     Returns:
         False when the session is gone, True otherwise (including a store error other than
@@ -284,41 +307,40 @@ async def _refresh_session(store: SessionStore, session_id: str, failures: list[
     """
     try:
         found = await store.get(session_id) is not None
-        if failures is not None:
-            failures[0] = 0
-        return found
-    except MCPError as e:
-        if failures is not None:
-            failures[0] += 1
-            if failures[0] >= _SSE_MAX_STORE_FAILURES:
-                raise
-        logger.warning("Session refresh failed for session %s, retrying next interval: %.80r", log_tag(session_id), e)
+    except Exception as e:
+        if failures.record(e, "Session refresh", "next interval", session_id):
+            raise
         return True
-    except Exception:
-        if failures is not None:
-            failures[0] += 1
-            if failures[0] >= _SSE_MAX_STORE_FAILURES:
-                raise
-        logger.warning(
-            "Session refresh failed for session %s, retrying next interval", log_tag(session_id), exc_info=True
-        )
-        return True
+    failures.reset()
+    return found
 
 
 async def _keep_session_alive(store: SessionStore, session_id: str) -> None:
     """Refresh a session at the stream interval until it is gone or the task is cancelled.
 
     Run beside a long tool call so the in-memory sweep or Redis key TTL does not expire the
-    session while the call streams.
+    session while the call streams. ``_SSE_MAX_STORE_FAILURES`` consecutive refresh failures
+    end the task with the last error; the caller collects it when the call finishes.
 
     Args:
         store: The session store.
         session_id: Session the streaming call belongs to.
     """
     refresh_seconds = _session_refresh_seconds(store, _SSE_POLL_SECONDS * _SSE_KEEPALIVE_TICKS)
+    failures = _StoreFailures()
     while True:
         await asyncio.sleep(refresh_seconds)
-        if not await _refresh_session(store, session_id):
+        try:
+            alive = await _refresh_session(store, session_id, failures)
+        except Exception:
+            logger.warning(
+                "keepalive for session %s stopped after %d consecutive store failures",
+                log_tag(session_id),
+                failures.count,
+                exc_info=True,
+            )
+            raise
+        if not alive:
             return
 
 
@@ -570,7 +592,7 @@ class _SseRuntime(_RuntimeBase):
         keepalive_ticks = 0  # 1 tick = _SSE_POLL_SECONDS; keepalive every _SSE_KEEPALIVE_TICKS
         refresh_seconds = _session_refresh_seconds(store, _SSE_POLL_SECONDS * _SSE_KEEPALIVE_TICKS)
         last_refresh = time.monotonic()
-        refresh_failures = [0]
+        refresh_failures = _StoreFailures()
 
         try:
             while self.shutdown_event is None or not self.shutdown_event.is_set():

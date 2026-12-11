@@ -90,7 +90,7 @@ client = redis.Redis(host="localhost")
 store = RedisSessionStore(redis_client=client, ttl_seconds=7200)
 ```
 
-- **Keys:** `mcp:session:{id}` (JSON) and `mcp:queue:{id}` (list), plus the index sets described below. Every key starts with `key_prefix` (default `mcp:`); give each app or environment that shares a Redis database its own prefix, and no prefix may be a prefix of another.
+- **Keys:** `{prefix}session:{id}` (JSON) and `{prefix}queue:{id}` (list), plus the index sets described below. Every key starts with `key_prefix` (default `mcp:`); give each app or environment that shares a Redis database its own prefix, and no prefix may be a prefix of another.
 - **`max_sessions` is soft:** The count and the insert are not atomic, so concurrent creates on several workers can overshoot slightly.
 - **`max_sessions_per_caller` is strict on standalone Redis:** A binding never succeeds past the limit, though a concurrent binding can be refused even when it would have fit. On Redis Cluster the limit is soft, and concurrent bindings can overshoot slightly.
 - **ACL:** A command the Redis ACL denies fails with `-32603`. The store always sends `ZADD`, `ZRANGEBYSCORE`, `ZREM`, and `ZREMRANGEBYSCORE`, plus `ZCOUNT` only with `max_sessions` set and `ZCARD` only with a per-caller limit; allow all six whatever the limits. Keys and commands are listed in [Redis ACL](operations.md#redis-acl).
@@ -102,8 +102,8 @@ You need this section only to operate or debug the Redis data.
 - **Writes:** `create()` and `update()` write the session with `SET key value EX ttl`, so the key always carries its TTL.
 - **Reads:** `get()` sends no `SET`. One pipeline refreshes the TTL with `EXPIRE`, which does not create a missing key, so it does not overwrite a concurrent `update()` or recreate a deleted session. When `EXPIRE` finds the key gone, it removes the index and owner entries it just added and returns `None`.
 - **`last_activity`:** The stored value is the time of the last `create()` or `update()`. `get()` returns a `Session` whose `last_activity` is the current time.
-- **Session index:** The store always keeps a sorted set at `mcp:session-index`, scored by each key's expiry time, and `get()`, `update()`, and `add_subscription()` refresh the score. `list_sessions()` reads it, so it never scans the keyspace. `create()` prunes entries past a 60 second grace window and, with `max_sessions` set, counts the unexpired entries and rejects a new session at the cap.
-- **Subscriber index:** One sorted set per subscribed URI at `mcp:session-subscribers:{sha256(uri)}`, scored the same way, backs `find_subscribers()`.
+- **Session index:** The store always keeps a sorted set at `{prefix}session-index`, scored by each key's expiry time, and `get()`, `update()`, and `add_subscription()` refresh the score. `list_sessions()` reads it, so it never scans the keyspace. `create()` prunes entries past a 60 second grace window and, with `max_sessions` set, counts the unexpired entries and rejects a new session at the cap.
+- **Subscriber index:** One sorted set per subscribed URI at `{prefix}session-subscribers:{sha256(uri)}`, scored the same way, backs `find_subscribers()`.
 - **Supersets:** The index sets are checked against the session records. `list_sessions()` and `find_subscribers()` return only sessions whose key still exists (and, for `find_subscribers()`, whose record lists the URI), so a stale entry is never returned. Workers on 0.9.0 and earlier never write the subscriber sets, and write the session index only when `max_sessions` is set (the default; 0.5.0 and earlier never). During a rolling upgrade, `find_subscribers()` can omit a session whose subscriptions only old workers changed, and `list_sessions()` can omit a session that only old workers running with `max_sessions=None` created or refreshed. Both last until an upgraded worker's `get()` or `update()` of that session, at most one session TTL after the last old worker stops.
 - **Owner index:** `max_sessions_per_caller` keeps one sorted set per owner at `mcp:session-owner:{sha256(owner)}` (`mcp:session-owner:anonymous` for an anonymous caller), scored by key expiry. The first `update()` of a session binds it, and a new binding past the limit removes the session and fails with `-32000`.
 - **Atomic binding:** On standalone Redis the prune, `ZADD`, and `ZCARD` run in one `MULTI`/`EXEC` transaction. A binding that takes the owner past the limit is removed and refused. The refused entry counts until it is removed. On Redis Cluster the pipelines are not transactional.
@@ -182,7 +182,7 @@ router = MCPRouter(
 
 Each session has a bounded message queue (1,000 messages max). Enqueue silently drops messages when the queue is full. Dequeue returns all messages and clears the queue atomically, and under concurrent dequeues each message is returned exactly once. Any store must keep these guarantees; the contract suite checks them.
 
-`RedisSessionStore` is one implementation: `enqueue_message` runs one `EVAL` script on `mcp:queue:{id}`. Below 1,000 messages it runs `LPUSH` and `EXPIRE` and returns 1; otherwise it pushes nothing, returns 0, and the store logs the drop. It needs `EVAL` in the ACL; see [Redis ACL](operations.md#redis-acl).
+`RedisSessionStore` is one implementation: `enqueue_message` runs one `EVAL` script on `{prefix}queue:{id}`. Below 1,000 messages it runs `LPUSH` and `EXPIRE` and returns 1; otherwise it pushes nothing, returns 0, and the store logs the drop. It needs `EVAL` in the ACL; see [Redis ACL](operations.md#redis-acl).
 
 ## Application Events over Legacy SSE
 

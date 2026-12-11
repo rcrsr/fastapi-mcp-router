@@ -472,7 +472,10 @@ class RedisSessionStore(SessionStore):
             raise _redis_error("fetching session", e) from e
         if raw is None:
             return None
-        session = self._deserialize(raw if isinstance(raw, str) else raw.decode())
+        try:
+            session = self._deserialize(raw if isinstance(raw, str) else raw.decode())
+        except (ValueError, KeyError, TypeError) as e:
+            raise _redis_error("reading session", e) from e
         session.last_activity = datetime.now(UTC)
         try:
             if not await self._touch_session(session):
@@ -525,7 +528,10 @@ class RedisSessionStore(SessionStore):
             raise _redis_error("fetching session", e) from e
         if raw is None:
             return None
-        return self._deserialize(raw if isinstance(raw, str) else raw.decode())
+        try:
+            return self._deserialize(raw if isinstance(raw, str) else raw.decode())
+        except (ValueError, KeyError, TypeError) as e:
+            raise _redis_error("reading session", e) from e
 
     async def update(self, session: Session) -> None:
         """Persist changes to an existing session in Redis.
@@ -866,8 +872,9 @@ class RedisSessionStore(SessionStore):
         lists ``uri``. Candidates whose record is gone are removed from the set. A
         candidate whose record no longer lists ``uri`` is skipped but left in place,
         because an in-flight ``add_subscription`` indexes before it writes the record.
-        Members scored before the grace window are pruned from the set on every call. A candidate
-        whose record cannot be parsed is skipped with a warning.
+        Members scored before the grace window are ignored, not pruned: this read issues no
+        prune, and the write path trims them. A candidate whose record cannot be parsed is
+        skipped with a warning.
 
         Args:
             uri: Resource URI to search subscriptions for.
@@ -880,7 +887,6 @@ class RedisSessionStore(SessionStore):
         """
         key = self._subscriber_key(uri)
         try:
-            await self._redis.zremrangebyscore(key, "-inf", time.time() - _INDEX_GRACE_SECONDS)
             candidates = await self._live_candidates(key)
             if not candidates:
                 return []

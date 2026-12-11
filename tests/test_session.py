@@ -516,8 +516,8 @@ def test_reexport_redis_session_store_is_identical_across_modules() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.unit
-async def test_wait_for_messages_returns_message_arriving_in_final_window() -> None:
-    """A message enqueued during the last (only) sleep window is returned, not dropped."""
+async def test_wait_for_messages_leaves_final_window_message_for_next_call() -> None:
+    """A message enqueued in the final window is not polled; the next call returns it."""
     store = _make_store()
     session = await _create_session(store)
 
@@ -526,7 +526,9 @@ async def test_wait_for_messages_returns_message_arriving_in_final_window() -> N
         await store.enqueue_message(session.session_id, {"method": "late"})
 
     enqueuer = asyncio.create_task(enqueue_midway())
-    messages = await store.wait_for_messages(session.session_id, 0.1)
+    first = await store.wait_for_messages(session.session_id, 0.1)
     await enqueuer
+    second = await store.wait_for_messages(session.session_id, 0)
 
-    assert messages == [{"method": "late"}]
+    assert first == []
+    assert second == [{"method": "late"}]

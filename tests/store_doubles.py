@@ -120,9 +120,10 @@ class YieldingRedis(fakeredis.FakeAsyncRedis):
 class _RecordingPipeline:
     """Pipeline wrapper that records the name of every queued command."""
 
-    def __init__(self, pipeline: object, commands: list[str]) -> None:
+    def __init__(self, pipeline: object, commands: list[str], scripts: list[str]) -> None:
         self._pipeline = pipeline
         self._commands = commands
+        self._scripts = scripts
 
     def __getattr__(self, name: str) -> object:
         attr = getattr(self._pipeline, name)
@@ -130,10 +131,19 @@ class _RecordingPipeline:
             return attr
 
         def recorded(*args: object, **kwargs: object) -> object:
-            self._commands.append(name)
+            self._commands.append(_command_name(name, args))
+            if name == "eval":
+                self._scripts.append(str(args[0]))
             return attr(*args, **kwargs)
 
         return recorded
+
+
+def _command_name(method: str, args: tuple[object, ...]) -> str:
+    """Return the Redis command a client method issues; execute_command carries it as its first argument."""
+    if method == "execute_command" and args:
+        return str(args[0]).lower()
+    return method
 
 
 class RecordingRedis:
@@ -150,10 +160,10 @@ class RecordingRedis:
         if not callable(attr):
             return attr
         if name == "pipeline":
-            return lambda *args, **kwargs: _RecordingPipeline(attr(*args, **kwargs), self.commands)
+            return lambda *args, **kwargs: _RecordingPipeline(attr(*args, **kwargs), self.commands, self.scripts)
 
         def recorded(*args: object, **kwargs: object) -> object:
-            self.commands.append(name)
+            self.commands.append(_command_name(name, args))
             if name == "eval":
                 self.scripts.append(str(args[0]))
                 numkeys = int(args[1])  # type: ignore[call-overload]  # ty:ignore[invalid-argument-type]

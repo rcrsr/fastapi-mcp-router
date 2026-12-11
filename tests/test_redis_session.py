@@ -560,17 +560,31 @@ async def test_session_lifecycle_never_scans_or_batch_reads_keys():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_find_subscribers_prunes_expired_members_from_uri_set():
-    """A member scored before the grace window is removed from the URI set; a fresh one stays."""
+async def test_find_subscribers_ignores_expired_members_without_writing_prune():
+    """A member scored before the grace window is not returned, and the read issues no prune."""
     store, redis = _indexed_store()
     session = await _subscribed_session(store, "file:///a")
     key = _uri_key("file:///a")
     await redis.client.zadd(key, {"ancient": time.time() - _INDEX_GRACE - 10})
+    start = len(redis.commands)
 
     assert await store.find_subscribers("file:///a") == [session.session_id]
 
-    assert await redis.client.zscore(key, "ancient") is None
-    assert await redis.client.zscore(key, session.session_id) is not None
+    assert "zremrangebyscore" not in redis.commands[start:]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["get", "peek"])
+async def test_read_session_with_corrupt_record_raises_internal_error(method: str):
+    """A garbage record under the session key surfaces as a sanitized -32603, not a raw decode error."""
+    store, redis = _indexed_store()
+    await redis.client.set("t:session:bad", "not-json{")
+
+    with pytest.raises(MCPError) as exc_info:
+        await getattr(store, method)("bad")
+
+    assert exc_info.value.code == -32603
 
 
 @pytest.mark.unit
@@ -901,10 +915,13 @@ async def test_subscriber_entry_survives_add_between_remove_swap_and_unindex():
     redis.rearm()
 
     remove = asyncio.create_task(store.remove_subscription(session.session_id, uri))
-    await redis.reached.wait()
-    await store.add_subscription(session.session_id, uri)
-    redis.release.set()
-    await remove
+    try:
+        await asyncio.wait_for(redis.reached.wait(), 5)
+        await store.add_subscription(session.session_id, uri)
+        redis.release.set()
+        await remove
+    finally:
+        remove.cancel()
 
     await _assert_uri_listed_and_indexed(store, redis, session.session_id, uri)
 
@@ -922,14 +939,17 @@ async def test_subscriber_entry_survives_remove_between_add_index_and_swap():
     listed = {**original, "subscriptions": [uri]}
 
     add = asyncio.create_task(store.add_subscription(session.session_id, uri))
-    await redis.reached.wait()
-    await redis.client.set(session_key, json.dumps(listed))
-    frozen = MagicMock()
-    frozen.now.return_value.isoformat.return_value = original["last_activity"]
-    with patch("fastapi_mcp_router.redis_session_store.datetime", frozen):
-        await store.remove_subscription(session.session_id, uri)
-    redis.release.set()
-    await add
+    try:
+        await asyncio.wait_for(redis.reached.wait(), 5)
+        await redis.client.set(session_key, json.dumps(listed))
+        frozen = MagicMock()
+        frozen.now.return_value.isoformat.return_value = original["last_activity"]
+        with patch("fastapi_mcp_router.redis_session_store.datetime", frozen):
+            await store.remove_subscription(session.session_id, uri)
+        redis.release.set()
+        await add
+    finally:
+        add.cancel()
 
     await _assert_uri_listed_and_indexed(store, redis, session.session_id, uri)
 

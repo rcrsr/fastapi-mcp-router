@@ -247,6 +247,11 @@ async def test_session_reads_and_writes_issue_no_scan_or_mget(client: aioredis.R
     assert await store.add_subscription(session.session_id, "file:///b") is SubscriptionResult.ADDED
     assert await store.list_sessions() == [session.session_id]
     assert await store.find_subscribers("file:///b") == [session.session_id]
+    assert await store.get(session.session_id) is not None
+    assert await store.peek(session.session_id) is not None
+    await store.enqueue_message(session.session_id, {"jsonrpc": "2.0", "method": "ping"})
+    assert len(await store.dequeue_messages(session.session_id)) == 1
+    assert await store.wait_for_messages(session.session_id, 0) == []
     await store.delete(session.session_id)
 
     assert recording.commands

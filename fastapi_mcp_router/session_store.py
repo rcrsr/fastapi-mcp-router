@@ -244,7 +244,9 @@ class SessionStore(ABC):
         """Return queued messages, waiting up to ``timeout`` seconds for one to arrive.
 
         The default dequeues at once, then polls ``dequeue_messages`` every
-        ``_WAIT_POLL_SECONDS`` until the deadline. A store with a push channel may
+        ``_WAIT_POLL_SECONDS`` until the deadline. The final window (the last poll
+        interval before the deadline) is not polled: a message arriving then stays queued
+        and is returned by the next call, never lost. A store with a push channel may
         override it to wake sooner. Store errors propagate. A conforming store must
         not return [] before the timeout; the router tolerates early returns
         defensively but relies on this guarantee. A message enqueued during the wait is
@@ -268,7 +270,7 @@ class SessionStore(ABC):
                 messages = await self.dequeue_messages(session_id)
                 if messages:
                     return messages
-        return await self.dequeue_messages(session_id)
+        return []
 
     @abstractmethod
     async def list_sessions(self) -> list[str]:
