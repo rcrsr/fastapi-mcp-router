@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-10
+
 ### Added
 
 - **Store contract suite:** `SessionStoreHarness`, `SESSION_STORE_CHECKS`, `TaskStoreHarness`, and `TASK_STORE_CHECKS` are importable from `fastapi_mcp_router`. A custom `SessionStore` or `TaskStore` author runs the checks against their subclass to verify the guarantees stated in the base class docstrings. See [Testing](docs/testing.md). ([#126](https://github.com/rcrsr/fastapi-mcp-router/pull/126))
