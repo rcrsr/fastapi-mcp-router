@@ -632,6 +632,7 @@ async def test_mcp_router_class_serves_stateless_flow() -> None:
     assert missing_meta.status_code == 400
     assert no_prompts.status_code == 404
     assert get_response.status_code == 405
+    assert get_response.headers["allow"] == "DELETE"
 
 
 # --- tools/call context binding, SSE selection, cancellation ----------------

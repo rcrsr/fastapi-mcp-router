@@ -131,7 +131,7 @@ def test_session_callbacks_rejects_non_callable_field(field: str) -> None:
     kwargs[field] = "not-callable"
 
     with pytest.raises(ValueError, match=f"SessionCallbacks.{field} must be callable."):
-        SessionCallbacks(**kwargs)  # ty: ignore[invalid-argument-type]
+        SessionCallbacks(**kwargs)
 
 
 @pytest.mark.unit
@@ -439,3 +439,18 @@ async def test_delete_callback_session_deleter_error_returns_500() -> None:
         resp = await client.delete("/mcp", headers={**_TOK_A, "Mcp-Session-Id": sid})
 
     assert resp.status_code == 500
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("field", ["getter", "creator", "deleter"])
+def test_session_callbacks_rejects_sync_field(field: str) -> None:
+    """A sync getter, creator, or deleter raises ValueError naming the field instead of failing at request time."""
+
+    def sync_callback(*args: object) -> None:
+        return None
+
+    kwargs: dict[str, object] = {"getter": _stub_getter, "creator": _stub_creator, "deleter": _stub_deleter}
+    kwargs[field] = sync_callback
+
+    with pytest.raises(ValueError, match=f"SessionCallbacks.{field} must be an `async def` callable"):
+        SessionCallbacks(**kwargs)

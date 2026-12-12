@@ -26,6 +26,8 @@ Example:
 """
 
 import base64
+import functools
+import inspect
 import re
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
@@ -804,6 +806,29 @@ class TelemetryConfig:
             )
 
 
+def _is_async_callable(value: object) -> bool:
+    """Return whether a callable is awaitable-returning by declaration.
+
+    Nested ``functools.partial`` wrappers are unwrapped first. A callable object passes when its
+    ``__call__`` is ``async def``.
+
+    Args:
+        value: The callable to inspect.
+
+    Returns:
+        True for an ``async def`` function or a callable object with an ``async def __call__``.
+    """
+    target = value
+    while isinstance(target, functools.partial):
+        target = target.func
+    return inspect.iscoroutinefunction(target) or inspect.iscoroutinefunction(type(target).__call__)
+
+
+def _callable_label(value: object) -> str:
+    """Name a callable for an error message without echoing its value."""
+    return getattr(value, "__qualname__", type(value).__name__)
+
+
 # Type alias for authentication validator callback
 AuthValidator = Callable[[Request, str | None, str | None], Awaitable[object]]
 # Type aliases for session management callbacks
@@ -832,13 +857,18 @@ class SessionCallbacks:
         """Reject callbacks that are not callable.
 
         Raises:
-            ValueError: When getter, creator, or a set deleter is not callable.
+            ValueError: When getter, creator, or a set deleter is not callable or not ``async def``.
         """
-        for name in ("getter", "creator"):
-            if not callable(getattr(self, name)):
+        for name in ("getter", "creator", "deleter"):
+            value = getattr(self, name)
+            if name == "deleter" and value is None:
+                continue
+            if not callable(value):
                 raise ValueError(f"SessionCallbacks.{name} must be callable.")
-        if self.deleter is not None and not callable(self.deleter):
-            raise ValueError("SessionCallbacks.deleter must be callable.")
+            if not _is_async_callable(value):
+                raise ValueError(
+                    f"SessionCallbacks.{name} must be an `async def` callable, got {_callable_label(value)}."
+                )
 
 
 # Type alias for tool filtering callback

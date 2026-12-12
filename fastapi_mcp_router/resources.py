@@ -324,6 +324,11 @@ def _compile_uri_template(uri_template: str) -> tuple[list[str], re.Pattern]:
     return param_names, pattern
 
 
+def _template_shape(uri_template: str) -> str:
+    """Return the template with placeholder names erased, so ``docs://{a}`` equals ``docs://{b}``."""
+    return re.sub(r"\{\w+\}", "{}", uri_template)
+
+
 def _check_template_matches_handler(uri_template: str, param_names: list[str], func: Callable) -> None:
     """Reject a handler whose signature disagrees with its URI template placeholders.
 
@@ -844,7 +849,7 @@ class ResourceRegistry:
 
             param_names, pattern = _compile_uri_template(uri_template)
             _check_template_matches_handler(uri_template, param_names, func)
-            if any(h.uri_template == uri_template for h in self._handlers):
+            if any(_template_shape(h.uri_template) == _template_shape(uri_template) for h in self._handlers):
                 raise ValueError(
                     f"Resource template {uri_template!r} is already registered. Use a different uri_template"
                 )
@@ -886,7 +891,8 @@ class ResourceRegistry:
             TypeError: If the provider's list_resources is not async
             ValueError: If a FileResourceProvider is registered under a prefix other than
                 "file://" or "file:///"; it lists root-relative "file:///" URIs that another
-                prefix would never route to it.
+                prefix would never route to it, or if a provider is already registered under
+                uri_prefix.
 
         Example:
             >>> provider = FileResourceProvider("/data/docs")
@@ -900,6 +906,10 @@ class ResourceRegistry:
         if isinstance(provider, FileResourceProvider) and uri_prefix not in ("file://", "file:///"):
             raise ValueError(
                 f'FileResourceProvider must be registered under "file://" or "file:///", got {uri_prefix!r}'
+            )
+        if any(prefix == uri_prefix for prefix, _ in self._providers):
+            raise ValueError(
+                f"A resource provider is already registered under {uri_prefix!r}. Use a different uri_prefix"
             )
         self._providers.append((uri_prefix, provider))
 

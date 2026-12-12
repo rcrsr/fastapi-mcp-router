@@ -2956,3 +2956,17 @@ async def test_answer_stores_and_delivers_stripped_elicitation_content(superviso
     assert stored.input_responses["k"] == {"action": "accept", "content": {"name": "Ada"}}
     assert await waiter == {"action": "accept", "content": {"name": "Ada"}}
     runner.cancel()
+
+
+@pytest.mark.unit
+def test_task_config_rejects_store_class() -> None:
+    """Passing the store class instead of an instance raises ValueError naming the class."""
+    with pytest.raises(ValueError, match="got the class InMemoryTaskStore"):
+        TaskConfig(store=InMemoryTaskStore)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+def test_task_config_rejects_non_store_object() -> None:
+    """A store that is not a TaskStore raises ValueError naming its type."""
+    with pytest.raises(ValueError, match="got dict"):
+        TaskConfig(store={})  # ty: ignore[invalid-argument-type]

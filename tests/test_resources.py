@@ -2706,3 +2706,36 @@ async def test_register_resource_accepts_kwargs_default_and_depends_extras() -> 
     assert len(registry._handlers) == 3
     contents = await registry.read_resource("dp://k")
     assert contents.text == "kalice"
+
+
+@pytest.mark.unit
+def test_register_resource_duplicate_template_with_renamed_placeholder_raises() -> None:
+    """Templates that differ only in placeholder names are duplicates: the second would be shadowed."""
+    registry = ResourceRegistry()
+
+    @registry.resource("docs://{a}", name="First")
+    async def first(a: str) -> str:
+        """First handler."""
+        return a
+
+    with pytest.raises(ValueError, match=r"docs://\{b\}"):
+
+        @registry.resource("docs://{b}", name="Second")
+        async def second(b: str) -> str:
+            """Second handler."""
+            return b
+
+    assert [h.handler for h in registry._handlers] == [first]
+
+
+@pytest.mark.unit
+def test_register_provider_duplicate_uri_prefix_raises() -> None:
+    """A second provider under an already-registered uri_prefix raises and leaves the first stored."""
+    registry = ResourceRegistry()
+    first = FileResourceProvider("/tmp")
+    registry.register_provider("file:///", first)
+
+    with pytest.raises(ValueError, match="file:///"):
+        registry.register_provider("file:///", FileResourceProvider("/var"))
+
+    assert [provider for _, provider in registry._providers] == [first]

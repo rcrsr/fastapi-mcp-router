@@ -79,10 +79,31 @@ from fastapi_mcp_router.types import (
     StatelessConfig,
     TelemetryConfig,
     ToolFilter,
+    _callable_label,
+    _is_async_callable,
     _scope_tokens,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _reject_invalid_completion_handler(completion_handler: object) -> None:
+    """Fail at construction when ``completion_handler`` is not an ``async def`` callable.
+
+    Args:
+        completion_handler: The callback passed to the router, or None.
+
+    Raises:
+        ValueError: When the value is not callable or is not ``async def``.
+    """
+    if completion_handler is None:
+        return
+    if not callable(completion_handler):
+        raise ValueError(f"completion_handler must be an async callable, got {type(completion_handler).__name__}")
+    if not _is_async_callable(completion_handler):
+        raise ValueError(
+            f"completion_handler must be an `async def` callable, got {_callable_label(completion_handler)}"
+        )
 
 
 def _reject_legacy_tool_filter(tool_filter: ToolFilter | None) -> None:
@@ -195,6 +216,7 @@ class _McpRuntime(_PostRuntime):
         self.legacy_sse = legacy_sse
         _reject_legacy_tool_filter(tool_filter)
         _reject_invalid_auth_validator(auth_validator)
+        _reject_invalid_completion_handler(completion_handler)
         self.tool_filter = tool_filter
         self.server_info = server_info
         self.event_subscriber = event_subscriber

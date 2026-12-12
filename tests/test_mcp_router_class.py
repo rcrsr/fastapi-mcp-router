@@ -674,3 +674,19 @@ def test_create_router_accepts_legacy_sse_with_session_source(use_class: bool) -
         session_store=InMemorySessionStore(),
         event_subscriber=_stub_event_subscriber,
     )
+
+
+@pytest.mark.unit
+def test_construct_router_with_bad_auth_validator_does_not_echo_value() -> None:
+    """The auth_validator error names the callable's type or qualname, never its value."""
+
+    def sync_validator(request: object, api_key: object, bearer_token: object) -> bool:
+        return True
+
+    with pytest.raises(ValueError, match="sync_validator") as named:
+        MCPRouter(auth_validator=sync_validator)  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="got str") as not_callable:
+        MCPRouter(auth_validator="s3cret-token")  # ty: ignore[invalid-argument-type]
+
+    assert "0x" not in str(named.value)
+    assert "s3cret-token" not in str(not_callable.value)

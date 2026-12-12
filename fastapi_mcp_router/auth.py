@@ -1,6 +1,5 @@
 """Caller identity, session ownership, and authentication helpers for the MCP router."""
 
-import functools
 import hashlib
 import hmac
 import inspect
@@ -12,7 +11,9 @@ from starlette.exceptions import HTTPException
 
 from fastapi_mcp_router.types import (
     AuthValidator,
+    _callable_label,
     _format_owner,
+    _is_async_callable,
 )
 
 # Keep the router logger name: caplog tests and operators filter on it.
@@ -286,13 +287,11 @@ def _reject_invalid_auth_validator(auth_validator: AuthValidator | None) -> None
     if auth_validator is None:
         return
     if not callable(auth_validator):
-        raise ValueError(f"auth_validator must be an async callable, got {auth_validator!r}")
-    target: object = auth_validator
-    while isinstance(target, functools.partial):
-        target = target.func
-    if not (inspect.iscoroutinefunction(target) or inspect.iscoroutinefunction(type(target).__call__)):
+        raise ValueError(f"auth_validator must be an async callable, got {type(auth_validator).__name__}")
+    label = _callable_label(auth_validator)
+    if not _is_async_callable(auth_validator):
         raise ValueError(
-            f"auth_validator must be an `async def` (request, api_key, bearer_token) callable, got {auth_validator!r}"
+            f"auth_validator must be an `async def` (request, api_key, bearer_token) callable, got {label}"
         )
     try:
         signature = inspect.signature(auth_validator)
@@ -302,6 +301,6 @@ def _reject_invalid_auth_validator(auth_validator: AuthValidator | None) -> None
         signature.bind(None, None, None)
     except TypeError as e:
         raise ValueError(
-            f"auth_validator is called with (request, api_key, bearer_token) but {auth_validator!r} "
+            f"auth_validator is called with (request, api_key, bearer_token) but {label} "
             f"cannot accept three positional arguments: {e}"
         ) from e
