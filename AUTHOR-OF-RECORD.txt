@@ -1,0 +1,71 @@
+Author of Record Declaration
+
+Version 0.1 (draft)
+
+Copyright (C) 2026 GXP Software Solutions, LLC
+
+Canonical text: https://authorofrecord.org/version/0/1/
+
+Everyone is permitted to copy and distribute verbatim copies of this
+declaration, but changing it is not allowed.
+
+DEFINITIONS
+
+"The Software" is the contents of the repository that includes this
+declaration, excluding unmodified third-party material.
+
+"The Author" is the person or organization that publishes the Software. An
+organization acts as the Author only through its people.
+
+"AI tools" are AI-based software development tools: systems that write or
+change code, tests, or documentation.
+
+DISCLOSURE
+
+AI tools write parts of the Software. The Author directs the work, applies
+professional software development practices, reviews the deliverables, and
+answers for the result.
+
+GUIDING PRINCIPLE
+
+    The sole purpose of AI-based software development tools is to extend
+    and scale the capabilities of the Author. They do not replace the
+    Author's judgment or ownership.
+
+DECLARATION
+
+By publishing this declaration with the Software, the Author declares that:
+
+1. The Author owns the requirements. The Author decides what to build. AI
+   tools implement the requirements.
+
+2. Design is intentional. The Author decides how to build it, leads the
+   architecture and design, and approves the final version with its
+   trade-offs.
+
+3. Work is defined before it is built. The requirements and the design
+   exist in writing before AI tools implement them.
+
+4. Review ends with a human. Every change passes a defined review process.
+   The process ends with review by the Author, who assesses critical code
+   and systems in depth.
+
+5. Judgment stays human. The Author decides what to accept, what to reject,
+   and when the work is done.
+
+6. Responsibility stays with the Author. The Author answers for the
+   defects, security issues, and behavior of the Software, including every
+   contribution the Author accepts.
+
+ACCOUNTABILITY
+
+Developers who use AI tools take full responsibility for all outcomes.
+
+The Author invites readers to hold the Software to the standard of any
+professionally engineered software.
+
+SCOPE
+
+This declaration describes how the Software is built and who answers for
+it. It is not a warranty. It does not modify the license of the Software or
+its warranty terms.

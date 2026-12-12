@@ -114,3 +114,5 @@ For a team adding MCP to an existing FastAPI app. Facts are from each project's 
 ## License
 
 MIT
+
+This project has an [author of record](AUTHOR-OF-RECORD.txt).
