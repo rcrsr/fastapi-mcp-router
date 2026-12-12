@@ -29,6 +29,7 @@ from fastapi_mcp_router.session_store import (
     SubscriptionResult,
     _resolve_max_sessions_per_caller,
     _Unset,
+    _validate_positive_limit,
 )
 from fastapi_mcp_router.telemetry import log_tag
 
@@ -277,12 +278,14 @@ class RedisSessionStore(SessionStore):
 
         Raises:
             RuntimeError: If redis.asyncio is not installed.
-            ValueError: If max_sessions or max_sessions_per_caller is not a positive int
-                or None, if max_sessions_per_caller is not less than max_sessions, or if
+            ValueError: If ttl_seconds is not a positive int, if max_sessions or
+                max_sessions_per_caller is not a positive int or None, if
+                max_sessions_per_caller is not less than max_sessions, or if
                 key_prefix is not a valid prefix.
         """
         if _aioredis_runtime is None:
             raise RuntimeError("redis-py is required for RedisSessionStore. Install it with: pip install redis")
+        _validate_positive_limit("RedisSessionStore", "ttl_seconds", ttl_seconds, allow_none=False)
         resolved = _resolve_max_sessions_per_caller("RedisSessionStore", max_sessions, max_sessions_per_caller)
         self._key_prefix = _validate_key_prefix("RedisSessionStore", key_prefix)
         self._redis: _AsyncRedisClient = redis_client  # type: ignore[assignment]  # ty:ignore[invalid-assignment]

@@ -31,7 +31,7 @@ Stateful mode adds HTTP endpoints at the mounted prefix:
 |--------|------|---------|
 | POST | `/mcp` | Streamable HTTP: JSON or SSE response based on `Accept` header |
 | DELETE | `/mcp` | Session termination (204 on success; requires authentication; 405 with callback sessions that have no `deleter`) |
-| GET | `/mcp` | Legacy SSE stream (only when `legacy_sse=True`); counts toward `StatelessConfig.max_listen_streams_per_caller` (HTTP 429 `too_many_streams` over the limit) |
+| GET | `/mcp` | Legacy SSE stream (only when `legacy_sse=True`, which needs a `session_store` or `session_callbacks`, or construction raises `ValueError`); counts toward `StatelessConfig.max_listen_streams_per_caller` (HTTP 429 `too_many_streams` over the limit) |
 
 The `Mcp-Session-Id` header tracks sessions across requests. Clients requesting `Accept: text/event-stream` on POST receive a `StreamingResponse` with the JSON-RPC result as an SSE data event. Without that header (or with `Accept: application/json`), POST returns a standard `JSONResponse`.
 
@@ -41,7 +41,7 @@ The `Mcp-Session-Id` header tracks sessions across requests. Clients requesting 
 2. Server creates a session, returns `Mcp-Session-Id` header
 3. Client sends requests via POST with `Mcp-Session-Id`
 4. For SSE streaming: client POSTs with `Accept: text/event-stream` to receive SSE responses
-5. With `legacy_sse=True`: client may also open GET SSE stream for server-push events
+5. With `legacy_sse=True` (needs `session_store` or `session_callbacks`): client may also open GET SSE stream for server-push events
 6. Client sends an authenticated DELETE to terminate, or session expires after TTL
 7. A request with a terminated, expired, or unknown session ID returns HTTP 404; the client re-initializes to get a new session
 8. With callback sessions and no `SessionCallbacks.deleter`, DELETE returns 405, so clients cannot end the session and it lasts until your storage drops it
@@ -54,7 +54,7 @@ Both built-in stores share the same expiry and limits. The defaults suit most se
 
 | Setting | Default | What it limits |
 |---------|---------|----------------|
-| `ttl_seconds` | 3,600 in memory, 7,200 on Redis | Seconds of inactivity before a session expires. An open legacy GET or listen stream keeps its session alive. |
+| `ttl_seconds` | 3,600 in memory, 7,200 on Redis | Seconds of inactivity before a session expires; must be a positive `int`, or the store raises `ValueError`. An open legacy GET or listen stream keeps its session alive. |
 | `max_sessions` | 10,000 | Live sessions from all callers, checked when the store creates a session |
 | `max_sessions_per_caller` | `max(1, max_sessions // 10)`, so 1,000 | Live sessions of one caller, checked when the router binds the owner during `initialize` and `subscriptions/listen` |
 
@@ -186,7 +186,7 @@ Each session has a bounded message queue (1,000 messages max). Enqueue silently 
 
 ## Application Events over Legacy SSE
 
-Supply an `EventSubscriber` callback for application-driven server-to-client events (requires `legacy_sse=True`):
+Supply an `EventSubscriber` callback for application-driven server-to-client events (requires `legacy_sse=True` and a session store or callbacks; `event_subscriber` without `legacy_sse=True` raises `ValueError` at construction):
 
 ```python
 from fastapi_mcp_router import EventSubscriber, MCPRouter, InMemorySessionStore
@@ -207,6 +207,7 @@ async def my_events(session_id: str, last_event_id: int | None):
 
 mcp = MCPRouter(
     session_store=InMemorySessionStore(),
+    legacy_sse=True,
     event_subscriber=my_events,
 )
 ```

@@ -2,6 +2,7 @@
 
 import hashlib
 import hmac
+import inspect
 import ipaddress
 import logging
 
@@ -10,7 +11,9 @@ from starlette.exceptions import HTTPException
 
 from fastapi_mcp_router.types import (
     AuthValidator,
+    _callable_label,
     _format_owner,
+    _is_async_callable,
 )
 
 # Keep the router logger name: caplog tests and operators filter on it.
@@ -265,3 +268,39 @@ async def _check_authentication(
         auth_result = bool(api_key or has_bearer) and _accepts_header_presence_auth(request)
 
     return api_key, bearer_token, auth_result
+
+
+def _reject_invalid_auth_validator(auth_validator: AuthValidator | None) -> None:
+    """Fail at construction when ``auth_validator`` cannot be awaited with ``(request, api_key, bearer_token)``.
+
+    Nested ``functools.partial`` wrappers are unwrapped first. A callable object passes when its
+    ``__call__`` is ``async def``. Sync functions, async generators, and sync wrappers that return
+    awaitables are rejected. Callables without an inspectable signature skip only the arity check.
+
+    Args:
+        auth_validator: The callback passed to the router, or None.
+
+    Raises:
+        ValueError: When the value is not callable, is not an ``async def``, or cannot be called
+            positionally with three arguments.
+    """
+    if auth_validator is None:
+        return
+    if not callable(auth_validator):
+        raise ValueError(f"auth_validator must be an async callable, got {type(auth_validator).__name__}")
+    label = _callable_label(auth_validator)
+    if not _is_async_callable(auth_validator):
+        raise ValueError(
+            f"auth_validator must be an `async def` (request, api_key, bearer_token) callable, got {label}"
+        )
+    try:
+        signature = inspect.signature(auth_validator)
+    except (TypeError, ValueError):
+        return
+    try:
+        signature.bind(None, None, None)
+    except TypeError as e:
+        raise ValueError(
+            f"auth_validator is called with (request, api_key, bearer_token) but {label} "
+            f"cannot accept three positional arguments: {e}"
+        ) from e

@@ -395,19 +395,23 @@ def _check_client_params_size(client_info: object, capabilities: object) -> None
         )
 
 
-def _validate_positive_limit(class_name: str, name: str, value: object) -> None:
-    """Raise ValueError unless ``value`` is None or a positive int (bool rejected).
+def _validate_positive_limit(class_name: str, name: str, value: object, *, allow_none: bool = True) -> None:
+    """Raise ValueError unless ``value`` is a positive int (bool rejected) or, if allowed, None.
 
     Args:
         class_name: Class whose argument is validated, used in the error message.
         name: Argument name, used in the error message.
         value: The candidate limit.
+        allow_none: Whether None is accepted (unlimited); False requires a positive int.
 
     Raises:
-        ValueError: If value is not a positive int or None.
+        ValueError: If value is not a positive int, or None when allow_none is True.
     """
-    if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value <= 0):
-        raise ValueError(f"{class_name}.{name} must be a positive int or None.")
+    if value is None and allow_none:
+        return
+    if value is None or isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        suffix = " or None" if allow_none else ""
+        raise ValueError(f"{class_name}.{name} must be a positive int{suffix}.")
 
 
 class _Unset(Enum):
@@ -515,9 +519,11 @@ class InMemorySessionStore(SessionStore):
                 pass None for unlimited.
 
         Raises:
-            ValueError: If max_sessions or max_sessions_per_caller is not a positive int
-                or None, or if max_sessions_per_caller is not less than max_sessions.
+            ValueError: If ttl_seconds is not a positive int, if max_sessions or
+                max_sessions_per_caller is not a positive int or None, or if
+                max_sessions_per_caller is not less than max_sessions.
         """
+        _validate_positive_limit("InMemorySessionStore", "ttl_seconds", ttl_seconds, allow_none=False)
         resolved = _resolve_max_sessions_per_caller("InMemorySessionStore", max_sessions, max_sessions_per_caller)
         self.ttl_seconds = ttl_seconds
         self.max_sessions = max_sessions

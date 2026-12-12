@@ -5,6 +5,7 @@ import json
 import logging
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
+from typing import cast
 
 from fastapi import BackgroundTasks, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -19,7 +20,7 @@ from fastapi_mcp_router.auth import (
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.runtime_base import _RuntimeBase
 from fastapi_mcp_router.session_store import SessionStore, _session_refresh_seconds
-from fastapi_mcp_router.stateless import _SUPPORTED_PROTOCOL_VERSIONS, _is_stateless_request
+from fastapi_mcp_router.stateless import _is_stateless_request
 from fastapi_mcp_router.streams import _CleanupStreamingResponse
 from fastapi_mcp_router.telemetry import log_tag
 from fastapi_mcp_router.types import McpSessionData, SessionCallbacks, SessionGetter, _format_owner
@@ -396,7 +397,7 @@ class _SseRuntime(_RuntimeBase):
 
         When session_callbacks or session_store are
         provided, this endpoint returns an SSE stream for Streamable HTTP
-        transport. Otherwise, returns server information for stateless mode.
+        transport. The route exists only when legacy_sse is set, which requires one of them.
 
         Args:
             request: FastAPI Request object
@@ -404,7 +405,7 @@ class _SseRuntime(_RuntimeBase):
 
         Returns:
             StreamingResponse with text/event-stream when session callbacks
-            or session_store provided, otherwise JSONResponse with server info
+            or session_store provided, or a JSONResponse error
 
         Raises:
             403 Forbidden when the Origin header is not allowed (see allowed_origins)
@@ -432,9 +433,8 @@ class _SseRuntime(_RuntimeBase):
         if self.session_store is not None:
             return await self._open_store_stream(self.session_store, request, api_key, bearer_token)
 
-        # Check if callback-based session mode is active
-        if self.session_callbacks is None:
-            return self._stateless_info_response()
+        # _check_legacy_sse_options guarantees a session source: a store handled above, else callbacks.
+        session_callbacks = cast(SessionCallbacks, self.session_callbacks)
 
         # API key connections are stateless - SSE only available for OAuth
         # Per MCP spec: GET must return 405 Method Not Allowed when SSE not supported
@@ -448,40 +448,7 @@ class _SseRuntime(_RuntimeBase):
                 },
             )
 
-        return await self._open_callback_stream(self.session_callbacks, request, api_key, bearer_token)
-
-    def _stateless_info_response(self) -> JSONResponse:
-        """Build the GET answer of a server without session support.
-
-        Returns:
-            200 JSONResponse describing the stateless endpoint.
-        """
-        logger.info("Session callbacks not provided - returning stateless mode info")
-        return JSONResponse(
-            status_code=200,
-            content={
-                "service": "MCP Server",
-                "transport": "HTTP (stateless)",
-                "supportedVersions": list(_SUPPORTED_PROTOCOL_VERSIONS),
-                "info": (
-                    "This is an MCP (Model Context Protocol) server endpoint. "
-                    "Send POST requests with JSON-RPC 2.0 payloads."
-                ),
-                "sse": "Not supported (stateless server)",
-                "headers": {
-                    "MCP-Protocol-Version": (
-                        "Optional. Defaults to 2025-03-26 if not provided. Use '2025-06-18' for latest version."
-                    )
-                },
-                "methods": [
-                    "initialize",
-                    "tools/list",
-                    "tools/call",
-                    "ping",
-                    "notifications/initialized",
-                ],
-            },
-        )
+        return await self._open_callback_stream(session_callbacks, request, api_key, bearer_token)
 
     async def _open_store_stream(
         self,

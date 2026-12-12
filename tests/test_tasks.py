@@ -885,9 +885,12 @@ async def _wait_for_status(client: httpx2.AsyncClient, task_id: str, status: str
 
 
 def _escalating_registry(
-    gate: asyncio.Event, outcome: Exception | None = None, support: Literal["optional", "required"] = "optional"
+    gate: asyncio.Event,
+    outcome: Exception | None = None,
+    support: Literal["optional", "required"] = "optional",
+    registry: MCPToolRegistry | None = None,
 ) -> MCPToolRegistry:
-    registry = MCPToolRegistry()
+    registry = registry if registry is not None else MCPToolRegistry()
 
     @registry.tool(task_support=support)
     async def work(ctx: ToolContext) -> str:
@@ -921,8 +924,10 @@ def _cancel_recording_registry(gate: asyncio.Event, cancelled: asyncio.Event) ->
 async def test_optional_tool_without_extension_runs_synchronously(caplog: pytest.LogCaptureFixture):
     gate = asyncio.Event()
     gate.set()
+    registry = MCPToolRegistry()
     with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
-        async with _tool_client(_escalating_registry(gate), None) as client:
+        async with _tool_client(registry, None) as client:
+            _escalating_registry(gate, registry=registry)
             response = await _call(client, "work")
 
     result = response.json()["result"]
@@ -941,8 +946,8 @@ def _task_support_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
     ]
 
 
-def _two_tool_registry() -> MCPToolRegistry:
-    registry = MCPToolRegistry()
+def _two_tool_registry(registry: MCPToolRegistry | None = None) -> MCPToolRegistry:
+    registry = registry if registry is not None else MCPToolRegistry()
 
     @registry.tool(task_support="optional")
     async def first(ctx: ToolContext) -> str:
@@ -959,7 +964,9 @@ def _two_tool_registry() -> MCPToolRegistry:
 @pytest.mark.asyncio
 async def test_task_support_tool_without_extension_warns_once_per_tool(caplog: pytest.LogCaptureFixture):
     with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
-        async with _tool_client(_two_tool_registry(), None) as client:
+        registry = MCPToolRegistry()
+        async with _tool_client(registry, None) as client:
+            _two_tool_registry(registry)
             for tool in ("first", "first", "second", "second"):
                 response = await _call(client, tool)
                 assert response.json()["result"]["resultType"] == "complete"
@@ -976,7 +983,9 @@ async def test_task_support_tool_without_extension_warns_on_legacy_call(caplog: 
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "first", "arguments": {}}}
     headers = {"MCP-Protocol-Version": "2025-11-25", "X-API-Key": "k"}
     with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
-        async with _tool_client(_two_tool_registry(), None) as client:
+        registry = MCPToolRegistry()
+        async with _tool_client(registry, None) as client:
+            _two_tool_registry(registry)
             for _ in range(2):
                 response = await client.post("/mcp", json=body, headers=headers)
                 assert response.json()["result"]["content"][0]["text"] == "one"
@@ -1016,14 +1025,15 @@ async def test_task_support_tool_registered_after_router_creation_warns_on_first
 
 
 @pytest.mark.unit
-def test_create_router_warns_at_construction_for_registered_task_support_tool(caplog: pytest.LogCaptureFixture):
-    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
+def test_create_router_raises_at_construction_for_registered_task_support_tool(caplog: pytest.LogCaptureFixture):
+    with (
+        caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"),
+        pytest.raises(ValueError, match="first") as excinfo,
+    ):
         create_mcp_router(_two_tool_registry())
 
-    warnings = _task_support_warnings(caplog)
-    assert len(warnings) == 2
-    assert sum("first" in w for w in warnings) == 1
-    assert sum("second" in w for w in warnings) == 1
+    assert _TASKS_KEY in str(excinfo.value)
+    assert _task_support_warnings(caplog) == []
 
 
 @pytest.mark.integration
@@ -1052,7 +1062,9 @@ async def test_required_tool_without_extension_warns_and_runs_synchronously(capl
     gate = asyncio.Event()
     gate.set()
     with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
-        async with _tool_client(_escalating_registry(gate, support="required"), None) as client:
+        registry = MCPToolRegistry()
+        async with _tool_client(registry, None) as client:
+            _escalating_registry(gate, support="required", registry=registry)
             response = await _call(client, "work")
 
     result = response.json()["result"]
@@ -2944,3 +2956,17 @@ async def test_answer_stores_and_delivers_stripped_elicitation_content(superviso
     assert stored.input_responses["k"] == {"action": "accept", "content": {"name": "Ada"}}
     assert await waiter == {"action": "accept", "content": {"name": "Ada"}}
     runner.cancel()
+
+
+@pytest.mark.unit
+def test_task_config_rejects_store_class() -> None:
+    """Passing the store class instead of an instance raises ValueError naming the class."""
+    with pytest.raises(ValueError, match="got the class InMemoryTaskStore"):
+        TaskConfig(store=InMemoryTaskStore)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+def test_task_config_rejects_non_store_object() -> None:
+    """A store that is not a TaskStore raises ValueError naming its type."""
+    with pytest.raises(ValueError, match="got dict"):
+        TaskConfig(store={})  # ty: ignore[invalid-argument-type]

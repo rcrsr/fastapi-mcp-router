@@ -133,7 +133,7 @@ mcp = MCPRouter(
 )
 ```
 
-POST requests with `Accept: text/event-stream` return SSE responses. Without that header, POST returns JSON. To also register a legacy GET SSE endpoint, set `legacy_sse=True`. See [Sessions, Streams, and Notifications](sessions.md).
+POST requests with `Accept: text/event-stream` return SSE responses. Without that header, POST returns JSON. To also register a legacy GET SSE endpoint, set `legacy_sse=True` with a session store or callbacks. See [Sessions, Streams, and Notifications](sessions.md).
 
 ## Deploy to AWS Lambda
 

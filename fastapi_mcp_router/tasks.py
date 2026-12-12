@@ -202,7 +202,7 @@ class TaskConfig:
             is shared by every router that uses the same store.
 
     Raises:
-        ValueError: If max_per_caller is not a positive int or None.
+        ValueError: If max_per_caller is not a positive int or None, or store is not a TaskStore instance.
     """
 
     store: TaskStore | None = None
@@ -213,6 +213,14 @@ class TaskConfig:
         cap = self.max_per_caller
         if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0):
             raise ValueError("TaskConfig.max_per_caller must be a positive int or None.")
+        store = self.store
+        if store is not None and not isinstance(store, TaskStore):
+            if isinstance(store, type):
+                raise ValueError(
+                    f"TaskConfig.store must be a TaskStore instance, got the class {store.__name__}. "
+                    f"Pass an instance, e.g. store={store.__name__}()."
+                )
+            raise ValueError(f"TaskConfig.store must be a TaskStore instance, got {type(store).__name__}.")
 
 
 class InMemoryTaskStore(TaskStore):

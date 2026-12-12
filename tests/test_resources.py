@@ -2544,3 +2544,198 @@ def test_package_exports_resource_provider_types(name: str) -> None:
 
     assert name in fastapi_mcp_router.__all__
     assert getattr(fastapi_mcp_router, name) is getattr(resources, name)
+
+
+@pytest.mark.unit
+def test_register_resource_duplicate_template_raises() -> None:
+    """A second handler on an identical uri_template raises and leaves the first stored."""
+    registry = ResourceRegistry()
+
+    @registry.resource("dup://{key}", name="First")
+    async def first(key: str) -> str:
+        """First handler."""
+        return key
+
+    with pytest.raises(ValueError, match=r"dup://\{key\}"):
+
+        @registry.resource("dup://{key}", name="Second")
+        async def second(key: str) -> str:
+            """Second handler."""
+            return key
+
+    assert [h.handler for h in registry._handlers] == [first]
+
+
+@pytest.mark.unit
+def test_resource_decorator_without_parentheses_raises_type_error() -> None:
+    """Using @registry.resource on a function without calling it raises TypeError at once."""
+    registry = ResourceRegistry()
+
+    async def handler() -> str:
+        """Handler."""
+        return "x"
+
+    with pytest.raises(TypeError, match=r"@resource\('scheme://\{param\}'\)"):
+        registry.resource(handler)  # ty: ignore[invalid-argument-type]
+
+    assert registry.has_resources() is False
+
+
+@pytest.mark.unit
+def test_register_resource_placeholder_without_parameter_raises() -> None:
+    """A placeholder naming no handler parameter raises, naming both the placeholder and the parameter."""
+    registry = ResourceRegistry()
+
+    with pytest.raises(ValueError, match="'key'") as exc_info:
+
+        @registry.resource("cfg://{key}", name="Cfg")
+        async def get_cfg(name: str) -> str:
+            """Handler."""
+            return name
+
+    assert "'name'" in str(exc_info.value)
+    assert registry.has_resources() is False
+
+
+@pytest.mark.unit
+def test_register_resource_required_parameter_not_in_template_raises() -> None:
+    """A required parameter that is no placeholder and has no Depends marker raises."""
+    registry = ResourceRegistry()
+
+    with pytest.raises(ValueError, match="'extra'"):
+
+        @registry.resource("cfg://{key}", name="Cfg")
+        async def get_cfg(key: str, extra: str) -> str:
+            """Handler."""
+            return key
+
+    assert registry.has_resources() is False
+
+
+@pytest.mark.unit
+def test_register_resource_required_request_parameter_raises() -> None:
+    """A required Request parameter raises and the message points at dependencies."""
+    registry = ResourceRegistry()
+
+    with pytest.raises(ValueError, match="dependency") as exc_info:
+
+        @registry.resource("cfg://{key}", name="Cfg")
+        async def get_cfg(key: str, request: Request) -> str:
+            """Handler."""
+            return key
+
+    assert "'request'" in str(exc_info.value)
+    assert registry.has_resources() is False
+
+
+@pytest.mark.unit
+def test_register_resource_positional_only_placeholder_raises() -> None:
+    """A placeholder matching a positional-only parameter raises."""
+    registry = ResourceRegistry()
+
+    with pytest.raises(ValueError, match="'key'"):
+
+        @registry.resource("cfg://{key}", name="Cfg")
+        async def get_cfg(key: str, /) -> str:
+            """Handler."""
+            return key
+
+    assert registry.has_resources() is False
+
+
+async def _pos_only_with_kwargs(id: str, /, **kw: str) -> str:
+    """Handler."""
+    return id
+
+
+async def _pos_only_default_with_kwargs(id: str | None = None, /, **kw: str) -> str:
+    """Handler."""
+    return str(id)
+
+
+async def _var_positional_with_kwargs(*id: str, **kw: str) -> str:
+    """Handler."""
+    return "".join(id)
+
+
+async def _var_keyword_only(**id: str) -> str:
+    """Handler."""
+    return str(id)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "handler",
+    [_pos_only_with_kwargs, _pos_only_default_with_kwargs, _var_positional_with_kwargs, _var_keyword_only],
+)
+def test_register_resource_positional_only_placeholder_with_kwargs_raises(handler: Callable) -> None:
+    """A placeholder naming a non-keyword-capable parameter raises even when the handler has **kwargs."""
+    registry = ResourceRegistry()
+
+    with pytest.raises(ValueError, match="'id'"):
+        registry.resource("a://{id}", name="A")(handler)
+
+    assert registry.has_resources() is False
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_register_resource_accepts_kwargs_default_and_depends_extras() -> None:
+    """A **kwargs handler, a defaulted extra parameter and a Depends extra parameter register."""
+    registry = ResourceRegistry()
+
+    def get_user() -> str:
+        """Return a user."""
+        return "alice"
+
+    @registry.resource("kw://{key}", name="Kw")
+    async def with_kwargs(**kwargs: str) -> str:
+        """Handler."""
+        return kwargs["key"]
+
+    @registry.resource("df://{key}", name="Df")
+    async def with_default(key: str, flag: bool = False) -> str:
+        """Handler."""
+        return f"{key}{flag}"
+
+    @registry.resource("dp://{key}", name="Dp")
+    async def with_depends(key: str, user: Annotated[str, Depends(get_user)]) -> str:
+        """Handler."""
+        return f"{key}{user}"
+
+    assert len(registry._handlers) == 3
+    contents = await registry.read_resource("dp://k")
+    assert contents.text == "kalice"
+
+
+@pytest.mark.unit
+def test_register_resource_duplicate_template_with_renamed_placeholder_raises() -> None:
+    """Templates that differ only in placeholder names are duplicates: the second would be shadowed."""
+    registry = ResourceRegistry()
+
+    @registry.resource("docs://{a}", name="First")
+    async def first(a: str) -> str:
+        """First handler."""
+        return a
+
+    with pytest.raises(ValueError, match=r"docs://\{b\}"):
+
+        @registry.resource("docs://{b}", name="Second")
+        async def second(b: str) -> str:
+            """Second handler."""
+            return b
+
+    assert [h.handler for h in registry._handlers] == [first]
+
+
+@pytest.mark.unit
+def test_register_provider_duplicate_uri_prefix_raises() -> None:
+    """A second provider under an already-registered uri_prefix raises and leaves the first stored."""
+    registry = ResourceRegistry()
+    first = FileResourceProvider("/tmp")
+    registry.register_provider("file:///", first)
+
+    with pytest.raises(ValueError, match="file:///"):
+        registry.register_provider("file:///", FileResourceProvider("/var"))
+
+    assert [provider for _, provider in registry._providers] == [first]

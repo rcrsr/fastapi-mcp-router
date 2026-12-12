@@ -50,7 +50,7 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from fastapi_mcp_router.auth import _warn_if_no_auth_validator
+from fastapi_mcp_router.auth import _reject_invalid_auth_validator, _warn_if_no_auth_validator
 from fastapi_mcp_router.prompts import PromptRegistry
 from fastapi_mcp_router.registry import (
     MCPToolRegistry,
@@ -79,10 +79,31 @@ from fastapi_mcp_router.types import (
     StatelessConfig,
     TelemetryConfig,
     ToolFilter,
+    _callable_label,
+    _is_async_callable,
     _scope_tokens,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _reject_invalid_completion_handler(completion_handler: object) -> None:
+    """Fail at construction when ``completion_handler`` is not an ``async def`` callable.
+
+    Args:
+        completion_handler: The callback passed to the router, or None.
+
+    Raises:
+        ValueError: When the value is not callable or is not ``async def``.
+    """
+    if completion_handler is None:
+        return
+    if not callable(completion_handler):
+        raise ValueError(f"completion_handler must be an async callable, got {type(completion_handler).__name__}")
+    if not _is_async_callable(completion_handler):
+        raise ValueError(
+            f"completion_handler must be an `async def` callable, got {_callable_label(completion_handler)}"
+        )
 
 
 def _reject_legacy_tool_filter(tool_filter: ToolFilter | None) -> None:
@@ -194,6 +215,8 @@ class _McpRuntime(_PostRuntime):
         self.session_callbacks = session_callbacks
         self.legacy_sse = legacy_sse
         _reject_legacy_tool_filter(tool_filter)
+        _reject_invalid_auth_validator(auth_validator)
+        _reject_invalid_completion_handler(completion_handler)
         self.tool_filter = tool_filter
         self.server_info = server_info
         self.event_subscriber = event_subscriber
@@ -365,13 +388,15 @@ def create_mcp_router(
             enables tasks/get, tasks/update, and tasks/cancel on stateless
             versions; it is never advertised as capabilities.tasks, and legacy
             versions answer those methods with -32601. A registry tool whose
-            task_support is not "forbidden" logs one warning per tool when
-            TASKS_EXTENSION is absent: at construction for tools already
-            registered, and on the first `tools/call` for tools registered later.
+            task_support is not "forbidden" raises ValueError at construction
+            when TASKS_EXTENSION is absent; a tool registered after construction
+            logs one warning on its first `tools/call` instead.
         event_subscriber: Optional callable that returns an async generator
             yielding (event_id, json_rpc_notification) tuples for a session.
             Takes (session_id, last_event_id) and returns AsyncGenerator. If
             None, SSE endpoint streams keepalives only (no regression).
+            Raises ValueError if set while legacy_sse is False, since its events
+            are delivered only on the legacy GET stream.
         oauth_resource_metadata: Optional RFC 9728 Protected Resource Metadata
             dict. Must contain "resource" and "authorization_servers" keys. Raises
             ValueError if provided without required keys.
@@ -380,7 +405,8 @@ def create_mcp_router(
             and message queuing for streaming tool results. On 2026-07-28 requests it
             only enables subscriptions/listen. Cannot be combined with session_callbacks.
             Raises ValueError if both session_store and session_callbacks are
-            provided.
+            provided, or if it is not a SessionStore instance (pass
+            InMemorySessionStore(), not the class; custom stores subclass SessionStore).
         completion_handler: Optional async callable for completion/complete requests.
             Takes (ref, argument) and returns a dict with a "values" key (list).
             If None, completion/complete returns -32601 Method not found.
@@ -389,7 +415,8 @@ def create_mcp_router(
         prompt_registry: Optional PromptRegistry serving prompts/list and prompts/get.
         sampling_enabled: If True, enables server-to-client sampling. Requires
             session_store.
-        legacy_sse: If True, also registers the legacy SSE GET endpoint.
+        legacy_sse: If True, also registers the legacy SSE GET endpoint. Raises
+            ValueError without session_store or session_callbacks.
         shutdown_event: Optional asyncio.Event that signals SSE generators to
             exit gracefully. When set, both legacy SSE generators
             (store_event_stream and event_stream) break their loops and yield
@@ -443,6 +470,8 @@ def create_mcp_router(
             host and no userinfo, query, fragment, whitespace, quote, backslash, brace, percent sign, non-ASCII
             character or unparsable port.
         ValueError: If tasks is given without the tasks extension.
+        ValueError: If a registry tool has task_support other than "forbidden" and the tasks
+            extension is not in extensions.
         ValueError: If extensions is not a dict or None, a key is not a
             non-empty string, a value is not a dict, or the mapping is not
             JSON-serializable.
@@ -577,10 +606,10 @@ class MCPRouter(APIRouter):
             auth_validator: Optional callback to validate authentication credentials.
                 Without one, only direct loopback clients with a credential header
                 are accepted; remote or proxied requests get 401.
-            session_store: Optional SessionStore. Selects stateful mode for
+            session_store: Optional SessionStore instance (not the class). Selects stateful mode for
                 legacy requests and enables subscriptions/listen on 2026-07-28.
             session_callbacks: Optional callback-managed sessions (getter, creator, optional deleter).
-            event_subscriber: Optional SSE event source callable.
+            event_subscriber: Optional SSE event source callable; requires legacy_sse=True.
             tool_filter: Optional per-request tool filtering callback. Excluded
                 tools are hidden from tools/list and not callable (-32602).
             server_info: Optional server metadata for MCP initialize response.
@@ -592,7 +621,8 @@ class MCPRouter(APIRouter):
             oauth_resource_metadata: Optional RFC 9728 PRM fields.
             rate_limit_dependency: Optional rate limiting dependency.
             sampling_enabled: If True, enables sampling. Requires session_store.
-            legacy_sse: If True, enables legacy SSE transport compatibility mode.
+            legacy_sse: If True, enables legacy SSE transport compatibility mode; requires
+                session_store or session_callbacks.
             completion_handler: Optional async callable serving completion/complete
                 requests; passed through to create_mcp_router.
             stateless: Stateless request handling settings. None uses StatelessConfig
@@ -901,8 +931,11 @@ class MCPRouter(APIRouter):
             Decorator that returns the original function unchanged
 
         Raises:
-            TypeError: If decorated function is not async
-            ValueError: If task_support is unknown, or is not "forbidden" and
+            TypeError: If decorated function is not async, or the decorator is
+                used without parentheses
+            ValueError: If the tool name is not 1-128 ASCII characters from
+                [A-Za-z0-9_.-] or is already registered; if task_support is unknown,
+                or is not "forbidden" and
                 the function has no ToolContext parameter or the tasks
                 extension is not enabled; if scopes is given and the router has
                 no granted_scopes, or scopes is invalid; or if input_schema is not a
@@ -974,10 +1007,12 @@ class MCPRouter(APIRouter):
             Decorator that returns the original function unchanged
 
         Raises:
-            TypeError: If the decorated function is not async
+            TypeError: If uri is callable (bare decorator use) or the decorated
+                function is not async
             ValueError: If uri uses anything other than simple {name}
-                placeholders (e.g. {+path} or an unbalanced brace), or has
-                two placeholders in one path segment
+                placeholders (e.g. {+path} or an unbalanced brace), has two
+                placeholders in one path segment, is already registered, or
+                disagrees with the handler's parameters
 
         Example:
             >>> @mcp.resource(uri="docs://{slug}", name="Document")
@@ -997,20 +1032,16 @@ class MCPRouter(APIRouter):
         self,
         name: str | None = None,
         description: str | None = None,
-        arguments: list[dict[str, object]] | None = None,
         icons: list[dict[str, object]] | None = None,
     ) -> Callable:
         """Decorator to register a function as an MCP prompt.
 
-        Delegates to the internal PromptRegistry. The ``arguments`` parameter
-        is accepted for API symmetry with the spec but argument metadata is
-        auto-generated from the function signature by the PromptRegistry.
+        Delegates to the internal PromptRegistry, which generates argument
+        metadata from the function signature.
 
         Args:
             name: Prompt name (defaults to function name)
             description: Prompt description (defaults to function docstring)
-            arguments: Reserved for future use; arguments are auto-generated
-                from the function signature
             icons: Optional list of icon descriptor dicts. Each entry is
                 validated via Icon.model_validate() at registration time.
                 Only emitted in prompts/list for clients negotiating a

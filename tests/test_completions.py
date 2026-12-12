@@ -255,3 +255,14 @@ async def test_completion_complete_no_handler_returns_32601() -> None:
     body = resp.json()
     assert "error" in body, f"Expected error, got: {body}"
     assert body["error"]["code"] == -32601
+
+
+@pytest.mark.unit
+def test_create_router_with_sync_completion_handler_raises() -> None:
+    """A sync completion_handler is rejected at construction, not on the first completion request."""
+
+    def sync_handler(ref: dict, argument: dict) -> dict:
+        return {}
+
+    with pytest.raises(ValueError, match=r"completion_handler must be an `async def` callable, got .*sync_handler"):
+        create_mcp_router(MCPToolRegistry(), completion_handler=sync_handler)  # ty: ignore[invalid-argument-type]

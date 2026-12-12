@@ -27,7 +27,7 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
-from inspect import iscoroutinefunction
+from inspect import Parameter, iscoroutinefunction
 from pathlib import Path
 from time import monotonic
 from typing import cast
@@ -36,7 +36,13 @@ from fastapi import BackgroundTasks, Request
 from fastapi.dependencies.models import Dependant
 
 from fastapi_mcp_router.exceptions import MCPError, ToolError
-from fastapi_mcp_router.injection import _build_dependant, _solve_handler_dependencies
+from fastapi_mcp_router.injection import (
+    _build_dependant,
+    _depends_marker,
+    _reject_bare_decorator,
+    _resolved_signature,
+    _solve_handler_dependencies,
+)
 from fastapi_mcp_router.types import Icon
 
 logger = logging.getLogger(__name__)
@@ -223,6 +229,8 @@ class _ResourceDefinition:
         name: str,
         description: str,
         handler: Callable,
+        param_names: list[str],
+        pattern: re.Pattern,
         mime_type: str | None = None,
         icons: list[Icon] | None = None,
         dependant: Dependant | None = None,
@@ -236,6 +244,8 @@ class _ResourceDefinition:
             handler: Async callable implementing resource logic
             mime_type: Optional MIME type
             icons: Optional list of validated Icon descriptors
+            param_names: Ordered placeholder names from the compiled template
+            pattern: Compiled regex for the template
             dependant: FastAPI dependency graph of the handler's Depends parameters, or None
         """
         self.uri_template = uri_template
@@ -245,7 +255,8 @@ class _ResourceDefinition:
         self.icons = icons
         self.handler = handler
         self.dependant = dependant
-        self.param_names, self.pattern = _compile_uri_template(uri_template)
+        self.param_names = param_names
+        self.pattern = pattern
 
 
 def _compile_uri_template(uri_template: str) -> tuple[list[str], re.Pattern]:
@@ -311,6 +322,58 @@ def _compile_uri_template(uri_template: str) -> tuple[list[str], re.Pattern]:
 
     pattern = re.compile("".join(regex_parts))
     return param_names, pattern
+
+
+def _template_shape(uri_template: str) -> str:
+    """Return the template with placeholder names erased, so ``docs://{a}`` equals ``docs://{b}``."""
+    return re.sub(r"\{\w+\}", "{}", uri_template)
+
+
+def _check_template_matches_handler(uri_template: str, param_names: list[str], func: Callable) -> None:
+    """Reject a handler whose signature disagrees with its URI template placeholders.
+
+    Args:
+        uri_template: The compiled URI template, used in error messages.
+        param_names: Placeholder names extracted from the template.
+        func: Resource handler function.
+
+    Raises:
+        ValueError: If a placeholder names a handler parameter that is not
+            regular or keyword-only (positional-only, ``*args`` or ``**kwargs``
+            itself), if a placeholder names no parameter and the handler has no
+            ``**kwargs``, or if a keyword-capable or positional-only parameter
+            has no default, is no placeholder and carries no
+            ``Depends``/``Security`` marker.
+    """
+    where = f"Resource template {uri_template!r}"
+    params = _resolved_signature(func).parameters
+    keyword_capable = (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
+    has_var_keyword = any(param.kind is Parameter.VAR_KEYWORD for param in params.values())
+    for placeholder in param_names:
+        param = params.get(placeholder)
+        if param is not None and param.kind not in keyword_capable:
+            raise ValueError(
+                f"{where}: placeholder {placeholder!r} names a {param.kind.description} parameter, "
+                "but placeholders are passed by keyword. "
+                f"Make {placeholder!r} a regular or keyword-only parameter"
+            )
+        if param is None and not has_var_keyword:
+            handler_params = [n for n, p in params.items() if p.kind not in (Parameter.VAR_POSITIONAL,)]
+            raise ValueError(
+                f"{where}: placeholder {placeholder!r} matches no keyword parameter of the handler "
+                f"(parameters: {', '.join(repr(n) for n in handler_params) or 'none'}). "
+                f"Rename a parameter to {placeholder!r} (not positional-only) or accept **kwargs"
+            )
+    for pname, param in params.items():
+        if param.kind in (Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD) or param.default is not Parameter.empty:
+            continue
+        if pname in param_names or _depends_marker(param) is not None:
+            continue
+        raise ValueError(
+            f"{where}: required parameter {pname!r} is not a placeholder and has no Depends() marker. "
+            f"Add {{{pname}}} to the template, give it a default, or obtain it through a dependency "
+            "(read the request through a dependency)"
+        )
 
 
 class FileResourceProvider(ResourceProvider):
@@ -757,8 +820,14 @@ class ResourceRegistry:
             Decorator that returns the original function unchanged
 
         Raises:
-            TypeError: If the decorated function is not async
-            ValueError: If uri_template uses anything other than simple
+            TypeError: If uri_template is callable (bare decorator use) or the
+                decorated function is not async
+            ValueError: If uri_template is already registered, a placeholder
+                names a positional-only, ``*args`` or ``**kwargs`` parameter,
+                a placeholder names no parameter and the handler has no
+                ``**kwargs``, a required parameter
+                is neither a placeholder nor a Depends() parameter, or
+                uri_template uses anything other than simple
                 {name} placeholders (e.g. {+path} or an unbalanced brace),
                 or has two placeholders in one path segment, or if a ``Depends()``
                 parameter has no function and no callable type annotation
@@ -771,12 +840,19 @@ class ResourceRegistry:
             ...     '''Fetch a configuration value.'''
             ...     return f"value_of_{key}"
         """
+        _reject_bare_decorator(uri_template, "@resource('scheme://{param}')")
 
         def decorator(func: Callable) -> Callable:
             func_name = getattr(func, "__name__", repr(func))
             if not iscoroutinefunction(func):
                 raise TypeError(f"Resource handler {func_name} must be async. Add 'async def' to function definition.")
 
+            param_names, pattern = _compile_uri_template(uri_template)
+            _check_template_matches_handler(uri_template, param_names, func)
+            if any(_template_shape(h.uri_template) == _template_shape(uri_template) for h in self._handlers):
+                raise ValueError(
+                    f"Resource template {uri_template!r} is already registered. Use a different uri_template"
+                )
             dependant = _build_dependant(func_name, func)
 
             resource_name = name or func_name
@@ -791,6 +867,8 @@ class ResourceRegistry:
                     handler=func,
                     mime_type=mime_type,
                     icons=validated_icons,
+                    param_names=param_names,
+                    pattern=pattern,
                     dependant=dependant,
                 )
             )
@@ -813,7 +891,8 @@ class ResourceRegistry:
             TypeError: If the provider's list_resources is not async
             ValueError: If a FileResourceProvider is registered under a prefix other than
                 "file://" or "file:///"; it lists root-relative "file:///" URIs that another
-                prefix would never route to it.
+                prefix would never route to it, or if a provider is already registered under
+                uri_prefix.
 
         Example:
             >>> provider = FileResourceProvider("/data/docs")
@@ -827,6 +906,10 @@ class ResourceRegistry:
         if isinstance(provider, FileResourceProvider) and uri_prefix not in ("file://", "file:///"):
             raise ValueError(
                 f'FileResourceProvider must be registered under "file://" or "file:///", got {uri_prefix!r}'
+            )
+        if any(prefix == uri_prefix for prefix, _ in self._providers):
+            raise ValueError(
+                f"A resource provider is already registered under {uri_prefix!r}. Use a different uri_prefix"
             )
         self._providers.append((uri_prefix, provider))
 

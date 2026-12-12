@@ -7,11 +7,13 @@ prevention features added to the MCP router.
 import ast
 import asyncio
 import contextlib
+import functools
 import logging
 import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 from uuid import UUID, uuid4
 
 import httpx2
@@ -114,7 +116,9 @@ def test_auth_validator_works_for_get_endpoint(registry: MCPToolRegistry):
         return False
 
     app = FastAPI()
-    mcp_router = create_mcp_router(registry, auth_validator=validate_auth, legacy_sse=True)
+    mcp_router = create_mcp_router(
+        registry, auth_validator=validate_auth, session_store=InMemorySessionStore(), legacy_sse=True
+    )
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
 
@@ -124,7 +128,8 @@ def test_auth_validator_works_for_get_endpoint(registry: MCPToolRegistry):
 
     # Valid key should succeed
     response = client.get("/mcp", headers={"X-API-Key": "valid-key"})
-    assert response.status_code == 200
+    assert response.status_code == 400
+    assert response.json()["error"] == "missing_session_id"
 
 
 @pytest.mark.integration
@@ -251,7 +256,9 @@ def test_rate_limit_dependency_works_for_get_endpoint(registry: MCPToolRegistry)
         raise HTTPException(status_code=429, detail="Rate limit exceeded")
 
     app = FastAPI()
-    mcp_router = create_mcp_router(registry, rate_limit_dependency=rate_limit, legacy_sse=True)
+    mcp_router = create_mcp_router(
+        registry, rate_limit_dependency=rate_limit, session_store=InMemorySessionStore(), legacy_sse=True
+    )
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
 
@@ -275,6 +282,7 @@ def test_base_url_uses_configured_parameter(registry: MCPToolRegistry):
         registry,
         base_url="https://api.example.com",
         oauth_resource_metadata=prm,
+        session_store=InMemorySessionStore(),
         legacy_sse=True,
     )
     app.include_router(mcp_router, prefix="/mcp")
@@ -340,7 +348,11 @@ def test_host_header_never_reaches_www_authenticate(registry: MCPToolRegistry):
     """A forged Host header does not change the resource_metadata URL on POST or legacy GET 401s."""
     app = FastAPI()
     mcp_router = create_mcp_router(
-        registry, base_url="https://api.example.com", oauth_resource_metadata=_PRM_DOC, legacy_sse=True
+        registry,
+        base_url="https://api.example.com",
+        oauth_resource_metadata=_PRM_DOC,
+        session_store=InMemorySessionStore(),
+        legacy_sse=True,
     )
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
@@ -400,6 +412,7 @@ def test_base_url_strips_trailing_slash(registry: MCPToolRegistry):
         registry,
         base_url="https://api.example.com/",
         oauth_resource_metadata=prm,
+        session_store=InMemorySessionStore(),
         legacy_sse=True,
     )
     app.include_router(mcp_router, prefix="/mcp")
@@ -696,6 +709,7 @@ def _validator_app(registry: MCPToolRegistry, validator: AuthValidator) -> TestC
     mcp_router = create_mcp_router(
         registry,
         auth_validator=validator,
+        session_store=InMemorySessionStore(),
         legacy_sse=True,
         oauth_resource_metadata=_PRM_DOC,
         base_url="https://api.example.com",
@@ -957,7 +971,7 @@ def test_create_router_failing_after_validation_does_not_consume_warning(
 
 def _build_no_validator_app(registry: MCPToolRegistry) -> FastAPI:
     app = FastAPI()
-    app.include_router(create_mcp_router(registry, legacy_sse=True), prefix="/mcp")
+    app.include_router(create_mcp_router(registry), prefix="/mcp")
     return app
 
 
@@ -966,11 +980,17 @@ _REMOTE_PEER = ("203.0.113.7", 50000)
 
 @pytest.mark.integration
 def test_remote_peer_with_api_key_and_no_validator_gets_401_on_post_get_and_delete(registry: MCPToolRegistry):
-    client = TestClient(_build_no_validator_app(registry), client=_REMOTE_PEER)
+    app = _build_no_validator_app(registry)
+    get_app = FastAPI()
+    get_app.include_router(
+        create_mcp_router(registry, session_store=InMemorySessionStore(), legacy_sse=True), prefix="/mcp"
+    )
+    client = TestClient(app, client=_REMOTE_PEER)
+    get_client = TestClient(get_app, client=_REMOTE_PEER)
     headers = {"X-API-Key": "anything"}
 
     post_response = client.post("/mcp", json=make_jsonrpc_request("ping"), headers=headers)
-    get_response = client.get("/mcp", headers=headers)
+    get_response = get_client.get("/mcp", headers=headers)
     delete_response = client.delete("/mcp", headers=headers)
 
     assert post_response.status_code == 401
@@ -1484,3 +1504,71 @@ def test_flag_unescaped_exception_logger_call_detects_bare_format() -> None:
         assert _unescaped_exception_arguments(ast.parse(prefix + call)) == [4], call
     for call in accepted:
         assert _unescaped_exception_arguments(ast.parse(prefix + call)) == [], call
+
+
+def _build_with_validator(use_class: bool, validator: object) -> object:
+    """Build a router through either entry point with the given auth_validator."""
+    if use_class:
+        return MCPRouter(auth_validator=cast(AuthValidator, validator))
+    return create_mcp_router(MCPToolRegistry(), auth_validator=cast(AuthValidator, validator))
+
+
+async def _async_four(request: Request, api_key: str | None, bearer: str | None, extra: int) -> bool:
+    return True
+
+
+class _AsyncCallable:
+    async def __call__(self, request: Request, api_key: str | None, bearer: str | None) -> bool:
+        return True
+
+
+class _OpaqueAsyncCallable(_AsyncCallable):
+    __signature__ = "not a signature"  # makes inspect.signature raise TypeError
+
+
+def _sync_validator(request: Request, api_key: str | None, bearer: str | None) -> bool:
+    return True
+
+
+async def _two_params(request: Request, api_key: str | None) -> bool:
+    return True
+
+
+async def _required_kwonly(request: Request, api_key: str | None, bearer: str | None, *, scope: str) -> bool:
+    return True
+
+
+async def _star_args(request: Request, *args: object) -> bool:
+    return True
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("use_class", [False, True])
+@pytest.mark.parametrize("validator", [_sync_validator, _two_params, _required_kwonly, "not callable"])
+def test_create_router_rejects_invalid_auth_validator(use_class: bool, validator: object) -> None:
+    with pytest.raises(ValueError, match="auth_validator"):
+        _build_with_validator(use_class, validator)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("use_class", [False, True])
+@pytest.mark.parametrize(
+    "validator",
+    [
+        _star_args,
+        functools.partial(_async_four, extra=1),
+        _AsyncCallable(),
+        functools.partial(functools.partial(_AsyncCallable())),
+        _OpaqueAsyncCallable(),
+    ],
+    ids=["star_args", "partial_async", "async_callable_object", "nested_partial_object", "opaque_signature"],
+)
+def test_create_router_accepts_valid_auth_validator(use_class: bool, validator: object) -> None:
+    assert _build_with_validator(use_class, validator) is not None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("use_class", [False, True])
+def test_create_router_sync_validator_fails_at_construction_not_per_request(use_class: bool) -> None:
+    with pytest.raises(ValueError, match="async def"):
+        _build_with_validator(use_class, _sync_validator)

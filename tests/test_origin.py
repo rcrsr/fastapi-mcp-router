@@ -8,13 +8,28 @@ import httpx2
 import pytest
 from fastapi import FastAPI, Request
 
-from fastapi_mcp_router import MCPRouter, create_mcp_router
+from fastapi_mcp_router import MCPRouter, SessionCallbacks, create_mcp_router
 from fastapi_mcp_router.registry import MCPToolRegistry
 
 _ORIGIN = "https://app.example.com"
 _VALID_CREDENTIALS = {"X-API-Key": "valid-key"}
 _JSON_RPC_BODY = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
-_ALLOWED_STATUS = {"POST": 200, "GET": 200, "DELETE": 404}
+_ALLOWED_STATUS = {"POST": 200, "GET": 405, "DELETE": 405}
+
+
+async def _stub_session_getter(session_id: str) -> None:
+    """Report every session as unknown."""
+    return None
+
+
+async def _stub_session_creator(oauth_client_id: object, connection_id: object) -> str:
+    """Create a fixed session id."""
+    return "session"
+
+
+def _stub_callbacks() -> SessionCallbacks:
+    """Session callbacks that satisfy legacy_sse without storing anything."""
+    return SessionCallbacks(_stub_session_getter, _stub_session_creator)
 
 
 async def _validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
@@ -28,7 +43,12 @@ def _build_app(allowed_origins: object = None, *, use_class: bool = False) -> Fa
     origins = cast(Sequence[str] | None, allowed_origins)
     if use_class:
         app.include_router(
-            MCPRouter(auth_validator=_validate_auth, legacy_sse=True, allowed_origins=origins),
+            MCPRouter(
+                auth_validator=_validate_auth,
+                session_callbacks=_stub_callbacks(),
+                legacy_sse=True,
+                allowed_origins=origins,
+            ),
             prefix="/mcp",
         )
     else:
@@ -36,6 +56,7 @@ def _build_app(allowed_origins: object = None, *, use_class: bool = False) -> Fa
             create_mcp_router(
                 MCPToolRegistry(),
                 auth_validator=_validate_auth,
+                session_callbacks=_stub_callbacks(),
                 legacy_sse=True,
                 allowed_origins=origins,
             ),

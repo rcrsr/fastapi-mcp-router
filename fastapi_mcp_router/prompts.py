@@ -26,6 +26,7 @@ from fastapi_mcp_router.injection import (
     _depends_marker,
     _is_tool_context_annotation,
     _is_type_or_contains_type,
+    _reject_bare_decorator,
     _request_value,
     _resolved_signature,
     _solve_handler_dependencies,
@@ -189,7 +190,8 @@ class PromptRegistry:
             Decorator function that returns the original function unchanged
 
         Raises:
-            TypeError: If decorated function is not callable
+            TypeError: If name is callable (the decorator was used without parentheses)
+            ValueError: If a prompt with the same name is already registered
             pydantic.ValidationError: If an icon dict fails Icon validation
                 (e.g. src uses a disallowed scheme)
 
@@ -207,9 +209,12 @@ class PromptRegistry:
             >>> async def my_prompt(topic: str) -> list[dict]:
             ...     return [{"role": "user", "content": topic}]
         """
+        _reject_bare_decorator(name, "@prompt()")
 
         def decorator(func: Callable) -> Callable:
             prompt_name = name or getattr(func, "__name__", "")
+            if prompt_name in self._prompts:
+                raise ValueError(f"Prompt {prompt_name!r} is already registered. Use a different name")
             prompt_description = description or (getattr(func, "__doc__", "") or "").strip()
 
             arguments = _extract_arguments(func)

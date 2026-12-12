@@ -13,7 +13,7 @@ import json
 import logging
 import re
 import types
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, aclosing
 from inspect import Parameter, Signature, isasyncgenfunction, iscoroutinefunction
 from typing import Literal, TypeVar, cast
@@ -34,6 +34,7 @@ from fastapi_mcp_router.injection import (
     _is_injected_annotation,
     _is_tool_context_annotation,
     _join_capped,
+    _reject_bare_decorator,
     _resolved_signature,
     _solve_handler_dependencies,
 )
@@ -146,6 +147,23 @@ _MCP_HEADER_KEY = "x-mcp-header"
 _MCP_HEADER_TYPES = ("string", "integer", "number", "boolean")
 # RFC 9110 token: the characters a header field name may contain.
 _HTTP_TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+
+
+_TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}", re.ASCII)
+
+
+def _effective_tool_name(name: object, func: Callable) -> str:
+    """Return the validated tool name: explicit ``name``, else the function's own name.
+
+    Raises:
+        ValueError: If the name is not 1-128 ASCII characters from ``[A-Za-z0-9_.-]``.
+    """
+    from_function = name is None
+    candidate = getattr(func, "__name__", "") if from_function else name
+    if isinstance(candidate, str) and _TOOL_NAME.fullmatch(candidate):
+        return candidate
+    hint = " Name came from the function; pass name= to set a valid tool name." if from_function else ""
+    raise ValueError(f"Invalid tool name {candidate!r}: must be 1-128 ASCII characters from [A-Za-z0-9_.-].{hint}")
 
 
 def _collect_mcp_headers(tool_name: str, schema: dict[str, object]) -> dict[str, str]:
@@ -351,6 +369,14 @@ class ToolDefinition:
         self.scopes = scopes
 
 
+def _reject_duplicate_tool(tools: Mapping[str, ToolDefinition], tool_name: str) -> None:
+    """Raise ValueError when ``tool_name`` is already registered, naming the existing handler."""
+    existing = tools.get(tool_name)
+    if existing is not None:
+        holder = getattr(existing.handler, "__name__", existing.handler)
+        raise ValueError(f"Tool {tool_name!r} is already registered by handler {holder!r}; choose a different name=")
+
+
 class MCPToolRegistry:
     """Registry for MCP tool registration and management.
 
@@ -489,9 +515,9 @@ class MCPToolRegistry:
                 the handler to call start_task(): a handler that never does
                 returns a plain result, and on a legacy protocol version the tool
                 runs synchronously. A router built from this registry by
-                create_mcp_router logs one warning per tool when the tasks
-                extension is not enabled: at construction for tools already
-                registered, on the first tools/call for tools registered later.
+                create_mcp_router raises ValueError at construction when the tasks
+                extension is not enabled and the tool is already registered; a tool
+                registered later logs one warning on its first tools/call.
             scopes: Scope tokens a caller must hold to call the tool. Duplicates
                 are removed, keeping first-seen order. Only a router built with
                 granted_scopes enforces them; a direct call_tool never checks
@@ -502,8 +528,11 @@ class MCPToolRegistry:
             Decorator function that returns original function unchanged
 
         Raises:
-            TypeError: If decorated function is not async
-            ValueError: If task_support is not a known value, or is not
+            TypeError: If decorated function is not async, or if the decorator
+                is used without parentheses (name is callable)
+            ValueError: If the tool name is not 1-128 ASCII characters from
+                [A-Za-z0-9_.-] or is already registered; if task_support is
+                not a known value, or is not
                 "forbidden" and the function has no ToolContext parameter; if
                 scopes is a bare str or bytes, is empty, or holds a non-str item
                 or an invalid RFC 6749 scope token; if
@@ -560,6 +589,7 @@ class MCPToolRegistry:
             ...     '''Analyze text and return a score.'''
             ...     return {"score": 0.95}
         """
+        _reject_bare_decorator(name, "@tool()")
 
         def decorator(func: F) -> F:
             # Validate function is async (coroutine or async generator)
@@ -577,11 +607,13 @@ class MCPToolRegistry:
                     f"Tool {func.__name__}: task_support={task_support!r} requires a ToolContext parameter"
                 )
 
+            tool_name = _effective_tool_name(name, func)
+            _reject_duplicate_tool(self._tools, tool_name)
+
             tool_scopes = () if scopes is None else _scope_tokens(scopes, what=f"Tool {func.__name__}: scopes")
 
             dependant = _build_dependant(func.__name__, func)
 
-            tool_name = name or func.__name__
             tool_description = description or (func.__doc__ or "").strip()
 
             arguments_model, schema = self._resolve_input_model(func, tool_name, input_schema)

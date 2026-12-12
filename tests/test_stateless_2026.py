@@ -603,7 +603,7 @@ async def test_advertised_capabilities_are_routable_and_others_are_404(
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_mcp_router_class_serves_stateless_flow() -> None:
-    mcp = MCPRouter(legacy_sse=True)
+    mcp = MCPRouter()
 
     @mcp.tool()
     async def echo(message: str) -> str:
@@ -632,7 +632,7 @@ async def test_mcp_router_class_serves_stateless_flow() -> None:
     assert missing_meta.status_code == 400
     assert no_prompts.status_code == 404
     assert get_response.status_code == 405
-    assert get_response.headers["allow"] == "POST"
+    assert get_response.headers["allow"] == "DELETE"
 
 
 # --- tools/call context binding, SSE selection, cancellation ----------------

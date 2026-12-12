@@ -5,6 +5,7 @@
 [![PyPI version](https://img.shields.io/pypi/v/fastapi-mcp-router)](https://pypi.org/project/fastapi-mcp-router/)
 [![Python versions](https://img.shields.io/pypi/pyversions/fastapi-mcp-router)](https://pypi.org/project/fastapi-mcp-router/)
 [![License](https://img.shields.io/pypi/l/fastapi-mcp-router)](LICENSE)
+[![Author of Record](https://authorofrecord.org/version/0/1/badge.svg)](AUTHOR-OF-RECORD.txt)
 
 Add MCP to the FastAPI app you already run. The MCP endpoint is an `APIRouter`: mount it with `include_router()`, and tools use the same `Depends()`, `Request`, and `BackgroundTasks` as your routes.
 
@@ -114,3 +115,5 @@ For a team adding MCP to an existing FastAPI app. Facts are from each project's 
 ## License
 
 MIT
+
+This project has an [author of record](AUTHOR-OF-RECORD.txt).
