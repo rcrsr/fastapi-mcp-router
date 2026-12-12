@@ -2,29 +2,25 @@ Author of Record Declaration
 
 Version 0.1 (draft)
 
-Copyright (C) 2026 GXP Software Solutions, LLC
-
-Canonical text: https://authorofrecord.org/version/0/1/
-
-Everyone is permitted to copy and distribute verbatim copies of this
-declaration, but changing it is not allowed.
+Author of Record: Andre Bremer (https://andrebremer.com)
 
 DEFINITIONS
 
 "The Software" is the contents of the repository that includes this
 declaration, excluding unmodified third-party material.
 
-"The Author" is the person or organization that publishes the Software. An
-organization acts as the Author only through its people.
+"The Author" is the person or organization named in the Author of Record
+line. An organization acts as the Author only through its people. For every
+part of the Software, one of those people fulfills this declaration.
 
 "AI tools" are AI-based software development tools: systems that write or
 change code, tests, or documentation.
 
 DISCLOSURE
 
-AI tools write parts of the Software. The Author directs the work, applies
-professional software development practices, reviews the deliverables, and
-answers for the result.
+AI tools write some or all of the Software. The Author directs the work,
+applies professional software development practices, reviews the
+deliverables, and answers for the result.
 
 GUIDING PRINCIPLE
 
@@ -43,12 +39,13 @@ By publishing this declaration with the Software, the Author declares that:
    architecture and design, and approves the final version with its
    trade-offs.
 
-3. Work is defined before it is built. The requirements and the design
-   exist in writing before AI tools implement them.
+3. The Author understands the Software. The Author can explain what the
+   Software does, how it works, and why it works that way. This holds
+   whether the design was planned in advance or found through exploration.
 
-4. Review ends with a human. Every change passes a defined review process.
-   The process ends with review by the Author, who assesses critical code
-   and systems in depth.
+4. Review ends with a human. Every change passes a defined review process
+   that ends with the Author. The Author matches the depth of review to the
+   risk of each part and answers for that judgment.
 
 5. Judgment stays human. The Author decides what to accept, what to reject,
    and when the work is done.
@@ -59,8 +56,6 @@ By publishing this declaration with the Software, the Author declares that:
 
 ACCOUNTABILITY
 
-Developers who use AI tools take full responsibility for all outcomes.
-
 The Author invites readers to hold the Software to the standard of any
 professionally engineered software.
 
@@ -69,3 +64,16 @@ SCOPE
 This declaration describes how the Software is built and who answers for
 it. It is not a warranty. It does not modify the license of the Software or
 its warranty terms.
+
+ABOUT THIS TEXT
+
+Canonical text: https://authorofrecord.org/version/0/1/
+
+Find out more: https://authorofrecord.org/why/
+
+The text of this declaration is Copyright (C) 2026 GXP Software Solutions,
+LLC. The copyright covers this text only, not the Software.
+
+Everyone is permitted to copy and distribute verbatim copies of this
+declaration. Changing it is not allowed, except to complete the Author of
+Record line.
