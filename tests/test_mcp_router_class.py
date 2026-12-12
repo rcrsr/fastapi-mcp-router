@@ -5,7 +5,8 @@ Covers the decorator API, FastAPI mounting, and the MCPRouter/create_mcp_router 
 
 import asyncio
 import inspect
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import httpx2
@@ -15,6 +16,7 @@ from fastapi import FastAPI
 
 from fastapi_mcp_router import (
     TASKS_EXTENSION,
+    EventSubscriber,
     InMemorySessionStore,
     MCPRouter,
     MCPToolRegistry,
@@ -22,6 +24,7 @@ from fastapi_mcp_router import (
     ResourceContents,
     ResourceProvider,
     SessionCallbacks,
+    SessionStore,
     StatelessConfig,
     TaskConfig,
     TelemetryConfig,
@@ -86,6 +89,43 @@ async def test_mcp_tool_decorator_callable_via_http() -> None:
     content = body["result"]["content"]
     assert len(content) == 1
     assert "echo: hello" in content[0]["text"]
+
+
+@pytest.mark.unit
+def test_mcp_tool_decorator_without_parentheses_raises_type_error() -> None:
+    mcp = MCPRouter()
+
+    async def echo() -> str:
+        return "x"
+
+    with pytest.raises(TypeError, match=r"@tool\(\)"):
+        mcp.tool(echo)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_mcp_tool_duplicate_name_raises_and_first_tool_stays_callable() -> None:
+    mcp = MCPRouter()
+
+    @mcp.tool(name="dup")
+    async def first() -> str:
+        return "first"
+
+    with pytest.raises(ValueError, match="dup"):
+
+        @mcp.tool(name="dup")
+        async def second() -> str:
+            return "second"
+
+    app = FastAPI()
+    app.include_router(mcp, prefix="/mcp")
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/mcp", json=_rpc("tools/call", {"name": "dup", "arguments": {}}), headers=_MCP_HEADERS
+        )
+
+    assert resp.json()["result"]["content"][0]["text"] == "first"
 
 
 _LIST_HEADERS = {"MCP-Protocol-Version": "2025-11-25", "X-API-Key": "test-key"}
@@ -504,3 +544,133 @@ def test_mcp_router_sampling_enabled_without_session_store_raises_value_error() 
     """MCPRouter(sampling_enabled=True) without session_store raises ValueError."""
     with pytest.raises(ValueError, match="sampling_enabled=True requires session_store"):
         MCPRouter(sampling_enabled=True)
+
+
+@pytest.mark.unit
+def test_mcp_router_bare_prompt_decorator_raises_type_error() -> None:
+    """Bare @mcp.prompt raises TypeError at decoration."""
+    mcp = MCPRouter()
+
+    async def handler() -> list[dict]:
+        """Handler."""
+        return []
+
+    with pytest.raises(TypeError, match=r"@prompt\(\)"):
+        mcp.prompt(handler)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+def test_mcp_router_bare_resource_decorator_raises_type_error() -> None:
+    """Bare @mcp.resource raises TypeError at decoration."""
+    mcp = MCPRouter()
+
+    async def handler() -> str:
+        """Handler."""
+        return "x"
+
+    with pytest.raises(TypeError, match=r"@resource\('scheme://\{param\}'\)"):
+        mcp.resource(handler)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+def test_mcp_router_prompt_rejects_arguments_keyword() -> None:
+    """MCPRouter.prompt no longer accepts an arguments keyword."""
+    mcp = MCPRouter()
+
+    with pytest.raises(TypeError, match="arguments"):
+        mcp.prompt(arguments=[])  # ty: ignore[unknown-argument]
+    assert "arguments" not in inspect.signature(MCPRouter.prompt).parameters
+
+
+async def _stub_session_getter(session_id: str) -> None:
+    return None
+
+
+async def _stub_session_creator(oauth_client_id: object, connection_id: object) -> str:
+    return "session"
+
+
+async def _stub_event_subscriber(session_id: str, last_event_id: int | None) -> AsyncGenerator[tuple[int, dict]]:
+    yield 1, {}
+
+
+def _build_router(
+    use_class: bool,
+    *,
+    session_store: SessionStore | None = None,
+    session_callbacks: SessionCallbacks | None = None,
+    legacy_sse: bool = False,
+    event_subscriber: EventSubscriber | None = None,
+) -> object:
+    """Build a router through either entry point."""
+    if use_class:
+        return MCPRouter(
+            session_store=session_store,
+            session_callbacks=session_callbacks,
+            legacy_sse=legacy_sse,
+            event_subscriber=event_subscriber,
+        )
+    return create_mcp_router(
+        MCPToolRegistry(),
+        session_store=session_store,
+        session_callbacks=session_callbacks,
+        legacy_sse=legacy_sse,
+        event_subscriber=event_subscriber,
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("use_class", [False, True])
+def test_create_router_rejects_session_store_class(use_class: bool) -> None:
+    """Passing the store class instead of an instance names the fix."""
+    with pytest.raises(ValueError, match=r"InMemorySessionStore\(\)"):
+        _build_router(use_class, session_store=cast(SessionStore, InMemorySessionStore))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("use_class", [False, True])
+def test_create_router_rejects_non_session_store_object(use_class: bool) -> None:
+    """An object that is not a SessionStore raises ValueError naming the value."""
+    with pytest.raises(ValueError, match="SessionStore"):
+        _build_router(use_class, session_store=cast(SessionStore, object()))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("use_class", [False, True])
+def test_create_router_accepts_session_store_mock_with_spec(use_class: bool) -> None:
+    """A spec'd mock of SessionStore passes the instance check."""
+    _build_router(use_class, session_store=MagicMock(spec=SessionStore))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("use_class", [False, True])
+def test_create_router_rejects_legacy_sse_without_session_source(use_class: bool) -> None:
+    """legacy_sse needs a store or callbacks to serve its GET stream."""
+    with pytest.raises(ValueError, match="legacy_sse=True requires"):
+        _build_router(use_class, legacy_sse=True)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("use_class", [False, True])
+@pytest.mark.parametrize("with_store", [False, True])
+def test_create_router_rejects_event_subscriber_without_legacy_sse(use_class: bool, with_store: bool) -> None:
+    """event_subscriber events are delivered only on the legacy GET stream."""
+    store = InMemorySessionStore() if with_store else None
+    with pytest.raises(ValueError, match="delivered only on the legacy GET stream"):
+        _build_router(use_class, session_store=store, event_subscriber=_stub_event_subscriber)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("use_class", [False, True])
+def test_create_router_accepts_legacy_sse_with_session_source(use_class: bool) -> None:
+    """legacy_sse works with a store, with callbacks, and with an event_subscriber."""
+    _build_router(use_class, legacy_sse=True, session_store=InMemorySessionStore())
+    _build_router(
+        use_class, legacy_sse=True, session_callbacks=SessionCallbacks(_stub_session_getter, _stub_session_creator)
+    )
+    _build_router(
+        use_class,
+        legacy_sse=True,
+        session_store=InMemorySessionStore(),
+        event_subscriber=_stub_event_subscriber,
+    )

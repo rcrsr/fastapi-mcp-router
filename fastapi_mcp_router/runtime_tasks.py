@@ -373,7 +373,7 @@ class _TasksRuntime(_RuntimeBase):
     """Task supervision and stateless escalation of tools/call into a task."""
 
     def _init_tasks(self, tasks: TaskConfig | None) -> None:
-        """Create the task supervisor when the tasks extension is enabled and warn about mismatched tools.
+        """Create the task supervisor when the tasks extension is enabled.
 
         Args:
             tasks: Tasks settings; None uses the defaults.
@@ -392,10 +392,6 @@ class _TasksRuntime(_RuntimeBase):
             if TASKS_EXTENSION in self.extensions_snapshot
             else None
         )
-        # tool_filter depends on the request, so it cannot be applied here: every tool already registered
-        # is checked, excluded or not. Tools registered later are checked on their first tools/call.
-        for registered in self.registry.get_raw_tools():
-            self._warn_task_support_mismatch(registered.name, registered.task_support)
 
     def _task_notification(self, record: TaskRecord) -> dict | None:
         """Build the notifications/tasks message for a record, or None when it is not strict JSON."""

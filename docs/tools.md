@@ -10,6 +10,12 @@ Decorate any async function with `@mcp.tool()` or `@registry.tool()`. The decora
 2. Uses the docstring as the description (override with `description=`)
 3. Auto-generates a JSON Schema from the function signature using Pydantic `TypeAdapter`
 
+Registration rules, each raising at registration:
+
+- **Parentheses:** Write `@mcp.tool()`. A bare `@mcp.tool` raises `TypeError`.
+- **Name:** A tool name is 1-128 ASCII characters from `A-Z a-z 0-9 _ - .`. A function name or `name=` outside that set, including `name=""`, raises `ValueError`; pass `name=` to rename.
+- **Unique:** A name already registered raises `ValueError`; the first registration is kept and the second does not replace it.
+
 ```python
 @mcp.tool()
 async def create_task(
@@ -305,7 +311,7 @@ The property needs a plain `string`, `integer`, `number` or `boolean` type; an o
 
 - **Registration:** The header name must be a valid HTTP token (letters, digits and ``!#$%&'*+-.^_`|~``), unique per tool ignoring case. The property must be a `string`, `integer`, `number`, or `boolean`. An invalid annotation raises `ValueError`.
 - **Wire format:** For `{"region": "eu"}` the client sends `Mcp-Param-Region: eu`. Non-string values compare as JSON text.
-- **Tool name:** `Mcp-Name` must equal the tool name. A name is sent wrapped as `=?base64?<data>?=` when it has any character outside 0x20-0x7E, leading or trailing whitespace, or starts with `=?base64?` and ends with `?=`; the router decodes before comparing.
+- **Tool name:** `Mcp-Name` must equal the tool name. A registered tool name only has characters from `A-Z a-z 0-9 _ - .`, so it is always header-safe and never needs wrapping; the decode rule still applies to resource URIs and prompt names. A name is sent wrapped as `=?base64?<data>?=` when it has any character outside 0x20-0x7E, leading or trailing whitespace, or starts with `=?base64?` and ends with `?=`; the router decodes before comparing.
 - **Mismatch:** The router returns HTTP 400 with `-32020` when `Mcp-Name` or an `Mcp-Param-*` header differs from the body, is missing or extra, or carries a malformed `=?base64?...?=` value; the message names the header and says "malformed base64 value".
 - **Secrets:** Proxies see mirrored values, so do not mirror secrets. The `Mcp-Param-*` redaction covers the header log only; the DEBUG request-body log still contains the arguments (see [Logging](operations.md#logging)).
 

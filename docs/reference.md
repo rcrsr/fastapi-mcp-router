@@ -55,10 +55,10 @@ All parameters are keyword-only.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `auth_validator` | `AuthValidator \| None` | `None` | Callback `(request, api_key, bearer_token) -> Any`. Falsy return (e.g. `None`, `False`) → 401 with `WWW-Authenticate: Bearer` header. Truthy return → stored at `request.state.auth_context`. `None` accepts only direct loopback requests (no `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, `X-Client-IP`, `Via`, `CF-Connecting-IP`, or `True-Client-IP` header) that carry `X-API-Key` or a Bearer token, and returns 401 otherwise; see [Authentication](auth.md#auth-validator). |
-| `session_store` | `SessionStore \| None` | `None` | Session persistence backend |
+| `auth_validator` | `AuthValidator \| None` | `None` | Async callback `(request, api_key, bearer_token) -> Any`. Must be an `async def` (or a callable object whose `__call__` is `async def`) that accepts three positional arguments, or construction raises `ValueError`. Falsy return (e.g. `None`, `False`) → 401 with `WWW-Authenticate: Bearer` header. Truthy return → stored at `request.state.auth_context`. `None` accepts only direct loopback requests (no `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, `X-Client-IP`, `Via`, `CF-Connecting-IP`, or `True-Client-IP` header) that carry `X-API-Key` or a Bearer token, and returns 401 otherwise; see [Authentication](auth.md#auth-validator). |
+| `session_store` | `SessionStore \| None` | `None` | Session persistence backend. Must be a `SessionStore` instance, not the class (`InMemorySessionStore()`, not `InMemorySessionStore`); anything else raises `ValueError` |
 | `session_callbacks` | `SessionCallbacks \| None` | `None` | Callback-based session persistence; see [SessionCallbacks](#sessioncallbacks). Mutually exclusive with `session_store` |
-| `event_subscriber` | `EventSubscriber \| None` | `None` | SSE event source callback |
+| `event_subscriber` | `EventSubscriber \| None` | `None` | SSE event source callback; its events are delivered only on the legacy GET stream, so it requires `legacy_sse=True` |
 | `tool_filter` | `ToolFilter \| None` | `None` | Per-request tool filtering |
 | `granted_scopes` | `ScopeReader \| None` | `None` | Reader `(auth_context) -> Iterable[str]` of the scopes granted to a caller; takes the value `auth_validator` stored at `request.state.auth_context` and returns the already-expanded scope set. Required for any tool that declares `scopes=`; `None` enforces no tool scopes. Requires `auth_validator`: without it, or when not callable, construction raises `ValueError`. A scoped tool registered directly on `MCPToolRegistry` after `create_mcp_router` cannot be rejected at construction; its `tools/call` answers HTTP 200 JSON-RPC `-32603`, and the router logs one error per tool. See [Tool Scopes](auth.md#tool-scopes) |
 | `server_info` | `ServerInfo \| None` | `None` | Server metadata for initialize |
@@ -67,7 +67,7 @@ All parameters are keyword-only.
 | `rate_limit_dependency` | `Callable \| None` | `None` | FastAPI rate limit dependency |
 | `sampling_enabled` | `bool` | `False` | Enable server-to-client sampling |
 | `completion_handler` | `Callable[..., Awaitable[object]] \| None` | `None` | Async `(ref, argument)` callback serving `completion/complete`; its presence advertises the `completions` capability on `server/discover` |
-| `legacy_sse` | `bool` | `False` | Register GET endpoint for legacy SSE transport |
+| `legacy_sse` | `bool` | `False` | Register GET endpoint for legacy SSE transport. Requires `session_store` or `session_callbacks`; without `legacy_sse` there is no GET route |
 | `stateless` | `StatelessConfig \| None` | `None` | Stateless request handling settings; see [StatelessConfig](#statelessconfig). `None` uses the defaults |
 | `tasks` | `TaskConfig \| None` | `None` | Tasks extension settings; see [TaskConfig](#taskconfig). Requires the `TASKS_EXTENSION` key in `extensions` |
 | `telemetry` | `TelemetryConfig \| None` | `None` | OpenTelemetry settings; see [TelemetryConfig](#telemetryconfig). `None` uses the defaults |
@@ -89,6 +89,10 @@ All parameters are keyword-only.
 - `ValueError` if `tasks` is given without the `TASKS_EXTENSION` key in `extensions`
 - `ValueError` if `stateless.max_listen_streams_per_caller` is explicitly set (any value) and both `session_store` and `session_callbacks` are `None`
 - `ValueError` if `extensions` is not a dict or `None`, a key is not a non-empty string, a value is not a dict, or the mapping is not JSON-serializable
+- `ValueError` if `auth_validator` is not callable, is not an `async def`, or cannot accept three positional arguments
+- `ValueError` if `session_store` is not a `SessionStore` instance (for example the class itself)
+- `ValueError` if `legacy_sse=True` and both `session_store` and `session_callbacks` are `None`
+- `ValueError` if `event_subscriber` is given and `legacy_sse` is `False`
 
 ### Methods
 
@@ -122,7 +126,7 @@ Decorator. Registers an async function as an MCP tool. Delegates to internal `MC
 | `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`; `"required"` only checks the client declaration and does not force `start_task()`. Provisional. See [Tasks extension](protocol.md#tasks-extension-iomodelcontextprotocoltasks) |
 | `scopes` | `None` | Sequence of scope tokens a caller must all hold to call the tool; duplicates are removed, first-seen order kept. Requires a router built with `granted_scopes`: registering a tool with scopes on a router without it raises `ValueError`. A direct `call_tool` never checks them, and they are not advertised in `tools/list`. A caller missing one gets HTTP 403 `insufficient_scope`; see [Tool Scopes](auth.md#tool-scopes) |
 
-**Raises:** `TypeError` if the function is not async. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter, or `scopes` is a bare string, is empty, or holds a non-string or invalid RFC 6749 scope token. `ValueError` if `scopes` is given and the router has no `granted_scopes`. `ValueError` if `task_support` is not `"forbidden"` and `TASKS_EXTENSION` is not in the router's `extensions`.
+**Raises:** `TypeError` if the function is not async, or the decorator is used without parentheses (`@mcp.tool` instead of `@mcp.tool()`). `ValueError` if the tool name is not 1-128 ASCII characters from `A-Z a-z 0-9 _ - .` (an explicit `name=""` included) or is already registered (the same function registered twice included). `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter, or `scopes` is a bare string, is empty, or holds a non-string or invalid RFC 6749 scope token. `ValueError` if `scopes` is given and the router has no `granted_scopes`. `ValueError` if `task_support` is not `"forbidden"` and `TASKS_EXTENSION` is not in the router's `extensions`.
 
 #### resource()
 
@@ -146,7 +150,7 @@ Decorator. Registers an async function as an MCP resource handler. URI supports 
 | `mime_type` | `None` | MIME type for the content |
 | `icons` | `None` | List of icon descriptor dicts, forwarded to `ResourceRegistry.resource()` (see [ResourceRegistry](#resourceregistry) below) |
 
-**Raises:** `TypeError` if the function is not async; `ValueError` if the URI contains anything other than simple `{name}` placeholders, or has more than one placeholder in a path segment.
+**Raises:** `TypeError` if the function is not async, or the decorator is used without parentheses. `ValueError` if the URI contains anything other than simple `{name}` placeholders, has more than one placeholder in a path segment, or is already registered; if a placeholder names a parameter that is not regular or keyword-only (positional-only, `*args`, or `**kwargs` itself), even when the handler has `**kwargs`; if a placeholder names no parameter and the handler has no `**kwargs`; or if a required parameter is neither a placeholder nor a `Depends()` parameter.
 
 #### prompt()
 
@@ -154,7 +158,6 @@ Decorator. Registers an async function as an MCP resource handler. URI supports 
 MCPRouter.prompt(
     name: str | None = None,
     description: str | None = None,
-    arguments: list[dict] | None = None,
     icons: list[dict] | None = None,
 ) -> Callable
 ```
@@ -165,8 +168,9 @@ Decorator. Registers a sync or async function as an MCP prompt. Arguments are au
 |-----------|---------|-------------|
 | `name` | Function name | Prompt identifier |
 | `description` | Docstring | Prompt description |
-| `arguments` | `None` | Reserved for future use |
 | `icons` | `None` | List of icon descriptor dicts, forwarded to `PromptRegistry.prompt()` (see [PromptRegistry](#promptregistry) below) |
+
+**Raises:** `TypeError` if the decorator is used without parentheses. `ValueError` if a prompt with the same name is already registered.
 
 #### add_resource_provider()
 
@@ -294,7 +298,7 @@ All other keyword arguments: see [MCPRouter](#mcprouter).
 
 **Returns:** `APIRouter` — mount with `app.include_router(router, prefix="/mcp")`.
 
-**Raises:** the `ValueError`s listed under [MCPRouter](#mcprouter).
+**Raises:** the `ValueError`s listed under [MCPRouter](#mcprouter). Also `ValueError` if a tool already registered on the supplied registry has a `task_support` other than `"forbidden"` and `TASKS_EXTENSION` is not in `extensions`; tools registered later log one warning on their first `tools/call`.
 
 ## create_prm_router()
 
@@ -530,9 +534,9 @@ Decorator. Registers an async function as an MCP tool.
 | `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`; `"required"` only checks the client declaration and does not force `start_task()`. Provisional. See [Tasks extension](protocol.md#tasks-extension-iomodelcontextprotocoltasks) |
 | `scopes` | `None` | Sequence of scope tokens a caller must all hold to call the tool; duplicates are removed, first-seen order kept. Enforced only by a router built with `granted_scopes` (a direct `call_tool` never checks them), and not advertised in `tools/list`. A caller missing one gets HTTP 403 `insufficient_scope`; see [Tool Scopes](auth.md#tool-scopes) |
 
-**Raises:** `TypeError` if the function is not async. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter, or `scopes` is a bare string, is empty, or holds a non-string or invalid RFC 6749 scope token.
+**Raises:** `TypeError` if the function is not async, or the decorator is used without parentheses (`@mcp.tool` instead of `@mcp.tool()`). `ValueError` if the tool name is not 1-128 ASCII characters from `A-Z a-z 0-9 _ - .` (an explicit `name=""` included) or is already registered (the same function registered twice included). `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter, or `scopes` is a bare string, is empty, or holds a non-string or invalid RFC 6749 scope token.
 
-**Warning:** when `task_support` is not `"forbidden"` and the tasks extension is not enabled, `create_mcp_router` logs one warning per tool per router: at construction for tools already registered, on the first `tools/call` for tools registered later.
+**Warning:** when `task_support` is not `"forbidden"` and the tasks extension is not enabled, `create_mcp_router` raises `ValueError` at construction for tools already registered; for tools registered later it logs one warning per tool per router on the first `tools/call`.
 
 **Example — title and icons:**
 
@@ -677,7 +681,7 @@ Decorator. Registers an async function as a resource handler. The `uri_template`
 | `mime_type` | `None` | Optional MIME type override |
 | `icons` | `None` | List of icon descriptor dicts. Each entry is validated via `Icon.model_validate()` at registration time. Only emitted in `resources/list` and `resources/templates/list` for clients negotiating a protocol version of `2025-11-25` or later |
 
-**Raises:** `TypeError` if the function is not async; `ValueError` if the URI template contains anything other than simple `{name}` placeholders, or has more than one placeholder in a path segment.
+**Raises:** `TypeError` if the function is not async, or the decorator is used without a template string. `ValueError` if the URI template contains anything other than simple `{name}` placeholders, has more than one placeholder in a path segment, or is already registered; if a placeholder names a parameter that is not regular or keyword-only (positional-only, `*args`, or `**kwargs` itself), even when the handler has `**kwargs`; if a placeholder names no parameter and the handler has no `**kwargs`; or if a required parameter is neither a placeholder nor a `Depends()` parameter.
 
 #### register_provider()
 
@@ -766,6 +770,8 @@ Decorator. Registers a sync or async function as a prompt. Arguments are auto-ge
 | `name` | Function name | Prompt identifier |
 | `description` | Docstring | Prompt description |
 | `icons` | `None` | List of icon descriptor dicts. Each entry is validated via `Icon.model_validate()` at registration time. Only emitted in `prompts/list` for clients negotiating a protocol version of `2025-11-25` or later |
+
+**Raises:** `TypeError` if the decorator is used without parentheses. `ValueError` if a prompt with the same name is already registered.
 
 #### list_prompts()
 
@@ -1234,7 +1240,7 @@ InMemorySessionStore(
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `ttl_seconds` | `3600` | Seconds of inactivity before session expires |
+| `ttl_seconds` | `3600` | Seconds of inactivity before session expires. Raises `ValueError` unless a positive `int` (a `bool` is rejected) |
 | `max_sessions` | `10000` | Maximum live sessions; `None` is unlimited. Raises `ValueError` unless a positive `int` or `None` (a `bool` is rejected) |
 | `max_sessions_per_caller` | `max(1, max_sessions // 10)` (1,000 by default; `None` when `max_sessions` is `None`) | Maximum live sessions per caller; pass `None` to opt out. Raises `ValueError` unless a positive `int` or `None` (a `bool` is rejected), or if it is not strictly less than `max_sessions` (default 10,000) unless `max_sessions` is `None` |
 
@@ -1569,7 +1575,7 @@ RedisSessionStore(
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `ttl_seconds` | `7200` | Seconds of inactivity before the session key expires |
+| `ttl_seconds` | `7200` | Seconds of inactivity before the session key expires. Raises `ValueError` unless a positive `int` (a `bool` is rejected) |
 | `max_sessions` | `10000` | Maximum live sessions; `None` is unlimited. Raises `ValueError` unless a positive `int` or `None` (a `bool` is rejected) |
 | `max_sessions_per_caller` | `max(1, max_sessions // 10)` (`None` when `max_sessions` is `None`) | Maximum live sessions per caller across workers; pass `None` to opt out. Same `ValueError` rules as [`InMemorySessionStore`](#inmemorysessionstore); binding semantics are in [Session Stores](sessions.md#session-stores) |
 | `key_prefix` | `"mcp:"` | Start of every key name. Stores with different prefixes on one Redis share no keys, caps, or sessions, provided no prefix is a prefix of another (`mcp:` and `mcp:session:` alias). Changing it on a live deployment abandons the existing sessions until they expire. Raises `ValueError` unless a non-empty `str` without whitespace, a backslash, or any of `*?[]` |

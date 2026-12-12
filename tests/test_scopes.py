@@ -406,14 +406,14 @@ def test_call_tool_late_scoped_tool_warning_is_per_tool_name(caplog: pytest.LogC
         """Late scoped tool."""
         return "ok"
 
-    @registry.tool(name="scopes:x", scopes=["a"])
+    @registry.tool(name="scopes.x", scopes=["a"])
     async def other() -> str:
         """Late scoped tool named like a warning key."""
         return "ok"
 
     headers = {**_BEARER, "MCP-Protocol-Version": "2025-06-18"}
     with caplog.at_level(logging.ERROR, logger="fastapi_mcp_router"):
-        for name in ("scopes:x", "x", "x"):
+        for name in ("scopes.x", "x", "x"):
             body = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": name, "arguments": {}}}
             client.post("/mcp", json=body, headers=headers)
 
@@ -421,7 +421,7 @@ def test_call_tool_late_scoped_tool_warning_is_per_tool_name(caplog: pytest.LogC
         r.getMessage() for r in caplog.records if r.levelno == logging.ERROR and "declares scopes" in r.getMessage()
     ]
     assert messages == [
-        "Tool scopes:x declares scopes but granted_scopes is not set; pass granted_scopes",
+        "Tool scopes.x declares scopes but granted_scopes is not set; pass granted_scopes",
         "Tool x declares scopes but granted_scopes is not set; pass granted_scopes",
     ]
 

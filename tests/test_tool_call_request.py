@@ -166,14 +166,15 @@ def test_call_tool_with_invalid_arguments_returns_jsonrpc_error_on_2025_06_18(cl
 def test_call_tool_with_non_ascii_name_succeeds_through_base64_name_header() -> None:
     mcp = MCPRouter()
 
-    @mcp.tool(name="grüße")
+    @mcp.tool()
     async def greet() -> str:
         """Greet."""
         return "hi"
 
     app = FastAPI()
     app.include_router(mcp, prefix="/mcp")
-    request = tool_call_request("grüße")
+    request = tool_call_request("greet")
+    request["headers"]["Mcp-Name"] = f"=?base64?{base64.b64encode(b'greet').decode()}?="
     request["headers"]["X-API-Key"] = "dev"
 
     response = TestClient(app).post("/mcp", **request)

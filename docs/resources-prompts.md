@@ -15,8 +15,11 @@ async def env_settings(env: str) -> dict:
     return {"env": env, "debug": False}
 ```
 
-Parameters in `{braces}` map to function arguments. Resources without parameters are static. Static URIs are listed in `resources/list`; parameterized ones appear only as templates in `resources/templates/list`.
+Parameters in `{braces}` map to function arguments by name. Resources without parameters are static. Static URIs are listed in `resources/list`; parameterized ones appear only as templates in `resources/templates/list`.
 
+- **Placeholders and parameters match:** Registration raises `ValueError` when a placeholder names a parameter that is not regular or keyword-only (positional-only, `*args`, or `**kwargs` itself), when a placeholder names no parameter and the handler has no `**kwargs`, or when a required parameter is neither a placeholder nor a `Depends()` parameter. Give such a parameter a default or add it to the template.
+- **Unique templates:** Registering a URI template twice raises `ValueError`. The second registration does not replace the first.
+- **Parentheses:** The decorator takes the template string, so a bare `@mcp.resource` raises `TypeError`.
 - **One segment per placeholder:** A placeholder matches exactly one path segment and never matches `/`. For multi-segment needs, use one placeholder per segment or a `ResourceProvider`.
 - **Rejected at registration with `ValueError`:** More than one placeholder in a segment (`{a}-{b}`, `{a}{b}`, `{host}:{port}`), operator expressions (`{+path}`, `{?q}`, `{a,b}`), and template names that are not unique valid identifiers.
 - **Validate values yourself:** Values are passed undecoded and `..` is a valid segment, so check them before using them in paths, URLs, or keys.
@@ -108,6 +111,8 @@ async def summarize(text: str, max_length: int = 500) -> list[dict]:
     """Summarize text to a target length."""
     return [{"role": "user", "content": f"Summarize in {max_length} chars:\n{text}"}]
 ```
+
+Prompt names are unique: a second prompt with the same name raises `ValueError`. Write `@mcp.prompt()` with parentheses; a bare `@mcp.prompt` raises `TypeError`. The decorator takes no `arguments=` parameter.
 
 The registry inspects the function signature:
 

@@ -1187,6 +1187,14 @@ async def test_create_returns_and_stores_new_session_after_sweep() -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("bad", [0, -1, True, 1.5, "60", None])
+def test_init_rejects_invalid_ttl_seconds(bad: object) -> None:
+    """A bool, non-int, None, or non-positive ttl_seconds fails loudly at construction."""
+    with pytest.raises(ValueError, match=r"InMemorySessionStore\.ttl_seconds must be a positive int\."):
+        InMemorySessionStore(ttl_seconds=bad)  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("bad", [0, -1, True, 1.5, "2"])
 def test_init_rejects_invalid_max_sessions(bad: object) -> None:
     """A bool, non-int, or non-positive max_sessions fails loudly at construction."""

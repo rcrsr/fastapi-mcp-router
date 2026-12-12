@@ -1387,6 +1387,16 @@ async def test_create_wraps_index_failure_as_sanitized_redis_error():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("bad", [0, -1, True, 1.5, "60", None])
+def test_init_rejects_invalid_ttl_seconds(bad: object):
+    with (
+        patch("fastapi_mcp_router.redis_session_store._aioredis_runtime", new=object()),
+        pytest.raises(ValueError, match=r"RedisSessionStore\.ttl_seconds must be a positive int\."),
+    ):
+        RedisSessionStore(redis_client=_make_redis_mock(), ttl_seconds=bad)  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("bad", [0, -1, True, "5", 1.5])
 def test_init_rejects_invalid_max_sessions(bad: object):
     with (

@@ -1,6 +1,6 @@
 # Router Setup and Request Modes
 
-Read this page to create the router and to learn the three request modes that every other page refers to. All MCP traffic flows through one prefix (for example `/mcp`) as JSON-RPC 2.0 over HTTP POST. With `legacy_sse=True`, a GET endpoint registers alongside POST for older MCP clients. New to MCP? Start with [Concepts](concepts.md).
+Read this page to create the router and to learn the three request modes that every other page refers to. All MCP traffic flows through one prefix (for example `/mcp`) as JSON-RPC 2.0 over HTTP POST. With `legacy_sse=True` and a session store or callbacks, a GET endpoint registers alongside POST for older MCP clients. New to MCP? Start with [Concepts](concepts.md).
 
 ## Two Ways to Create a Router
 
@@ -95,7 +95,7 @@ mcp = MCPRouter(
 
 ## Transport Summary
 
-- **Transport**: Streamable HTTP (POST with JSON or SSE response). Legacy SSE GET via `legacy_sse=True`.
+- **Transport**: Streamable HTTP (POST with JSON or SSE response). Legacy SSE GET via `legacy_sse=True`, which needs a `session_store` or `session_callbacks` (construction raises `ValueError` otherwise).
 - **Header**: Send `MCP-Protocol-Version` on every POST. On `initialize`, a string `params.protocolVersion` is negotiated first and the header is only the fallback; every other method uses the header alone, and a request with neither is treated as legacy `2025-03-26`; see [Legacy Negotiation](protocol.md#legacy-negotiation-2025-03-26-to-2025-11-25)
 - **Listening**: On 2026-07-28 with a `session_store`, `subscriptions/listen` streams notifications over SSE (see [Listening for notifications](sessions.md#listening-for-notifications-2026-07-28))
 - **Methods**: The full list is under [Methods](protocol.md#methods)

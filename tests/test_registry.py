@@ -603,24 +603,103 @@ def test_register_tool_with_unannotated_param_defaults_to_str():
     assert cast(dict[str, object], props["x"])["type"] == "string"
 
 
-# duplicate tool name overwrites first registration
+# tool name rules
 
 
 @pytest.mark.unit
-def test_register_duplicate_tool_overwrites_first():
-    """Test registering two tools with the same name keeps only the second handler."""
+def test_register_duplicate_tool_name_raises_and_keeps_first():
+    """A second registration under an existing name raises and leaves the first intact."""
     registry = MCPToolRegistry()
 
     @registry.tool(name="same_name")
     async def first_handler() -> str:
         return "first"
 
-    @registry.tool(name="same_name")
-    async def second_handler() -> str:
-        return "second"
+    with pytest.raises(ValueError, match="same_name") as excinfo:
 
-    assert len(registry._tools) == 1
-    assert registry._tools["same_name"].handler is second_handler
+        @registry.tool(name="same_name")
+        async def second_handler() -> str:
+            return "second"
+
+    assert "first_handler" in str(excinfo.value)
+    assert registry._tools["same_name"].handler is first_handler
+    assert len(registry.list_tools()) == 1
+
+
+@pytest.mark.unit
+def test_register_explicit_name_colliding_with_default_name_raises():
+    """An explicit name that equals another function's default name is a duplicate."""
+    registry = MCPToolRegistry()
+
+    @registry.tool()
+    async def lookup() -> str:
+        return "first"
+
+    with pytest.raises(ValueError, match="lookup"):
+
+        @registry.tool(name="lookup")
+        async def other() -> str:
+            return "second"
+
+    assert registry._tools["lookup"].handler is lookup
+    assert len(registry.list_tools()) == 1
+
+
+@pytest.mark.unit
+def test_tool_decorator_without_parentheses_raises_type_error():
+    """Using @registry.tool without parentheses fails at once and registers nothing."""
+    registry = MCPToolRegistry()
+
+    async def handler() -> str:
+        return "x"
+
+    with pytest.raises(TypeError, match=r"@tool\(\)"):
+        registry.tool(handler)  # ty: ignore[invalid-argument-type]
+
+    assert registry.list_tools() == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bad_name", ["", "my tool!", "a" * 129, "grüße", "scopes:x", "a/b", " x", 123])
+def test_tool_name_outside_mcp_format_raises(bad_name: object):
+    """A name outside 1-128 ASCII chars of [A-Za-z0-9_.-] raises ValueError and registers nothing."""
+    registry = MCPToolRegistry()
+
+    async def handler() -> str:
+        return "x"
+
+    with pytest.raises(ValueError, match=r"A-Za-z0-9_\.-"):
+        registry.tool(name=bad_name)(handler)  # ty: ignore[invalid-argument-type]
+
+    assert registry.list_tools() == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("good_name", ["a", "a" * 128, "getUser", "DATA_EXPORT_v2", "admin.tools.list", "123", "-"])
+def test_tool_name_in_mcp_format_is_accepted(good_name: str):
+    """Names within the MCP format are registered as given."""
+    registry = MCPToolRegistry()
+
+    @registry.tool(name=good_name)
+    async def handler() -> str:
+        return "x"
+
+    assert registry._tools[good_name].handler is handler
+
+
+@pytest.mark.unit
+def test_tool_default_name_from_non_ascii_function_raises():
+    """A function whose own name is not valid MCP format asks for an explicit name."""
+    registry = MCPToolRegistry()
+
+    async def grüße() -> str:
+        return "x"
+
+    with pytest.raises(ValueError, match="pass name=") as excinfo:
+        registry.tool()(grüße)
+
+    assert "grüße" in str(excinfo.value)
+    assert registry.list_tools() == []
 
 
 # Depends(None) does not raise AttributeError
@@ -2115,7 +2194,7 @@ def test_list_tools_keeps_object_output_schema_when_version_unknown_or_supported
 async def test_call_tool_failure_log_truncates_tool_name(variant: str, caplog: pytest.LogCaptureFixture):
     """A failing tool's long client-visible name is truncated in the error log."""
     registry = MCPToolRegistry()
-    long_name = "t" * 200
+    long_name = "t" * 128
 
     if variant == "coroutine":
 

@@ -1270,3 +1270,38 @@ async def test_get_prompt_handler_error_swallowed_by_yield_dependency_is_interna
     assert exc_info.value.code == -32603
     assert exc_info.value.message == "Prompt handler failed"
     assert swallowed == ["boom"]
+
+
+@pytest.mark.unit
+def test_register_duplicate_prompt_name_raises() -> None:
+    """A second prompt with the same name raises and leaves the first stored."""
+    registry = PromptRegistry()
+
+    @registry.prompt(name="dup")
+    async def first() -> list[dict]:
+        """First."""
+        return []
+
+    with pytest.raises(ValueError, match="'dup'"):
+
+        @registry.prompt(name="dup")
+        async def second() -> list[dict]:
+            """Second."""
+            return []
+
+    assert registry._prompts["dup"].handler is first
+
+
+@pytest.mark.unit
+def test_prompt_decorator_without_parentheses_raises_type_error() -> None:
+    """Using @registry.prompt on a function without calling it raises TypeError at once."""
+    registry = PromptRegistry()
+
+    async def handler() -> list[dict]:
+        """Handler."""
+        return []
+
+    with pytest.raises(TypeError, match="prompt"):
+        registry.prompt(handler)  # ty: ignore[invalid-argument-type]
+
+    assert registry._prompts == {}

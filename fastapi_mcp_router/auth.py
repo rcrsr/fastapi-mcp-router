@@ -1,7 +1,9 @@
 """Caller identity, session ownership, and authentication helpers for the MCP router."""
 
+import functools
 import hashlib
 import hmac
+import inspect
 import ipaddress
 import logging
 
@@ -265,3 +267,41 @@ async def _check_authentication(
         auth_result = bool(api_key or has_bearer) and _accepts_header_presence_auth(request)
 
     return api_key, bearer_token, auth_result
+
+
+def _reject_invalid_auth_validator(auth_validator: AuthValidator | None) -> None:
+    """Fail at construction when ``auth_validator`` cannot be awaited with ``(request, api_key, bearer_token)``.
+
+    Nested ``functools.partial`` wrappers are unwrapped first. A callable object passes when its
+    ``__call__`` is ``async def``. Sync functions, async generators, and sync wrappers that return
+    awaitables are rejected. Callables without an inspectable signature skip only the arity check.
+
+    Args:
+        auth_validator: The callback passed to the router, or None.
+
+    Raises:
+        ValueError: When the value is not callable, is not an ``async def``, or cannot be called
+            positionally with three arguments.
+    """
+    if auth_validator is None:
+        return
+    if not callable(auth_validator):
+        raise ValueError(f"auth_validator must be an async callable, got {auth_validator!r}")
+    target: object = auth_validator
+    while isinstance(target, functools.partial):
+        target = target.func
+    if not (inspect.iscoroutinefunction(target) or inspect.iscoroutinefunction(type(target).__call__)):
+        raise ValueError(
+            f"auth_validator must be an `async def` (request, api_key, bearer_token) callable, got {auth_validator!r}"
+        )
+    try:
+        signature = inspect.signature(auth_validator)
+    except (TypeError, ValueError):
+        return
+    try:
+        signature.bind(None, None, None)
+    except TypeError as e:
+        raise ValueError(
+            f"auth_validator is called with (request, api_key, bearer_token) but {auth_validator!r} "
+            f"cannot accept three positional arguments: {e}"
+        ) from e

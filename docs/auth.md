@@ -4,7 +4,7 @@ Read this page before you deploy. Without an `auth_validator`, the router accept
 
 ## Auth Validator
 
-An `auth_validator` is an async function that decides whether a request may proceed. It runs on every POST, GET, and DELETE to the MCP endpoint. Return a truthy value to accept the caller, or a falsy value to reject it with HTTP 401:
+An `auth_validator` is an async function that decides whether a request may proceed. It must be an `async def` (or a callable object whose `__call__` is `async def`) that accepts `(request, api_key, bearer_token)` as three positional arguments; a sync function, a sync wrapper, or a function with another arity raises `ValueError` at construction. It runs on every POST, GET, and DELETE to the MCP endpoint. Return a truthy value to accept the caller, or a falsy value to reject it with HTTP 401:
 
 ```python
 import secrets
@@ -29,7 +29,7 @@ async def auth_validator(request: Request, api_key: str | None, bearer_token: st
 mcp = MCPRouter(auth_validator=auth_validator)
 ```
 
-The callback receives:
+The callback receives three positional arguments:
 
 - `request`: the FastAPI `Request`. Set `request.state.connection_id` or `request.state.oauth_client_id` here for a stable per-user identity (see [Session ownership](sessions.md#session-ownership)). Do not read the request body in the validator: it runs before the `max_body_bytes` check.
 - `api_key`: value from the `X-API-Key` header, or `None`

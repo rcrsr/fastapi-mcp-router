@@ -1,4 +1,4 @@
-"""Injection of framework values and ``Depends`` results into tool and resource handlers.
+"""Handler injection of framework values and ``Depends`` results, plus registration-time checks shared by registries.
 
 Decides which handler parameters the router owns (Request, BackgroundTasks,
 ProgressCallback, SamplingManager, ToolContext, ``Depends`` markers), keeps them
@@ -324,6 +324,17 @@ def _reject_unsupported_parameters(func_name: str, dependant: Dependant) -> None
                 "HTTPConnection, BackgroundTasks or nested Depends"
             )
         pending.extend(sub.dependencies)
+
+
+def _reject_bare_decorator(value: object, usage: str) -> None:
+    """Raise TypeError when a decorator factory received a function instead of its argument.
+
+    Raises:
+        TypeError: When ``value`` is callable, naming the function and the correct ``usage``.
+    """
+    if callable(value):
+        func_name = getattr(value, "__name__", repr(value))
+        raise TypeError(f"Decorator used without parentheses: received the function {func_name!r}; write {usage}")
 
 
 def _build_dependant(func_name: str, func: Callable) -> Dependant | None:

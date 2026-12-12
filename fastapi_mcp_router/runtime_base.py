@@ -42,6 +42,7 @@ from fastapi_mcp_router.streams import _RequestStream
 from fastapi_mcp_router.tasks import (
     TASKS_EXTENSION,
     TaskConfig,
+    _task_support_extension_problem,
     _TaskSupervisor,
 )
 from fastapi_mcp_router.telemetry import CounterLike, TracerLike, log_tag
@@ -320,6 +321,48 @@ def _tool_scopes_problem(tool_name: str, scopes: Sequence[str], scopes_enabled: 
     return f"Tool {tool_name}: declares scopes {list(scopes)!r} but granted_scopes is not set; pass granted_scopes"
 
 
+def _check_session_store_type(session_store: object) -> None:
+    """Reject a session_store that is not a SessionStore instance.
+
+    Args:
+        session_store: The configured store, or None.
+
+    Raises:
+        ValueError: When a class or another object was passed instead of an instance.
+    """
+    if session_store is None or isinstance(session_store, SessionStore):
+        return
+    if isinstance(session_store, type):
+        raise ValueError(
+            f"session_store must be a SessionStore instance, got the class {session_store.__name__}. "
+            f"Pass an instance, e.g. session_store={session_store.__name__}()."
+        )
+    raise ValueError(
+        f"session_store must be a SessionStore instance, got {type(session_store).__name__}. "
+        "Subclass SessionStore for a custom store, e.g. InMemorySessionStore()."
+    )
+
+
+def _check_legacy_sse_options(runtime: "_RuntimeBase") -> None:
+    """Reject legacy_sse and event_subscriber settings that cannot work.
+
+    Args:
+        runtime: The runtime with legacy_sse, event_subscriber, and the session options set.
+
+    Raises:
+        ValueError: On legacy_sse without a session source, or event_subscriber without legacy_sse.
+    """
+    if runtime.legacy_sse and runtime.session_store is None and runtime.session_callbacks is None:
+        raise ValueError(
+            "legacy_sse=True requires session_store or session_callbacks; "
+            "the legacy GET stream is only served with session support."
+        )
+    if runtime.event_subscriber is not None and not runtime.legacy_sse:
+        raise ValueError(
+            "event_subscriber requires legacy_sse=True; its events are delivered only on the legacy GET stream."
+        )
+
+
 class _RuntimeBase:
     """Instance attributes and the shared helpers every runtime layer builds on."""
 
@@ -371,6 +414,8 @@ class _RuntimeBase:
         Raises:
             ValueError: On a conflicting or unsupported combination.
         """
+        _check_session_store_type(self.session_store)
+        _check_legacy_sse_options(self)
         if self.session_store is not None and self.session_callbacks is not None:
             raise ValueError(
                 "session_store and session_callbacks are mutually exclusive. Provide one or the other, not both."
@@ -457,7 +502,8 @@ class _RuntimeBase:
 
         Raises:
             ValueError: On missing metadata keys, oauth_resource_metadata without base_url, an invalid icon,
-                bad extensions, or tasks without its extension.
+                bad extensions, tasks without its extension, or a registered tool whose
+                task_support needs the absent tasks extension.
         """
         self._check_oauth_resource_metadata()
         server_info_icons = (self.server_info or {}).get("icons")
@@ -469,6 +515,23 @@ class _RuntimeBase:
         self.extensions_snapshot = _snapshot_extensions(extensions)
         if tasks is not None and TASKS_EXTENSION not in self.extensions_snapshot:
             raise ValueError(f"tasks requires the {TASKS_EXTENSION} extension.")
+        self._check_registered_task_support()
+
+    def _check_registered_task_support(self) -> None:
+        """Reject a registered tool whose task_support needs the tasks extension when it is absent.
+
+        tool_filter depends on the request, so it is not applied: every registered tool is checked.
+        Tools registered later are warned about on their first tools/call.
+
+        Raises:
+            ValueError: When a registered tool has task_support other than "forbidden" and the
+                tasks extension is not enabled.
+        """
+        tasks_enabled = TASKS_EXTENSION in self.extensions_snapshot
+        for tool in self.registry.get_raw_tools():
+            problem = _task_support_extension_problem(tool.name, tool.task_support, tasks_enabled)
+            if problem is not None:
+                raise ValueError(problem)
 
     def _check_origin_options(self, allowed_origins: Sequence[str] | None) -> None:
         """Validate ``allowed_origins`` and store the normalized origin policy.

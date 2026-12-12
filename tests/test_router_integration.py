@@ -75,7 +75,7 @@ def registry_fixture() -> MCPToolRegistry:
 def app_fixture(registry: MCPToolRegistry) -> FastAPI:
     """Create test FastAPI app with MCP router."""
     app = FastAPI()
-    mcp_router = create_mcp_router(registry, legacy_sse=True)
+    mcp_router = create_mcp_router(registry)
     app.include_router(mcp_router, prefix="/mcp")
     return app
 
@@ -87,6 +87,15 @@ def client_fixture(app: FastAPI) -> TestClient:
 
 
 # Helper functions
+
+
+def _legacy_get_client(registry: MCPToolRegistry) -> TestClient:
+    """Build a client for a router that serves the legacy GET stream from an in-memory store."""
+    app = FastAPI()
+    app.include_router(
+        create_mcp_router(registry, session_store=InMemorySessionStore(), legacy_sse=True), prefix="/mcp"
+    )
+    return TestClient(app)
 
 
 def make_jsonrpc_request(
@@ -954,8 +963,9 @@ def test_post_endpoint_with_invalid_auth_header_returns_401(client: TestClient):
 
 
 @pytest.mark.integration
-def test_get_endpoint_requires_authentication(client: TestClient):
+def test_get_endpoint_requires_authentication(registry: MCPToolRegistry):
     """Test GET /mcp returns 401 when no authentication headers provided."""
+    client = _legacy_get_client(registry)
     response = client.get("/mcp")
 
     assert response.status_code == 401
@@ -967,41 +977,26 @@ def test_get_endpoint_requires_authentication(client: TestClient):
 
 
 @pytest.mark.integration
-def test_get_endpoint_with_bearer_token_succeeds(client: TestClient):
-    """Test GET /mcp returns 200 when Authorization Bearer header provided."""
+def test_get_endpoint_with_bearer_token_without_session_id_returns_400(registry: MCPToolRegistry):
+    """Test an authenticated GET /mcp without Mcp-Session-Id is told to initialize first."""
+    client = _legacy_get_client(registry)
+
     response = client.get("/mcp", headers={"Authorization": "Bearer test-token"})
 
-    assert response.status_code == 200
-    data = response.json()
-    assert data["service"] == "MCP Server"
-    assert "supportedVersions" in data
+    assert response.status_code == 400
+    assert response.json()["error"] == "missing_session_id"
 
 
 @pytest.mark.integration
-def test_get_endpoint_with_invalid_auth_header_returns_401(client: TestClient):
+def test_get_endpoint_with_invalid_auth_header_returns_401(registry: MCPToolRegistry):
     """Test GET /mcp returns 401 when Authorization header lacks Bearer prefix."""
+    client = _legacy_get_client(registry)
     response = client.get("/mcp", headers={"Authorization": "Basic credentials"})
 
     assert response.status_code == 401
     data = response.json()
     assert "error" in data
     assert "Authentication required" in data["error"]
-
-
-@pytest.mark.integration
-def test_get_endpoint_sse_with_auth_returns_server_info(client: TestClient):
-    """Test authenticated SSE request returns server info in stateless mode."""
-    response = client.get(
-        "/mcp",
-        headers={"Accept": "text/event-stream", "X-API-Key": "test-key"},
-    )
-
-    # In stateless mode (no session callbacks), returns server info as JSON
-    assert response.status_code == 200
-    data = response.json()
-    assert data["service"] == "MCP Server"
-    assert data["transport"] == "HTTP (stateless)"
-    assert "supportedVersions" in data
 
 
 # Error handler tests
@@ -1419,8 +1414,9 @@ def test_post_rejected_by_validator_keeps_generic_description(registry: MCPToolR
 
 
 @pytest.mark.integration
-def test_get_without_credentials_and_no_validator_hints_at_header(client: TestClient):
+def test_get_without_credentials_and_no_validator_hints_at_header(registry: MCPToolRegistry):
     """GET on the stream endpoint gives the same local-auth hint."""
+    client = _legacy_get_client(registry)
     response = client.get("/mcp")
 
     assert response.status_code == 401
