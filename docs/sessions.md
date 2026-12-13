@@ -1,18 +1,18 @@
 # Sessions, Streams, and Notifications
 
-Read this page when your server needs state that lasts across requests: pushing notifications to clients, resource subscriptions, or sampling and elicitation on `2025-*` clients. Without a `session_store` the router is stateless. Stateless is the default, and it is what AWS Lambda needs.
+Read this page when your server needs state that lasts across requests: pushing notifications to clients, resource subscriptions, or sampling and elicitation on `2025-*` clients. Without `sessions=SessionConfig(store=...)` the router is stateless. Stateless is the default, and it is what AWS Lambda needs.
 
-Sessions apply to legacy requests, the `2025-*` protocol versions that start with `initialize`. A `2026-07-28` request is always stateless, but with a `session_store` it can open a `subscriptions/listen` stream; see [Listening for notifications](#listening-for-notifications-2026-07-28). The full mode rules are in [Request Modes](router.md#request-modes).
+Sessions apply to legacy requests, the `2025-*` protocol versions that start with `initialize`. A `2026-07-28` request is always stateless, but with a session store it can open a `subscriptions/listen` stream; see [Listening for notifications](#listening-for-notifications-2026-07-28). The full mode rules are in [Request Modes](router.md#request-modes).
 
 ## Enabling Stateful Mode
 
-Pass a `SessionStore`. A runnable server is in [`examples/server.py`](../examples/server.py).
+Pass a `SessionStore` through `SessionConfig`. A runnable server is in [`examples/server.py`](../examples/server.py).
 
 ```python
-from fastapi_mcp_router import MCPRouter, InMemorySessionStore
+from fastapi_mcp_router import InMemorySessionStore, MCPRouter, SessionConfig
 
 mcp = MCPRouter(
-    session_store=InMemorySessionStore(ttl_seconds=3600),
+    sessions=SessionConfig(store=InMemorySessionStore(ttl_seconds=3600)),
 )
 ```
 
@@ -31,7 +31,7 @@ Stateful mode adds HTTP endpoints at the mounted prefix:
 |--------|------|---------|
 | POST | `/mcp` | Streamable HTTP: JSON or SSE response based on `Accept` header |
 | DELETE | `/mcp` | Session termination (204 on success; requires authentication; 405 with callback sessions that have no `deleter`) |
-| GET | `/mcp` | Legacy SSE stream (only when `legacy_sse=True`, which needs a `session_store` or `session_callbacks`, or construction raises `ValueError`); counts toward `StatelessConfig.max_listen_streams_per_caller` (HTTP 429 `too_many_streams` over the limit) |
+| GET | `/mcp` | Legacy SSE stream (only when `SessionConfig.legacy_sse=True`; `SessionConfig` itself requires `store` or `callbacks`); counts toward `SessionConfig.max_listen_streams_per_caller` (HTTP 429 `too_many_streams` over the limit) |
 
 The `Mcp-Session-Id` header tracks sessions across requests. Clients requesting `Accept: text/event-stream` on POST receive a `StreamingResponse` with the JSON-RPC result as an SSE data event. Without that header (or with `Accept: application/json`), POST returns a standard `JSONResponse`.
 
@@ -41,7 +41,7 @@ The `Mcp-Session-Id` header tracks sessions across requests. Clients requesting 
 2. Server creates a session, returns `Mcp-Session-Id` header
 3. Client sends requests via POST with `Mcp-Session-Id`
 4. For SSE streaming: client POSTs with `Accept: text/event-stream` to receive SSE responses
-5. With `legacy_sse=True` (needs `session_store` or `session_callbacks`): client may also open GET SSE stream for server-push events
+5. With `SessionConfig.legacy_sse=True`: client may also open GET SSE stream for server-push events
 6. Client sends an authenticated DELETE to terminate, or session expires after TTL
 7. A request with a terminated, expired, or unknown session ID returns HTTP 404; the client re-initializes to get a new session
 8. With callback sessions and no `SessionCallbacks.deleter`, DELETE returns 405, so clients cannot end the session and it lasts until your storage drops it
@@ -65,9 +65,9 @@ Both built-in stores share the same expiry and limits. The defaults suit most se
 - **Validation:** An explicit `max_sessions_per_caller` must be a positive `int` or `None` (a `bool` is rejected). Unless `max_sessions` is `None`, it must be strictly less than `max_sessions`. Otherwise the constructor raises `ValueError`.
 - **Scope:** `InMemorySessionStore` counts per process. `RedisSessionStore` counts across workers.
 
-**Who counts as one caller.** Each caller identity has its own count (see [Session Ownership](#session-ownership)). Without an `auth_validator`, each distinct `X-API-Key` or Bearer token is a separate caller. Requests with no derivable identity share one anonymous count. That happens when an `auth_validator` accepts a request with no `oauth_client_id`, `connection_id`, Bearer token, or API key.
+**Who counts as one caller.** Each caller identity has its own count (see [Session Ownership](#session-ownership)). Without an `AuthConfig`, each distinct `X-API-Key` or Bearer token is a separate caller. Requests with no derivable identity share one anonymous count. That happens when the `AuthConfig.validator` accepts a request with no `oauth_client_id`, `connection_id`, Bearer token, or API key.
 
-`max_sessions_per_caller` is a fairness control, not an abuse boundary. Without an `auth_validator`, any non-empty `X-API-Key` or Bearer value is a new caller identity.
+`max_sessions_per_caller` is a fairness control, not an abuse boundary. Without an `AuthConfig`, any non-empty `X-API-Key` or Bearer value is a new caller identity.
 
 **Subscribe races.** A `resources/subscribe` or `resources/unsubscribe` racing a `DELETE` or expiry returns `-32602` "Session not found" and never re-binds the session. Only a custom store using the default `SessionStore` subscription methods re-binds it through `update()`, and at the limit that request gets `-32000`.
 
@@ -136,7 +136,7 @@ The identity is the first available of:
 
 ### Setting a Stable Per-User Identity
 
-Most servers should set `request.state.connection_id` to a stable per-user value, such as the token's `sub` claim. Do it in the `auth_validator`, which receives the request:
+Most servers should set `request.state.connection_id` to a stable per-user value, such as the token's `sub` claim. Do it in the `AuthConfig.validator`, which receives the request:
 
 ```python
 async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> object:
@@ -159,17 +159,16 @@ Set `connection_id` only from a credential the validator has verified. An unveri
 - **Empty values:** Empty-string `oauth_client_id` and `connection_id` count as unset, here and for the identifier passed to `SessionCallbacks.creator`.
 - **Anonymous sessions:** A session has no owner when the validator accepts a request with no Bearer token or `X-API-Key` and sets neither identifier. Only an anonymous caller can use it; an authenticated caller gets 404, the same as for another caller's session.
 - **Per-caller limits:** Each identity has its own `max_sessions_per_caller` count; see [Expiry and Limits](#expiry-and-limits).
-- **Store contract:** A `session_store` must return `Session.owner` from `get()` after `update()`. If the owner does not round-trip, the router deletes the new session and `initialize` fails with `-32603`. This is the second guarantee in the `SessionStore` docstring, and `check_update_persists_every_field` tests it.
-- **Client replies:** JSON-RPC replies from a different caller than the session owner (`session_store` or callback sessions) are ignored (the response is still 202).
+- **Store contract:** A session store must return `Session.owner` from `get()` after `update()`. If the owner does not round-trip, the router deletes the new session and `initialize` fails with `-32603`. This is the second guarantee in the `SessionStore` docstring, and `check_update_persists_every_field` tests it.
+- **Client replies:** JSON-RPC replies from a different caller than the session owner (store or callback sessions) are ignored (the response is still 202).
 
 ### Callback Sessions
 
-Use `session_callbacks` instead of a `session_store` when your app already stores session records. Your `creator` builds `McpSessionData`, your `getter` loads it, and an optional `deleter` removes it.
+Use `SessionConfig(callbacks=...)` instead of `SessionConfig(store=...)` when your app already stores session records. Your `creator` builds `McpSessionData`, your `getter` loads it, and an optional `deleter` removes it.
 
 ```python
-router = MCPRouter(
-    registry,
-    session_callbacks=SessionCallbacks(get_session, create_session, deleter=delete_session),
+mcp = MCPRouter(
+    sessions=SessionConfig(callbacks=SessionCallbacks(get_session, create_session, deleter=delete_session)),
 )
 ```
 
@@ -186,10 +185,10 @@ Each session has a bounded message queue (1,000 messages max). Enqueue silently 
 
 ## Application Events over Legacy SSE
 
-Supply an `EventSubscriber` callback for application-driven server-to-client events (requires `legacy_sse=True` and a session store or callbacks; `event_subscriber` without `legacy_sse=True` raises `ValueError` at construction):
+Supply an `EventSubscriber` callback for application-driven server-to-client events (`SessionConfig.event_subscriber` requires `legacy_sse=True`; without it `SessionConfig` raises `ValueError`):
 
 ```python
-from fastapi_mcp_router import EventSubscriber, MCPRouter, InMemorySessionStore
+from fastapi_mcp_router import EventSubscriber, InMemorySessionStore, MCPRouter, SessionConfig
 
 
 async def my_events(session_id: str, last_event_id: int | None):
@@ -206,9 +205,11 @@ async def my_events(session_id: str, last_event_id: int | None):
 
 
 mcp = MCPRouter(
-    session_store=InMemorySessionStore(),
-    legacy_sse=True,
-    event_subscriber=my_events,
+    sessions=SessionConfig(
+        store=InMemorySessionStore(),
+        legacy_sse=True,
+        event_subscriber=my_events,
+    ),
 )
 ```
 
@@ -220,12 +221,12 @@ This section covers legacy stateful mode. When a `tools/call` POST sends `Accept
 
 - **JSON-mode POSTs:** Without `text/event-stream` in `Accept`, messages still go to the session queue, so the client needs a GET stream to receive them.
 - **One worker per exchange:** Request correlation for sampling and elicitation replies is in-process only: the client's reply must reach the same worker that issued the request.
-- **GET stream cap:** A legacy `GET /mcp` stream, with a `session_store` or `session_callbacks`, counts toward `StatelessConfig.max_listen_streams_per_caller` (default 10, per worker). Over the limit it returns HTTP 429 `too_many_streams`, and a store session is not extended. In callback mode a GET with an unknown session id at the cap gets 429, not 404, because the slot is checked before the session lookup.
+- **GET stream cap:** A legacy `GET /mcp` stream (store or callbacks) counts toward `SessionConfig.max_listen_streams_per_caller` (default 10, per worker). Over the limit it returns HTTP 429 `too_many_streams`, and a store session is not extended. In callback mode a GET with an unknown session id at the cap gets 429, not 404, because the slot is checked before the session lookup.
 - **`2026-07-28`:** These requests follow different rules; see [Rules on 2026-07-28 requests](tool-context.md#rules-on-2026-07-28-requests).
 
 ## Listening for Notifications (2026-07-28)
 
-A `2026-07-28` client has no session, so it opens a `subscriptions/listen` stream to receive notifications. The stream is a long-lived SSE response to a POST with `Accept: text/event-stream`, and it requires a `session_store`. `params.notifications` selects what to receive:
+A `2026-07-28` client has no session, so it opens a `subscriptions/listen` stream to receive notifications. The stream is a long-lived SSE response to a POST with `Accept: text/event-stream`, and it requires a session store. `params.notifications` selects what to receive:
 
 ```json
 {"jsonrpc": "2.0", "id": 7, "method": "subscriptions/listen",
@@ -237,6 +238,6 @@ A `2026-07-28` client has no session, so it opens a `subscriptions/listen` strea
 - **Tagging:** Every frame carries `_meta["io.modelcontextprotocol/subscriptionId"]` equal to the request id.
 - **Triggering:** `notify_tools_list_changed()`, `notify_resources_list_changed()`, `notify_prompts_list_changed()`, and `notify_resource_updated(uri)` reach matching streams.
 - **Polling latency:** The stream waits on its session queue with `SessionStore.wait_for_messages()`. Both bundled stores use the default, which polls once a second, so notifications can arrive about a second after the `notify_*` call. A custom store can override the method to wake sooner.
-- **Stream cap:** Each caller may hold `StatelessConfig.max_listen_streams_per_caller` streams (default 10, per worker); beyond that the request returns HTTP 429. Legacy GET streams (store-backed or callback-mode) share the same per-caller count; over the limit a legacy GET returns 429 with `{"error": "too_many_streams"}`. Requires `session_store` or `session_callbacks`; an explicitly set value with neither raises `ValueError`.
+- **Stream cap:** Each caller may hold `SessionConfig.max_listen_streams_per_caller` streams (default 10, per worker; `None` is unlimited); beyond that the request returns HTTP 429. Legacy GET streams (store-backed or callback-mode) share the same per-caller count; over the limit a legacy GET returns 429 with `{"error": "too_many_streams"}`. The cap is accepted but has no effect only with callbacks and `legacy_sse=False` (no GET streams).
 - **Shutdown:** When the router's shutdown event is set the stream ends with a `complete` result. A disconnect or an expired session also ends it, and the internal session is deleted. Under uvicorn, lifespan shutdown runs after connections drain, so set `--timeout-graceful-shutdown` (or signal shutdown before the drain) for listen streams to close promptly.
 - **Sessions:** Each stream appears in `list_sessions()` with `protocol_version` `2026-07-28`.

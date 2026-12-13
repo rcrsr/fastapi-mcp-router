@@ -4,9 +4,8 @@ Reference for every public export of `fastapi_mcp_router`. These names are the p
 
 | Group | Symbols |
 |-------|---------|
-| Routers | [`MCPRouter`](#mcprouter), [`create_mcp_router()`](#create_mcp_router), [`create_prm_router()`](#create_prm_router) |
-| Configuration | [`StatelessConfig`](#statelessconfig), [`TaskConfig`](#taskconfig), [`TelemetryConfig`](#telemetryconfig), [`ServerInfo`](#serverinfo), [`ServerIcon`](#servericon), [`TASKS_EXTENSION`](#tasks_extension) |
-| Registries | [`MCPToolRegistry`](#mcptoolregistry), [`ResourceRegistry`](#resourceregistry), [`PromptRegistry`](#promptregistry) |
+| Routers | [`MCPRouter`](#mcprouter), [`create_prm_router()`](#create_prm_router) |
+| Configuration | [`AuthConfig`](#authconfig), [`OAuthConfig`](#oauthconfig), [`SessionConfig`](#sessionconfig), [`StatelessConfig`](#statelessconfig), [`TaskConfig`](#taskconfig), [`TelemetryConfig`](#telemetryconfig), [`ServerInfo`](#serverinfo), [`ServerIcon`](#servericon), [`TASKS_EXTENSION`](#tasks_extension) |
 | Tool handler types | [`ToolContext`](#toolcontext), [`ProgressCallback`](#progresscallback), [`ToolAnnotations`](#toolannotations), [`Icon`](#icon), [`ToolResponse`](#toolresponse), [`ResourceTemplate`](#resourcetemplate) |
 | Content blocks | [`TextContent`](#textcontent), [`ImageContent`](#imagecontent), [`AudioContent`](#audiocontent), [`ResourceLinkContent`](#resourcelinkcontent), [`EmbeddedResource`](#embeddedresource), [`EmbeddedResourceContents`](#embeddedresourcecontents) |
 | Errors | [`MCPError`](#mcperror), [`ToolError`](#toolerror), [`TaskExistsError`](#taskexistserror) |
@@ -30,70 +29,50 @@ from fastapi_mcp_router import MCPRouter
 ```python
 MCPRouter(
     *,
-    auth_validator: AuthValidator | None = None,
-    session_store: SessionStore | None = None,
-    session_callbacks: SessionCallbacks | None = None,
-    event_subscriber: EventSubscriber | None = None,
+    auth: AuthConfig | None = None,
+    oauth: OAuthConfig | None = None,
+    sessions: SessionConfig | None = None,
     tool_filter: ToolFilter | None = None,
     server_info: ServerInfo | None = None,
-    base_url: str | None = None,
-    oauth_resource_metadata: dict[str, object] | None = None,
+    extensions: dict[str, dict[str, object]] | None = None,
     rate_limit_dependency: Callable[..., Awaitable[None]] | None = None,
-    sampling_enabled: bool = False,
     completion_handler: Callable[..., Awaitable[object]] | None = None,
-    legacy_sse: bool = False,
     stateless: StatelessConfig | None = None,
     tasks: TaskConfig | None = None,
     telemetry: TelemetryConfig | None = None,
-    extensions: dict[str, dict[str, object]] | None = None,
     allowed_origins: Sequence[str] | None = None,
-    granted_scopes: ScopeReader | None = None,
+    max_body_bytes: int | None = 4_194_304,
 )
 ```
 
-All parameters are keyword-only.
+All 13 parameters are keyword-only. `MCPRouter` is the only way to build the router; there is no factory. The router owns its tool, resource, and prompt registries: register with `@mcp.tool()`, `@mcp.resource()`, `@mcp.prompt()`, and `mcp.register_provider()`.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `auth_validator` | `AuthValidator \| None` | `None` | Async callback `(request, api_key, bearer_token) -> Any`. Must be an `async def` (or a callable object whose `__call__` is `async def`) that accepts three positional arguments, or construction raises `ValueError`. Falsy return (e.g. `None`, `False`) → 401 with `WWW-Authenticate: Bearer` header. Truthy return → stored at `request.state.auth_context`. `None` accepts only direct loopback requests (no `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, `X-Client-IP`, `Via`, `CF-Connecting-IP`, or `True-Client-IP` header) that carry `X-API-Key` or a Bearer token, and returns 401 otherwise; see [Authentication](auth.md#auth-validator). |
-| `session_store` | `SessionStore \| None` | `None` | Session persistence backend. Must be a `SessionStore` instance, not the class (`InMemorySessionStore()`, not `InMemorySessionStore`); anything else raises `ValueError` |
-| `session_callbacks` | `SessionCallbacks \| None` | `None` | Callback-based session persistence; see [SessionCallbacks](#sessioncallbacks). Mutually exclusive with `session_store` |
-| `event_subscriber` | `EventSubscriber \| None` | `None` | SSE event source callback; its events are delivered only on the legacy GET stream, so it requires `legacy_sse=True` |
+| `auth` | `AuthConfig \| None` | `None` | Authentication settings; see [AuthConfig](#authconfig). `None` accepts only direct loopback requests (no `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, `X-Client-IP`, `Via`, `CF-Connecting-IP`, or `True-Client-IP` header) that carry `X-API-Key` or a Bearer token, and returns 401 otherwise; see [Authentication](auth.md#auth-validator) |
+| `oauth` | `OAuthConfig \| None` | `None` | OAuth protected-resource metadata and the base URL of the 401 `resource_metadata` challenge; see [OAuthConfig](#oauthconfig) |
+| `sessions` | `SessionConfig \| None` | `None` | Session persistence and the legacy stream and sampling options; see [SessionConfig](#sessionconfig). `None` makes legacy requests stateless |
 | `tool_filter` | `ToolFilter \| None` | `None` | Per-request tool filtering |
-| `granted_scopes` | `ScopeReader \| None` | `None` | Reader `(auth_context) -> Iterable[str]` of the scopes granted to a caller; takes the value `auth_validator` stored at `request.state.auth_context` and returns the already-expanded scope set. Required for any tool that declares `scopes=`; `None` enforces no tool scopes. Requires `auth_validator`: without it, or when not callable, construction raises `ValueError`. A scoped tool registered directly on `MCPToolRegistry` after `create_mcp_router` cannot be rejected at construction; its `tools/call` answers HTTP 200 JSON-RPC `-32603`, and the router logs one error per tool. See [Tool Scopes](auth.md#tool-scopes) |
 | `server_info` | `ServerInfo \| None` | `None` | Server metadata for initialize |
-| `base_url` | `str \| None` | `None` | Public URL that serves the PRM document; required (non-empty) with `oauth_resource_metadata`. The 401 challenge names `{base_url}/.well-known/oauth-protected-resource{resource path}`; `create_prm_router` serves it at the app root, so `base_url` must have no path and the same origin as `resource`, or a proxy must map it |
-| `oauth_resource_metadata` | `dict \| None` | `None` | RFC 9728 PRM metadata |
+| `extensions` | `dict[str, dict[str, object]] \| None` | `None` | Extension settings keyed by extension identifier, advertised as `capabilities.extensions` in `server/discover` and in `initialize`. `initialize` never lists the tasks extension. Must not contain `TASKS_EXTENSION`; use `tasks=`. Deep-copied at construction. `None` or `{}` omits `capabilities.extensions` entirely |
 | `rate_limit_dependency` | `Callable \| None` | `None` | FastAPI rate limit dependency |
-| `sampling_enabled` | `bool` | `False` | Enable server-to-client sampling |
 | `completion_handler` | `Callable[..., Awaitable[object]] \| None` | `None` | Async `(ref, argument)` callback serving `completion/complete`; its presence advertises the `completions` capability on `server/discover` |
-| `legacy_sse` | `bool` | `False` | Register GET endpoint for legacy SSE transport. Requires `session_store` or `session_callbacks`; without `legacy_sse` there is no GET route |
 | `stateless` | `StatelessConfig \| None` | `None` | Stateless request handling settings; see [StatelessConfig](#statelessconfig). `None` uses the defaults |
 | `tasks` | `TaskConfig \| None` | `None` | Tasks extension settings; see [TaskConfig](#taskconfig). Passing it is the only way to enable tasks, and it advertises `TASKS_EXTENSION` (value `{}`) in `server/discover` |
 | `telemetry` | `TelemetryConfig \| None` | `None` | OpenTelemetry settings; see [TelemetryConfig](#telemetryconfig). `None` uses the defaults |
-| `extensions` | `dict[str, dict[str, object]] \| None` | `None` | Extension settings keyed by extension identifier, advertised as `capabilities.extensions` in `server/discover` and in `initialize`. `initialize` never lists the tasks extension. Must not contain `TASKS_EXTENSION`; use `tasks=`. Deep-copied at construction. `None` or `{}` omits `capabilities.extensions` entirely |
 | `allowed_origins` | `Sequence[str] \| None` | `None` | Origins allowed besides loopback (`localhost`, `127.0.0.1`, `[::1]`), as exact `scheme://host[:port]` strings. A request whose `Origin` header is neither loopback nor listed gets 403 before authentication; requests without `Origin` pass. `None` or `[]` allows loopback only; `"*"` or `["*"]` disables the check. See [Origin Validation](auth.md#origin-validation) |
 | `max_body_bytes` | `int \| None` | `4194304` | Largest POST body in bytes (4 MiB). A larger body gets HTTP 413 with `-32600` and `id` null, after the Origin and authentication checks. `None` disables the limit |
 
 **Raises:**
+- `ValueError` if `auth` is not an `AuthConfig`, `oauth` is not an `OAuthConfig`, or `sessions` is not a `SessionConfig` (each must be an instance or `None`); the config classes raise their own `ValueError`s when built
 - `ValueError` if `allowed_origins` is a bare string other than `"*"`, not a sequence, or holds an empty or non-string entry, `"null"`, an entry that is not exactly `scheme://host[:port]`, a `"*"` inside a host, or `"*"` combined with other entries
 - `ValueError` if `max_body_bytes` is a `bool`, not an `int`, or not positive
-- `ValueError` if both `session_store` and `session_callbacks` are provided ("session_store and session_callbacks are mutually exclusive")
-- `ValueError` if `sampling_enabled=True` and `session_store` is `None`
-- `ValueError` if `oauth_resource_metadata` is missing `resource` or `authorization_servers`
-- `ValueError` if `oauth_resource_metadata` is set and `base_url` is not an absolute http(s) URL with a host and no userinfo, query, fragment, whitespace, quotes or control characters
-- `ValueError` if `oauth_resource_metadata["resource"]` is not an absolute http(s) URL with a host, or has userinfo, query, fragment, unsafe or non-ASCII characters, or a bad port
-- `ValueError` if `oauth_resource_metadata["scopes_supported"]` is not a sequence of valid RFC 6749 scope tokens
-- `ValueError` if `granted_scopes` is given without `auth_validator`, or is not callable
-- `ValueError` if a tool registered on the router's registry declares `scopes` while `granted_scopes` is `None`
-- `ValueError` if `extensions` contains `TASKS_EXTENSION` ("tasks= is the only way to enable tasks"), with or without `tasks=`
-- `ValueError` if a tool registered on the router's registry has a `task_support` other than `"forbidden"` and `tasks` is `None`
-- `ValueError` if `stateless.max_listen_streams_per_caller` is explicitly set (any value) and both `session_store` and `session_callbacks` are `None`
+- `ValueError` if `tool_filter`'s first parameter is annotated `bool` or named `is_oauth` (the filter now receives the `Request`)
+- `ValueError` if `completion_handler` is not an `async def` callable
 - `ValueError` if `extensions` is not a dict or `None`, a key is not a non-empty string, a value is not a dict, or the mapping is not JSON-serializable
-- `ValueError` if `auth_validator` is not callable, is not an `async def`, or cannot accept three positional arguments
-- `ValueError` if `session_store` is not a `SessionStore` instance (for example the class itself)
-- `ValueError` if `legacy_sse=True` and both `session_store` and `session_callbacks` are `None`
-- `ValueError` if `event_subscriber` is given and `legacy_sse` is `False`
+- `ValueError` if `extensions` contains `TASKS_EXTENSION` ("tasks= is the only way to enable tasks"), with or without `tasks=`
+- `ValueError` if `server_info` holds an invalid icon
+
 
 ### Methods
 
@@ -114,7 +93,7 @@ MCPRouter.tool(
 ) -> Callable
 ```
 
-Decorator. Registers an async function as an MCP tool. Delegates to internal `MCPToolRegistry`.
+Decorator. Registers an async function as an MCP tool.
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
@@ -126,9 +105,23 @@ Decorator. Registers an async function as an MCP tool. Delegates to internal `MC
 | `title` | `None` | Human-readable tool title |
 | `icons` | `None` | List of `Icon` models; a `dict` entry raises `ValueError` at registration. See [Icon](#icon). |
 | `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`; `"required"` only checks the client declaration and does not force `start_task()`. Provisional. See [Tasks extension](protocol.md#tasks-extension-iomodelcontextprotocoltasks) |
-| `scopes` | `None` | Sequence of scope tokens a caller must all hold to call the tool; duplicates are removed, first-seen order kept. Requires a router built with `granted_scopes`: registering a tool with scopes on a router without it raises `ValueError`. Scopes are enforced only by a router built with `granted_scopes`, and are not advertised in `tools/list`. A caller missing one gets HTTP 403 `insufficient_scope`; see [Tool Scopes](auth.md#tool-scopes) |
+| `scopes` | `None` | Sequence of scope tokens a caller must all hold to call the tool; duplicates are removed, first-seen order kept. Requires a router built with `auth=AuthConfig(validator=..., granted_scopes=...)`: registering a tool with scopes on a router without it raises `ValueError`. Scopes are enforced only by such a router, and are not advertised in `tools/list`. A caller missing one gets HTTP 403 `insufficient_scope`; see [Tool Scopes](auth.md#tool-scopes) |
 
-**Raises:** `TypeError` if the function is not async, or the decorator is used without parentheses (`@mcp.tool` instead of `@mcp.tool()`). `ValueError` if the tool name is not 1-128 ASCII characters from `A-Z a-z 0-9 _ - .` (an explicit `name=""` included) or is already registered (the same function registered twice included). `ValueError` if `input_schema` is a dict, an instance, a `RootModel` subclass or not a model class, its root schema is not an object, or the model and handler disagree. `ValueError` if `output_schema` is a dict, an instance or not a Pydantic model class, cannot produce a JSON schema, or the tool is an async generator and the model's root schema type is not array. `ValueError` if `annotations` is not a `ToolAnnotations` instance, or `icons` is not a list of `Icon` instances. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter, or `scopes` is a bare string, is empty, or holds a non-string or invalid RFC 6749 scope token. `ValueError` if `scopes` is given and the router has no `granted_scopes`. `ValueError` if `task_support` is not `"forbidden"` and the router has no `tasks=TaskConfig()`.
+**Raises:** `TypeError` if the function is not async, or the decorator is used without parentheses (`@mcp.tool` instead of `@mcp.tool()`). `ValueError` if the tool name is not 1-128 ASCII characters from `A-Z a-z 0-9 _ - .` (an explicit `name=""` included) or is already registered (the same function registered twice included). `ValueError` if `input_schema` is a dict, an instance, a `RootModel` subclass or not a model class, its root schema is not an object, or the model and handler disagree. `ValueError` if `output_schema` is a dict, an instance or not a Pydantic model class, cannot produce a JSON schema, or the tool is an async generator and the model's root schema type is not array. `ValueError` if `annotations` is not a `ToolAnnotations` instance, or `icons` is not a list of `Icon` instances. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter, or `scopes` is a bare string, is empty, or holds a non-string or invalid RFC 6749 scope token. `ValueError` if `scopes` is given and the router has no `AuthConfig.granted_scopes`. `ValueError` if `task_support` is not `"forbidden"` and the router has no `tasks=TaskConfig()`.
+
+Filtered parameters (excluded from the auto-generated schema): `self`, `cls`, `*args`, `**kwargs`; `FastAPI.Depends()` defaults and `Annotated[T, Depends(...)]` parameters; `Request` and `BackgroundTasks`; `ProgressCallback` and `ToolContext`.
+
+**Example (title and icons):**
+
+```python
+@mcp.tool(
+    title="Weather Lookup",
+    icons=[Icon(src="https://example.com/icon.png", mimeType="image/png", sizes=["48x48"])],
+)
+async def get_weather(location: str) -> dict:
+    """Get current weather for a location."""
+    return {"location": location, "condition": "sunny"}
+```
 
 #### resource()
 
@@ -151,7 +144,7 @@ Decorator. Registers an async function as an MCP resource handler. URI supports 
 | `name` | Function name | Resource display name |
 | `description` | Docstring | Resource description |
 | `mime_type` | `None` | MIME type for the content |
-| `icons` | `None` | List of `Icon` models, forwarded to `ResourceRegistry.resource()` (see [ResourceRegistry](#resourceregistry) below) |
+| `icons` | `None` | List of `Icon` models. A `dict` entry raises `ValueError` at registration. Only emitted in `resources/list` and `resources/templates/list` for clients negotiating `2025-11-25` or later |
 
 **Raises:** `TypeError` if the function is not async, or the decorator is used without parentheses. `ValueError` if the URI contains anything other than simple `{name}` placeholders, has more than one placeholder in a path segment, or is already registered; if a placeholder names a parameter that is not regular or keyword-only (positional-only, `*args`, or `**kwargs` itself), even when the handler has `**kwargs`; if a placeholder names no parameter and the handler has no `**kwargs`; or if a required parameter is neither a placeholder nor a `Depends()` parameter. `ValueError` if `icons` is not a list of `Icon` instances (a `dict` entry included).
 
@@ -172,7 +165,7 @@ Decorator. Registers a sync or async function as an MCP prompt. Arguments are au
 |-----------|---------|-------------|
 | `name` | Function name | Prompt identifier |
 | `description` | Docstring | Prompt description |
-| `icons` | `None` | List of `Icon` models, forwarded to `PromptRegistry.prompt()` (see [PromptRegistry](#promptregistry) below) |
+| `icons` | `None` | List of `Icon` models. A `dict` entry raises `ValueError` at registration. Only emitted in `prompts/list` for clients negotiating `2025-11-25` or later |
 
 **Raises:** `TypeError` if the decorator is used without parentheses. `ValueError` if a prompt with the same name is already registered. `ValueError` if `icons` is not a list of `Icon` instances (a `dict` entry included).
 
@@ -210,7 +203,7 @@ app = FastAPI(lifespan=lifespan)
 
 #### Notification Triggers
 
-All four methods are no-ops when no `session_store` was configured (stateless mode never enqueues notifications). They enqueue a JSON-RPC notification onto every live session's message queue (or, for `notify_resource_updated`, onto the queues of sessions subscribed to that specific URI); delivery happens the next time each session drains its queue (e.g. on the SSE stream or a subsequent `dequeue_messages` call). Each `2026-07-28` `subscriptions/listen` stream owns such a session, so the notifications also reach those streams, filtered by the keys the stream subscribed to (`toolsListChanged`, `promptsListChanged`, `resourcesListChanged`, or the URIs in `resourceSubscriptions`). See [subscriptions/listen](protocol.md#subscriptionslisten).
+All four methods are no-ops when no session store was configured (`sessions=SessionConfig(store=...)`) (stateless mode never enqueues notifications). They enqueue a JSON-RPC notification onto every live session's message queue (or, for `notify_resource_updated`, onto the queues of sessions subscribed to that specific URI); delivery happens the next time each session drains its queue (e.g. on the SSE stream or a subsequent `dequeue_messages` call). Each `2026-07-28` `subscriptions/listen` stream owns such a session, so the notifications also reach those streams, filtered by the keys the stream subscribed to (`toolsListChanged`, `promptsListChanged`, `resourcesListChanged`, or the URIs in `resourceSubscriptions`). See [subscriptions/listen](protocol.md#subscriptionslisten).
 
 ```python
 async MCPRouter.notify_tools_list_changed() -> None
@@ -229,7 +222,7 @@ async MCPRouter.notify_resource_updated(uri: str) -> None
 **Example:**
 
 ```python
-mcp = MCPRouter(session_store=InMemorySessionStore())
+mcp = MCPRouter(sessions=SessionConfig(store=InMemorySessionStore()))
 
 
 @mcp.tool()
@@ -251,59 +244,6 @@ async def on_report_change() -> None:
 
 **Raises:** `MCPError(-32603)` only if the underlying `SessionStore` lookup itself fails (e.g. an unreachable Redis backend). Failure to enqueue onto an individual session's queue is logged and does not stop delivery to the remaining sessions.
 
-## create_mcp_router()
-
-```python
-from fastapi_mcp_router import create_mcp_router
-```
-
-Factory function returning a configured `APIRouter` with MCP endpoints.
-
-```python
-create_mcp_router(
-    registry: MCPToolRegistry,
-    *,
-    rate_limit_dependency: Callable | None = None,
-    auth_validator: AuthValidator | None = None,
-    base_url: str | None = None,
-    session_callbacks: SessionCallbacks | None = None,
-    tool_filter: ToolFilter | None = None,
-    server_info: ServerInfo | None = None,
-    event_subscriber: EventSubscriber | None = None,
-    oauth_resource_metadata: dict | None = None,
-    session_store: SessionStore | None = None,
-    resource_registry: ResourceRegistry | None = None,
-    prompt_registry: PromptRegistry | None = None,
-    sampling_enabled: bool = False,
-    completion_handler: Callable | None = None,
-    legacy_sse: bool = False,
-    shutdown_event: asyncio.Event | None = None,
-    stateless: StatelessConfig | None = None,
-    tasks: TaskConfig | None = None,
-    telemetry: TelemetryConfig | None = None,
-    extensions: dict[str, dict[str, object]] | None = None,
-    allowed_origins: Sequence[str] | None = None,
-    granted_scopes: ScopeReader | None = None,
-) -> APIRouter
-```
-
-Parameters after `registry` are keyword-only.
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `registry` | `MCPToolRegistry` | (required) | Tool registry |
-| `resource_registry` | `ResourceRegistry \| None` | `None` | Resource registry |
-| `prompt_registry` | `PromptRegistry \| None` | `None` | Prompt registry |
-| `shutdown_event` | `asyncio.Event \| None` | `None` | Signaled to gracefully close active SSE streams (set via `MCPRouter.shutdown()`). Setting it also cancels running task handlers, on any event loop, within the poll interval |
-| `allowed_origins` | `Sequence[str] \| None` | `None` | Origins allowed besides loopback (`localhost`, `127.0.0.1`, `[::1]`), as exact `scheme://host[:port]` strings. A request whose `Origin` header is neither loopback nor listed gets 403 before authentication; requests without `Origin` pass. `None` or `[]` allows loopback only; `"*"` or `["*"]` disables the check. See [Origin Validation](auth.md#origin-validation) |
-| `max_body_bytes` | `int \| None` | `4194304` | Largest POST body in bytes (4 MiB). A larger body gets HTTP 413 with `-32600` and `id` null, after the Origin and authentication checks. `None` disables the limit |
-
-All other keyword arguments: see [MCPRouter](#mcprouter).
-
-**Returns:** `APIRouter` — mount with `app.include_router(router, prefix="/mcp")`.
-
-**Raises:** the `ValueError`s listed under [MCPRouter](#mcprouter). Also `ValueError` if a tool already registered on the supplied registry has a `task_support` other than `"forbidden"` and `tasks` is `None`; tools registered later log one warning on their first `tools/call`.
-
 ## create_prm_router()
 
 ```python
@@ -313,54 +253,30 @@ from fastapi_mcp_router import create_prm_router
 Creates a root-level router for the OAuth Protected Resource Metadata endpoint (RFC 9728).
 
 ```python
-def create_prm_router(
-    oauth_resource_metadata: dict[str, object] | None = None,
-    *,
-    mcp: MCPRouter | None = None,
-) -> APIRouter
+def create_prm_router(oauth: OAuthConfig) -> APIRouter
 ```
 
-Registers one route, `GET /.well-known/oauth-protected-resource` followed by the path of `resource`. A resource without a path is served at the bare well-known URL; a resource with a path gets no root route. Mount with no prefix.
+Registers one route, `GET /.well-known/oauth-protected-resource` followed by the path of `oauth.resource`. A resource without a path is served at the bare well-known URL; a resource with a path gets no root route. Mount with no prefix. The body is `{"resource": ..., "authorization_servers": [...], "scopes_supported": [...]}`, with `scopes_supported` omitted when empty.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `oauth_resource_metadata` | `dict[str, object] \| None` | `None` | Explicit RFC 9728 PRM fields. Must include `resource` and `authorization_servers`. |
-| `mcp` | `MCPRouter \| None` | `None` | Keyword-only. Serves a copy of `mcp.oauth_resource_metadata` as configured, including its `resource`. The mount path is not used. |
+| `oauth` | `OAuthConfig` | (required) | The same [OAuthConfig](#oauthconfig) passed to `MCPRouter(oauth=...)` |
 
-Exactly one of `mcp` or `oauth_resource_metadata` must be provided.
-
-**Example: from an MCPRouter:**
+**Example:**
 
 ```python
-mcp = MCPRouter(
+oauth = OAuthConfig(
     base_url="https://api.example.com",
-    oauth_resource_metadata={
-        "resource": "https://api.example.com/mcp",
-        "authorization_servers": ["https://auth.example.com"],
-    },
+    resource="https://api.example.com/mcp",
+    authorization_servers=["https://auth.example.com"],
 )
+mcp = MCPRouter(oauth=oauth)
 app.include_router(mcp, prefix="/mcp")
-app.include_router(create_prm_router(mcp=mcp))  # serves /.well-known/oauth-protected-resource/mcp
+app.include_router(create_prm_router(oauth))  # serves /.well-known/oauth-protected-resource/mcp
 ```
 
-**Example: explicit metadata:**
+**Raises:** `ValueError("create_prm_router requires an OAuthConfig, got {type}.")` if `oauth` is not an `OAuthConfig`. A dict, `None`, or an `MCPRouter` is rejected.
 
-```python
-app.include_router(
-    create_prm_router(
-        oauth_resource_metadata={
-            "resource": "https://api.example.com/mcp",
-            "authorization_servers": ["https://auth.example.com"],
-        }
-    )
-)
-```
-
-**Raises:**
-- `TypeError("mcp and oauth_resource_metadata are mutually exclusive")` if both are provided
-- `TypeError("one of mcp or oauth_resource_metadata is required")` if neither is provided
-- `ValueError` if `resource` or `authorization_servers` keys are missing from the resolved metadata
-- `ValueError` if `resource` is not an absolute http(s) URL with a host, or has userinfo, query, fragment, unsafe or non-ASCII characters, or a bad port
 
 ## StatelessConfig
 
@@ -368,19 +284,17 @@ app.include_router(
 from fastapi_mcp_router import StatelessConfig
 ```
 
-Frozen keyword-only dataclass grouping settings for stateless (`2026-07-28`) request handling. Pass it as `stateless=` to `MCPRouter` or `create_mcp_router()`.
+Frozen keyword-only dataclass grouping settings for stateless (`2026-07-28`) request handling. Pass it as `stateless=` to `MCPRouter`.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `request_state_secret` | `str \| bytes \| None` | `None` | HMAC key (at least 32 bytes; `str` is UTF-8 encoded; reads back as immutable `bytes`) signing `requestState` for `2026-07-28` input-required results. `None` generates a random key per router and logs a warning on the first input-required result; set it for multi-worker and Lambda deployments |
 | `request_state_ttl_seconds` | `int` | `300` | Seconds a `requestState` stays valid. Tokens are signed, not encrypted (elicited content is readable by anyone who sees the token) and not single-use, so handlers must treat replayed answers as possibly stale |
-| `max_listen_streams_per_caller` | `int \| None` | `10` | Maximum open `subscriptions/listen` streams and legacy `GET /mcp` streams (store-backed and callback-mode) per caller, counted together (anonymous callers share one count); `None` is unlimited. Over the limit a listen request fails with `-32000` at HTTP 429, and a legacy GET returns HTTP 429 with `{"error": "too_many_streams"}`. Counted per process (per worker), not across workers. Requires `session_store` or `session_callbacks` |
 
 **Raises** at construction:
 - `ValueError` if `request_state_secret` is shorter than 32 bytes
 - `ValueError` if `request_state_secret` is not `str`, `bytes`, `bytearray`, or `None`
 - `ValueError` if `request_state_ttl_seconds` is not an `int` (a `bool` is rejected) greater than 0
-- `ValueError` if `max_listen_streams_per_caller` is not a positive int or `None`
 
 ## TaskConfig
 
@@ -390,7 +304,7 @@ Frozen keyword-only dataclass grouping settings for stateless (`2026-07-28`) req
 from fastapi_mcp_router import TaskConfig
 ```
 
-Frozen keyword-only dataclass grouping settings for the tasks extension. Pass it as `tasks=` to `MCPRouter` or `create_mcp_router()`; `tasks=` alone enables the tasks extension, and `extensions` must not contain `TASKS_EXTENSION`.
+Frozen keyword-only dataclass grouping settings for the tasks extension. Pass it as `tasks=` to `MCPRouter`; `tasks=` alone enables the tasks extension, and `extensions` must not contain `TASKS_EXTENSION`.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -406,7 +320,7 @@ Frozen keyword-only dataclass grouping settings for the tasks extension. Pass it
 from fastapi_mcp_router import TelemetryConfig
 ```
 
-Frozen keyword-only dataclass grouping OpenTelemetry settings. Pass it as `telemetry=` to `MCPRouter` or `create_mcp_router()`.
+Frozen keyword-only dataclass grouping OpenTelemetry settings. Pass it as `telemetry=` to `MCPRouter`.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -418,13 +332,83 @@ Frozen keyword-only dataclass grouping OpenTelemetry settings. Pass it as `telem
 - `ValueError` if `enabled`, `extract_trace_context`, or `extract_baggage` is not a `bool`
 - `ValueError` if `extract_baggage` is true while `extract_trace_context` or `enabled` is false
 
+## AuthConfig
+
+```python
+from fastapi_mcp_router import AuthConfig
+```
+
+Frozen keyword-only dataclass grouping authentication settings. Pass it as `auth=` to `MCPRouter`.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `validator` | `AuthValidator` | required | `async def (request, api_key, bearer_token)` callable that verifies credentials. A falsy return gives 401 with `WWW-Authenticate: Bearer`; a truthy return is stored at `request.state.auth_context`. See [Auth Validator](auth.md#auth-validator) |
+| `granted_scopes` | `ScopeReader \| None` | `None` | Synchronous reader `(auth_context) -> Iterable[str]` of the scopes granted to a caller, given the value the validator stored at `request.state.auth_context`. Required for any tool that declares `scopes=`; `None` enforces no tool scopes. See [Tool Scopes](auth.md#tool-scopes) |
+
+**Raises** at construction:
+- `ValueError` ("AuthConfig.validator must be an async callable, got {type}.") if `validator` is not callable
+- `ValueError` ("AuthConfig.validator must be an `async def` (request, api_key, bearer_token) callable, got {label}.") if `validator` is a synchronous callable
+- `ValueError` ("AuthConfig.validator is called with (request, api_key, bearer_token) but {label} cannot accept three positional arguments: ...") if `validator` cannot take three positional arguments
+- `ValueError` ("AuthConfig.granted_scopes must be callable.") if `granted_scopes` is not callable
+- `ValueError` ("AuthConfig.granted_scopes must be a synchronous callable, not an async def.") if `granted_scopes` is an `async def`
+
+## OAuthConfig
+
+```python
+from fastapi_mcp_router import OAuthConfig
+```
+
+Frozen keyword-only dataclass holding the OAuth protected-resource metadata (RFC 9728) and the base URL of the 401 `resource_metadata` challenge. Pass it as `oauth=` to `MCPRouter` and to [`create_prm_router()`](#create_prm_router). The challenge names `base_url.rstrip("/")` plus `/.well-known/oauth-protected-resource` and the path of `resource`; the Host header is never used.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `base_url` | `str` | required | Public origin that serves the metadata document. `create_prm_router` serves it at the app root, so `base_url` must have no path and the same origin as `resource`, or a proxy must map it |
+| `resource` | `str` | required | Protected resource URL clients call, including the mount prefix (`https://api.example.com/mcp` for a router mounted at `/mcp`); its path is inserted into the well-known metadata path |
+| `authorization_servers` | `Sequence[str]` | required | Non-empty sequence of non-empty issuer URLs; stored as a tuple |
+| `scopes_supported` | `Sequence[str]` | `()` | RFC 6749 scope tokens advertised in the metadata and as `scope=` in the challenge; stored as a de-duplicated tuple. Empty omits `scope` from the challenge and `scopes_supported` from the metadata |
+
+**Raises** at construction:
+- `ValueError` ("OAuthConfig.base_url must be an absolute http(s) URL with a host and no whitespace, quotes, control characters, userinfo, query or fragment, got {v!r}.") if `base_url` is invalid
+- `ValueError` ("OAuthConfig.resource must be an absolute http(s) URL with a host, no userinfo, query, fragment, dot or empty path segments, whitespace, quotes, backslash, braces, percent-encoding or non-ASCII characters, got {v!r}.") if `resource` is invalid
+- `ValueError` ("OAuthConfig.authorization_servers must be a non-empty sequence of non-empty strings, got {v!r}.") if `authorization_servers` is a bare string, not a sequence, empty, or holds an empty or non-string entry
+- `ValueError` if `scopes_supported` is not a sequence of valid RFC 6749 scope tokens (the message names `OAuthConfig.scopes_supported`)
+
+## SessionConfig
+
+```python
+from fastapi_mcp_router import SessionConfig
+```
+
+Frozen keyword-only dataclass grouping session settings. Pass it as `sessions=` to `MCPRouter`. Exactly one of `store` and `callbacks` is required; without `sessions=`, legacy requests are stateless.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `store` | `SessionStore \| None` | `None` | Session persistence backend instance (`InMemorySessionStore()`, not the class) |
+| `callbacks` | `SessionCallbacks \| None` | `None` | Callback-based session persistence; see [SessionCallbacks](#sessioncallbacks). Mutually exclusive with `store` |
+| `legacy_sse` | `bool` | `False` | Register the legacy `GET` SSE stream; without it there is no GET route |
+| `event_subscriber` | `EventSubscriber \| None` | `None` | Source of events delivered on the legacy GET stream; requires `legacy_sse=True` |
+| `sampling_enabled` | `bool` | `False` | Enable server-to-client sampling on legacy sessions; requires `store` |
+| `max_listen_streams_per_caller` | `int \| None` | `10` | Maximum open `subscriptions/listen` streams and legacy `GET /mcp` streams (store-backed and callback-mode) per caller, counted together (anonymous callers share one count); `None` is unlimited. Over the limit a listen request fails with `-32000` at HTTP 429, and a legacy GET returns HTTP 429 with `{"error": "too_many_streams"}`. Counted per process (per worker), not across workers |
+
+The cap is accepted but has no effect only with `callbacks` and `legacy_sse=False`: there is no `subscriptions/listen` without a store and no GET stream without `legacy_sse`.
+
+**Raises** at construction:
+- `ValueError` ("SessionConfig requires store or callbacks; pass exactly one.") if both are `None`
+- `ValueError` ("SessionConfig.store and SessionConfig.callbacks are mutually exclusive; pass one.") if both are set
+- `ValueError` ("SessionConfig.store must be a SessionStore instance, got the class {N}. Pass an instance, e.g. store={N}().") if `store` is a class; "... got {type}." for any other non-`SessionStore` value
+- `ValueError` ("SessionConfig.callbacks must be a SessionCallbacks instance, got {type}.") if `callbacks` is not a `SessionCallbacks`
+- `ValueError` ("SessionConfig.legacy_sse must be a bool.") or ("SessionConfig.sampling_enabled must be a bool.") if either is not a `bool`
+- `ValueError` ("SessionConfig.event_subscriber requires legacy_sse=True; its events are delivered only on the legacy GET stream.") if `event_subscriber` is set with `legacy_sse=False`
+- `ValueError` ("SessionConfig.sampling_enabled=True requires store; callback-managed sessions cannot carry sampling requests.") if `sampling_enabled=True` with `callbacks`
+- `ValueError` ("SessionConfig.max_listen_streams_per_caller must be a positive int or None.") if the cap is a `bool`, not an `int`, or not positive
+
 ## SessionCallbacks
 
 ```python
 from fastapi_mcp_router import SessionCallbacks
 ```
 
-Frozen positional dataclass grouping the callbacks for callback-based session persistence. Pass it as `session_callbacks=` to `MCPRouter` or `create_mcp_router()`.
+Frozen positional dataclass grouping the callbacks for callback-based session persistence. Pass it as `SessionConfig(callbacks=...)`.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -490,237 +474,6 @@ mcp = MCPRouter(tasks=TaskConfig())
 
 See [Tasks](tasks.md).
 
-## MCPToolRegistry
-
-```python
-from fastapi_mcp_router import MCPToolRegistry
-```
-
-Standalone tool registry with decorator-based registration and auto-schema generation.
-
-### Constructor
-
-```python
-MCPToolRegistry()
-```
-
-Creates an empty registry. No arguments.
-
-### Methods
-
-#### tool()
-
-```python
-MCPToolRegistry.tool(
-    name: str | None = None,
-    *,
-    description: str | None = None,
-    input_schema: type[BaseModel] | None = None,
-    annotations: ToolAnnotations | None = None,
-    output_schema: type[BaseModel] | None = None,
-    title: str | None = None,
-    icons: list[Icon] | None = None,
-    task_support: Literal["forbidden", "optional", "required"] = "forbidden",
-    scopes: Sequence[str] | None = None,
-) -> Callable
-```
-
-Decorator. Registers an async function as an MCP tool.
-
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `name` | Function name | Tool identifier |
-| `description` | Docstring | Tool description |
-| `input_schema` | Auto-generated | `BaseModel` subclass describing the parameters; advertised as `model_json_schema()` and used to validate arguments. A `dict` raises `ValueError` (see [Explicit Schemas](tools.md#explicit-schemas)) |
-| `annotations` | `None` | A `ToolAnnotations` model. A `dict` raises `ValueError` at registration; an unknown key fails when the `ToolAnnotations` is constructed. Emitted in `tools/list` as the model dump with unset hints omitted |
-| `output_schema` | `None` | Pydantic model class for structured results (a `RootModel` subclass for a non-object result), never inferred from return annotations. `outputSchema` is `model_json_schema(mode="serialization")`, computed once at registration; each result is validated against the model and `structuredContent` is its by-alias JSON dump. A result that fails validation raises `MCPError` `-32603` "Tool result does not match its output schema" and nothing is sent. A dict, an instance, a model that cannot produce a JSON schema, or a generator tool whose model root is not an array raises `ValueError` at registration. A model instance of another class fails validation even when its fields match. `structuredContent` may be any JSON value only on `2026-07-28` and later; `2025-03-26` omits `outputSchema` and `structuredContent` entirely (including requests with no session and no version header; the tool still returns text), and other earlier versions require an object, so an `outputSchema` whose top-level `type` is not `object` is omitted from `tools/list` (a schema without `type` is kept) and a non-object structured result is returned as text content only |
-| `title` | `None` | Human-readable display label for the tool. Distinct from `name`; never defaults to it. Omitted from `tools/list` when not provided |
-| `icons` | `None` | List of `Icon` models. A `dict` entry raises `ValueError` at registration; an unknown key fails when the `Icon` is constructed. Only emitted in `tools/list` for clients negotiating a protocol version of `2025-11-25` or later |
-| `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`; `"required"` only checks the client declaration and does not force `start_task()`. Provisional. See [Tasks extension](protocol.md#tasks-extension-iomodelcontextprotocoltasks) |
-| `scopes` | `None` | Sequence of scope tokens a caller must all hold to call the tool; duplicates are removed, first-seen order kept. Enforced only by a router built with `granted_scopes`, and not advertised in `tools/list`. A caller missing one gets HTTP 403 `insufficient_scope`; see [Tool Scopes](auth.md#tool-scopes) |
-
-**Raises:** `TypeError` if the function is not async, or the decorator is used without parentheses (`@mcp.tool` instead of `@mcp.tool()`). `ValueError` if the tool name is not 1-128 ASCII characters from `A-Z a-z 0-9 _ - .` (an explicit `name=""` included) or is already registered (the same function registered twice included). `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter, or `scopes` is a bare string, is empty, or holds a non-string or invalid RFC 6749 scope token. `ValueError` if `input_schema` is a dict, an instance, a `RootModel` subclass or not a model class, its root schema is not an object, or the model and handler disagree. `ValueError` if `output_schema` is a dict, an instance or not a Pydantic model class, cannot produce a JSON schema, or the tool is an async generator and the model's root schema type is not array. `ValueError` if `annotations` is not a `ToolAnnotations` instance, or `icons` is not a list of `Icon` instances.
-
-**Warning:** when `task_support` is not `"forbidden"` and `tasks=` is not given, `create_mcp_router` raises `ValueError` at construction for tools already registered; for tools registered later it logs one warning per tool per router on the first `tools/call`.
-
-**Example — title and icons:**
-
-```python
-@registry.tool(
-    title="Weather Lookup",
-    icons=[Icon(src="https://example.com/icon.png", mimeType="image/png", sizes=["48x48"])],
-)
-async def get_weather(location: str) -> dict:
-    """Get current weather for a location."""
-    return {"location": location, "condition": "sunny"}
-```
-
-**Filtered parameters** (excluded from auto-generated schema):
-- `self`, `cls`, `*args`, `**kwargs`
-- `FastAPI.Depends()` defaults and `Annotated[T, Depends(...)]` parameters
-- `Request`, `BackgroundTasks` (FastAPI types)
-- `ProgressCallback`, `ToolContext` (MCP types)
-
-Every tool has its arguments validated and coerced against the generated model or the `input_schema` model (Pydantic lax mode, so `True` is accepted for an `int` and `"yes"` for a `bool`); handlers receive the validated types (`BaseModel` instances, `Enum` members, tuples) for the fields the client supplied. Error messages list at most 10 problems, each cut to 200 characters.
-
-#### list_tools()
-
-```python
-MCPToolRegistry.list_tools(protocol_version: str | None = None) -> list[dict]
-```
-
-Returns tool definitions in MCP format. `protocol_version` is the negotiated MCP version: `None` omits icons and keeps `outputSchema`; icons need `2025-11-25` or later; `outputSchema` is omitted before `2025-06-18`, and a non-object `outputSchema` is emitted only for `2026-07-28` or later. Each dict contains:
-
-```python
-{
-    "name": str,
-    "description": str,
-    "inputSchema": dict,  # Always present
-    "annotations": dict | None,  # Present when set
-    "outputSchema": dict | None,  # Present when set; never emitted on 2025-03-26
-}
-```
-
-## ResourceRegistry
-
-```python
-from fastapi_mcp_router import ResourceRegistry
-```
-
-Registry for MCP resources with decorator and provider registration.
-
-### Constructor
-
-```python
-ResourceRegistry()
-```
-
-### Methods
-
-#### resource()
-
-```python
-ResourceRegistry.resource(
-    uri_template: str,
-    *,
-    name: str | None = None,
-    description: str | None = None,
-    mime_type: str | None = None,
-    icons: list[Icon] | None = None,
-) -> Callable
-```
-
-Decorator. Registers an async function as a resource handler. The `uri_template` supports simple `{name}` placeholders only; other RFC 6570 expressions (e.g. `{+path}`, `{?q}`, `{a,b}`) raise `ValueError` at registration. So does a path segment with more than one placeholder (e.g. `{a}-{b}`): at most one placeholder per path segment.
-
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `uri_template` | (required) | URI template string with optional `{param}` placeholders |
-| `name` | Function name | Resource name |
-| `description` | Docstring | Resource description |
-| `mime_type` | `None` | Optional MIME type override |
-| `icons` | `None` | List of `Icon` models; a `dict` entry raises `ValueError` at registration. Only emitted in `resources/list` and `resources/templates/list` for clients negotiating a protocol version of `2025-11-25` or later |
-
-**Raises:** `TypeError` if the function is not async, or the decorator is used without a template string. `ValueError` if the URI template contains anything other than simple `{name}` placeholders, has more than one placeholder in a path segment, or is already registered; if a placeholder names a parameter that is not regular or keyword-only (positional-only, `*args`, or `**kwargs` itself), even when the handler has `**kwargs`; if a placeholder names no parameter and the handler has no `**kwargs`; or if a required parameter is neither a placeholder nor a `Depends()` parameter. `ValueError` if `icons` is not a list of `Icon` instances (a `dict` entry included).
-
-#### register_provider()
-
-```python
-ResourceRegistry.register_provider(uri_prefix: str, *, provider: ResourceProvider) -> None
-```
-
-Registers a `ResourceProvider` for all URIs matching `uri_prefix`.
-
-**Raises:** `TypeError` if the provider's `list_resources` is not async. `ValueError` if a `FileResourceProvider` is registered under a prefix other than `file://` or `file:///`.
-
-#### list_resources()
-
-```python
-async ResourceRegistry.list_resources() -> list[Resource]
-```
-
-Returns provider resources and function-based resources with static URIs. Handlers whose URI contains `{param}` placeholders are not included; they are returned by `list_templates()` as [`ResourceTemplate`](#resourcetemplate) objects.
-
-#### read_resource()
-
-```python
-async ResourceRegistry.read_resource(
-    uri: str,
-    request: object | None = None,
-    background_tasks: object | None = None,
-) -> ResourceContents
-```
-
-Dispatches to the matching handler or provider. Returns `ResourceContents`. `request` is passed to the dependency solver for the handler's `Depends()` parameters (a Starlette `Request` or `None`; any other object fails with `-32603` "Dependency failed" when the handler has dependencies; see [Dependencies](tools.md#dependencies)), and `background_tasks` goes to dependencies that take `BackgroundTasks`. Neither is injected into a handler parameter directly.
-
-**Raises:**
-- `MCPError(-32602)` — the URI is longer than 2,048 characters, or no handler or provider matches; `resources/subscribe`, `resources/unsubscribe`, and `subscriptions/listen` `resourceSubscriptions` apply the same cap
-- `MCPError(-32602)` — dependency validation error or `HTTPException` below 500
-- `MCPError(-32603)` — "Dependency failed" for any other dependency failure
-- `MCPError(-32603)` — "Resource handler failed" when the handler or a `yield` teardown raises, `ToolError` included; the details go to the server log
-- `ToolError` or `MCPError` raised by a dependency while it is solved is passed through; the router returns the `ToolError` as `-32603` "Internal error"
-
-#### subscribe() / unsubscribe()
-
-```python
-ResourceRegistry.subscribe(uri: str) -> bool
-ResourceRegistry.unsubscribe(uri: str) -> bool
-```
-
-Subscribe/unsubscribe from resource changes. Returns `True` if supported.
-
-#### watch()
-
-```python
-async ResourceRegistry.watch() -> AsyncIterator
-```
-
-Aggregates change notifications from all providers.
-
-## PromptRegistry
-
-```python
-from fastapi_mcp_router import PromptRegistry
-```
-
-Registry for MCP prompts with auto-generated argument metadata.
-
-### Constructor
-
-```python
-PromptRegistry()
-```
-
-### Methods
-
-#### prompt()
-
-```python
-PromptRegistry.prompt(
-    name: str | None = None,
-    *,
-    description: str | None = None,
-    icons: list[Icon] | None = None,
-) -> Callable
-```
-
-Decorator. Registers a sync or async function as a prompt. Arguments are auto-generated from the function signature.
-
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `name` | Function name | Prompt identifier |
-| `description` | Docstring | Prompt description |
-| `icons` | `None` | List of `Icon` models; a `dict` entry raises `ValueError` at registration. Only emitted in `prompts/list` for clients negotiating a protocol version of `2025-11-25` or later |
-
-**Raises:** `TypeError` if the decorator is used without parentheses. `ValueError` if a prompt with the same name is already registered. `ValueError` if `icons` is not a list of `Icon` instances (a `dict` entry included).
-
-#### list_prompts()
-
-```python
-PromptRegistry.list_prompts(protocol_version: str | None = None) -> list[dict]
-```
-
-Returns prompt definitions with name, description, arguments, and icons (when provided and `protocol_version` supports them).
-
 ## ToolContext
 
 ```python
@@ -784,7 +537,7 @@ from fastapi_mcp_router import ToolAnnotations
 annotations = ToolAnnotations(readOnlyHint=True, title="Search Catalog")
 
 
-@registry.tool(annotations=annotations)
+@mcp.tool(annotations=annotations)
 async def search_catalog(query: str) -> dict:
     """Search the product catalog without side effects."""
     return {"results": []}
@@ -822,7 +575,7 @@ from fastapi_mcp_router import Icon
 icon = Icon(src="https://example.com/icon.png", mimeType="image/png", sizes=["48x48"])
 ```
 
-Icons on tools are only emitted in `tools/list` when the connection's negotiated protocol version supports them (`2025-11-25` or later); see `MCPToolRegistry.tool()` above.
+Icons on tools are only emitted in `tools/list` when the connection's negotiated protocol version supports them (`2025-11-25` or later); see `MCPRouter.tool()` above.
 
 ## ToolResponse
 
@@ -872,7 +625,7 @@ Only emitted on the wire when the connection's negotiated protocol version is `2
 from fastapi_mcp_router import ImageContent
 
 
-@registry.tool()
+@mcp.tool()
 async def render_chart(data: list[float]) -> ImageContent:
     png_bytes = render_png(data)
     import base64
@@ -1007,7 +760,7 @@ from fastapi_mcp_router import TaskExistsError
 from fastapi_mcp_router import ResourceProvider
 ```
 
-ABC for resource providers. Implement async `list_resources` and `read_resource`, plus `subscribe` and `unsubscribe`; `watch` is optional. Register one with [`MCPRouter.register_provider()`](#register_provider) or [`ResourceRegistry.register_provider()`](#register_provider-1).
+ABC for resource providers. Implement async `list_resources` and `read_resource`, plus `subscribe` and `unsubscribe`; `watch` is optional. Register one with [`MCPRouter.register_provider()`](#register_provider).
 
 ## FileResourceProvider
 
@@ -1172,7 +925,7 @@ InMemorySessionStore(
 
 Uses `asyncio.Lock` for concurrent safety. Single-process only: state is not shared between workers and is lost on restart; use `RedisSessionStore` for production. `get()` removes an expired session when it is read, and `create()` also sweeps every expired session, at most once per `ttl_seconds`, so sessions that are never read again do not accumulate. Unless `max_sessions` is `None`, a full store sweeps expired sessions at most once per `min(1 s, ttl_seconds)`; if it is still full, `create()` raises `MCPError(-32000, "Too many active sessions")` and stores nothing. Every live entry counts, including `subscriptions/listen` sessions.
 
-`max_sessions_per_caller` limits one caller's live sessions. The two limits differ: `max_sessions` counts every live entry from all callers and is checked in `create()`; `max_sessions_per_caller` counts one caller's live sessions and is checked when the router binds the owner during `initialize` and `subscriptions/listen`. Both apply, and the first one reached rejects. Each caller identity has its own count (see [Session Ownership](sessions.md#session-ownership)). Without an `auth_validator`, each distinct `X-API-Key` or Bearer token is a separate caller. Only requests with no derivable identity (no `oauth_client_id`, `connection_id`, Bearer token, or API key, which happens when an `auth_validator` accepts a request without credentials) share one anonymous count. `subscriptions/listen` sessions count toward both. `InMemorySessionStore` counts per process; `RedisSessionStore` accepts the same parameter and counts across workers (see [RedisSessionStore](#redissessionstore)). A rejection is `-32000` ("Too many active sessions for this caller") at HTTP 200, not the HTTP 429 of the listen-stream cap. An explicit `max_sessions_per_caller` must be a positive `int` or `None` (a `bool` is rejected) and, unless `max_sessions` is `None`, strictly less than it; otherwise the constructor raises `ValueError`. The store checks the limit once per session, on the first `update()` that stores it with its owner, which the router makes right after `create()` during `initialize` and `subscriptions/listen`. Created-but-unbound sessions do not count. Later `update()` calls on a bound session never check the limit or remove the session. Deleting or expiring a session unbinds it, so an `update()` that stores it again is a new binding, checked like a first `update()`. `resources/subscribe` and `resources/unsubscribe` do not call `update()` on `InMemorySessionStore` or `RedisSessionStore`: racing a `DELETE` or expiry, they return `-32602` "Session not found". Only a custom store using the default `SessionStore.add_subscription()` / `remove_subscription()` re-binds the session there, and at the limit the session stays removed and the request gets `-32000`. At the limit, the first `update()` removes the session and raises `MCPError(-32000, "Too many active sessions for this caller")`; `create()` does not enforce it. The per-caller limit is a fairness control, not an abuse boundary: without an `auth_validator` each non-empty `X-API-Key` or Bearer value from a loopback client is a new caller identity, and callers with no identity share one anonymous bucket.
+`max_sessions_per_caller` limits one caller's live sessions. The two limits differ: `max_sessions` counts every live entry from all callers and is checked in `create()`; `max_sessions_per_caller` counts one caller's live sessions and is checked when the router binds the owner during `initialize` and `subscriptions/listen`. Both apply, and the first one reached rejects. Each caller identity has its own count (see [Session Ownership](sessions.md#session-ownership)). Without an `AuthConfig`, each distinct `X-API-Key` or Bearer token is a separate caller. Only requests with no derivable identity (no `oauth_client_id`, `connection_id`, Bearer token, or API key, which happens when an `AuthConfig.validator` accepts a request without credentials) share one anonymous count. `subscriptions/listen` sessions count toward both. `InMemorySessionStore` counts per process; `RedisSessionStore` accepts the same parameter and counts across workers (see [RedisSessionStore](#redissessionstore)). A rejection is `-32000` ("Too many active sessions for this caller") at HTTP 200, not the HTTP 429 of the listen-stream cap. An explicit `max_sessions_per_caller` must be a positive `int` or `None` (a `bool` is rejected) and, unless `max_sessions` is `None`, strictly less than it; otherwise the constructor raises `ValueError`. The store checks the limit once per session, on the first `update()` that stores it with its owner, which the router makes right after `create()` during `initialize` and `subscriptions/listen`. Created-but-unbound sessions do not count. Later `update()` calls on a bound session never check the limit or remove the session. Deleting or expiring a session unbinds it, so an `update()` that stores it again is a new binding, checked like a first `update()`. `resources/subscribe` and `resources/unsubscribe` do not call `update()` on `InMemorySessionStore` or `RedisSessionStore`: racing a `DELETE` or expiry, they return `-32602` "Session not found". Only a custom store using the default `SessionStore.add_subscription()` / `remove_subscription()` re-binds the session there, and at the limit the session stays removed and the request gets `-32000`. At the limit, the first `update()` removes the session and raises `MCPError(-32000, "Too many active sessions for this caller")`; `create()` does not enforce it. The per-caller limit is a fairness control, not an abuse boundary: without an `AuthConfig` each non-empty `X-API-Key` or Bearer value from a loopback client is a new caller identity, and callers with no identity share one anonymous bucket.
 
 ### list_sessions() / find_subscribers()
 
@@ -1365,7 +1118,7 @@ TaskStatus = Literal["working", "input_required", "completed", "failed", "cancel
 from fastapi_mcp_router import AuthValidator
 ```
 
-Type alias for the `auth_validator` callback:
+Type alias for the `AuthConfig.validator` callback:
 
 ```python
 AuthValidator = Callable[[Request, str | None, str | None], Awaitable[object]]
@@ -1395,14 +1148,14 @@ The filter applies to `tools/list` and `tools/call`. An excluded tool is rejecte
 from fastapi_mcp_router import ScopeReader
 ```
 
-Type alias for the `granted_scopes` callback:
+Type alias for the `AuthConfig.granted_scopes` callback:
 
 ```python
 ScopeReader = Callable[[object], Iterable[str]]
 #                      request.state.auth_context -> granted scopes
 ```
 
-Synchronous. Receives the value `auth_validator` stored at `request.state.auth_context` and returns the already-expanded set of scopes granted to the caller; the library checks exact membership and does not expand hierarchies. A string, bytes, or non-string item in the result fails the request as an unexpected error. A scoped tool registered on the registry after construction without `granted_scopes` answers `-32603`, and one error is logged per tool. See [Tool Scopes](auth.md#tool-scopes).
+Synchronous. Receives the value the validator stored at `request.state.auth_context` and returns the already-expanded set of scopes granted to the caller; the library checks exact membership and does not expand hierarchies. A string, bytes, or non-string item in the result fails the request as an unexpected error. See [Tool Scopes](auth.md#tool-scopes).
 
 ## EventSubscriber
 
@@ -1528,7 +1281,7 @@ async RedisSessionStore.find_subscribers(uri: str) -> list[str]
 from fastapi_mcp_router import ResourceTemplate
 ```
 
-Dataclass returned by `ResourceRegistry.list_templates()` for a `resource()` handler whose URI has `{name}` placeholders.
+Dataclass describing a `resource()` handler whose URI has `{name}` placeholders, as listed by `resources/templates/list`.
 
 | Field | Type | Description |
 |-------|------|-------------|

@@ -10,24 +10,22 @@ from fastapi_mcp_router._version import __version__ as __version__
 
 # Public API exports
 from fastapi_mcp_router.exceptions import MCPError, TaskExistsError, ToolError
-from fastapi_mcp_router.prompts import PromptRegistry
 from fastapi_mcp_router.protocol import encode_cursor, paginate
 from fastapi_mcp_router.redis_session_store import RedisSessionStore
 from fastapi_mcp_router.redis_task_store import RedisTaskStore
-from fastapi_mcp_router.registry import MCPToolRegistry
 from fastapi_mcp_router.resources import (
     FileResourceProvider,
     Resource,
     ResourceContents,
     ResourceProvider,
-    ResourceRegistry,
     ResourceTemplate,
 )
-from fastapi_mcp_router.router import MCPRouter, create_mcp_router, create_prm_router
+from fastapi_mcp_router.router import MCPRouter, create_prm_router
 from fastapi_mcp_router.session import ToolContext
 from fastapi_mcp_router.session_store import (
     InMemorySessionStore,
     Session,
+    SessionConfig,
     SessionStore,
     SubscriptionResult,
 )
@@ -42,6 +40,7 @@ from fastapi_mcp_router.testing import (
 )
 from fastapi_mcp_router.types import (
     AudioContent,
+    AuthConfig,
     AuthValidator,
     EmbeddedResource,
     EmbeddedResourceContents,
@@ -49,6 +48,7 @@ from fastapi_mcp_router.types import (
     Icon,
     ImageContent,
     McpSessionData,
+    OAuthConfig,
     ProgressCallback,
     ResourceLinkContent,
     ScopeReader,
@@ -71,6 +71,7 @@ __all__ = [
     "TASKS_EXTENSION",
     "TASK_STORE_CHECKS",
     "AudioContent",
+    "AuthConfig",
     "AuthValidator",
     "EmbeddedResource",
     "EmbeddedResourceContents",
@@ -82,23 +83,22 @@ __all__ = [
     "InMemoryTaskStore",
     "MCPError",
     "MCPRouter",
-    "MCPToolRegistry",
     "McpSessionData",
+    "OAuthConfig",
     "ProgressCallback",
-    "PromptRegistry",
     "RedisSessionStore",
     "RedisTaskStore",
     "Resource",
     "ResourceContents",
     "ResourceLinkContent",
     "ResourceProvider",
-    "ResourceRegistry",
     "ResourceTemplate",
     "ScopeReader",
     "ServerIcon",
     "ServerInfo",
     "Session",
     "SessionCallbacks",
+    "SessionConfig",
     "SessionCreator",
     "SessionDeleter",
     "SessionGetter",
@@ -120,7 +120,6 @@ __all__ = [
     "ToolError",
     "ToolFilter",
     "ToolResponse",
-    "create_mcp_router",
     "create_prm_router",
     "encode_cursor",
     "paginate",

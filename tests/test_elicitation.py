@@ -15,11 +15,11 @@ from unittest.mock import patch
 
 import httpx2
 import pytest
-from fastapi import FastAPI, Request
 
-from fastapi_mcp_router import InMemorySessionStore, MCPError, MCPToolRegistry, ToolContext, create_mcp_router
+from fastapi_mcp_router import AuthConfig, InMemorySessionStore, MCPError, MCPRouter, SessionConfig, ToolContext
 from fastapi_mcp_router.session import ElicitationManager
 from fastapi_mcp_router.tasks import _validate_elicitation_content
+from tests.conftest import accept_test_key, api_key_router, mount_mcp
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -28,37 +28,9 @@ from fastapi_mcp_router.tasks import _validate_elicitation_content
 _HEADERS = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
 
 
-def _make_stateless_app(registry: MCPToolRegistry) -> FastAPI:
-    """Create a minimal stateless FastAPI app with API-key auth."""
-
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        """Accept requests with X-API-Key: test-key."""
-        return api_key == "test-key"
-
-    app = FastAPI()
-    router = create_mcp_router(registry, auth_validator=auth_validator)
-    app.include_router(router, prefix="/mcp")
-    return app
-
-
-def _make_stateful_app(
-    registry: MCPToolRegistry,
-    store: InMemorySessionStore,
-) -> FastAPI:
-    """Create a stateful FastAPI app with elicitation support."""
-
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        """Accept requests with X-API-Key: test-key."""
-        return api_key == "test-key"
-
-    app = FastAPI()
-    router = create_mcp_router(
-        registry,
-        session_store=store,
-        auth_validator=auth_validator,
-    )
-    app.include_router(router, prefix="/mcp")
-    return app
+def _make_stateful_router(store: InMemorySessionStore) -> MCPRouter:
+    """Create a stateful MCPRouter with elicitation support."""
+    return MCPRouter(sessions=SessionConfig(store=store), auth=AuthConfig(validator=accept_test_key))
 
 
 async def _initialize_session(client: httpx2.AsyncClient) -> str:
@@ -105,7 +77,7 @@ async def _post_client_elicitation(client: httpx2.AsyncClient, headers: dict[str
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_client_sent_elicitation_create_stateless_returns_method_not_found() -> None:
-    app = _make_stateless_app(MCPToolRegistry())
+    app = mount_mcp(api_key_router())
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         body = await _post_client_elicitation(client, _HEADERS)
@@ -117,7 +89,7 @@ async def test_client_sent_elicitation_create_stateless_returns_method_not_found
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_client_sent_elicitation_create_stateful_returns_method_not_found() -> None:
-    app = _make_stateful_app(MCPToolRegistry(), InMemorySessionStore())
+    app = mount_mcp(_make_stateful_router(InMemorySessionStore()))
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
@@ -505,9 +477,9 @@ async def test_elicitation_timeout_cleans_up_pending() -> None:
 async def test_tool_ctx_elicit_roundtrip_in_json_mode() -> None:
     """A tool's ctx.elicit enqueues elicitation/create; a reply POST resolves it."""
     store = InMemorySessionStore()
-    registry = MCPToolRegistry()
+    mcp = _make_stateful_router(store)
 
-    @registry.tool()
+    @mcp.tool()
     async def ask(ctx: ToolContext) -> str:
         """Ask the user to confirm."""
         answer = await ctx.elicit(
@@ -516,7 +488,7 @@ async def test_tool_ctx_elicit_roundtrip_in_json_mode() -> None:
         )
         return f"{answer['action']}:{answer['content']['ok']}"
 
-    app = _make_stateful_app(registry, store)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         init = await client.post(
@@ -709,9 +681,9 @@ async def test_elicitation_reply_from_other_session_is_ignored() -> None:
 async def test_legacy_session_non_object_elicitation_reply_raises_invalid_params_in_tool() -> None:
     """A non-object elicitation reply raises -32602 in the tool (not a cancel); the reply POST is 202."""
     store = InMemorySessionStore()
-    registry = MCPToolRegistry()
+    mcp = _make_stateful_router(store)
 
-    @registry.tool()
+    @mcp.tool()
     async def ask(ctx: ToolContext) -> str:
         """Ask the user and surface any protocol error."""
         try:
@@ -720,7 +692,7 @@ async def test_legacy_session_non_object_elicitation_reply_raises_invalid_params
             return f"{e.code}:{e.message}"
         return "no error"
 
-    app = _make_stateful_app(registry, store)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     reply_statuses: list[int] = []
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:

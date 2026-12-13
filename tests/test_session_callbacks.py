@@ -11,11 +11,10 @@ import pytest
 from fastapi import FastAPI, Request
 
 from fastapi_mcp_router import (
-    InMemorySessionStore,
+    AuthConfig,
     MCPRouter,
-    MCPToolRegistry,
     SessionCallbacks,
-    create_mcp_router,
+    SessionConfig,
 )
 from fastapi_mcp_router.types import McpSessionData
 
@@ -53,7 +52,6 @@ def _build_app(
     legacy_sse: bool = True,
 ) -> FastAPI:
     """Build a callback-session app whose creator stores the caller's ids, or None ids when asked."""
-    registry = MCPToolRegistry()
 
     async def getter(session_id: str) -> McpSessionData | None:
         """Look up a session."""
@@ -85,11 +83,9 @@ def _build_app(
         return await call_next(request)
 
     app.include_router(
-        create_mcp_router(
-            registry,
-            auth_validator=auth_validator,
-            session_callbacks=SessionCallbacks(getter, creator, deleter=deleter),
-            legacy_sse=legacy_sse,
+        MCPRouter(
+            auth=AuthConfig(validator=auth_validator),
+            sessions=SessionConfig(callbacks=SessionCallbacks(getter, creator, deleter=deleter), legacy_sse=legacy_sse),
         ),
         prefix="/mcp",
     )
@@ -149,62 +145,14 @@ def test_session_callbacks_defaults_deleter_none_and_is_frozen() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _create_router_with_store_and_callbacks() -> object:
-    """Call create_mcp_router with both a store and callbacks."""
-    return create_mcp_router(
-        MCPToolRegistry(),
-        session_store=InMemorySessionStore(),
-        session_callbacks=SessionCallbacks(_stub_getter, _stub_creator),
-    )
-
-
-def _build_mcp_router_with_store_and_callbacks() -> object:
-    """Construct MCPRouter with both a store and callbacks."""
-    return MCPRouter(
-        session_store=InMemorySessionStore(),
-        session_callbacks=SessionCallbacks(_stub_getter, _stub_creator),
-    )
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "build",
-    [_create_router_with_store_and_callbacks, _build_mcp_router_with_store_and_callbacks],
-    ids=["create_mcp_router", "MCPRouter"],
-)
-def test_create_router_with_store_and_callbacks_raises_value_error(build: Callable[[], object]) -> None:
-    """Setting both session_store and session_callbacks raises a mutual-exclusion ValueError."""
-    with pytest.raises(ValueError, match="mutually exclusive") as exc_info:
-        build()
-
-    assert "session_store" in str(exc_info.value)
-
-
-def _create_router_with_old_kwarg(name: str) -> object:
-    """Call create_mcp_router with a removed callback keyword."""
-    kwargs: dict[str, object] = {name: _stub_getter if name == "session_getter" else _stub_creator}
-    return create_mcp_router(MCPToolRegistry(), **kwargs)  # ty: ignore[invalid-argument-type]
-
-
-def _build_mcp_router_with_old_kwarg(name: str) -> object:
-    """Construct MCPRouter with a removed callback keyword."""
-    kwargs: dict[str, object] = {name: _stub_getter if name == "session_getter" else _stub_creator}
-    return MCPRouter(**kwargs)  # ty: ignore[invalid-argument-type]
-
-
 @pytest.mark.unit
 @pytest.mark.parametrize("old_kwarg", ["session_getter", "session_creator"])
-@pytest.mark.parametrize(
-    "build",
-    [_create_router_with_old_kwarg, _build_mcp_router_with_old_kwarg],
-    ids=["create_mcp_router", "MCPRouter"],
-)
-def test_create_router_with_removed_session_kwargs_raises_type_error(
-    build: Callable[[str], object], old_kwarg: str
-) -> None:
+def test_mcp_router_with_removed_session_kwargs_raises_type_error(old_kwarg: str) -> None:
     """The removed session_getter and session_creator keywords raise TypeError."""
+    kwargs: dict[str, object] = {old_kwarg: _stub_getter if old_kwarg == "session_getter" else _stub_creator}
+
     with pytest.raises(TypeError, match=old_kwarg):
-        build(old_kwarg)
+        MCPRouter(**kwargs)  # ty: ignore[invalid-argument-type]
 
 
 # ---------------------------------------------------------------------------
@@ -310,10 +258,9 @@ def _build_custom_app(
         return await call_next(request)
 
     app.include_router(
-        create_mcp_router(
-            MCPToolRegistry(),
-            auth_validator=auth_validator,
-            session_callbacks=SessionCallbacks(getter, creator, deleter=deleter),
+        MCPRouter(
+            auth=AuthConfig(validator=auth_validator),
+            sessions=SessionConfig(callbacks=SessionCallbacks(getter, creator, deleter=deleter)),
         ),
         prefix="/mcp",
     )

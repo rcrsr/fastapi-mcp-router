@@ -68,7 +68,7 @@ An async client works the same way: `await client.post("/mcp", **request)`.
 
 ## Authentication
 
-`TestClient` connects from a loopback peer. Without an `auth_validator`, the router accepts a loopback request that carries a non-empty credential header such as `X-API-Key`, as the blocks above do (see [Authentication](auth.md)). With an `auth_validator`, send credentials it accepts. Do not weaken or bypass authentication for tests.
+`TestClient` connects from a loopback peer. Without an `AuthConfig`, the router accepts a loopback request that carries a non-empty credential header such as `X-API-Key`, as the blocks above do (see [Authentication](auth.md)). With `AuthConfig(validator=...)`, send credentials the validator accepts. Do not weaken or bypass authentication for tests.
 
 ## Origin
 
@@ -109,7 +109,7 @@ def test_invalid_arguments_shape_by_version() -> None:
 
 ## Routers with a session store
 
-A router built with a `session_store` expects a session on legacy versions, so send `initialize` first and pass the returned `Mcp-Session-Id` header (see [Session lifecycle](sessions.md#session-lifecycle)). `2026-07-28` requests need no session.
+A router built with `sessions=SessionConfig(store=...)` expects a session on legacy versions, so send `initialize` first and pass the returned `Mcp-Session-Id` header (see [Session lifecycle](sessions.md#session-lifecycle)). `2026-07-28` requests need no session.
 
 ## Input requests and tasks
 

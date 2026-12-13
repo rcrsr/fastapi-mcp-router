@@ -8,7 +8,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import fastapi_mcp_router
-from fastapi_mcp_router import MCPRouter, MCPToolRegistry, tool_call_request
+from fastapi_mcp_router import MCPRouter, tool_call_request
+from fastapi_mcp_router.registry import MCPToolRegistry
 from fastapi_mcp_router.stateless import _ALL_PROTOCOL_VERSIONS, _stateless_rejection
 
 _META_VERSION = "io.modelcontextprotocol/protocolVersion"

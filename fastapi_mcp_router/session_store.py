@@ -17,6 +17,7 @@ from enum import Enum
 
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.telemetry import log_tag
+from fastapi_mcp_router.types import EventSubscriber, SessionCallbacks
 
 # Keep the logger name stable across the module split; operators and caplog tests rely on it.
 logger = logging.getLogger("fastapi_mcp_router.session")
@@ -412,6 +413,70 @@ def _validate_positive_limit(class_name: str, name: str, value: object, *, allow
     if value is None or isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         suffix = " or None" if allow_none else ""
         raise ValueError(f"{class_name}.{name} must be a positive int{suffix}.")
+
+
+@dataclass(frozen=True, kw_only=True)
+class SessionConfig:
+    """Session settings: where sessions live, plus the legacy stream and sampling options.
+
+    Attributes:
+        store: Session store instance. Exactly one of store and callbacks is required.
+        callbacks: Callback-managed sessions. Exactly one of store and callbacks is required.
+        legacy_sse: Serve the legacy GET SSE stream (default False).
+        event_subscriber: Source of legacy GET stream events; requires legacy_sse=True.
+        sampling_enabled: Allow sampling requests on sessions (default False); requires store.
+        max_listen_streams_per_caller: Maximum concurrently open subscriptions/listen streams and
+            legacy GET streams per caller, counted together (default 10); None means unlimited.
+            The count is per process. The cap has no effect only when callbacks is set and
+            legacy_sse is False, because a listen stream needs a store and a legacy GET stream
+            needs legacy_sse. The value is still accepted.
+
+    Raises:
+        ValueError: If neither or both of store and callbacks are set, a field has the wrong
+            type, event_subscriber is set without legacy_sse, sampling_enabled is set with
+            callbacks, or the stream cap is not a positive int or None.
+    """
+
+    store: SessionStore | None = None
+    callbacks: SessionCallbacks | None = None
+    legacy_sse: bool = False
+    event_subscriber: EventSubscriber | None = None
+    sampling_enabled: bool = False
+    max_listen_streams_per_caller: int | None = 10
+
+    def __post_init__(self) -> None:
+        """Validate fields, raising ValueError on bad configuration."""
+        store, callbacks = self.store, self.callbacks
+        if store is None and callbacks is None:
+            raise ValueError("SessionConfig requires store or callbacks; pass exactly one.")
+        if store is not None and callbacks is not None:
+            raise ValueError("SessionConfig.store and SessionConfig.callbacks are mutually exclusive; pass one.")
+        if store is not None and not isinstance(store, SessionStore):
+            if isinstance(store, type):
+                raise ValueError(
+                    f"SessionConfig.store must be a SessionStore instance, got the class {store.__name__}. "
+                    f"Pass an instance, e.g. store={store.__name__}()."
+                )
+            raise ValueError(f"SessionConfig.store must be a SessionStore instance, got {type(store).__name__}.")
+        if callbacks is not None and not isinstance(callbacks, SessionCallbacks):
+            raise ValueError(
+                f"SessionConfig.callbacks must be a SessionCallbacks instance, got {type(callbacks).__name__}."
+            )
+        if not isinstance(self.legacy_sse, bool):
+            raise ValueError("SessionConfig.legacy_sse must be a bool.")
+        if not isinstance(self.sampling_enabled, bool):
+            raise ValueError("SessionConfig.sampling_enabled must be a bool.")
+        if self.event_subscriber is not None and not self.legacy_sse:
+            raise ValueError(
+                "SessionConfig.event_subscriber requires legacy_sse=True; "
+                "its events are delivered only on the legacy GET stream."
+            )
+        if self.sampling_enabled and store is None:
+            raise ValueError(
+                "SessionConfig.sampling_enabled=True requires store; "
+                "callback-managed sessions cannot carry sampling requests."
+            )
+        _validate_positive_limit("SessionConfig", "max_listen_streams_per_caller", self.max_listen_streams_per_caller)
 
 
 class _Unset(Enum):

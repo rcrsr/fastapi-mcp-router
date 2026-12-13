@@ -31,10 +31,10 @@ MCP versions are dates. The router serves two generations from the same endpoint
 
 ## Stateless and Stateful Servers
 
-A legacy request runs stateless unless you pass a `session_store`:
+A legacy request runs stateless unless you pass `sessions=SessionConfig(store=...)`:
 
 - **Stateless (the default):** Every request stands alone. This runs on AWS Lambda and behind any load balancer.
-- **Stateful:** A `session_store` keeps a session per client. The server can then push notifications and ask the client questions mid-call. See [Sessions](sessions.md).
+- **Stateful:** `sessions=SessionConfig(store=...)` keeps a session per client. The server can then push notifications and ask the client questions mid-call. See [Sessions](sessions.md).
 
 A `2026-07-28` request is always stateless, but it can still ask the client for input through a retry loop. See [Asking the client for input](tool-context.md#asking-the-client-for-input-2026-07-28).
 
@@ -48,7 +48,7 @@ A tool that needs to talk to the client while it runs declares a `ToolContext` p
 
 The router is safe to run before you configure anything, which means some requests fail until you do:
 
-- **Authentication:** Without an `auth_validator`, the router accepts only clients on the same machine that send an `X-API-Key` or `Authorization: Bearer` header. Any value works locally. Everyone else gets HTTP 401. Add an `auth_validator` before you deploy. See [Authentication](auth.md).
+- **Authentication:** Without an `AuthConfig`, the router accepts only clients on the same machine that send an `X-API-Key` or `Authorization: Bearer` header. Any value works locally. Everyone else gets HTTP 401. Pass `auth=AuthConfig(validator=...)` before you deploy. See [Authentication](auth.md).
 - **Origin validation:** Browser requests from an origin other than `localhost` get HTTP 403 until you list it in `allowed_origins`. Requests without an `Origin` header, such as curl, pass. See [Origin Validation](auth.md#origin-validation).
 - **Ownership:** Sessions and tasks belong to the caller that created them. See [Session Ownership](sessions.md#session-ownership).
 

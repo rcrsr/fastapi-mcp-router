@@ -16,9 +16,10 @@ EC-17: Subscriptions exceed 100 per session → MCPError -32602
 
 import httpx2
 import pytest
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 
-from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, SubscriptionResult, create_mcp_router
+from fastapi_mcp_router import AuthConfig, InMemorySessionStore, MCPRouter, SessionConfig, SubscriptionResult
+from tests.conftest import accept_test_key, mount_mcp
 
 # ---------------------------------------------------------------------------
 # Shared constants and helpers
@@ -37,28 +38,16 @@ def _make_stateful_app(store: InMemorySessionStore) -> FastAPI:
         FastAPI app with stateful MCP router mounted at /mcp.
     """
 
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        """Accept requests with X-API-Key: test-key."""
-        return api_key == "test-key"
-
-    registry = MCPToolRegistry()
-    router = create_mcp_router(registry, session_store=store, auth_validator=auth_validator)
-    app = FastAPI()
-    app.include_router(router, prefix="/mcp")
-    return app
+    return mount_mcp(MCPRouter(auth=AuthConfig(validator=accept_test_key), sessions=SessionConfig(store=store)))
 
 
 def _make_stateless_app() -> FastAPI:
-    """Create a minimal stateless FastAPI app with no session_store.
+    """Create a minimal stateless FastAPI app with no SessionConfig.store.
 
     Returns:
         FastAPI app with stateless MCP router mounted at /mcp.
     """
-    registry = MCPToolRegistry()
-    router = create_mcp_router(registry)
-    app = FastAPI()
-    app.include_router(router, prefix="/mcp")
-    return app
+    return mount_mcp(MCPRouter())
 
 
 def _rpc(method: str, params: dict | None = None, rpc_id: int = 1) -> dict:

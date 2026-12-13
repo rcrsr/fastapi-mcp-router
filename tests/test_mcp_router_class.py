@@ -1,40 +1,47 @@
 """Tests for MCPRouter class — decorator API and FastAPI mounting.
 
-Covers the decorator API, FastAPI mounting, and the MCPRouter/create_mcp_router parameter surface.
+Covers the decorator API, FastAPI mounting, and the MCPRouter parameter surface.
 """
 
 import asyncio
 import inspect
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from datetime import UTC, datetime
 from typing import cast
 from unittest.mock import MagicMock, patch
+from uuid import UUID, uuid4
 
 import httpx2
 import pydantic
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
+from fastapi.routing import APIRoute
 from pydantic import BaseModel
 
 from fastapi_mcp_router import (
     TASKS_EXTENSION,
+    AuthConfig,
     EventSubscriber,
     Icon,
     InMemorySessionStore,
     MCPRouter,
-    MCPToolRegistry,
-    PromptRegistry,
+    OAuthConfig,
     Resource,
     ResourceContents,
     ResourceProvider,
-    ResourceRegistry,
     SessionCallbacks,
+    SessionConfig,
     SessionStore,
-    StatelessConfig,
     TaskConfig,
     TelemetryConfig,
     ToolContext,
-    create_mcp_router,
+    create_prm_router,
 )
+from fastapi_mcp_router.prompts import PromptRegistry
+from fastapi_mcp_router.registry import MCPToolRegistry
+from fastapi_mcp_router.resources import ResourceRegistry
+from fastapi_mcp_router.types import McpSessionData
+from tests.conftest import asgi_client, mount_mcp
 
 # ---------------------------------------------------------------------------
 # Shared helpers
@@ -379,30 +386,42 @@ async def test_register_provider_included_in_resources_list() -> None:
 
 
 # ---------------------------------------------------------------------------
-# MCPRouter and create_mcp_router share one parameter surface
+# MCPRouter is the only construction path and has one parameter surface
 # ---------------------------------------------------------------------------
-
-_ROUTER_ONLY_PARAMS = {"registry", "resource_registry", "prompt_registry", "shutdown_event"}
 
 
 def _public_params(func: Callable[..., object]) -> dict[str, tuple[object, object]]:
-    """Map parameter name to (default, resolved annotation), skipping self and router-only parameters."""
+    """Map parameter name to (default, resolved annotation), skipping self."""
     signature = inspect.signature(func, eval_str=True)
-    return {
-        name: (param.default, param.annotation)
-        for name, param in signature.parameters.items()
-        if name != "self" and name not in _ROUTER_ONLY_PARAMS
-    }
+    return {name: (param.default, param.annotation) for name, param in signature.parameters.items() if name != "self"}
 
 
 @pytest.mark.unit
-def test_mcp_router_and_create_mcp_router_have_matching_signatures() -> None:
-    """Both entry points accept the same parameter names with the same defaults and annotations."""
-    assert _public_params(MCPRouter.__init__) == _public_params(create_mcp_router)
+def test_mcp_router_signature_lists_exact_parameters() -> None:
+    """MCPRouter.__init__ accepts exactly these keyword-only parameters, in this order."""
+    parameters = inspect.signature(MCPRouter.__init__).parameters
+
+    assert list(_public_params(MCPRouter.__init__)) == [
+        "auth",
+        "oauth",
+        "sessions",
+        "tool_filter",
+        "server_info",
+        "extensions",
+        "rate_limit_dependency",
+        "completion_handler",
+        "stateless",
+        "tasks",
+        "telemetry",
+        "allowed_origins",
+        "max_body_bytes",
+    ]
+    assert all(p.kind is inspect.Parameter.KEYWORD_ONLY for name, p in parameters.items() if name != "self")
+    assert _public_params(MCPRouter.__init__)["max_body_bytes"][0] == 4_194_304
 
 
 # ---------------------------------------------------------------------------
-# The removed flat kwargs are rejected on both entry points
+# The removed flat kwargs are rejected
 # ---------------------------------------------------------------------------
 
 
@@ -418,17 +437,38 @@ def test_mcp_router_and_create_mcp_router_have_matching_signatures() -> None:
         "max_listen_streams_per_caller",
         "max_tasks_per_caller",
         "task_store",
+        "auth_validator",
+        "granted_scopes",
+        "base_url",
+        "oauth_resource_metadata",
+        "session_store",
+        "session_callbacks",
+        "legacy_sse",
+        "event_subscriber",
+        "sampling_enabled",
+        "registry",
+        "resource_registry",
+        "prompt_registry",
+        "shutdown_event",
     ],
 )
-@pytest.mark.parametrize("entry_point", ["router_class", "factory"])
-def test_removed_flat_kwarg_raises_type_error(name: str, entry_point: str) -> None:
-    """Each removed flat kwarg raises TypeError naming it, on MCPRouter and create_mcp_router."""
+def test_removed_flat_kwarg_raises_type_error(name: str) -> None:
+    """Each removed flat kwarg raises TypeError naming it."""
     kwargs: dict[str, object] = {name: None}
     with pytest.raises(TypeError, match=name):
-        if entry_point == "router_class":
-            MCPRouter(**kwargs)  # ty: ignore[invalid-argument-type]
-        else:
-            create_mcp_router(MCPToolRegistry(), **kwargs)  # ty: ignore[invalid-argument-type]
+        MCPRouter(**kwargs)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("auth", object()), ("oauth", {"resource": "x"}), ("sessions", InMemorySessionStore())],
+)
+def test_mcp_router_rejects_config_of_wrong_type(name: str, value: object) -> None:
+    """auth, oauth, and sessions must be their config instances."""
+    kwargs: dict[str, object] = {name: value}
+    with pytest.raises(ValueError, match=name):
+        MCPRouter(**kwargs)  # ty: ignore[invalid-argument-type]
 
 
 # ---------------------------------------------------------------------------
@@ -480,53 +520,22 @@ def test_task_config_cap_alone_enables_tasks() -> None:
 
 @pytest.mark.unit
 @pytest.mark.parametrize("cap", [1, 10, None])
-@pytest.mark.parametrize("entry_point", ["router_class", "factory"])
-def test_listen_stream_cap_without_store_or_callbacks_raises_value_error(cap: int | None, entry_point: str) -> None:
-    """An explicit listen-stream cap, even 10 or None, is rejected without a session store or callbacks."""
-    stateless = StatelessConfig(max_listen_streams_per_caller=cap)
-    with pytest.raises(ValueError, match="max_listen_streams_per_caller requires session_store or session_callbacks"):
-        if entry_point == "router_class":
-            MCPRouter(stateless=stateless)
-        else:
-            create_mcp_router(MCPToolRegistry(), stateless=stateless)
+def test_listen_stream_cap_with_session_callbacks_builds_no_get_route(cap: int | None) -> None:
+    """A cap that has no effect (callbacks, legacy_sse False) is accepted and builds no GET route."""
+    router = MCPRouter(sessions=SessionConfig(callbacks=_callbacks(), max_listen_streams_per_caller=cap))
+
+    assert not any("GET" in getattr(route, "methods", ()) for route in router.routes)
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("cap", [1, 10, None])
-def test_listen_stream_cap_with_session_callbacks_does_not_raise(cap: int | None) -> None:
+def test_listen_stream_cap_with_callbacks_and_legacy_sse_builds_get_route(cap: int | None) -> None:
     """Callback-mode GET streams are counted, so an explicit cap is valid and the GET stream route is built."""
-
-    async def stub_getter(session_id: str) -> None:
-        return None
-
-    async def stub_creator(oauth_client_id: object, connection_id: object) -> str:
-        return "session"
-
     router = MCPRouter(
-        session_callbacks=SessionCallbacks(stub_getter, stub_creator),
-        legacy_sse=True,
-        stateless=StatelessConfig(max_listen_streams_per_caller=cap),
+        sessions=SessionConfig(callbacks=_callbacks(), legacy_sse=True, max_listen_streams_per_caller=cap)
     )
 
     assert any("GET" in getattr(route, "methods", ()) for route in router.routes)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "build",
-    [
-        lambda: MCPRouter(),
-        lambda: MCPRouter(stateless=StatelessConfig()),
-        lambda: MCPRouter(stateless=StatelessConfig(request_state_secret="x" * 32)),
-        lambda: MCPRouter(
-            session_store=InMemorySessionStore(), stateless=StatelessConfig(max_listen_streams_per_caller=None)
-        ),
-    ],
-    ids=["no_config", "default_config", "secret_only", "store_with_unlimited_cap"],
-)
-def test_stateless_config_without_cap_change_needs_no_session_store(build: Callable[[], MCPRouter]) -> None:
-    """Configs that leave the cap at its default, or pair a store with any cap, construct cleanly."""
-    assert build() is not None
 
 
 @pytest.mark.asyncio
@@ -585,18 +594,6 @@ def test_mcp_router_stateful_kwarg_raises_type_error() -> None:
     """MCPRouter(stateful=True) raises TypeError because the kwarg was removed."""
     with pytest.raises(TypeError, match="stateful"):
         MCPRouter(stateful=True)  # ty: ignore[unknown-argument]
-
-
-# ---------------------------------------------------------------------------
-# sampling_enabled=True without session_store raises ValueError
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-def test_mcp_router_sampling_enabled_without_session_store_raises_value_error() -> None:
-    """MCPRouter(sampling_enabled=True) without session_store raises ValueError."""
-    with pytest.raises(ValueError, match="sampling_enabled=True requires session_store"):
-        MCPRouter(sampling_enabled=True)
 
 
 @pytest.mark.unit
@@ -694,7 +691,7 @@ def test_router_register_provider_rejects_positional_provider() -> None:
     mcp = MCPRouter()
 
     with pytest.raises(TypeError):
-        mcp.register_provider("p://", _StubProvider())  # ty: ignore[too-many-positional-arguments]
+        mcp.register_provider("p://", _StubProvider())  # ty: ignore[too-many-positional-arguments, missing-argument]
 
 
 async def _stub_session_getter(session_id: str) -> None:
@@ -709,99 +706,206 @@ async def _stub_event_subscriber(session_id: str, last_event_id: int | None) -> 
     yield 1, {}
 
 
-def _build_router(
-    use_class: bool,
-    *,
-    session_store: SessionStore | None = None,
-    session_callbacks: SessionCallbacks | None = None,
-    legacy_sse: bool = False,
-    event_subscriber: EventSubscriber | None = None,
-) -> object:
-    """Build a router through either entry point."""
-    if use_class:
-        return MCPRouter(
-            session_store=session_store,
-            session_callbacks=session_callbacks,
-            legacy_sse=legacy_sse,
-            event_subscriber=event_subscriber,
+def _callbacks() -> SessionCallbacks:
+    return SessionCallbacks(_stub_session_getter, _stub_session_creator)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_mcp_router_accepts_session_store_mock_with_spec() -> None:
+    """A spec'd mock of SessionStore passes the instance check and selects the store capabilities."""
+    mcp = MCPRouter(sessions=SessionConfig(store=MagicMock(spec=SessionStore)))
+    version = "2026-07-28"
+    meta = {
+        "io.modelcontextprotocol/protocolVersion": version,
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }
+
+    async with asgi_client(mount_mcp(mcp)) as client:
+        response = await client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {"_meta": meta}},
+            headers={"MCP-Protocol-Version": version, "Mcp-Method": "server/discover", "X-API-Key": "test-key"},
         )
-    return create_mcp_router(
-        MCPToolRegistry(),
-        session_store=session_store,
-        session_callbacks=session_callbacks,
-        legacy_sse=legacy_sse,
-        event_subscriber=event_subscriber,
-    )
+
+    assert response.status_code == 200
+    assert response.json()["result"]["capabilities"]["tools"] == {"listChanged": True}
+
+
+def _get_route_methods(mcp: MCPRouter) -> list[set[str]]:
+    """Return the HTTP methods of every route registered at the router root."""
+    return [set(route.methods or ()) for route in mcp.routes if isinstance(route, APIRoute) and route.path == ""]
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("use_class", [False, True])
-def test_create_router_rejects_session_store_class(use_class: bool) -> None:
-    """Passing the store class instead of an instance names the fix."""
-    with pytest.raises(ValueError, match=r"InMemorySessionStore\(\)"):
-        _build_router(use_class, session_store=cast(SessionStore, InMemorySessionStore))
+def test_mcp_router_accepts_legacy_sse_with_session_source() -> None:
+    """legacy_sse works with a store, with callbacks, and with an event_subscriber, each adding a GET route."""
+    routers = [
+        MCPRouter(sessions=SessionConfig(store=InMemorySessionStore(), legacy_sse=True)),
+        MCPRouter(sessions=SessionConfig(callbacks=_callbacks(), legacy_sse=True)),
+        MCPRouter(
+            sessions=SessionConfig(
+                store=InMemorySessionStore(),
+                legacy_sse=True,
+                event_subscriber=cast(EventSubscriber, _stub_event_subscriber),
+            )
+        ),
+    ]
+
+    for mcp in routers:
+        assert any("GET" in methods for methods in _get_route_methods(mcp))
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("use_class", [False, True])
-def test_create_router_rejects_non_session_store_object(use_class: bool) -> None:
-    """An object that is not a SessionStore raises ValueError naming the value."""
-    with pytest.raises(ValueError, match="SessionStore"):
-        _build_router(use_class, session_store=cast(SessionStore, object()))
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("use_class", [False, True])
-def test_create_router_accepts_session_store_mock_with_spec(use_class: bool) -> None:
-    """A spec'd mock of SessionStore passes the instance check."""
-    _build_router(use_class, session_store=MagicMock(spec=SessionStore))
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("use_class", [False, True])
-def test_create_router_rejects_legacy_sse_without_session_source(use_class: bool) -> None:
-    """legacy_sse needs a store or callbacks to serve its GET stream."""
-    with pytest.raises(ValueError, match="legacy_sse=True requires"):
-        _build_router(use_class, legacy_sse=True)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("use_class", [False, True])
-@pytest.mark.parametrize("with_store", [False, True])
-def test_create_router_rejects_event_subscriber_without_legacy_sse(use_class: bool, with_store: bool) -> None:
-    """event_subscriber events are delivered only on the legacy GET stream."""
-    store = InMemorySessionStore() if with_store else None
-    with pytest.raises(ValueError, match="delivered only on the legacy GET stream"):
-        _build_router(use_class, session_store=store, event_subscriber=_stub_event_subscriber)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("use_class", [False, True])
-def test_create_router_accepts_legacy_sse_with_session_source(use_class: bool) -> None:
-    """legacy_sse works with a store, with callbacks, and with an event_subscriber."""
-    _build_router(use_class, legacy_sse=True, session_store=InMemorySessionStore())
-    _build_router(
-        use_class, legacy_sse=True, session_callbacks=SessionCallbacks(_stub_session_getter, _stub_session_creator)
-    )
-    _build_router(
-        use_class,
-        legacy_sse=True,
-        session_store=InMemorySessionStore(),
-        event_subscriber=_stub_event_subscriber,
-    )
-
-
-@pytest.mark.unit
-def test_construct_router_with_bad_auth_validator_does_not_echo_value() -> None:
-    """The auth_validator error names the callable's type or qualname, never its value."""
+def test_construct_auth_config_with_bad_validator_does_not_echo_value() -> None:
+    """The validator error names the callable's type or qualname, never its value."""
 
     def sync_validator(request: object, api_key: object, bearer_token: object) -> bool:
         return True
 
     with pytest.raises(ValueError, match="sync_validator") as named:
-        MCPRouter(auth_validator=sync_validator)  # ty: ignore[invalid-argument-type]
+        AuthConfig(validator=sync_validator)  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError, match="got str") as not_callable:
-        MCPRouter(auth_validator="s3cret-token")  # ty: ignore[invalid-argument-type]
+        AuthConfig(validator="s3cret-token")  # ty: ignore[invalid-argument-type]
 
     assert "0x" not in str(named.value)
     assert "s3cret-token" not in str(not_callable.value)
+
+
+# ---------------------------------------------------------------------------
+# Provenance: each config object reaches the running router
+# ---------------------------------------------------------------------------
+
+
+_INITIALIZE = _rpc(
+    "initialize",
+    {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}},
+)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_auth_config_validator_rejecting_all_answers_401() -> None:
+    """The validator inside AuthConfig is called: rejecting everything gives 401 even to a loopback client."""
+
+    async def reject_all(request: object, api_key: str | None, bearer_token: str | None) -> bool:
+        return False
+
+    app = mount_mcp(MCPRouter(auth=AuthConfig(validator=reject_all)))
+
+    async with asgi_client(app) as client:
+        response = await client.post("/mcp", json=_rpc("tools/list"), headers=_MCP_HEADERS)
+
+    assert response.status_code == 401
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_session_config_store_receives_created_session() -> None:
+    """initialize creates its session in the store passed through SessionConfig."""
+    store = InMemorySessionStore()
+    app = mount_mcp(MCPRouter(sessions=SessionConfig(store=store)))
+
+    async with asgi_client(app) as client:
+        response = await client.post("/mcp", json=_INITIALIZE, headers=_MCP_HEADERS)
+
+    session_id = response.headers["mcp-session-id"]
+    assert session_id in await store.list_sessions()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_session_config_callbacks_creator_is_called_on_initialize() -> None:
+    """initialize creates its session through the creator in SessionConfig.callbacks."""
+    created: list[tuple[object, object]] = []
+    data: dict[str, McpSessionData] = {}
+
+    async def getter(session_id: str) -> McpSessionData | None:
+        return data.get(session_id)
+
+    async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
+        created.append((oauth_client_id, connection_id))
+        data["created-session"] = McpSessionData(
+            session_id="created-session",
+            oauth_client_id=oauth_client_id,
+            connection_id=connection_id,
+            last_event_id=0,
+            created_at=datetime.now(UTC),
+        )
+        return "created-session"
+
+    async def accept_bearer(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        return bearer_token is not None
+
+    app = mount_mcp(
+        MCPRouter(
+            auth=AuthConfig(validator=accept_bearer),
+            sessions=SessionConfig(callbacks=SessionCallbacks(getter, creator)),
+        )
+    )
+
+    @app.middleware("http")
+    async def set_caller_identity(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+        request.state.oauth_client_id = uuid4()
+        request.state.connection_id = uuid4()
+        return await call_next(request)
+
+    async with asgi_client(app) as client:
+        response = await client.post(
+            "/mcp", json=_INITIALIZE, headers={**_MCP_HEADERS, "Authorization": "Bearer test-token"}
+        )
+
+    assert len(created) == 1
+    assert response.headers["mcp-session-id"] == "created-session"
+
+
+_OAUTH = OAuthConfig(
+    base_url="https://api.example.com/",
+    resource="https://api.example.com/mcp",
+    authorization_servers=["https://auth.example.com"],
+    scopes_supported=["read", "write"],
+)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_oauth_config_builds_401_challenge_with_resource_metadata_and_scope() -> None:
+    """The 401 challenge carries resource_metadata (base_url plus inserted resource path) and scope."""
+
+    async def reject_all(request: object, api_key: str | None, bearer_token: str | None) -> bool:
+        return False
+
+    app = mount_mcp(MCPRouter(auth=AuthConfig(validator=reject_all), oauth=_OAUTH))
+
+    async with asgi_client(app) as client:
+        response = await client.post("/mcp", json=_rpc("tools/list"), headers={**_MCP_HEADERS, "Host": "evil.example"})
+
+    challenge = response.headers["www-authenticate"]
+    assert response.status_code == 401
+    assert 'resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/mcp"' in challenge
+    assert 'scope="read write"' in challenge
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_create_prm_router_serves_the_challenge_path_and_oauth_body() -> None:
+    """create_prm_router(oauth) serves the path the challenge points at, with the OAuthConfig fields."""
+    app = FastAPI()
+    app.include_router(create_prm_router(_OAUTH))
+
+    async with asgi_client(app) as client:
+        response = await client.get("/.well-known/oauth-protected-resource/mcp")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "resource": "https://api.example.com/mcp",
+        "authorization_servers": ["https://auth.example.com"],
+        "scopes_supported": ["read", "write"],
+    }
+
+
+@pytest.mark.unit
+def test_create_prm_router_rejects_non_oauth_config() -> None:
+    """A dict instead of an OAuthConfig raises ValueError naming the type."""
+    with pytest.raises(ValueError, match=r"create_prm_router requires an OAuthConfig, got dict\."):
+        create_prm_router({"resource": "https://api.example.com/mcp"})  # ty: ignore[invalid-argument-type]

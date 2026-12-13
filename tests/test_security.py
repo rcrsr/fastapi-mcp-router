@@ -22,13 +22,14 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
 from fastapi_mcp_router import (
+    AuthConfig,
     AuthValidator,
     InMemorySessionStore,
     MCPRouter,
-    MCPToolRegistry,
+    OAuthConfig,
     SessionCallbacks,
+    SessionConfig,
     auth,
-    create_mcp_router,
 )
 from fastapi_mcp_router.telemetry import log_tag
 from fastapi_mcp_router.types import McpSessionData, _format_owner
@@ -74,12 +75,11 @@ def make_jsonrpc_request(
     ],
 )
 def test_auth_validator_credential_scenarios(
-    registry: MCPToolRegistry,
     extra_headers: dict[str, str],
     expected_status: int,
     expected_key: str,
 ) -> None:
-    """Test auth_validator accepts/rejects API key and bearer token credentials."""
+    """Test AuthConfig.validator accepts/rejects API key and bearer token credentials."""
 
     async def validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Validate that API key is 'valid-key' or bearer token is 'valid-token'."""
@@ -90,7 +90,7 @@ def test_auth_validator_credential_scenarios(
         return False
 
     app = FastAPI()
-    mcp_router = create_mcp_router(registry, auth_validator=validate_auth)
+    mcp_router = MCPRouter(auth=AuthConfig(validator=validate_auth))
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
 
@@ -106,8 +106,8 @@ def test_auth_validator_credential_scenarios(
 
 
 @pytest.mark.integration
-def test_auth_validator_works_for_get_endpoint(registry: MCPToolRegistry):
-    """Test auth_validator is applied to GET endpoint."""
+def test_auth_validator_works_for_get_endpoint():
+    """Test AuthConfig.validator is applied to GET endpoint."""
 
     async def validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Validate credentials."""
@@ -116,8 +116,8 @@ def test_auth_validator_works_for_get_endpoint(registry: MCPToolRegistry):
         return False
 
     app = FastAPI()
-    mcp_router = create_mcp_router(
-        registry, auth_validator=validate_auth, session_store=InMemorySessionStore(), legacy_sse=True
+    mcp_router = MCPRouter(
+        auth=AuthConfig(validator=validate_auth), sessions=SessionConfig(store=InMemorySessionStore(), legacy_sse=True)
     )
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
@@ -134,17 +134,10 @@ def test_auth_validator_works_for_get_endpoint(registry: MCPToolRegistry):
 
 @pytest.mark.integration
 @pytest.mark.parametrize("with_metadata", [False, True])
-def test_delete_without_credentials_matches_post_401(registry: MCPToolRegistry, with_metadata: bool):
+def test_delete_without_credentials_matches_post_401(with_metadata: bool):
     """DELETE with no credentials returns the same 401 as POST on the same app."""
-    metadata = (
-        {"resource": "https://api.example.com/mcp", "authorization_servers": ["https://auth.example.com"]}
-        if with_metadata
-        else None
-    )
     app = FastAPI()
-    mcp_router = create_mcp_router(
-        registry, oauth_resource_metadata=metadata, base_url="https://api.example.com" if with_metadata else None
-    )
+    mcp_router = MCPRouter(oauth=_OAUTH if with_metadata else None)
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
 
@@ -158,14 +151,14 @@ def test_delete_without_credentials_matches_post_401(registry: MCPToolRegistry, 
 
 
 @pytest.mark.integration
-def test_delete_with_falsy_validator_returns_401(registry: MCPToolRegistry):
+def test_delete_with_falsy_validator_returns_401():
     """DELETE where the auth validator returns a falsy value is rejected with 401."""
 
     async def reject_all(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         return False
 
     app = FastAPI()
-    mcp_router = create_mcp_router(registry, auth_validator=reject_all)
+    mcp_router = MCPRouter(auth=AuthConfig(validator=reject_all))
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
 
@@ -175,10 +168,10 @@ def test_delete_with_falsy_validator_returns_401(registry: MCPToolRegistry):
 
 
 @pytest.mark.integration
-def test_delete_without_session_store_and_credentials_returns_401_not_404(registry: MCPToolRegistry):
+def test_delete_without_session_store_and_credentials_returns_401_not_404():
     """Authentication is checked before the missing-session-store 404."""
     app = FastAPI()
-    mcp_router = create_mcp_router(registry)
+    mcp_router = MCPRouter()
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
 
@@ -191,7 +184,7 @@ def test_delete_without_session_store_and_credentials_returns_401_not_404(regist
 
 
 @pytest.mark.integration
-def test_rate_limit_dependency_blocks_requests(registry: MCPToolRegistry):
+def test_rate_limit_dependency_blocks_requests():
     """Test rate_limit_dependency blocks requests when limit exceeded."""
 
     async def rate_limit():
@@ -199,7 +192,7 @@ def test_rate_limit_dependency_blocks_requests(registry: MCPToolRegistry):
         raise HTTPException(status_code=429, detail="Rate limit exceeded")
 
     app = FastAPI()
-    mcp_router = create_mcp_router(registry, rate_limit_dependency=rate_limit)
+    mcp_router = MCPRouter(rate_limit_dependency=rate_limit)
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
 
@@ -220,7 +213,7 @@ def test_rate_limit_dependency_blocks_requests(registry: MCPToolRegistry):
 
 
 @pytest.mark.integration
-def test_rate_limit_dependency_allows_requests(registry: MCPToolRegistry):
+def test_rate_limit_dependency_allows_requests():
     """Test rate_limit_dependency allows requests when under limit."""
 
     async def rate_limit():
@@ -228,7 +221,7 @@ def test_rate_limit_dependency_allows_requests(registry: MCPToolRegistry):
         pass
 
     app = FastAPI()
-    mcp_router = create_mcp_router(registry, rate_limit_dependency=rate_limit)
+    mcp_router = MCPRouter(rate_limit_dependency=rate_limit)
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
 
@@ -248,7 +241,7 @@ def test_rate_limit_dependency_allows_requests(registry: MCPToolRegistry):
 
 
 @pytest.mark.integration
-def test_rate_limit_dependency_works_for_get_endpoint(registry: MCPToolRegistry):
+def test_rate_limit_dependency_works_for_get_endpoint():
     """Test rate_limit_dependency is applied to GET endpoint."""
 
     async def rate_limit():
@@ -256,8 +249,8 @@ def test_rate_limit_dependency_works_for_get_endpoint(registry: MCPToolRegistry)
         raise HTTPException(status_code=429, detail="Rate limit exceeded")
 
     app = FastAPI()
-    mcp_router = create_mcp_router(
-        registry, rate_limit_dependency=rate_limit, session_store=InMemorySessionStore(), legacy_sse=True
+    mcp_router = MCPRouter(
+        rate_limit_dependency=rate_limit, sessions=SessionConfig(store=InMemorySessionStore(), legacy_sse=True)
     )
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
@@ -274,17 +267,10 @@ def test_rate_limit_dependency_works_for_get_endpoint(registry: MCPToolRegistry)
 
 
 @pytest.mark.integration
-def test_base_url_uses_configured_parameter(registry: MCPToolRegistry):
-    """Test base URL uses configured base_url parameter in WWW-Authenticate header."""
-    prm = {"resource": "https://api.example.com/mcp", "authorization_servers": ["https://auth.example.com"]}
+def test_oauth_config_base_url_is_used_in_www_authenticate_header():
+    """OAuthConfig.base_url, not the request host, builds the WWW-Authenticate resource_metadata URL."""
     app = FastAPI()
-    mcp_router = create_mcp_router(
-        registry,
-        base_url="https://api.example.com",
-        oauth_resource_metadata=prm,
-        session_store=InMemorySessionStore(),
-        legacy_sse=True,
-    )
+    mcp_router = MCPRouter(oauth=_OAUTH, sessions=SessionConfig(store=InMemorySessionStore(), legacy_sse=True))
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
 
@@ -298,27 +284,31 @@ def test_base_url_uses_configured_parameter(registry: MCPToolRegistry):
     assert "testserver" not in www_auth  # TestClient uses testserver as host
 
 
-_PRM_DOC: dict[str, object] = {
-    "resource": "https://api.example.com/mcp",
-    "authorization_servers": ["https://auth.example.com"],
-}
+_OAUTH = OAuthConfig(
+    base_url="https://api.example.com",
+    resource="https://api.example.com/mcp",
+    authorization_servers=["https://auth.example.com"],
+)
 _PRM_URL = "https://api.example.com/.well-known/oauth-protected-resource/mcp"
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("entry_point", [create_mcp_router, MCPRouter], ids=["create_mcp_router", "MCPRouter"])
-@pytest.mark.parametrize("base_url", [None, ""])
-def test_oauth_resource_metadata_without_base_url_raises_value_error(
-    entry_point: Callable[..., object], base_url: str | None
-) -> None:
-    """oauth_resource_metadata with a missing or empty base_url is rejected at construction."""
-    registry = MCPToolRegistry()
+def test_oauth_config_without_base_url_raises_type_error() -> None:
+    """OAuthConfig requires base_url, so omitting it is rejected at construction."""
+    with pytest.raises(TypeError, match="base_url"):
+        OAuthConfig(  # ty: ignore[missing-argument]
+            resource=_OAUTH.resource, authorization_servers=_OAUTH.authorization_servers
+        )
 
-    with pytest.raises(ValueError, match="oauth_resource_metadata requires base_url"):
-        if entry_point is MCPRouter:
-            MCPRouter(oauth_resource_metadata=_PRM_DOC, base_url=base_url)
-        else:
-            entry_point(registry, oauth_resource_metadata=_PRM_DOC, base_url=base_url)
+
+@pytest.mark.unit
+@pytest.mark.parametrize("base_url", [None, ""])
+def test_oauth_config_with_empty_base_url_raises_value_error(base_url: str | None) -> None:
+    """OAuthConfig with a missing or empty base_url is rejected at construction."""
+    with pytest.raises(ValueError, match="base_url must be an absolute http"):
+        OAuthConfig(
+            base_url=cast(str, base_url), resource=_OAUTH.resource, authorization_servers=_OAUTH.authorization_servers
+        )
 
 
 @pytest.mark.unit
@@ -337,23 +327,17 @@ def test_oauth_resource_metadata_without_base_url_raises_value_error(
         "https://u:p@a.com",
     ],
 )
-def test_oauth_resource_metadata_with_malformed_base_url_raises_value_error(base_url: str) -> None:
+def test_oauth_config_with_malformed_base_url_raises_value_error(base_url: str) -> None:
     """A whitespace-only, scheme-less, hostless or quote/control-character base_url is rejected."""
     with pytest.raises(ValueError, match="base_url must be an absolute http"):
-        MCPRouter(oauth_resource_metadata=_PRM_DOC, base_url=base_url)
+        OAuthConfig(base_url=base_url, resource=_OAUTH.resource, authorization_servers=_OAUTH.authorization_servers)
 
 
 @pytest.mark.integration
-def test_host_header_never_reaches_www_authenticate(registry: MCPToolRegistry):
+def test_host_header_never_reaches_www_authenticate():
     """A forged Host header does not change the resource_metadata URL on POST or legacy GET 401s."""
     app = FastAPI()
-    mcp_router = create_mcp_router(
-        registry,
-        base_url="https://api.example.com",
-        oauth_resource_metadata=_PRM_DOC,
-        session_store=InMemorySessionStore(),
-        legacy_sse=True,
-    )
+    mcp_router = MCPRouter(oauth=_OAUTH, sessions=SessionConfig(store=InMemorySessionStore(), legacy_sse=True))
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
     headers = {"Host": "evil.example"}
@@ -385,13 +369,10 @@ def test_no_identity_response_uses_configured_base_url():
         return str(uuid4())
 
     app = FastAPI()
-    mcp_router = create_mcp_router(
-        MCPToolRegistry(),
-        auth_validator=accept_all,
-        session_callbacks=SessionCallbacks(getter, creator),
-        base_url="https://api.example.com",
-        oauth_resource_metadata=_PRM_DOC,
-        legacy_sse=True,
+    mcp_router = MCPRouter(
+        auth=AuthConfig(validator=accept_all),
+        sessions=SessionConfig(callbacks=SessionCallbacks(getter, creator), legacy_sse=True),
+        oauth=_OAUTH,
     )
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
@@ -404,17 +385,15 @@ def test_no_identity_response_uses_configured_base_url():
 
 
 @pytest.mark.integration
-def test_base_url_strips_trailing_slash(registry: MCPToolRegistry):
+def test_base_url_strips_trailing_slash():
     """Test base URL strips trailing slash from configured parameter."""
-    prm = {"resource": "https://api.example.com/mcp", "authorization_servers": ["https://auth.example.com"]}
-    app = FastAPI()
-    mcp_router = create_mcp_router(
-        registry,
+    oauth = OAuthConfig(
         base_url="https://api.example.com/",
-        oauth_resource_metadata=prm,
-        session_store=InMemorySessionStore(),
-        legacy_sse=True,
+        resource="https://api.example.com/mcp",
+        authorization_servers=["https://auth.example.com"],
     )
+    app = FastAPI()
+    mcp_router = MCPRouter(oauth=oauth, sessions=SessionConfig(store=InMemorySessionStore(), legacy_sse=True))
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
 
@@ -445,12 +424,11 @@ _WELL_KNOWN = "/.well-known/oauth-protected-resource"
 )
 def test_unauthenticated_post_names_path_inserted_metadata_url(resource: str, expected: str) -> None:
     """The 401 challenge URL inserts the resource path after the well-known suffix."""
-    prm: dict[str, object] = {"resource": resource, "authorization_servers": ["https://auth.example.com"]}
-    app = FastAPI()
-    app.include_router(
-        create_mcp_router(MCPToolRegistry(), base_url="https://api.example.com", oauth_resource_metadata=prm),
-        prefix="/mcp",
+    oauth = OAuthConfig(
+        base_url="https://api.example.com", resource=resource, authorization_servers=["https://auth.example.com"]
     )
+    app = FastAPI()
+    app.include_router(MCPRouter(oauth=oauth), prefix="/mcp")
     client = TestClient(app)
 
     response = client.post("/mcp", json=make_jsonrpc_request("ping"))
@@ -471,12 +449,10 @@ def test_unauthenticated_post_names_path_inserted_metadata_url(resource: str, ex
 )
 def test_challenge_url_keeps_base_url_path_and_origin(base_url: str, resource: str, expected: str) -> None:
     """The challenge URL keeps base_url's origin and path and never compares it to the resource."""
-    prm: dict[str, object] = {"resource": resource, "authorization_servers": ["https://auth.example.com"]}
+    oauth = OAuthConfig(base_url=base_url, resource=resource, authorization_servers=["https://auth.example.com"])
 
     app = FastAPI()
-    app.include_router(
-        create_mcp_router(MCPToolRegistry(), base_url=base_url, oauth_resource_metadata=prm), prefix="/mcp"
-    )
+    app.include_router(MCPRouter(oauth=oauth), prefix="/mcp")
 
     response = TestClient(app).post("/mcp", json=make_jsonrpc_request("ping"))
 
@@ -485,7 +461,6 @@ def test_challenge_url_keeps_base_url_path_and_origin(base_url: str, resource: s
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("entry_point", [create_mcp_router, MCPRouter], ids=["create_mcp_router", "MCPRouter"])
 @pytest.mark.parametrize(
     "resource",
     [
@@ -513,29 +488,25 @@ def test_challenge_url_keeps_base_url_path_and_origin(base_url: str, resource: s
         "https://api.example.com/mcp/..",
     ],
 )
-def test_oauth_resource_metadata_with_invalid_resource_raises_value_error(
-    entry_point: Callable[..., object], resource: object
-) -> None:
+def test_oauth_config_with_invalid_resource_raises_value_error(resource: object) -> None:
     """A resource that cannot name a safe metadata path is rejected at construction."""
-    prm: dict[str, object] = {"resource": resource, "authorization_servers": ["https://auth.example.com"]}
-    pattern = r"oauth_resource_metadata\['resource'\] must be"
-
-    with pytest.raises(ValueError, match=pattern) as excinfo:
-        if entry_point is MCPRouter:
-            MCPRouter(oauth_resource_metadata=prm, base_url="https://api.example.com")
-        else:
-            entry_point(MCPToolRegistry(), oauth_resource_metadata=prm, base_url="https://api.example.com")
+    with pytest.raises(ValueError, match=r"OAuthConfig\.resource must be") as excinfo:
+        OAuthConfig(
+            base_url="https://api.example.com",
+            resource=cast(str, resource),
+            authorization_servers=["https://auth.example.com"],
+        )
 
     assert "base_url must be an absolute http" not in str(excinfo.value)
-    assert str(excinfo.value).endswith(f"got {resource!r}")
+    assert str(excinfo.value).endswith(f"got {resource!r}.")
 
 
 # Combined security features tests
 
 
 @pytest.mark.integration
-def test_auth_validator_and_rate_limit_work_together(registry: MCPToolRegistry):
-    """Test auth_validator and rate_limit_dependency work together."""
+def test_auth_validator_and_rate_limit_work_together():
+    """Test AuthConfig.validator and rate_limit_dependency work together."""
     request_count = 0
 
     async def validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
@@ -550,11 +521,7 @@ def test_auth_validator_and_rate_limit_work_together(registry: MCPToolRegistry):
             raise HTTPException(status_code=429, detail="Rate limit exceeded")
 
     app = FastAPI()
-    mcp_router = create_mcp_router(
-        registry,
-        rate_limit_dependency=rate_limit,
-        auth_validator=validate_auth,
-    )
+    mcp_router = MCPRouter(rate_limit_dependency=rate_limit, auth=AuthConfig(validator=validate_auth))
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
 
@@ -582,20 +549,15 @@ def test_auth_validator_and_rate_limit_work_together(registry: MCPToolRegistry):
     [None, False, 0, "", []],
     ids=["None", "False", "0", "empty_str", "empty_list"],
 )
-def test_auth_validator_falsy_return_yields_401(registry: MCPToolRegistry, falsy_value: object):
-    """EC-1: Validator returning any falsy value returns 401 with WWW-Authenticate header.
-
-    AC-1: None → 401 + WWW-Authenticate.
-    AC-2: False → 401 + WWW-Authenticate.
-    EC-1: All falsy values (None, False, 0, "", []) trigger 401.
-    """
+def test_auth_validator_falsy_return_yields_401(falsy_value: object):
+    """A validator returning any falsy value (None, False, 0, "", []) gets 401 with a WWW-Authenticate header."""
 
     async def validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> object:
         """Return the parametrized falsy value unconditionally."""
         return falsy_value
 
     app = FastAPI()
-    mcp_router = create_mcp_router(registry, auth_validator=validate_auth)
+    mcp_router = MCPRouter(auth=AuthConfig(validator=validate_auth))
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
 
@@ -616,32 +578,31 @@ def test_auth_validator_falsy_return_yields_401(registry: MCPToolRegistry, falsy
 
 @pytest.mark.integration
 def test_auth_validator_returns_dict_stores_auth_context():
-    """AC-3: Validator returning dict → request.state.auth_context == returned dict.
+    """Validator returning dict → request.state.auth_context == returned dict.
 
     Uses a tool that reads request.state.auth_context and stores it in a shared
     dict.
     """
     from fastapi import Request
 
-    expected_context = {"user_id": "user-42", "scopes": ["read", "write"]}
+    expected_context: dict[str, object] = {"user_id": "user-42", "scopes": ["read", "write"]}
     captured: dict[str, object] = {}
 
-    registry = MCPToolRegistry()
+    async def validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> dict[str, object]:
+        """Return a dict as auth context."""
+        return expected_context
 
-    @registry.tool()
+    mcp = MCPRouter(auth=AuthConfig(validator=validate_auth))
+
+    @mcp.tool()
     async def get_auth_context(request: Request) -> str:
         """Read auth_context from request.state for assertion."""
         ctx = getattr(request.state, "auth_context", None)
         captured["auth_context"] = ctx
         return "ok"
 
-    async def validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> dict[str, object]:
-        """Return a dict as auth context."""
-        return expected_context
-
     app = FastAPI()
-    mcp_router = create_mcp_router(registry, auth_validator=validate_auth)
-    app.include_router(mcp_router, prefix="/mcp")
+    app.include_router(mcp, prefix="/mcp")
     client = TestClient(app)
 
     body = make_jsonrpc_request(
@@ -663,27 +624,26 @@ def test_auth_validator_returns_dict_stores_auth_context():
 
 @pytest.mark.integration
 def test_auth_validator_returns_true_stores_auth_context_and_proceeds():
-    """AC-4: Validator returning True → request proceeds and auth_context == True."""
+    """Validator returning True → request proceeds and auth_context == True."""
     from fastapi import Request
 
     captured: dict[str, object] = {}
 
-    registry = MCPToolRegistry()
+    async def validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        """Return True unconditionally."""
+        return True
 
-    @registry.tool()
+    mcp = MCPRouter(auth=AuthConfig(validator=validate_auth))
+
+    @mcp.tool()
     async def get_auth_context(request: Request) -> str:
         """Capture auth_context from request.state."""
         ctx = getattr(request.state, "auth_context", None)
         captured["auth_context"] = ctx
         return "ok"
 
-    async def validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        """Return True unconditionally."""
-        return True
-
     app = FastAPI()
-    mcp_router = create_mcp_router(registry, auth_validator=validate_auth)
-    app.include_router(mcp_router, prefix="/mcp")
+    app.include_router(mcp, prefix="/mcp")
     client = TestClient(app)
 
     body = make_jsonrpc_request(
@@ -703,16 +663,13 @@ def test_auth_validator_returns_true_stores_auth_context_and_proceeds():
     assert captured.get("auth_context") is True
 
 
-def _validator_app(registry: MCPToolRegistry, validator: AuthValidator) -> TestClient:
+def _validator_app(validator: AuthValidator) -> TestClient:
     """Build a legacy-SSE app with the validator and PRM metadata; server errors become 500 responses."""
     app = FastAPI()
-    mcp_router = create_mcp_router(
-        registry,
-        auth_validator=validator,
-        session_store=InMemorySessionStore(),
-        legacy_sse=True,
-        oauth_resource_metadata=_PRM_DOC,
-        base_url="https://api.example.com",
+    mcp_router = MCPRouter(
+        auth=AuthConfig(validator=validator),
+        sessions=SessionConfig(store=InMemorySessionStore(), legacy_sse=True),
+        oauth=_OAUTH,
     )
     app.include_router(mcp_router, prefix="/mcp")
     return TestClient(app, raise_server_exceptions=False)
@@ -729,13 +686,13 @@ def _send_on_every_verb(client: TestClient) -> list[httpx2.Response]:
 
 
 @pytest.mark.integration
-def test_post_auth_validator_runtime_error_returns_http_500(registry: MCPToolRegistry):
+def test_post_auth_validator_runtime_error_returns_http_500():
     """A validator raising an unexpected error is a server error, not a JSON-RPC reply."""
 
     async def validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         raise RuntimeError("auth service unavailable")
 
-    client = _validator_app(registry, validate_auth)
+    client = _validator_app(validate_auth)
 
     response = client.post(
         "/mcp",
@@ -747,45 +704,45 @@ def test_post_auth_validator_runtime_error_returns_http_500(registry: MCPToolReg
 
 
 @pytest.mark.integration
-def test_auth_validator_http_503_reaches_client_on_every_verb(registry: MCPToolRegistry):
+def test_auth_validator_http_503_reaches_client_on_every_verb():
     """An HTTPException(503) from the validator keeps its status and Retry-After header."""
 
     async def validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         raise HTTPException(status_code=503, headers={"Retry-After": "7"})
 
-    responses = _send_on_every_verb(_validator_app(registry, validate_auth))
+    responses = _send_on_every_verb(_validator_app(validate_auth))
 
     assert [r.status_code for r in responses] == [503, 503, 503]
     assert [r.headers["Retry-After"] for r in responses] == ["7", "7", "7"]
 
 
 @pytest.mark.integration
-def test_auth_validator_http_401_sends_challenge_on_every_verb(registry: MCPToolRegistry):
+def test_auth_validator_http_401_sends_challenge_on_every_verb():
     """An HTTPException(401) from the validator is treated like a rejected credential."""
 
     async def validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         raise HTTPException(status_code=401)
 
-    responses = _send_on_every_verb(_validator_app(registry, validate_auth))
+    responses = _send_on_every_verb(_validator_app(validate_auth))
 
     assert [r.status_code for r in responses] == [401, 401, 401]
     assert [r.headers["WWW-Authenticate"] for r in responses] == [f'Bearer resource_metadata="{_PRM_URL}"'] * 3
 
 
 @pytest.mark.integration
-def test_auth_validator_http_403_passes_through_on_every_verb(registry: MCPToolRegistry):
+def test_auth_validator_http_403_passes_through_on_every_verb():
     """An HTTPException(403) from the validator reaches the client as 403."""
 
     async def validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         raise HTTPException(status_code=403)
 
-    responses = _send_on_every_verb(_validator_app(registry, validate_auth))
+    responses = _send_on_every_verb(_validator_app(validate_auth))
 
     assert [r.status_code for r in responses] == [403, 403, 403]
 
 
 @pytest.mark.integration
-def test_post_disallowed_origin_returns_403_before_validator_runs(registry: MCPToolRegistry):
+def test_post_disallowed_origin_returns_403_before_validator_runs():
     """Origin rejection happens before the validator is called."""
     calls: list[str] = []
 
@@ -793,7 +750,7 @@ def test_post_disallowed_origin_returns_403_before_validator_runs(registry: MCPT
         calls.append("called")
         raise RuntimeError("must not run")
 
-    client = _validator_app(registry, validate_auth)
+    client = _validator_app(validate_auth)
 
     response = client.post(
         "/mcp",
@@ -809,12 +766,12 @@ def test_post_disallowed_origin_returns_403_before_validator_runs(registry: MCPT
 
 
 @pytest.mark.integration
-def test_sensitive_headers_redacted_in_logs(registry: MCPToolRegistry, caplog: pytest.LogCaptureFixture):
+def test_sensitive_headers_redacted_in_logs(caplog: pytest.LogCaptureFixture):
     """Test sensitive headers are redacted in debug logs."""
     import logging
 
     app = FastAPI()
-    mcp_router = create_mcp_router(registry)
+    mcp_router = MCPRouter()
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
 
@@ -863,8 +820,8 @@ def test_sensitive_headers_redacted_in_logs(registry: MCPToolRegistry, caplog: p
 # No-auth-validator startup warning
 
 
-async def _accept_any_credentials(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-    """Validator that accepts every credential."""
+async def _accept_all_requests(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+    """Validator that accepts every request, even one carrying no credential."""
     return True
 
 
@@ -879,44 +836,9 @@ def _no_auth_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecor
 
 
 @pytest.mark.unit
-def test_create_router_without_validator_warns_once_at_construction(
-    registry: MCPToolRegistry, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+def test_mcp_router_without_validator_warns_once_at_construction(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ):
-    monkeypatch.setattr("fastapi_mcp_router.auth._no_auth_validator_warned", False)
-
-    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
-        create_mcp_router(registry)
-
-    assert len(_no_auth_warnings(caplog)) == 1
-
-
-@pytest.mark.unit
-def test_create_router_twice_without_validator_warns_once(
-    registry: MCPToolRegistry, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setattr("fastapi_mcp_router.auth._no_auth_validator_warned", False)
-
-    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
-        create_mcp_router(registry)
-        create_mcp_router(registry)
-
-    assert len(_no_auth_warnings(caplog)) == 1
-
-
-@pytest.mark.unit
-def test_create_router_with_validator_does_not_warn(
-    registry: MCPToolRegistry, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setattr("fastapi_mcp_router.auth._no_auth_validator_warned", False)
-
-    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
-        create_mcp_router(registry, auth_validator=_accept_any_credentials)
-
-    assert _no_auth_warnings(caplog) == []
-
-
-@pytest.mark.unit
-def test_mcp_router_without_validator_warns(caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr("fastapi_mcp_router.auth._no_auth_validator_warned", False)
 
     with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
@@ -926,26 +848,49 @@ def test_mcp_router_without_validator_warns(caplog: pytest.LogCaptureFixture, mo
 
 
 @pytest.mark.unit
-def test_create_router_with_invalid_allowed_origins_does_not_consume_warning(
-    registry: MCPToolRegistry, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+def test_mcp_router_twice_without_validator_warns_once(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr("fastapi_mcp_router.auth._no_auth_validator_warned", False)
 
     with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
-        with pytest.raises(ValueError, match="allowed_origins"):
-            create_mcp_router(registry, allowed_origins=["null"])
-
-        assert auth._no_auth_validator_warned is False
-        assert _no_auth_warnings(caplog) == []
-
-        create_mcp_router(registry)
+        MCPRouter()
+        MCPRouter()
 
     assert len(_no_auth_warnings(caplog)) == 1
 
 
 @pytest.mark.unit
-def test_create_router_failing_after_validation_does_not_consume_warning(
-    registry: MCPToolRegistry, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+def test_mcp_router_with_validator_does_not_warn(caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("fastapi_mcp_router.auth._no_auth_validator_warned", False)
+
+    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
+        MCPRouter(auth=AuthConfig(validator=_accept_all_requests))
+
+    assert _no_auth_warnings(caplog) == []
+
+
+@pytest.mark.unit
+def test_mcp_router_with_invalid_allowed_origins_does_not_consume_warning(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("fastapi_mcp_router.auth._no_auth_validator_warned", False)
+
+    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
+        with pytest.raises(ValueError, match="allowed_origins"):
+            MCPRouter(allowed_origins=["null"])
+
+        assert auth._no_auth_validator_warned is False
+        assert _no_auth_warnings(caplog) == []
+
+        MCPRouter()
+
+    assert len(_no_auth_warnings(caplog)) == 1
+
+
+@pytest.mark.unit
+def test_mcp_router_failing_after_validation_does_not_consume_warning(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr("fastapi_mcp_router.auth._no_auth_validator_warned", False)
 
@@ -956,12 +901,12 @@ def test_create_router_failing_after_validation_does_not_consume_warning(
         with monkeypatch.context() as patch:
             patch.setattr("fastapi_mcp_router.router._McpRuntime._register_routes", _fail)
             with pytest.raises(RuntimeError, match="route registration failed"):
-                create_mcp_router(registry)
+                MCPRouter()
 
             assert auth._no_auth_validator_warned is False
             assert _no_auth_warnings(caplog) == []
 
-        create_mcp_router(registry)
+        MCPRouter()
 
     assert len(_no_auth_warnings(caplog)) == 1
 
@@ -969,9 +914,9 @@ def test_create_router_failing_after_validation_does_not_consume_warning(
 # Header-presence auth without a validator is loopback-only
 
 
-def _build_no_validator_app(registry: MCPToolRegistry) -> FastAPI:
+def _build_no_validator_app() -> FastAPI:
     app = FastAPI()
-    app.include_router(create_mcp_router(registry), prefix="/mcp")
+    app.include_router(MCPRouter(), prefix="/mcp")
     return app
 
 
@@ -979,11 +924,11 @@ _REMOTE_PEER = ("203.0.113.7", 50000)
 
 
 @pytest.mark.integration
-def test_remote_peer_with_api_key_and_no_validator_gets_401_on_post_get_and_delete(registry: MCPToolRegistry):
-    app = _build_no_validator_app(registry)
+def test_remote_peer_with_api_key_and_no_validator_gets_401_on_post_get_and_delete():
+    app = _build_no_validator_app()
     get_app = FastAPI()
     get_app.include_router(
-        create_mcp_router(registry, session_store=InMemorySessionStore(), legacy_sse=True), prefix="/mcp"
+        MCPRouter(sessions=SessionConfig(store=InMemorySessionStore(), legacy_sse=True)), prefix="/mcp"
     )
     client = TestClient(app, client=_REMOTE_PEER)
     get_client = TestClient(get_app, client=_REMOTE_PEER)
@@ -1000,8 +945,8 @@ def test_remote_peer_with_api_key_and_no_validator_gets_401_on_post_get_and_dele
 
 @pytest.mark.integration
 @pytest.mark.parametrize("host", ["127.0.0.1", "127.5.5.5", "::1", "::ffff:127.0.0.1", "localhost", "testclient"])
-def test_loopback_peer_with_api_key_and_no_validator_is_accepted(registry: MCPToolRegistry, host: str):
-    client = TestClient(_build_no_validator_app(registry), client=(host, 50000))
+def test_loopback_peer_with_api_key_and_no_validator_is_accepted(host: str):
+    client = TestClient(_build_no_validator_app(), client=(host, 50000))
 
     response = client.post("/mcp", json=make_jsonrpc_request("ping"), headers={"X-API-Key": "anything"})
 
@@ -1023,10 +968,8 @@ def test_loopback_peer_with_api_key_and_no_validator_is_accepted(registry: MCPTo
         ("X-Client-IP", "203.0.113.7"),
     ],
 )
-def test_loopback_peer_with_forwarding_header_and_no_validator_gets_401(
-    registry: MCPToolRegistry, forwarding_header: tuple[str, str]
-):
-    client = TestClient(_build_no_validator_app(registry), client=("127.0.0.1", 50000))
+def test_loopback_peer_with_forwarding_header_and_no_validator_gets_401(forwarding_header: tuple[str, str]):
+    client = TestClient(_build_no_validator_app(), client=("127.0.0.1", 50000))
     headers = {"X-API-Key": "anything", forwarding_header[0]: forwarding_header[1]}
 
     response = client.post("/mcp", json=make_jsonrpc_request("ping"), headers=headers)
@@ -1036,8 +979,8 @@ def test_loopback_peer_with_forwarding_header_and_no_validator_gets_401(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_scope_without_client_and_no_validator_gets_401(registry: MCPToolRegistry):
-    app = _build_no_validator_app(registry)
+async def test_scope_without_client_and_no_validator_gets_401():
+    app = _build_no_validator_app()
     body = b'{"jsonrpc": "2.0", "method": "ping", "id": 1}'
     scope = {
         "type": "http",
@@ -1066,15 +1009,15 @@ async def test_scope_without_client_and_no_validator_gets_401(registry: MCPToolR
     async def send(message: dict[str, object]) -> None:
         sent.append(message)
 
-    await app(scope, receive, send)  # type: ignore[arg-type]
+    await app(scope, receive, send)  # ty: ignore[invalid-argument-type]
 
     assert sent[0]["status"] == 401
 
 
 @pytest.mark.integration
-def test_remote_peer_with_truthy_validator_is_accepted(registry: MCPToolRegistry):
+def test_remote_peer_with_truthy_validator_is_accepted():
     app = FastAPI()
-    app.include_router(create_mcp_router(registry, auth_validator=_accept_any_credentials), prefix="/mcp")
+    app.include_router(MCPRouter(auth=AuthConfig(validator=_accept_all_requests)), prefix="/mcp")
     client = TestClient(app, client=_REMOTE_PEER)
 
     response = client.post("/mcp", json=make_jsonrpc_request("ping"), headers={"X-API-Key": "anything"})
@@ -1084,10 +1027,10 @@ def test_remote_peer_with_truthy_validator_is_accepted(registry: MCPToolRegistry
 
 @pytest.mark.integration
 def test_rejection_warning_is_logged_once_across_two_rejections(
-    registry: MCPToolRegistry, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr("fastapi_mcp_router.auth._non_loopback_rejection_warned", False)
-    client = TestClient(_build_no_validator_app(registry), client=_REMOTE_PEER)
+    client = TestClient(_build_no_validator_app(), client=_REMOTE_PEER)
 
     with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
         client.post("/mcp", json=make_jsonrpc_request("ping"), headers={"X-API-Key": "anything"})
@@ -1124,7 +1067,6 @@ def _forged_requests() -> list[tuple[str, object, dict[str, str]]]:
 @pytest.mark.integration
 @pytest.mark.parametrize("case", _forged_requests(), ids=lambda case: case[0])
 async def test_log_escapes_client_values_forged_line(
-    registry: MCPToolRegistry,
     caplog: pytest.LogCaptureFixture,
     case: tuple[str, object, dict[str, str]],
 ) -> None:
@@ -1138,7 +1080,7 @@ async def test_log_escapes_client_values_forged_line(
     """
     _name, body, headers = case
     app = FastAPI()
-    app.include_router(create_mcp_router(registry), prefix="/mcp")
+    app.include_router(MCPRouter(), prefix="/mcp")
     caplog.set_level(logging.DEBUG, logger="fastapi_mcp_router")
 
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
@@ -1184,11 +1126,9 @@ def _build_callback_app(
             request.state.oauth_client_id, request.state.connection_id = identity(header)
         return await call_next(request)
 
-    router = create_mcp_router(
-        MCPToolRegistry(),
-        auth_validator=auth_validator,
-        session_callbacks=SessionCallbacks(getter, creator),
-        legacy_sse=True,
+    router = MCPRouter(
+        auth=AuthConfig(validator=auth_validator),
+        sessions=SessionConfig(callbacks=SessionCallbacks(getter, creator), legacy_sse=True),
     )
     app.include_router(router, prefix="/mcp")
     return app, sessions
@@ -1273,7 +1213,7 @@ def _build_memory_store_app() -> tuple[FastAPI, InMemorySessionStore]:
         """Accept every bearer token."""
         return bearer_token is not None
 
-    router = create_mcp_router(MCPToolRegistry(), session_store=store, auth_validator=auth_validator, legacy_sse=True)
+    router = MCPRouter(auth=AuthConfig(validator=auth_validator), sessions=SessionConfig(store=store, legacy_sse=True))
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
     return app, store
@@ -1506,11 +1446,9 @@ def test_flag_unescaped_exception_logger_call_detects_bare_format() -> None:
         assert _unescaped_exception_arguments(ast.parse(prefix + call)) == [], call
 
 
-def _build_with_validator(use_class: bool, validator: object) -> object:
-    """Build a router through either entry point with the given auth_validator."""
-    if use_class:
-        return MCPRouter(auth_validator=cast(AuthValidator, validator))
-    return create_mcp_router(MCPToolRegistry(), auth_validator=cast(AuthValidator, validator))
+def _build_with_validator(validator: object) -> object:
+    """Build a router whose auth validator is the given object."""
+    return MCPRouter(auth=AuthConfig(validator=cast(AuthValidator, validator)))
 
 
 async def _async_four(request: Request, api_key: str | None, bearer: str | None, extra: int) -> bool:
@@ -1543,15 +1481,13 @@ async def _star_args(request: Request, *args: object) -> bool:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("use_class", [False, True])
 @pytest.mark.parametrize("validator", [_sync_validator, _two_params, _required_kwonly, "not callable"])
-def test_create_router_rejects_invalid_auth_validator(use_class: bool, validator: object) -> None:
-    with pytest.raises(ValueError, match="auth_validator"):
-        _build_with_validator(use_class, validator)
+def test_mcp_router_rejects_invalid_auth_validator(validator: object) -> None:
+    with pytest.raises(ValueError, match=r"AuthConfig\.validator"):
+        _build_with_validator(validator)
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("use_class", [False, True])
 @pytest.mark.parametrize(
     "validator",
     [
@@ -1563,12 +1499,11 @@ def test_create_router_rejects_invalid_auth_validator(use_class: bool, validator
     ],
     ids=["star_args", "partial_async", "async_callable_object", "nested_partial_object", "opaque_signature"],
 )
-def test_create_router_accepts_valid_auth_validator(use_class: bool, validator: object) -> None:
-    assert _build_with_validator(use_class, validator) is not None
+def test_mcp_router_accepts_valid_auth_validator(validator: object) -> None:
+    assert _build_with_validator(validator) is not None
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("use_class", [False, True])
-def test_create_router_sync_validator_fails_at_construction_not_per_request(use_class: bool) -> None:
+def test_mcp_router_sync_validator_fails_at_construction_not_per_request() -> None:
     with pytest.raises(ValueError, match="async def"):
-        _build_with_validator(use_class, _sync_validator)
+        _build_with_validator(_sync_validator)

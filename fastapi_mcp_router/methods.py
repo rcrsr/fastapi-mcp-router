@@ -295,7 +295,7 @@ def _as_content_blocks(
 def _validate_icons(icons: Sequence[object]) -> None:
     """Validate a sequence of icon dicts against the Icon scheme/MIME allowlist.
 
-    Shared by `create_mcp_router` (construction-time `server_info` check)
+    Shared by `MCPRouter` (construction-time `server_info` check)
     and `_merged_server_info` (per-request `server_info` check); each caller
     catches `ValidationError` and re-raises as its own exception type.
 

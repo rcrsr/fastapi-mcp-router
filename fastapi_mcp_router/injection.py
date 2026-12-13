@@ -557,7 +557,7 @@ def _sampling_value(param: Parameter, sampling_manager: object | None) -> object
     if not _annotation_allows_none(param.annotation):
         raise MCPError(
             code=-32601,
-            message="Sampling requires stateful mode with sampling_enabled=True",
+            message="Sampling requires stateful mode: pass sessions=SessionConfig(store=..., sampling_enabled=True)",
         )
     return None
 

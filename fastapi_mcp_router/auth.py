@@ -2,7 +2,6 @@
 
 import hashlib
 import hmac
-import inspect
 import ipaddress
 import logging
 
@@ -11,9 +10,7 @@ from starlette.exceptions import HTTPException
 
 from fastapi_mcp_router.types import (
     AuthValidator,
-    _callable_label,
     _format_owner,
-    _is_async_callable,
 )
 
 # Keep the router logger name: caplog tests and operators filter on it.
@@ -90,8 +87,8 @@ def _warn_if_tasks_anonymous(caller: str | None) -> None:
         _anonymous_tasks_warned = True
         logger.warning(
             "Task created for an anonymous caller; anonymous callers share one task owner. "
-            "Set request.state.connection_id or request.state.oauth_client_id (for example in an "
-            "auth_validator) to isolate tasks per caller"
+            "Set request.state.connection_id or request.state.oauth_client_id (for example in the "
+            "auth validator) to isolate tasks per caller"
         )
 
 
@@ -99,10 +96,10 @@ _no_auth_validator_warned = False
 
 
 def _warn_if_no_auth_validator(auth_validator: AuthValidator | None) -> None:
-    """Warn once per process when a router is built without an ``auth_validator``.
+    """Warn once per process when a router is built without an auth validator.
 
     Args:
-        auth_validator: The validator passed to the router, or None.
+        auth_validator: The validator from the router's ``AuthConfig``, or None.
     """
     global _no_auth_validator_warned
     if auth_validator is None and not _no_auth_validator_warned:
@@ -110,7 +107,7 @@ def _warn_if_no_auth_validator(auth_validator: AuthValidator | None) -> None:
         logger.warning(
             "No auth_validator configured: only direct loopback clients that send a non-empty "
             "X-API-Key or Authorization: Bearer header are accepted, without validation; all other "
-            "requests get 401. Pass auth_validator to verify credentials and serve remote clients"
+            "requests get 401. Pass auth=AuthConfig(validator=...) to verify credentials and serve remote clients"
         )
 
 
@@ -182,7 +179,7 @@ def _missing_validator_hint(request: Request, auth_validator: AuthValidator | No
     return (
         "No auth_validator is configured: local clients must send an X-API-Key or "
         "Authorization: Bearer header (any value). Remote and proxied clients are "
-        "rejected until auth_validator is set."
+        "rejected until auth=AuthConfig(validator=...) is set."
     )
 
 
@@ -205,7 +202,7 @@ def _accepts_header_presence_auth(request: Request) -> bool:
         _non_loopback_rejection_warned = True
         logger.warning(
             "Rejected a non-loopback or proxied request: no auth_validator is configured, so only "
-            "direct loopback clients are accepted. Pass auth_validator to serve remote clients"
+            "direct loopback clients are accepted. Pass auth=AuthConfig(validator=...) to serve remote clients"
         )
     return False
 
@@ -268,39 +265,3 @@ async def _check_authentication(
         auth_result = bool(api_key or has_bearer) and _accepts_header_presence_auth(request)
 
     return api_key, bearer_token, auth_result
-
-
-def _reject_invalid_auth_validator(auth_validator: AuthValidator | None) -> None:
-    """Fail at construction when ``auth_validator`` cannot be awaited with ``(request, api_key, bearer_token)``.
-
-    Nested ``functools.partial`` wrappers are unwrapped first. A callable object passes when its
-    ``__call__`` is ``async def``. Sync functions, async generators, and sync wrappers that return
-    awaitables are rejected. Callables without an inspectable signature skip only the arity check.
-
-    Args:
-        auth_validator: The callback passed to the router, or None.
-
-    Raises:
-        ValueError: When the value is not callable, is not an ``async def``, or cannot be called
-            positionally with three arguments.
-    """
-    if auth_validator is None:
-        return
-    if not callable(auth_validator):
-        raise ValueError(f"auth_validator must be an async callable, got {type(auth_validator).__name__}")
-    label = _callable_label(auth_validator)
-    if not _is_async_callable(auth_validator):
-        raise ValueError(
-            f"auth_validator must be an `async def` (request, api_key, bearer_token) callable, got {label}"
-        )
-    try:
-        signature = inspect.signature(auth_validator)
-    except (TypeError, ValueError):
-        return
-    try:
-        signature.bind(None, None, None)
-    except TypeError as e:
-        raise ValueError(
-            f"auth_validator is called with (request, api_key, bearer_token) but {label} "
-            f"cannot accept three positional arguments: {e}"
-        ) from e

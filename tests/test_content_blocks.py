@@ -20,7 +20,7 @@ import pytest
 from fastapi import BackgroundTasks, FastAPI, Request
 from pydantic import ValidationError
 
-from fastapi_mcp_router import create_mcp_router
+from fastapi_mcp_router import MCPRouter
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.methods import build_content_block, handle_tools_call
 from fastapi_mcp_router.registry import MCPToolRegistry
@@ -244,9 +244,9 @@ def _rpc_call_body(name: str) -> dict[str, object]:
 async def test_tools_call_resource_link_content_with_icon_over_http_flat_shape():
     """Integration: a typed Icon instance attached to ResourceLinkContent.icons round-trips over HTTP."""
     # Arrange
-    registry = MCPToolRegistry()
+    mcp = MCPRouter()
 
-    @registry.tool()
+    @mcp.tool()
     async def export_tool_with_icon() -> list[ResourceLinkContent]:
         return [
             ResourceLinkContent(
@@ -256,9 +256,8 @@ async def test_tools_call_resource_link_content_with_icon_over_http_flat_shape()
             )
         ]
 
-    router = create_mcp_router(registry)
     app = FastAPI()
-    app.include_router(router, prefix="/mcp")
+    app.include_router(mcp, prefix="/mcp")
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(
@@ -287,9 +286,9 @@ async def test_tools_call_resource_link_content_with_icon_over_http_flat_shape()
 async def test_tools_call_all_content_blocks_emitted_over_http(protocol_version: str):
     """Integration: flat image/audio/resource_link blocks are emitted (not omitted) on every version."""
     # Arrange
-    registry = MCPToolRegistry()
+    mcp = MCPRouter()
 
-    @registry.tool()
+    @mcp.tool()
     async def all_types_tool() -> list[TextContent | ImageContent | AudioContent | ResourceLinkContent]:
         return [
             TextContent(text="caption"),
@@ -298,9 +297,8 @@ async def test_tools_call_all_content_blocks_emitted_over_http(protocol_version:
             ResourceLinkContent(uri="file:///tmp/report.csv", name="report.csv"),
         ]
 
-    router = create_mcp_router(registry)
     app = FastAPI()
-    app.include_router(router, prefix="/mcp")
+    app.include_router(mcp, prefix="/mcp")
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(

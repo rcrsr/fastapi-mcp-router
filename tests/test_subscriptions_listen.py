@@ -23,7 +23,7 @@ from fastapi_mcp_router import (
     InMemoryTaskStore,
     MCPError,
     MCPRouter,
-    StatelessConfig,
+    SessionConfig,
     TaskConfig,
     TaskRecord,
     ToolContext,
@@ -31,6 +31,7 @@ from fastapi_mcp_router import (
 from fastapi_mcp_router import tasks as tasks_module
 from fastapi_mcp_router.session_store import Session
 from fastapi_mcp_router.tasks import _TASK_TTL_MS
+from tests.conftest import asgi_client
 from tests.store_doubles import EarlyWaitSessionStore, PushSessionStore
 
 AUTH = {"X-API-Key": "test-key"}
@@ -168,11 +169,10 @@ def _build(
         return {"values": ["a"]}
 
     mcp = MCPRouter(
-        session_store=session_store,
-        completion_handler=complete if completion else None,
-        stateless=StatelessConfig(max_listen_streams_per_caller=max_streams)
+        sessions=SessionConfig(store=session_store, max_listen_streams_per_caller=max_streams)
         if session_store is not None
-        else StatelessConfig(),
+        else None,
+        completion_handler=complete if completion else None,
         tasks=TaskConfig(store=task_store) if tasks or task_store is not None else None,
     )
 
@@ -218,17 +218,13 @@ def _build(
     return mcp, app, session_store
 
 
-def _client(app: FastAPI) -> httpx2.AsyncClient:
-    return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test", headers=AUTH)
-
-
 async def _post_listen(
     app: FastAPI,
     notifications: object,
     headers: dict[str, str] | None = None,
     caps: dict[str, object] | None = None,
 ) -> httpx2.Response:
-    async with _client(app) as client:
+    async with asgi_client(app, headers=AUTH) as client:
         return await client.post(
             "/mcp",
             json=_listen_body(notifications, caps=caps),
@@ -324,7 +320,7 @@ async def _resolve(predicate: Callable[[], object]) -> object:
 async def test_discover_advertises_list_changed_flags_with_a_store() -> None:
     _, app, _ = _build(prompts=True)
 
-    async with _client(app) as client:
+    async with asgi_client(app, headers=AUTH) as client:
         response = await client.post(
             "/mcp",
             json={"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {"_meta": _meta()}},
@@ -342,7 +338,7 @@ async def test_discover_advertises_list_changed_flags_with_a_store() -> None:
 async def test_without_a_store_discover_flags_are_unchanged_and_listen_is_404() -> None:
     _, app, _ = _build(store=False)
 
-    async with _client(app) as client:
+    async with asgi_client(app, headers=AUTH) as client:
         discover = await client.post(
             "/mcp",
             json={"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {"_meta": _meta()}},
@@ -620,7 +616,7 @@ async def test_oversized_listen_client_info_is_rejected_and_takes_no_slot() -> N
     body = _listen_body({"toolsListChanged": True})
     cast(dict[str, object], body["params"])["_meta"] = oversized
 
-    async with _client(app) as client:
+    async with asgi_client(app, headers=AUTH) as client:
         rejected = await client.post("/mcp", json=body, headers=_headers("subscriptions/listen", Accept=SSE_ACCEPT))
     assert rejected.status_code == 400
     assert rejected.json()["error"]["code"] == -32602
@@ -640,7 +636,7 @@ async def test_oversized_listen_client_info_at_the_stream_cap_returns_400_not_42
     cast(dict[str, object], body["params"])["_meta"] = oversized
 
     async with _listening(mcp, app, {"toolsListChanged": True}):
-        async with _client(app) as client:
+        async with asgi_client(app, headers=AUTH) as client:
             rejected = await client.post("/mcp", json=body, headers=_headers("subscriptions/listen", Accept=SSE_ACCEPT))
 
         assert rejected.status_code == 400
@@ -819,7 +815,7 @@ async def test_listen_slot_is_released_when_a_store_error_ends_the_stream() -> N
 @pytest.mark.unit
 def test_zero_listen_stream_limit_raises_value_error() -> None:
     with pytest.raises(ValueError, match="max_listen_streams_per_caller"):
-        StatelessConfig(max_listen_streams_per_caller=0)
+        SessionConfig(store=InMemorySessionStore(), max_listen_streams_per_caller=0)
 
 
 @pytest.mark.integration
@@ -837,7 +833,7 @@ async def test_non_finite_request_id_is_rejected_with_400_before_a_session_is_cr
     assert store is not None
     body = json.dumps(_listen_body({"toolsListChanged": True})).replace('"id": 1', '"id": NaN')
 
-    async with _client(app) as client:
+    async with asgi_client(app, headers=AUTH) as client:
         response = await client.post(
             "/mcp",
             content=body,
@@ -921,7 +917,7 @@ async def test_mcp_router_completion_handler_serves_completion_complete() -> Non
         "argument": {"name": "who", "value": ""},
     }
 
-    async with _client(app) as client:
+    async with asgi_client(app, headers=AUTH) as client:
         response = await client.post(
             "/mcp",
             json={"jsonrpc": "2.0", "id": 1, "method": "completion/complete", "params": params},
@@ -937,7 +933,7 @@ async def test_mcp_router_completion_handler_serves_completion_complete() -> Non
 async def test_legacy_2025_subscriptions_listen_is_method_not_found_at_http_200() -> None:
     _, app, _ = _build(store=False)
 
-    async with _client(app) as client:
+    async with asgi_client(app, headers=AUTH) as client:
         response = await client.post(
             "/mcp",
             json={"jsonrpc": "2.0", "id": 1, "method": "subscriptions/listen", "params": {"notifications": {}}},
@@ -955,7 +951,7 @@ async def test_legacy_2025_subscriptions_listen_with_an_initialized_session_is_m
     _, app, store = _build()
     assert store is not None
 
-    async with _client(app) as client:
+    async with asgi_client(app, headers=AUTH) as client:
         init = await client.post(
             "/mcp",
             json={
@@ -987,7 +983,7 @@ async def test_legacy_2025_subscriptions_listen_with_an_initialized_session_is_m
 async def test_stateless_resources_subscribe_is_still_404() -> None:
     _, app, _ = _build()
 
-    async with _client(app) as client:
+    async with asgi_client(app, headers=AUTH) as client:
         response = await client.post(
             "/mcp",
             json={
@@ -1008,7 +1004,7 @@ async def test_stateless_resources_subscribe_is_still_404() -> None:
 async def test_stateless_get_is_still_405() -> None:
     _, app, _ = _build()
 
-    async with _client(app) as client:
+    async with asgi_client(app, headers=AUTH) as client:
         response = await client.get("/mcp", headers={"MCP-Protocol-Version": VERSION})
 
     assert response.status_code == 405
@@ -1066,7 +1062,7 @@ async def test_task_listener_gets_ack_snapshot_and_live_completion() -> None:
     gates = {"a": asyncio.Event()}
     mcp, app, _ = _build(tasks=True, gates=gates)
 
-    async with _client(app) as client:
+    async with asgi_client(app, headers=AUTH) as client:
         task_id = await _create_task(client, "work", {"name": "a"})
         async with _listening(mcp, app, {"taskIds": [task_id]}, caps=DECLARED_CAPS) as stream:
             await stream.wait_frames(2)
@@ -1087,7 +1083,7 @@ async def test_task_listener_gets_ack_snapshot_and_live_completion() -> None:
 async def test_task_listener_sees_the_input_round_trip_in_order() -> None:
     mcp, app, _ = _build(tasks=True)
 
-    async with _client(app) as client:
+    async with asgi_client(app, headers=AUTH) as client:
         task_id = await _create_task(client, "ask")
         await _wait_for_status(client, task_id, "input_required")
         async with _listening(mcp, app, {"taskIds": [task_id]}, caps=DECLARED_CAPS) as stream:
@@ -1107,7 +1103,7 @@ async def test_task_stream_carries_only_ack_and_task_notifications() -> None:
     gates = {"a": asyncio.Event()}
     mcp, app, _ = _build(tasks=True, gates=gates)
 
-    async with _client(app) as client:
+    async with asgi_client(app, headers=AUTH) as client:
         task_id = await _create_task(client, "work", {"name": "a"})
         async with _listening(mcp, app, {"taskIds": [task_id]}, caps=DECLARED_CAPS) as stream:
             await stream.wait_frames(2)
@@ -1125,7 +1121,7 @@ async def test_task_notification_reaches_only_the_streams_that_agreed_to_the_tas
     gates = {"a": asyncio.Event(), "b": asyncio.Event()}
     mcp, app, _ = _build(tasks=True, gates=gates)
 
-    async with _client(app) as client:
+    async with asgi_client(app, headers=AUTH) as client:
         task_id = await _create_task(client, "work", {"name": "a"})
         other_id = await _create_task(client, "work", {"name": "b"})
         async with (
@@ -1151,7 +1147,7 @@ async def test_ack_lists_only_owned_task_ids_once() -> None:
     gates = {"a": asyncio.Event()}
     mcp, app, _ = _build(tasks=True, gates=gates)
 
-    async with _client(app) as client:
+    async with asgi_client(app, headers=AUTH) as client:
         task_id = await _create_task(client, "work", {"name": "a"})
         foreign_id = await _create_task(client, "work", {"name": "a"}, api_key="other-key")
         requested = ["unknown", foreign_id, task_id, task_id]
@@ -1187,7 +1183,7 @@ async def test_expired_task_id_is_omitted_from_the_ack(monkeypatch: pytest.Monke
     )
     monkeypatch.setattr("fastapi_mcp_router.tasks.time", fake_time)
 
-    async with _client(app) as client:
+    async with asgi_client(app, headers=AUTH) as client:
         expired_id = await _create_task(client, "work", {"name": "a"})
         offset["s"] = 60.0
         task_id = await _create_task(client, "work", {"name": "a"})
@@ -1211,7 +1207,7 @@ async def test_already_completed_task_yields_exactly_one_completed_snapshot() ->
     gates["a"].set()
     mcp, app, _ = _build(tasks=True, gates=gates)
 
-    async with _client(app) as client:
+    async with asgi_client(app, headers=AUTH) as client:
         task_id = await _create_task(client, "work", {"name": "a"})
         await _wait_for_status(client, task_id, "completed")
         async with _listening(mcp, app, {"taskIds": [task_id]}, caps=DECLARED_CAPS) as stream:
@@ -1268,7 +1264,7 @@ async def test_failed_first_terminal_write_is_retried_and_notifies_exactly_once(
     store = _FlakyTerminalTaskStore()
     mcp, app, _ = _build(tasks=True, gates=gates, task_store=store)
 
-    async with _client(app) as client:
+    async with asgi_client(app, headers=AUTH) as client:
         task_id = await _create_task(client, "work", {"name": "a"})
         async with _listening(mcp, app, {"taskIds": [task_id]}, caps=DECLARED_CAPS) as stream:
             await stream.wait_frames(2)
@@ -1304,7 +1300,7 @@ async def test_cancel_landing_inside_the_handlers_completed_write_notifies_one_c
     store = _SuspendFirstTerminalTaskStore()
     mcp, app, _ = _build(tasks=True, gates=gates, task_store=store)
 
-    async with _client(app) as client:
+    async with asgi_client(app, headers=AUTH) as client:
         task_id = await _create_task(client, "work", {"name": "a"})
         async with _listening(mcp, app, {"taskIds": [task_id]}, caps=DECLARED_CAPS) as stream:
             await stream.wait_frames(2)
@@ -1327,7 +1323,7 @@ async def test_change_made_while_ownership_is_being_read_is_not_missed(monkeypat
     store = _SuspendingGetTaskStore()
     mcp, app, _ = _build(tasks=True, gates=gates, task_store=store)
 
-    async with _client(app) as client:
+    async with asgi_client(app, headers=AUTH) as client:
         task_id = await _create_task(client, "work", {"name": "a"})
         store.armed = True
         stream = _start_stream(app, _listen_body({"taskIds": [task_id]}, 1, DECLARED_CAPS))
@@ -1366,7 +1362,7 @@ async def test_expired_task_cancels_its_runner_without_a_notification(monkeypatc
     offset = {"s": 0.0}
     monkeypatch.setattr(tasks_module, "time", SimpleNamespace(time=lambda: time.time() + offset["s"]))
 
-    async with _client(app) as client:
+    async with asgi_client(app, headers=AUTH) as client:
         task_id = await _create_task(client, "linger")
         async with _listening(mcp, app, {"taskIds": [task_id]}, caps=DECLARED_CAPS) as stream:
             await stream.wait_frames(2)
@@ -1388,7 +1384,7 @@ async def test_full_task_feed_drops_old_non_terminal_updates_so_the_terminal_one
     monkeypatch.setattr("fastapi_mcp_router.runtime_stateless._LISTEN_POLL_SECONDS", 0.3)
     mcp, app, _ = _build(tasks=True)
 
-    async with _client(app) as client:
+    async with asgi_client(app, headers=AUTH) as client:
         task_id = await _create_task(client, "ask")
         await _wait_for_status(client, task_id, "input_required")
         async with _listening(mcp, app, {"taskIds": [task_id]}, caps=DECLARED_CAPS) as stream:
@@ -1487,7 +1483,7 @@ async def test_disconnected_stream_unsubscribes_without_disturbing_another(caplo
     gates = {"a": asyncio.Event()}
     mcp, app, _ = _build(tasks=True, gates=gates)
 
-    async with _client(app) as client:
+    async with asgi_client(app, headers=AUTH) as client:
         task_id = await _create_task(client, "work", {"name": "a"})
         async with (
             _listening(mcp, app, {"taskIds": [task_id]}, 1, DECLARED_CAPS) as stream_a,

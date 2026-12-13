@@ -10,7 +10,7 @@ import pytest_asyncio
 from fastapi import FastAPI
 from pydantic import BaseModel, Field
 
-from fastapi_mcp_router import InMemorySessionStore, MCPError, MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router import InMemorySessionStore, MCPError, MCPRouter, SessionConfig
 
 _META_VERSION = "io.modelcontextprotocol/protocolVersion"
 _META_CAPS = "io.modelcontextprotocol/clientCapabilities"
@@ -28,30 +28,30 @@ class _SchemaArgs(BaseModel):
 @pytest_asyncio.fixture(name="args_client")
 async def args_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
     """Client for an app with typed, schema-declared and failing tools."""
-    registry = MCPToolRegistry()
+    mcp = MCPRouter(sessions=SessionConfig(store=InMemorySessionStore()))
 
-    @registry.tool()
+    @mcp.tool()
     async def typed(count: int, label: str) -> str:
         """Typed tool."""
         return f"{label}{count}"
 
-    @registry.tool(input_schema=_SchemaArgs)
+    @mcp.tool(input_schema=_SchemaArgs)
     async def schema_tool(a: str) -> str:
         """Tool with an explicit input schema."""
         return a
 
-    @registry.tool()
+    @mcp.tool()
     async def raises_invalid_params() -> str:
         """Raise a protocol error from the body."""
         raise MCPError(code=-32602, message="body says invalid")
 
-    @registry.tool()
+    @mcp.tool()
     async def raises_type_error() -> str:
         """Raise a TypeError mentioning an argument from the body."""
         raise TypeError("bad argument inside the body")
 
     app = FastAPI()
-    app.include_router(create_mcp_router(registry, session_store=InMemorySessionStore()), prefix="/mcp")
+    app.include_router(mcp, prefix="/mcp")
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         yield client

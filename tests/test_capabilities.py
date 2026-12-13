@@ -1,22 +1,15 @@
 """Tests for the `initialize` capability block in `fastapi_mcp_router/router.py`.
 
 Covers the conditional capability shapes for `tools`, `resources`, `prompts`,
-and `logging` based on the presence of a `session_store`, resource registry,
-and prompt registry.
+and `logging` based on the presence of a session store, registered resources,
+and registered prompts.
 """
 
 import httpx2
 import pytest
 from fastapi import FastAPI
 
-from fastapi_mcp_router import (
-    InMemorySessionStore,
-    MCPRouter,
-    MCPToolRegistry,
-    PromptRegistry,
-    ResourceRegistry,
-    create_mcp_router,
-)
+from fastapi_mcp_router import InMemorySessionStore, MCPRouter, SessionConfig
 
 _MCP_HEADERS = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
 
@@ -32,20 +25,18 @@ def _rpc(method: str, params: dict | None = None, rpc_id: int = 1) -> dict:
 def _make_app(
     *,
     with_session_store: bool = False,
-    resource_registry: ResourceRegistry | None = None,
-    prompt_registry: PromptRegistry | None = None,
+    with_resource: bool = False,
+    with_prompt: bool = False,
 ) -> FastAPI:
     """Create a minimal FastAPI app with the MCP router mounted at /mcp."""
-    tool_registry = MCPToolRegistry()
-    session_store = InMemorySessionStore() if with_session_store else None
+    sessions = SessionConfig(store=InMemorySessionStore()) if with_session_store else None
+    mcp = MCPRouter(sessions=sessions)
+    if with_resource:
+        _register_resource(mcp)
+    if with_prompt:
+        _register_prompt(mcp)
     app = FastAPI()
-    router = create_mcp_router(
-        tool_registry,
-        session_store=session_store,
-        resource_registry=resource_registry,
-        prompt_registry=prompt_registry,
-    )
-    app.include_router(router, prefix="/mcp")
+    app.include_router(mcp, prefix="/mcp")
     return app
 
 
@@ -66,33 +57,25 @@ async def _post_initialize(app: FastAPI) -> dict:
     return body["result"]["capabilities"]
 
 
-def _resource_registry_with_one_resource() -> ResourceRegistry:
-    registry = ResourceRegistry()
-
-    @registry.resource("cfg://{key}", name="Config", description="Config entry")
+def _register_resource(mcp: MCPRouter) -> None:
+    @mcp.resource("cfg://{key}", name="Config", description="Config entry")
     async def get_cfg(key: str) -> str:
         """Return config value."""
         return f"cfg:{key}"
 
-    return registry
 
-
-def _prompt_registry_with_one_prompt() -> PromptRegistry:
-    registry = PromptRegistry()
-
-    @registry.prompt()
+def _register_prompt(mcp: MCPRouter) -> None:
+    @mcp.prompt()
     async def validate_model(project_id: str) -> list[dict]:
         """Validate a project model."""
         return [{"role": "user", "content": f"Validate project {project_id}"}]
-
-    return registry
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_resources_capability_advertises_subscribe_and_list_changed_with_session_store() -> None:
-    """Resource registry + session store: resources.subscribe and listChanged both true."""
-    app = _make_app(with_session_store=True, resource_registry=_resource_registry_with_one_resource())
+    """Registered resource + session store: resources.subscribe and listChanged both true."""
+    app = _make_app(with_session_store=True, with_resource=True)
 
     capabilities = await _post_initialize(app)
 
@@ -102,8 +85,8 @@ async def test_resources_capability_advertises_subscribe_and_list_changed_with_s
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_prompts_capability_advertises_list_changed_with_session_store() -> None:
-    """Prompt registry + session store: prompts.listChanged is true."""
-    app = _make_app(with_session_store=True, prompt_registry=_prompt_registry_with_one_prompt())
+    """Registered prompt + session store: prompts.listChanged is true."""
+    app = _make_app(with_session_store=True, with_prompt=True)
 
     capabilities = await _post_initialize(app)
 
@@ -116,8 +99,8 @@ async def test_stateless_capabilities_omit_subscribe_list_changed_and_logging() 
     """No session store: no subscribe/listChanged/logging anywhere; tools == {}."""
     app = _make_app(
         with_session_store=False,
-        resource_registry=_resource_registry_with_one_resource(),
-        prompt_registry=_prompt_registry_with_one_prompt(),
+        with_resource=True,
+        with_prompt=True,
     )
 
     capabilities = await _post_initialize(app)
@@ -133,8 +116,8 @@ async def test_stateless_capabilities_omit_subscribe_list_changed_and_logging() 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_no_resource_or_prompt_registry_omits_those_keys_entirely() -> None:
-    """No resource registry and no prompt registry: resources/prompts keys absent."""
+async def test_no_registered_resources_or_prompts_omits_those_keys_entirely() -> None:
+    """No registered resources or prompts: resources/prompts keys absent."""
     app = _make_app(with_session_store=True)
 
     capabilities = await _post_initialize(app)
@@ -151,8 +134,8 @@ async def test_no_tasks_capability_advertised() -> None:
     """No `tasks` capability key is ever advertised."""
     app = _make_app(
         with_session_store=True,
-        resource_registry=_resource_registry_with_one_resource(),
-        prompt_registry=_prompt_registry_with_one_prompt(),
+        with_resource=True,
+        with_prompt=True,
     )
 
     capabilities = await _post_initialize(app)
@@ -194,7 +177,7 @@ async def _discover(app: FastAPI) -> dict:
 
 def _app_with_extensions(extensions: dict | None) -> FastAPI:
     app = FastAPI()
-    app.include_router(create_mcp_router(MCPToolRegistry(), extensions=extensions), prefix="/mcp")
+    app.include_router(MCPRouter(extensions=extensions), prefix="/mcp")
     return app
 
 
@@ -256,7 +239,7 @@ async def test_extensions_snapshot_ignores_later_caller_mutation() -> None:
 def test_invalid_extensions_raise_value_error(extensions: object) -> None:
     """Each invalid extensions shape fails fast at construction."""
     with pytest.raises(ValueError):
-        create_mcp_router(MCPToolRegistry(), extensions=extensions)  # ty: ignore[invalid-argument-type]
+        MCPRouter(extensions=extensions)  # ty: ignore[invalid-argument-type]
 
 
 @pytest.mark.integration

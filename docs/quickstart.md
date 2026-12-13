@@ -50,7 +50,7 @@ The MCP endpoint is now at `http://localhost:8000/mcp`.
 
 Every request in this guide sends `X-API-Key: dev`. Without it the server answers HTTP 401.
 
-The router is locked down by default. With no `auth_validator` configured, it accepts only clients on the same machine that send an `X-API-Key` or `Authorization: Bearer` header. The value is not checked, so any string works for local development. Remote clients, proxied requests, and AWS Lambda always get 401 until you add an `auth_validator`; see [Authentication](auth.md).
+The router is locked down by default. With no `auth=` configured, it accepts only clients on the same machine that send an `X-API-Key` or `Authorization: Bearer` header. The value is not checked, so any string works for local development. Remote clients, proxied requests, and AWS Lambda always get 401 until you add `auth=AuthConfig(validator=...)`; see [Authentication](auth.md).
 
 ## Test with MCP Inspector
 
@@ -84,7 +84,7 @@ curl -X POST http://localhost:8000/mcp \
   }'
 ```
 
-Call the tool. Without a `session_store` the server is stateless, so no session header is needed. The response is `{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"Hello, World!"}]}}`:
+Call the tool. Without `sessions=` the server is stateless, so no session header is needed. The response is `{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"Hello, World!"}]}}`:
 
 ```bash
 curl -X POST http://localhost:8000/mcp \
@@ -126,18 +126,18 @@ async def review_code(language: str, style: str = "concise") -> list[dict]:
 You need stateful mode only when the server pushes notifications to clients or asks a `2025-*` client for input mid-call. It adds sessions and progress notifications, and it rules out AWS Lambda:
 
 ```python
-from fastapi_mcp_router import MCPRouter, InMemorySessionStore
+from fastapi_mcp_router import InMemorySessionStore, MCPRouter, SessionConfig
 
 mcp = MCPRouter(
-    session_store=InMemorySessionStore(ttl_seconds=3600),
+    sessions=SessionConfig(store=InMemorySessionStore(ttl_seconds=3600)),
 )
 ```
 
-POST requests with `Accept: text/event-stream` return SSE responses. Without that header, POST returns JSON. To also register a legacy GET SSE endpoint, set `legacy_sse=True` with a session store or callbacks. See [Sessions, Streams, and Notifications](sessions.md).
+POST requests with `Accept: text/event-stream` return SSE responses. Without that header, POST returns JSON. To also register a legacy GET SSE endpoint, set `legacy_sse=True` on the `SessionConfig`. See [Sessions, Streams, and Notifications](sessions.md).
 
 ## Deploy to AWS Lambda
 
-Wrap the app with Mangum for Lambda. Lambda needs a stateless mode, so do not pass a `session_store`:
+Wrap the app with Mangum for Lambda. Lambda needs a stateless mode, so do not pass `sessions=`:
 
 ```python
 from mangum import Mangum

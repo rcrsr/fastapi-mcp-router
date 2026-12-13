@@ -12,16 +12,17 @@ import pytest
 from fastapi import FastAPI, Request
 
 from fastapi_mcp_router import (
+    AuthConfig,
     Icon,
     InMemorySessionStore,
     MCPError,
-    MCPToolRegistry,
+    MCPRouter,
     SessionCallbacks,
-    create_mcp_router,
+    SessionConfig,
 )
 from fastapi_mcp_router.session_store import Session, _check_client_params_size
 from fastapi_mcp_router.types import McpSessionData, _format_owner
-from tests.conftest import SseCapture
+from tests.conftest import SseCapture, accept_test_key
 
 # ---------------------------------------------------------------------------
 # Negotiated protocol version persistence; DELETE on unknown sessions
@@ -32,10 +33,9 @@ from tests.conftest import SseCapture
 @pytest.mark.asyncio
 async def test_session_stores_negotiated_not_raw_protocol_version() -> None:
     """Session creation stores the negotiated/clamped protocol version, not the raw header."""
-    registry = MCPToolRegistry()
     store = InMemorySessionStore()
 
-    router = create_mcp_router(registry, session_store=store)
+    router = MCPRouter(sessions=SessionConfig(store=store))
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
 
@@ -72,15 +72,14 @@ async def test_stateful_session_does_not_downgrade_on_missing_header() -> None:
     """A session negotiated at 2025-11-25 keeps emitting icons even when a later
     request omits the MCP-Protocol-Version header (which would otherwise default
     to 2025-03-26 and gate icons off)."""
-    registry = MCPToolRegistry()
+    store = InMemorySessionStore()
+    router = MCPRouter(sessions=SessionConfig(store=store))
 
-    @registry.tool(icons=[Icon(src="https://example.com/icon.png")])
+    @router.tool(icons=[Icon(src="https://example.com/icon.png")])
     async def icon_tool() -> str:
         """Tool with icon."""
         return "ok"
 
-    store = InMemorySessionStore()
-    router = create_mcp_router(registry, session_store=store)
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
 
@@ -114,10 +113,9 @@ async def test_stateful_session_does_not_downgrade_on_missing_header() -> None:
 @pytest.mark.asyncio
 async def test_delete_unknown_session_returns_404() -> None:
     """DELETE /mcp with a non-existent session ID returns 404."""
-    registry = MCPToolRegistry()
     store = InMemorySessionStore()
 
-    router = create_mcp_router(registry, session_store=store)
+    router = MCPRouter(sessions=SessionConfig(store=store))
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
 
@@ -131,11 +129,9 @@ async def test_delete_unknown_session_returns_404() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_delete_without_session_store_returns_404() -> None:
-    """DELETE /mcp without session_store configured returns 404."""
-    registry = MCPToolRegistry()
-
-    router = create_mcp_router(registry)
+async def test_delete_without_sessions_config_returns_404() -> None:
+    """DELETE /mcp without sessions configured returns 404."""
+    router = MCPRouter()
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
 
@@ -146,59 +142,15 @@ async def test_delete_without_session_store_returns_404() -> None:
 
 
 # ---------------------------------------------------------------------------
-# session_store + session_callbacks -> ValueError
+# Keyword-only options
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
-def test_session_store_and_callbacks_raises_value_error() -> None:
-    """create_mcp_router raises ValueError when both session_store and session_callbacks are provided."""
-    registry = MCPToolRegistry()
-
-    async def getter(session_id: str) -> None:
-        """Stub session getter."""
-        return None
-
-    async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
-        """Stub session creator."""
-        return "unused"
-
-    with pytest.raises(ValueError):
-        create_mcp_router(
-            registry,
-            session_store=InMemorySessionStore(),
-            session_callbacks=SessionCallbacks(getter, creator),
-        )
-
-
-# ---------------------------------------------------------------------------
-# Removed stateful kwarg, sampling gate, and keyword-only options
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-def test_create_mcp_router_stateful_kwarg_raises_type_error() -> None:
-    """create_mcp_router rejects the removed stateful kwarg with TypeError."""
-    registry = MCPToolRegistry()
-
-    with pytest.raises(TypeError, match="stateful"):
-        create_mcp_router(registry, stateful=True)  # ty: ignore[unknown-argument]
-
-
-@pytest.mark.unit
-def test_create_mcp_router_sampling_enabled_without_session_store_raises_value_error() -> None:
-    """create_mcp_router raises ValueError when sampling_enabled=True but session_store is None."""
-    registry = MCPToolRegistry()
-
-    with pytest.raises(ValueError, match="sampling_enabled=True requires session_store"):
-        create_mcp_router(registry, sampling_enabled=True)
-
-
-@pytest.mark.unit
-def test_create_mcp_router_positional_option_raises_type_error() -> None:
-    """Options after registry are keyword-only, so a second positional argument raises TypeError."""
+def test_mcp_router_positional_option_raises_type_error() -> None:
+    """MCPRouter options are keyword-only, so a positional argument raises TypeError."""
     with pytest.raises(TypeError):
-        create_mcp_router(MCPToolRegistry(), None)  # ty: ignore[too-many-positional-arguments]
+        MCPRouter(None)  # ty: ignore[too-many-positional-arguments]
 
 
 # ---------------------------------------------------------------------------
@@ -207,24 +159,18 @@ def test_create_mcp_router_positional_option_raises_type_error() -> None:
 
 
 def _build_session_store_app(*, legacy_sse: bool = False) -> FastAPI:
-    """Build an app with a session_store router and API-key auth."""
-    registry = MCPToolRegistry()
+    """Build an app with a SessionConfig store router and API-key auth."""
 
-    @registry.tool()
+    router = MCPRouter(
+        auth=AuthConfig(validator=accept_test_key),
+        sessions=SessionConfig(store=InMemorySessionStore(), legacy_sse=legacy_sse),
+    )
+
+    @router.tool()
     async def dummy() -> dict:
         """Dummy tool for test setup."""
         return {}
 
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        """Accept requests with X-API-Key: test-key."""
-        return api_key == "test-key"
-
-    router = create_mcp_router(
-        registry,
-        session_store=InMemorySessionStore(),
-        auth_validator=auth_validator,
-        legacy_sse=legacy_sse,
-    )
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
     return app
@@ -271,7 +217,7 @@ async def test_post_after_delete_session_returns_404(accept: str) -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_get_unknown_session_with_legacy_sse_returns_404() -> None:
-    """GET with an unknown Mcp-Session-Id on a session_store router returns 404."""
+    """GET with an unknown Mcp-Session-Id on a SessionConfig store router returns 404."""
     app = _build_session_store_app(legacy_sse=True)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -304,7 +250,7 @@ def _build_owner_app(
     legacy_sse: bool = False,
     oauth_client_id: str | None = None,
 ) -> FastAPI:
-    """Build a session_store app accepting key-a and key-b.
+    """Build a SessionConfig store app accepting key-a and key-b.
 
     Args:
         store: Session store backing the router.
@@ -316,7 +262,6 @@ def _build_owner_app(
     Returns:
         Configured FastAPI app.
     """
-    registry = MCPToolRegistry()
 
     async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept key-a and key-b, and optionally anonymous callers."""
@@ -324,11 +269,9 @@ def _build_owner_app(
             return True
         return api_key in {"key-a", "key-b"}
 
-    router = create_mcp_router(
-        registry,
-        session_store=store,
-        auth_validator=auth_validator,
-        legacy_sse=legacy_sse,
+    router = MCPRouter(
+        auth=AuthConfig(validator=auth_validator),
+        sessions=SessionConfig(store=store, legacy_sse=legacy_sse),
     )
     app = FastAPI()
 
@@ -623,9 +566,9 @@ def _bearer(token: str, **extra: str) -> dict[str, str]:
 
 
 def _build_connection_app(store: InMemorySessionStore) -> FastAPI:
-    """Build a legacy_sse app whose validator sets connection_id, with no middleware."""
-    router = create_mcp_router(
-        MCPToolRegistry(), session_store=store, auth_validator=_connection_validator, legacy_sse=True
+    """Build a SessionConfig legacy_sse app whose validator sets connection_id, with no middleware."""
+    router = MCPRouter(
+        auth=AuthConfig(validator=_connection_validator), sessions=SessionConfig(store=store, legacy_sse=True)
     )
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
@@ -700,11 +643,9 @@ async def test_create_callback_session_when_validator_sets_connection_id() -> No
 
     app = FastAPI()
     app.include_router(
-        create_mcp_router(
-            MCPToolRegistry(),
-            auth_validator=_connection_validator,
-            session_callbacks=SessionCallbacks(getter, creator),
-            legacy_sse=True,
+        MCPRouter(
+            auth=AuthConfig(validator=_connection_validator),
+            sessions=SessionConfig(callbacks=SessionCallbacks(getter, creator), legacy_sse=True),
         ),
         prefix="/mcp",
     )
@@ -778,7 +719,7 @@ def test_format_owner_combines_ids_injectively() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_initialize_without_caller_identity_logs_warning(caplog: pytest.LogCaptureFixture) -> None:
-    """An unbound session_store session logs a warning that omits credentials."""
+    """An unbound SessionConfig store session logs a warning that omits credentials."""
     with caplog.at_level("WARNING", logger="fastapi_mcp_router.router"):
         async with _client(_build_owner_app(InMemorySessionStore(), allow_anonymous=True)) as client:
             await _init(client, {})
@@ -831,7 +772,6 @@ async def test_initialize_deletes_session_when_update_raises() -> None:
 
 def _build_callback_app(sessions: dict[str, McpSessionData], store_none_ids: bool = False) -> FastAPI:
     """Build a callback-session app whose creator stores the caller's ids, or None ids when asked."""
-    registry = MCPToolRegistry()
 
     async def getter(session_id: str) -> McpSessionData | None:
         """Look up a session."""
@@ -863,11 +803,9 @@ def _build_callback_app(sessions: dict[str, McpSessionData], store_none_ids: boo
         return await call_next(request)
 
     app.include_router(
-        create_mcp_router(
-            registry,
-            auth_validator=auth_validator,
-            session_callbacks=SessionCallbacks(getter, creator),
-            legacy_sse=True,
+        MCPRouter(
+            auth=AuthConfig(validator=auth_validator),
+            sessions=SessionConfig(callbacks=SessionCallbacks(getter, creator), legacy_sse=True),
         ),
         prefix="/mcp",
     )
@@ -955,11 +893,9 @@ async def test_callback_initialize_with_empty_ids_returns_401_without_calling_cr
         return await call_next(request)
 
     app.include_router(
-        create_mcp_router(
-            MCPToolRegistry(),
-            auth_validator=auth_validator,
-            session_callbacks=SessionCallbacks(getter, creator),
-            legacy_sse=True,
+        MCPRouter(
+            auth=AuthConfig(validator=auth_validator),
+            sessions=SessionConfig(callbacks=SessionCallbacks(getter, creator), legacy_sse=True),
         ),
         prefix="/mcp",
     )

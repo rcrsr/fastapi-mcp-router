@@ -32,7 +32,8 @@ from fastapi import (
 )
 from pydantic import BaseModel, Field, RootModel, ValidationError, computed_field
 
-from fastapi_mcp_router import Icon, MCPError, MCPToolRegistry, ToolAnnotations, ToolContext, ToolError
+from fastapi_mcp_router import Icon, MCPError, ToolAnnotations, ToolContext, ToolError
+from fastapi_mcp_router.registry import MCPToolRegistry
 
 
 class _AnalysisOutput(BaseModel):

@@ -56,7 +56,7 @@ The router checks the `Origin` header and returns 403 for origins other than loo
 
 The router rejects a POST body over `max_body_bytes` (default 4 MiB) with HTTP 413 and `-32600`, after the Origin and authentication checks. It checks `Content-Length` first, then counts bytes while streaming. Keep any proxy limit (for example nginx `client_max_body_size`) at or above `max_body_bytes` so the client gets the JSON-RPC error. Set `max_body_bytes=None` only when the proxy enforces a limit.
 
-Without an `auth_validator`, the router accepts only direct loopback peers, and any request with a `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, `X-Client-IP`, `Via`, `CF-Connecting-IP`, or `True-Client-IP` header counts as remote and gets 401. A proxy on the same host connects from loopback and a proxy that sends none of those headers looks local, so behind any proxy pass an `auth_validator` (see [Authentication](auth.md#auth-validator)).
+Without `auth=`, the router accepts only direct loopback peers, and any request with a `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, `X-Client-IP`, `Via`, `CF-Connecting-IP`, or `True-Client-IP` header counts as remote and gets 401. A proxy on the same host connects from loopback and a proxy that sends none of those headers looks local, so behind any proxy pass `auth=AuthConfig(validator=...)` (see [Authentication](auth.md#auth-validator)).
 
 Both session stores cap live sessions; size the caps for your traffic. The full rules are in [Expiry and Limits](sessions.md#expiry-and-limits).
 
@@ -124,7 +124,6 @@ app = FastAPI(lifespan=lifespan)
 - **SSE streams:** Active streams exit; `subscriptions/listen` streams end with a `complete` result.
 - **Tasks:** Running task handlers are cancelled.
 - **uvicorn:** Lifespan shutdown runs after connections drain. Set `--timeout-graceful-shutdown` so long-lived streams close promptly.
-- **Factory:** With `create_mcp_router()`, pass your own `shutdown_event` and set it instead.
 
 ## Logging
 
@@ -151,7 +150,7 @@ The library emits one span per `tools/call` invocation and increments a `mcp.ser
 | `rpc.method` | `tools/call` |
 | `rpc.jsonrpc.version` | `2.0` |
 | `mcp.tool.name` | Tool name if registered and at most 128 characters, otherwise `unknown`; the span name `mcp tools/call <name>` follows the same rule |
-| `error.type` | Class name of the exception that ends the call with a JSON-RPC error. The tool handler and its dependencies end a call only with `MCPError` or a subclass: an unexpected exception there is wrapped as `MCPError` (`-32603`) first, so it reports `MCPError`. An exception raised outside the tool handler is not wrapped and reports its own class: a `tool_filter` result that is not a list of tool names or `None` reports `TypeError`, and an exception the filter raises reports that exception's class. A scope rejection (HTTP 403, or `-32603` for a scoped tool registered after construction without `granted_scopes`) reports `MCPError`. A scope reader result that is not an iterable of strings reports `TypeError`, and an exception the scope reader raises reports that exception's class. A `ToolError` or other `isError` result, and a cancelled call, set neither `error.type` nor an ERROR status |
+| `error.type` | Class name of the exception that ends the call with a JSON-RPC error. The tool handler and its dependencies end a call only with `MCPError` or a subclass: an unexpected exception there is wrapped as `MCPError` (`-32603`) first, so it reports `MCPError`. An exception raised outside the tool handler is not wrapped and reports its own class: a `tool_filter` result that is not a list of tool names or `None` reports `TypeError`, and an exception the filter raises reports that exception's class. A scope rejection (HTTP 403) reports `MCPError`. A scope reader result that is not an iterable of strings reports `TypeError`, and an exception the scope reader raises reports that exception's class. A `ToolError` or other `isError` result, and a cancelled call, set neither `error.type` nor an ERROR status |
 
 On error the span status is ERROR with no description and no exception event, so exception text does not reach a trace backend. The server log has the failure instead. An `MCPError` that ends the call, whether the tool raised it or argument checking did, is logged at WARNING as `MCP protocol error` with its code and at most 80 characters of its message, without a traceback. An unexpected tool exception is also logged at ERROR with its traceback and chained causes before it is wrapped. Any other exception that ends the call is logged at ERROR with its class name and traceback, and the client gets `-32603` `Internal error`. On `2026-07-28` requests `tool_filter` runs before the span starts, so a filter failure there creates no span. A tool that becomes a task ends its span when the `CreateTaskResult` is returned; a later failure is written to the task record, not the span.
 

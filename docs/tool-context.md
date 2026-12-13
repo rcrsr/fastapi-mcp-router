@@ -33,7 +33,7 @@ What a method does depends on the [request mode](router.md#request-modes). Code 
 | `2026-07-28` | Sent when the client asks for it | Returns `input_required`; the client retries with the answer | Same as sample / elicit | Starts a task, when enabled |
 | Inside a task | No-op | Parks the task in `input_required` until `tasks/update` | Same as sample / elicit | No-op on a second call |
 
-- **Legacy stateful sample / elicit:** Needs the client capability, and `sampling_enabled` for `sample`, else `-32601`. Times out after 60 s (sample) or 30 s (elicit). Progress and log go through the session or the POST stream.
+- **Legacy stateful sample / elicit:** Needs the client capability, and `SessionConfig.sampling_enabled` for `sample`, else `-32601`. Times out after 60 s (sample) or 30 s (elicit). Progress and log go through the session or the POST stream.
 - **`2026-07-28` progress / log:** Sent on the POST's SSE stream only with a `progressToken` / `logLevel`. See [Rules on 2026-07-28 requests](#rules-on-2026-07-28-requests).
 - **`2026-07-28` client input:** `-32021` when the client did not declare the capability.
 - **`2026-07-28` start_task:** Bound only when tasks are enabled, the tool is not `forbidden`, and the client declared the extension.
@@ -120,18 +120,17 @@ async def ask_llm(question: str, ctx: ToolContext) -> dict:
 
 `ctx.sample()` returns the raw `CreateMessageResult` dict. Optional parameters (`system_prompt`, `temperature`, `stop_sequences`, `model_preferences`) that are `None` are omitted from the request. A JSON-RPC error reply from the client is raised as `MCPError` in the tool.
 
-On legacy versions, sampling requires a `session_store` and `sampling_enabled=True`. On `2026-07-28` it uses [multi round-trip input](#asking-the-client-for-input-2026-07-28) and needs neither. See [ToolContext by mode](#toolcontext-by-mode).
+On legacy versions, sampling requires `SessionConfig(store=..., sampling_enabled=True)`. On `2026-07-28` it uses [multi round-trip input](#asking-the-client-for-input-2026-07-28) and needs neither. See [ToolContext by mode](#toolcontext-by-mode).
 
 ```python
 mcp = MCPRouter(
-    session_store=InMemorySessionStore(),
-    sampling_enabled=True,
+    sessions=SessionConfig(store=InMemorySessionStore(), sampling_enabled=True),
 )
 ```
 
 ## Elicitation
 
-Structured user input requests. The server sends a schema to the client, the user fills it in, and the response comes back. Legacy versions need a `session_store`; `2026-07-28` uses [multi round-trip input](#asking-the-client-for-input-2026-07-28). See [ToolContext by mode](#toolcontext-by-mode).
+Structured user input requests. The server sends a schema to the client, the user fills it in, and the response comes back. Legacy versions need a session store; `2026-07-28` uses [multi round-trip input](#asking-the-client-for-input-2026-07-28). See [ToolContext by mode](#toolcontext-by-mode).
 
 ```python
 from fastapi_mcp_router import ToolContext

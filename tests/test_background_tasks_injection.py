@@ -7,31 +7,17 @@ import pytest
 from fastapi import BackgroundTasks, Depends, FastAPI, Request
 from fastapi.testclient import TestClient
 
-from fastapi_mcp_router import MCPToolRegistry, PromptRegistry, ResourceRegistry, create_mcp_router, injection
+from fastapi_mcp_router import MCPRouter, injection
 
 
-@pytest.fixture
-def app() -> FastAPI:
-    """Create FastAPI app with MCP router for testing."""
-    return FastAPI()
-
-
-@pytest.fixture
-def registry() -> MCPToolRegistry:
-    """Create fresh tool registry for each test."""
-    return MCPToolRegistry()
-
-
-@pytest.fixture
-def client(app: FastAPI, registry: MCPToolRegistry) -> TestClient:
+@pytest.fixture(name="client")
+def client_fixture(app: FastAPI) -> TestClient:
     """Create test client with MCP router."""
-    mcp_router = create_mcp_router(registry)
-    app.include_router(mcp_router, prefix="/mcp")
     return TestClient(app)
 
 
 @pytest.mark.integration
-def test_tool_with_background_tasks_direct_type(registry: MCPToolRegistry, client: TestClient):
+def test_tool_with_background_tasks_direct_type(mcp: MCPRouter, client: TestClient):
     """Test that tools with BackgroundTasks parameter receive the object (direct type)."""
     tasks_executed = []
 
@@ -39,7 +25,7 @@ def test_tool_with_background_tasks_direct_type(registry: MCPToolRegistry, clien
         """Sample background task."""
         tasks_executed.append(task_id)
 
-    @registry.tool()
+    @mcp.tool()
     async def tool_with_bg_direct(message: str, background_tasks: BackgroundTasks) -> dict[str, str]:
         """Tool with direct BackgroundTasks type annotation."""
         background_tasks.add_task(background_task, "task-1")
@@ -72,7 +58,7 @@ def test_tool_with_background_tasks_direct_type(registry: MCPToolRegistry, clien
 
 
 @pytest.mark.integration
-def test_tool_with_background_tasks_union_type(registry: MCPToolRegistry, client: TestClient):
+def test_tool_with_background_tasks_union_type(mcp: MCPRouter, client: TestClient):
     """Test that tools with BackgroundTasks | None parameter receive the object (union type)."""
     tasks_executed = []
 
@@ -80,7 +66,7 @@ def test_tool_with_background_tasks_union_type(registry: MCPToolRegistry, client
         """Sample background task."""
         tasks_executed.append(task_id)
 
-    @registry.tool()
+    @mcp.tool()
     async def tool_with_bg_union(message: str, background_tasks: BackgroundTasks | None = None) -> dict[str, object]:
         """Tool with BackgroundTasks | None type annotation."""
         scheduled = False
@@ -116,7 +102,7 @@ def test_tool_with_background_tasks_union_type(registry: MCPToolRegistry, client
 
 
 @pytest.mark.integration
-def test_tool_with_request_and_background_tasks_union(registry: MCPToolRegistry, client: TestClient):
+def test_tool_with_request_and_background_tasks_union(mcp: MCPRouter, client: TestClient):
     """Test that Request and BackgroundTasks | None both work together."""
     tasks_executed = []
 
@@ -124,7 +110,7 @@ def test_tool_with_request_and_background_tasks_union(registry: MCPToolRegistry,
         """Sample background task."""
         tasks_executed.append(f"{user}:{action}")
 
-    @registry.tool()
+    @mcp.tool()
     async def tool_with_both(
         request: Request,
         action: str,
@@ -170,10 +156,10 @@ def test_tool_with_request_and_background_tasks_union(registry: MCPToolRegistry,
 
 
 @pytest.mark.integration
-def test_tool_request_union_type(registry: MCPToolRegistry, client: TestClient):
+def test_tool_request_union_type(mcp: MCPRouter, client: TestClient):
     """Test that Request | None union type also works (regression test)."""
 
-    @registry.tool()
+    @mcp.tool()
     async def tool_request_union(value: str, request: Request | None = None) -> dict[str, object]:
         """Tool with Request | None type annotation."""
         has_request = request is not None
@@ -212,7 +198,7 @@ def test_tool_request_union_type(registry: MCPToolRegistry, client: TestClient):
 
 
 @pytest.mark.integration
-def test_tool_with_background_tasks_auto_schema(registry: MCPToolRegistry, client: TestClient):
+def test_tool_with_background_tasks_auto_schema(mcp: MCPRouter, client: TestClient):
     """BackgroundTasks is hidden from the generated schema and injected at call time."""
     tasks_executed = []
 
@@ -220,7 +206,7 @@ def test_tool_with_background_tasks_auto_schema(registry: MCPToolRegistry, clien
         """Sample background task."""
         tasks_executed.append(task_id)
 
-    @registry.tool()
+    @mcp.tool()
     async def auto_schema_bg(message: str, background_tasks: BackgroundTasks) -> dict[str, str]:
         """Tool whose schema is generated from its signature."""
         background_tasks.add_task(background_task, "task-auto")
@@ -279,24 +265,22 @@ def test_yield_dependency_background_tasks_run_on_every_surface(
         yield "value"
         background_tasks.add_task(record, "teardown")
 
-    registry = MCPToolRegistry()
-    resources = ResourceRegistry()
-    prompts = PromptRegistry()
+    mcp = MCPRouter()
 
-    @registry.tool()
+    @mcp.tool()
     async def probe(value: Annotated[str, Depends(dep)]) -> dict[str, str]:
         return {"value": value}
 
-    @resources.resource("probe://{item}")
+    @mcp.resource("probe://{item}")
     async def read_probe(item: str, value: Annotated[str, Depends(dep)]) -> str:
         return value
 
-    @prompts.prompt(name="probe")
+    @mcp.prompt(name="probe")
     async def probe_prompt(value: Annotated[str, Depends(dep)]) -> list[dict]:
         return [{"role": "user", "content": value}]
 
     app = FastAPI()
-    app.include_router(create_mcp_router(registry, resource_registry=resources, prompt_registry=prompts), prefix="/mcp")
+    app.include_router(mcp, prefix="/mcp")
     client = TestClient(app)
 
     # Act

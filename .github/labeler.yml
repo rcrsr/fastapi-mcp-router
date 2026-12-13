@@ -95,7 +95,7 @@
           - 'tests/test_capabilities.py'
           - 'tests/test_prm.py'
           - 'tests/test_security.py'
-          - 'tests/test_backwards_compat.py'
+          - 'tests/test_public_exports.py'
           - 'tests/test_version.py'
           - 'tests/test_handle_tools_list.py'
           - 'tests/test_logging_protocol.py'

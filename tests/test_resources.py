@@ -14,48 +14,28 @@ from typing import Annotated, BinaryIO, cast
 
 import httpx2
 import pytest
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, Request
+from fastapi import BackgroundTasks, Depends, Header, Request
 from pydantic import ValidationError
 
 from fastapi_mcp_router import (
     FileResourceProvider,
     MCPRouter,
-    MCPToolRegistry,
     Resource,
     ResourceContents,
     ResourceProvider,
-    ResourceRegistry,
-    create_mcp_router,
 )
 from fastapi_mcp_router import resources as resources_module
 from fastapi_mcp_router.exceptions import MCPError, ToolError
 from fastapi_mcp_router.methods import _shape_resource, _shape_resource_template
-from fastapi_mcp_router.resources import ResourceTemplate, _compile_uri_template
+from fastapi_mcp_router.resources import ResourceRegistry, ResourceTemplate, _compile_uri_template
 from fastapi_mcp_router.types import Icon
+from tests.conftest import mount_mcp
 
 # ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------
 
 _MCP_HEADERS = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
-
-
-def _make_app_with_resource_registry(resource_registry: ResourceRegistry) -> FastAPI:
-    """Create a minimal stateless FastAPI app with a resource_registry and no auth."""
-    tool_registry = MCPToolRegistry()
-    app = FastAPI()
-    router = create_mcp_router(tool_registry, resource_registry=resource_registry)
-    app.include_router(router, prefix="/mcp")
-    return app
-
-
-def _make_app_without_resource_registry() -> FastAPI:
-    """Create a minimal stateless FastAPI app with no resource_registry."""
-    tool_registry = MCPToolRegistry()
-    app = FastAPI()
-    router = create_mcp_router(tool_registry)
-    app.include_router(router, prefix="/mcp")
-    return app
 
 
 def _rpc(method: str, params: dict | None = None, rpc_id: int = 1) -> dict:
@@ -125,9 +105,9 @@ def test_empty_registry_has_no_resources() -> None:
 @pytest.mark.asyncio
 async def test_resources_list_returns_correct_structure() -> None:
     """resources/list returns uri, name, description, mimeType per resource."""
-    registry = ResourceRegistry()
+    mcp = MCPRouter()
 
-    @registry.resource(
+    @mcp.resource(
         "notes://all",
         name="Note",
         description="A user note",
@@ -137,7 +117,7 @@ async def test_resources_list_returns_correct_structure() -> None:
         """Return note text."""
         return "note"
 
-    app = _make_app_with_resource_registry(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post("/mcp", json=_rpc("resources/list"), headers=_MCP_HEADERS)
@@ -158,9 +138,9 @@ async def test_resources_list_returns_correct_structure() -> None:
 @pytest.mark.asyncio
 async def test_resources_list_omits_mime_type_when_unset() -> None:
     """A resource registered without mime_type omits the mimeType key on the wire."""
-    registry = ResourceRegistry()
+    mcp = MCPRouter()
 
-    @registry.resource(
+    @mcp.resource(
         "notes://all",
         name="Note",
         description="A user note",
@@ -169,7 +149,7 @@ async def test_resources_list_omits_mime_type_when_unset() -> None:
         """Return note text."""
         return "note"
 
-    app = _make_app_with_resource_registry(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post("/mcp", json=_rpc("resources/list"), headers=_MCP_HEADERS)
@@ -190,14 +170,14 @@ async def test_resources_list_omits_mime_type_when_unset() -> None:
 @pytest.mark.asyncio
 async def test_resources_read_returns_text_content() -> None:
     """resources/read matches URI template and returns contents[0].text."""
-    registry = ResourceRegistry()
+    mcp = MCPRouter()
 
-    @registry.resource("data://{key}", name="Data", description="Data by key")
+    @mcp.resource("data://{key}", name="Data", description="Data by key")
     async def get_data(key: str) -> str:
         """Return data for key."""
         return f"value:{key}"
 
-    app = _make_app_with_resource_registry(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -223,14 +203,14 @@ async def test_resources_read_returns_text_content() -> None:
 @pytest.mark.asyncio
 async def test_initialize_includes_resources_capability_when_registered() -> None:
     """initialize response includes capabilities.resources when registry has resources."""
-    registry = ResourceRegistry()
+    mcp = MCPRouter()
 
-    @registry.resource("cfg://{key}", name="Config", description="Config entry")
+    @mcp.resource("cfg://{key}", name="Config", description="Config entry")
     async def get_cfg(key: str) -> str:
         """Return config value."""
         return f"cfg:{key}"
 
-    app = _make_app_with_resource_registry(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -259,9 +239,9 @@ async def test_initialize_includes_resources_capability_when_registered() -> Non
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_initialize_omits_resources_capability_when_no_registry() -> None:
-    """initialize response omits capabilities.resources when no resource_registry is provided."""
-    app = _make_app_without_resource_registry()
+async def test_initialize_omits_resources_capability_when_none_registered() -> None:
+    """initialize response omits capabilities.resources when no resources are registered."""
+    app = mount_mcp(MCPRouter())
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -285,36 +265,9 @@ async def test_initialize_omits_resources_capability_when_no_registry() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_initialize_omits_resources_capability_when_empty_registry() -> None:
-    """initialize response omits capabilities.resources when registry has no resources."""
-    empty_registry = ResourceRegistry()
-    app = _make_app_with_resource_registry(empty_registry)
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.post(
-            "/mcp",
-            json=_rpc(
-                "initialize",
-                {
-                    "protocolVersion": "2025-06-18",
-                    "clientInfo": {},
-                    "capabilities": {},
-                },
-            ),
-            headers=_MCP_HEADERS,
-        )
-
-    assert resp.status_code == 200
-    body = resp.json()
-    capabilities = body["result"]["capabilities"]
-    assert "resources" not in capabilities
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_resources_list_returns_32601_when_no_registry() -> None:
-    """resources/list returns error code -32601 when no resource_registry is configured."""
-    app = _make_app_without_resource_registry()
+async def test_resources_list_returns_32601_when_none_registered() -> None:
+    """resources/list returns error code -32601 when no resources are registered."""
+    app = mount_mcp(MCPRouter())
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post("/mcp", json=_rpc("resources/list"), headers=_MCP_HEADERS)
@@ -326,9 +279,9 @@ async def test_resources_list_returns_32601_when_no_registry() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_resources_read_returns_32601_when_no_registry() -> None:
-    """resources/read returns error code -32601 when no resource_registry is configured."""
-    app = _make_app_without_resource_registry()
+async def test_resources_read_returns_32601_when_none_registered() -> None:
+    """resources/read returns error code -32601 when no resources are registered."""
+    app = mount_mcp(MCPRouter())
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -1026,9 +979,9 @@ async def test_list_resources_round_trips_over_http(tmp_path) -> None:
     (tmp_path / "readme.md").write_text("hello")
     (tmp_path / "sub").mkdir()
     (tmp_path / "sub" / "nested.md").write_text("nested")
-    registry = ResourceRegistry()
-    registry.register_provider("file:///", provider=FileResourceProvider(root_path=tmp_path))
-    app = _make_app_with_resource_registry(registry)
+    mcp = MCPRouter()
+    mcp.register_provider("file:///", provider=FileResourceProvider(root_path=tmp_path))
+    app = mount_mcp(mcp)
 
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         listed = await client.post("/mcp", json=_rpc("resources/list"), headers=_MCP_HEADERS)
@@ -1223,18 +1176,18 @@ async def test_resource_depends_async_dependency_is_injected() -> None:
 @pytest.mark.asyncio
 async def test_resource_depends_injected_via_http_endpoint() -> None:
     """Depends() dependency is resolved when resource is read through the HTTP endpoint."""
-    registry = ResourceRegistry()
+    mcp = MCPRouter()
 
     def get_tenant() -> str:
         """Return a fixed tenant identifier."""
         return "tenant-abc"
 
-    @registry.resource("tenant://{key}", name="Tenant", description="Tenant value")
+    @mcp.resource("tenant://{key}", name="Tenant", description="Tenant value")
     async def get_tenant_value(key: str, tenant: str = Depends(get_tenant)) -> str:
         """Return tenant-scoped value."""
         return f"{tenant}:{key}"
 
-    app = _make_app_with_resource_registry(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -1274,18 +1227,18 @@ async def test_resource_annotated_depends_dependency_is_injected() -> None:
 @pytest.mark.asyncio
 async def test_resource_annotated_depends_receives_request_via_http_endpoint() -> None:
     """An Annotated Depends dependency typed as Request receives the live request."""
-    registry = ResourceRegistry()
+    mcp = MCPRouter()
 
     def get_api_key(request: Request) -> str:
         """Return the API key header from the request."""
         return request.headers["x-api-key"]
 
-    @registry.resource("key://{name}", name="Key", description="Key echo")
+    @mcp.resource("key://{name}", name="Key", description="Key echo")
     async def get_key(name: str, api_key: Annotated[str, Depends(get_api_key)]) -> str:
         """Return the header value injected through the dependency."""
         return f"{api_key}:{name}"
 
-    app = _make_app_with_resource_registry(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -1479,18 +1432,18 @@ async def test_read_resource_nested_dependency_is_solved() -> None:
 @pytest.mark.asyncio
 async def test_read_resource_dependency_override_is_applied() -> None:
     """app.dependency_overrides replaces a resource dependency."""
-    registry = ResourceRegistry()
+    mcp = MCPRouter()
 
     def real_dep() -> str:
         """Return the real value."""
         return "real"
 
-    @registry.resource("ovr://{id}", name="Ovr", description="Override resource")
+    @mcp.resource("ovr://{id}", name="Ovr", description="Override resource")
     async def get_item(id: str, dep: Annotated[str, Depends(real_dep)]) -> str:
         """Return the dependency value."""
         return dep
 
-    app = _make_app_with_resource_registry(registry)
+    app = mount_mcp(mcp)
     app.dependency_overrides[real_dep] = lambda: "fake"
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -1503,18 +1456,18 @@ async def test_read_resource_dependency_override_is_applied() -> None:
 @pytest.mark.asyncio
 async def test_read_resource_header_dependency_reads_request_header() -> None:
     """A dependency declaring Header() receives the header; a missing one is -32602."""
-    registry = ResourceRegistry()
+    mcp = MCPRouter()
 
     def get_tenant(x_tenant: Annotated[str, Header()]) -> str:
         """Return the tenant header."""
         return x_tenant
 
-    @registry.resource("hdr://{id}", name="Hdr", description="Header resource")
+    @mcp.resource("hdr://{id}", name="Hdr", description="Header resource")
     async def get_item(id: str, tenant: Annotated[str, Depends(get_tenant)]) -> str:
         """Return the tenant."""
         return f"{tenant}:{id}"
 
-    app = _make_app_with_resource_registry(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         ok = await client.post(
@@ -1535,18 +1488,18 @@ async def test_read_resource_header_dependency_reads_request_header() -> None:
 @pytest.mark.asyncio
 async def test_resource_depends_exception_returns_error_via_http() -> None:
     """Dependency exception during resources/read returns JSON-RPC error -32603."""
-    registry = ResourceRegistry()
+    mcp = MCPRouter()
 
     def broken_dep() -> str:
         """Dependency that raises unconditionally."""
         raise ValueError("service unreachable")
 
-    @registry.resource("broken://{id}", name="Broken", description="Broken resource")
+    @mcp.resource("broken://{id}", name="Broken", description="Broken resource")
     async def get_broken(id: str, svc: str = Depends(broken_dep)) -> str:
         """Return broken content."""
         return f"broken:{id}"
 
-    app = _make_app_with_resource_registry(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -1570,9 +1523,9 @@ async def test_resource_depends_exception_returns_error_via_http() -> None:
 @pytest.mark.asyncio
 async def test_resources_templates_list_returns_correct_structure() -> None:
     """With registered templates, resources/templates/list returns resourceTemplates."""
-    registry = ResourceRegistry()
+    mcp = MCPRouter()
 
-    @registry.resource(
+    @mcp.resource(
         "notes://{id}",
         name="Note",
         description="A user note",
@@ -1582,7 +1535,7 @@ async def test_resources_templates_list_returns_correct_structure() -> None:
         """Return note text."""
         return f"note:{id}"
 
-    app = _make_app_with_resource_registry(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post("/mcp", json=_rpc("resources/templates/list"), headers=_MCP_HEADERS)
@@ -1602,9 +1555,9 @@ async def test_resources_templates_list_returns_correct_structure() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_resources_templates_list_returns_32601_when_no_registry() -> None:
-    """No resource registry configured returns -32601 naming resources/templates/list."""
-    app = _make_app_without_resource_registry()
+async def test_resources_templates_list_returns_32601_when_none_registered() -> None:
+    """No resources registered returns -32601 naming resources/templates/list."""
+    app = mount_mcp(MCPRouter())
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post("/mcp", json=_rpc("resources/templates/list"), headers=_MCP_HEADERS)
@@ -1620,10 +1573,10 @@ async def test_resources_templates_list_returns_32601_when_no_registry() -> None
 @pytest.mark.asyncio
 async def test_resources_templates_list_paginates_beyond_default_page_size() -> None:
     """More than 100 templates paginate per the shared list-method default."""
-    registry = ResourceRegistry()
+    mcp = MCPRouter()
 
     def _register(index: int) -> None:
-        @registry.resource(f"item://{index:03d}/{{id}}", name=f"item_{index:03d}")
+        @mcp.resource(f"item://{index:03d}/{{id}}", name=f"item_{index:03d}")
         async def handler(id: str) -> str:
             """Test resource handler."""
             return id
@@ -1631,7 +1584,7 @@ async def test_resources_templates_list_paginates_beyond_default_page_size() -> 
     for i in range(105):
         _register(i)
 
-    app = _make_app_with_resource_registry(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         first = await client.post("/mcp", json=_rpc("resources/templates/list"), headers=_MCP_HEADERS)
@@ -1653,14 +1606,14 @@ async def test_resources_templates_list_paginates_beyond_default_page_size() -> 
 @pytest.mark.asyncio
 async def test_resources_templates_list_omits_mime_type_when_unset() -> None:
     """A template registered without mime_type omits mimeType instead of emitting null."""
-    registry = ResourceRegistry()
+    mcp = MCPRouter()
 
-    @registry.resource("plain://{id}", name="Plain", description="No mime type")
+    @mcp.resource("plain://{id}", name="Plain", description="No mime type")
     async def get_plain(id: str) -> str:
         """Return plain content."""
         return f"plain:{id}"
 
-    app = _make_app_with_resource_registry(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         templates_resp = await client.post("/mcp", json=_rpc("resources/templates/list"), headers=_MCP_HEADERS)
@@ -1675,7 +1628,7 @@ async def test_resources_templates_list_omits_mime_type_when_unset() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _register_resource_with_icon(registry: ResourceRegistry) -> None:
+def _register_resource_with_icon(registry: ResourceRegistry | MCPRouter) -> None:
     @registry.resource(
         "icon://{id}",
         name="IconResource",
@@ -1701,10 +1654,10 @@ def _register_resource_with_icon(registry: ResourceRegistry) -> None:
 @pytest.mark.asyncio
 async def test_resources_list_emits_icons_when_negotiated_version_supports_them() -> None:
     """Icons appear in resources/list resources at 2025-11-25."""
-    registry = ResourceRegistry()
-    _register_resource_with_icon(registry)
+    mcp = MCPRouter()
+    _register_resource_with_icon(mcp)
 
-    app = _make_app_with_resource_registry(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     headers = {**_MCP_HEADERS, "MCP-Protocol-Version": "2025-11-25"}
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -1719,10 +1672,10 @@ async def test_resources_list_emits_icons_when_negotiated_version_supports_them(
 @pytest.mark.parametrize("protocol_version", ["2025-06-18", "2025-03-26"])
 async def test_resources_list_omits_icons_below_negotiated_version(protocol_version: str) -> None:
     """Icons are omitted from resources/list when negotiated version is below 2025-11-25."""
-    registry = ResourceRegistry()
-    _register_resource_with_icon(registry)
+    mcp = MCPRouter()
+    _register_resource_with_icon(mcp)
 
-    app = _make_app_with_resource_registry(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     headers = {**_MCP_HEADERS, "MCP-Protocol-Version": protocol_version}
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -1736,10 +1689,10 @@ async def test_resources_list_omits_icons_below_negotiated_version(protocol_vers
 @pytest.mark.asyncio
 async def test_resources_templates_list_emits_icons_when_negotiated_version_supports_them() -> None:
     """Icons appear in resources/templates/list at 2025-11-25."""
-    registry = ResourceRegistry()
-    _register_resource_with_icon(registry)
+    mcp = MCPRouter()
+    _register_resource_with_icon(mcp)
 
-    app = _make_app_with_resource_registry(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     headers = {**_MCP_HEADERS, "MCP-Protocol-Version": "2025-11-25"}
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -1754,10 +1707,10 @@ async def test_resources_templates_list_emits_icons_when_negotiated_version_supp
 @pytest.mark.parametrize("protocol_version", ["2025-06-18", "2025-03-26"])
 async def test_resources_templates_list_omits_icons_below_negotiated_version(protocol_version: str) -> None:
     """Icons are omitted from resources/templates/list when negotiated version is below 2025-11-25."""
-    registry = ResourceRegistry()
-    _register_resource_with_icon(registry)
+    mcp = MCPRouter()
+    _register_resource_with_icon(mcp)
 
-    app = _make_app_with_resource_registry(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     headers = {**_MCP_HEADERS, "MCP-Protocol-Version": protocol_version}
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -1812,10 +1765,10 @@ async def test_resources_list_omits_icons_when_no_protocol_version_header_sent()
     exercises the default-negotiation path used when a client sends no
     header at all.
     """
-    registry = ResourceRegistry()
-    _register_resource_with_icon(registry)
+    mcp = MCPRouter()
+    _register_resource_with_icon(mcp)
 
-    app = _make_app_with_resource_registry(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     headers = {k: v for k, v in _MCP_HEADERS.items() if k != "MCP-Protocol-Version"}
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -1959,19 +1912,19 @@ async def test_list_resources_and_templates_split_static_templated_and_provider(
 @pytest.mark.asyncio
 async def test_resources_list_wire_excludes_templated_uris_from_resources() -> None:
     """resources/list keeps templated URIs out of resources; templates/list omits static URIs."""
-    registry = ResourceRegistry()
+    mcp = MCPRouter()
 
-    @registry.resource("a://static", name="Static")
+    @mcp.resource("a://static", name="Static")
     async def get_static() -> str:
         """Return static content."""
         return "static"
 
-    @registry.resource("a://{id}/data", name="Templated")
+    @mcp.resource("a://{id}/data", name="Templated")
     async def get_templated(id: str) -> str:
         """Return templated content."""
         return id
 
-    app = _make_app_with_resource_registry(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         listed = await client.post("/mcp", json=_rpc("resources/list"), headers=_MCP_HEADERS)
@@ -1987,14 +1940,14 @@ async def test_resources_list_wire_excludes_templated_uris_from_resources() -> N
 @pytest.mark.asyncio
 async def test_resources_read_unknown_uri_includes_uri_in_error_data() -> None:
     """Unknown resource URI returns -32602 with the URI in error data."""
-    registry = ResourceRegistry()
+    mcp = MCPRouter()
 
-    @registry.resource("known://{id}", name="Known", description="Known resource")
+    @mcp.resource("known://{id}", name="Known", description="Known resource")
     async def get_known(id: str) -> str:
         """Return known content."""
         return f"known:{id}"
 
-    app = _make_app_with_resource_registry(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -2114,14 +2067,14 @@ async def test_read_resource_accepts_uri_at_cap_and_rejects_above() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_resources_read_oversized_uri_rejected_without_echo() -> None:
-    registry = ResourceRegistry()
+    mcp = MCPRouter()
 
-    @registry.resource("a://{x}")
+    @mcp.resource("a://{x}")
     async def handler(x: str) -> str:
         return "ok"
 
     uri = "a://" + "Z" * 20000
-    app = _make_app_with_resource_registry(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post("/mcp", json=_rpc("resources/read", {"uri": uri}), headers=_MCP_HEADERS)
@@ -2173,20 +2126,20 @@ class _FailingProvider(ResourceProvider):
         return False
 
 
-def _handler_failing_registry() -> ResourceRegistry:
-    registry = ResourceRegistry()
+def _handler_failing_router() -> MCPRouter:
+    mcp = MCPRouter()
 
-    @registry.resource("fail://{id}")
+    @mcp.resource("fail://{id}")
     async def handler(id: str) -> str:
         raise RuntimeError(_SECRET_ERROR)
 
-    return registry
+    return mcp
 
 
-def _provider_failing_registry() -> ResourceRegistry:
-    registry = ResourceRegistry()
-    registry.register_provider("prov://", provider=_FailingProvider())
-    return registry
+def _provider_failing_router() -> MCPRouter:
+    mcp = MCPRouter()
+    mcp.register_provider("prov://", provider=_FailingProvider())
+    return mcp
 
 
 @pytest.mark.integration
@@ -2194,19 +2147,19 @@ def _provider_failing_registry() -> ResourceRegistry:
 @pytest.mark.parametrize(
     ("factory", "method", "params", "message"),
     [
-        (_handler_failing_registry, "resources/read", {"uri": "fail://1"}, "Resource handler failed"),
-        (_provider_failing_registry, "resources/read", {"uri": "prov://1"}, "Resource read failed"),
-        (_provider_failing_registry, "resources/list", None, "Provider list_resources failed"),
+        (_handler_failing_router, "resources/read", {"uri": "fail://1"}, "Resource handler failed"),
+        (_provider_failing_router, "resources/read", {"uri": "prov://1"}, "Resource read failed"),
+        (_provider_failing_router, "resources/list", None, "Provider list_resources failed"),
     ],
 )
 async def test_resource_failure_hides_exception_text_and_logs_traceback(
-    factory: Callable[[], ResourceRegistry],
+    factory: Callable[[], MCPRouter],
     method: str,
     params: dict | None,
     message: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    app = _make_app_with_resource_registry(factory())
+    app = mount_mcp(factory())
     transport = httpx2.ASGITransport(app=app)
     with caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.resources"):
         async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -2223,7 +2176,7 @@ async def test_resource_failure_hides_exception_text_and_logs_traceback(
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_resource_failure_chains_original_exception() -> None:
-    registry = _handler_failing_registry()
+    registry = _handler_failing_router()._resource_registry
 
     with pytest.raises(MCPError) as exc_info:
         await registry.read_resource("fail://1")
@@ -2377,7 +2330,7 @@ async def test_resources_read_http_solves_dependencies_only_with_depends(
         return await cast(Callable[..., Awaitable[object]], real_solve)(*args, **kwargs)
 
     monkeypatch.setattr(injection, "solve_dependencies", spy)
-    registry = ResourceRegistry()
+    mcp = MCPRouter()
 
     def dep() -> str:
         """Return a value."""
@@ -2385,19 +2338,19 @@ async def test_resources_read_http_solves_dependencies_only_with_depends(
 
     if with_depends:
 
-        @registry.resource("spy://{id}", name="Spy", description="Spy resource")
+        @mcp.resource("spy://{id}", name="Spy", description="Spy resource")
         async def with_dep(id: str, v: Annotated[str, Depends(dep)]) -> str:
             """Return the item."""
             return f"{v}:{id}"
 
     else:
 
-        @registry.resource("spy://{id}", name="Spy", description="Spy resource")
+        @mcp.resource("spy://{id}", name="Spy", description="Spy resource")
         async def without_dep(id: str) -> str:
             """Return the item."""
             return id
 
-    app = _make_app_with_resource_registry(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post("/mcp", json=_rpc("resources/read", {"uri": "spy://1"}), headers=_MCP_HEADERS)
@@ -2411,18 +2364,18 @@ async def test_resources_read_http_solves_dependencies_only_with_depends(
 @pytest.mark.asyncio
 async def test_resources_read_http_dependency_tool_error_is_internal_error() -> None:
     """A dependency ToolError over resources/read reaches the client as -32603 Internal error."""
-    registry = ResourceRegistry()
+    mcp = MCPRouter()
 
     def denied() -> str:
         """Dependency that raises a ToolError."""
         raise ToolError("tenant disabled")
 
-    @registry.resource("tool://{id}", name="Tool", description="Tool error resource")
+    @mcp.resource("tool://{id}", name="Tool", description="Tool error resource")
     async def get_item(id: str, svc: Annotated[str, Depends(denied)]) -> str:
         """Return the item."""
         return svc
 
-    app = _make_app_with_resource_registry(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post("/mcp", json=_rpc("resources/read", {"uri": "tool://1"}), headers=_MCP_HEADERS)

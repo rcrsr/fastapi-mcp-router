@@ -1,13 +1,14 @@
-"""Backwards compatibility tests for fastapi-mcp-router public API.
+"""Public export tests for fastapi-mcp-router.
 
-Verifies that MCPToolRegistry + create_mcp_router() API is unchanged after
-the MCPRouter refactor: all expected exports remain in __all__, existing
-tool call flows work, and a stateful app (Bearer auth plus session
-callbacks) built with the legacy API still functions correctly.
+Verifies what the top-level package exports: MCPRouter and the config objects
+are present in __all__ and importable, the removed factory and registry names
+are absent, and an app built from the exported names serves tool calls,
+including a stateful app (Bearer auth plus session callbacks).
 """
 
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
+from types import ModuleType
 from uuid import UUID, uuid4
 
 import httpx2
@@ -16,7 +17,7 @@ import pytest_asyncio
 from fastapi import FastAPI, Request
 
 import fastapi_mcp_router
-from fastapi_mcp_router import MCPToolRegistry, SessionCallbacks, create_mcp_router
+from fastapi_mcp_router import AuthConfig, MCPRouter, SessionCallbacks, SessionConfig
 from fastapi_mcp_router.types import McpSessionData
 from tests.conftest import bearer_identity
 
@@ -27,33 +28,45 @@ from tests.conftest import bearer_identity
 
 @pytest.mark.unit
 def test_all_exports_present_in_dunder_all():
-    """Test all 16 expected public names exist in fastapi_mcp_router.__all__.
-
-    No symbols were removed or renamed by the MCPRouter refactor.
-    """
+    """Test the expected public names exist in fastapi_mcp_router.__all__."""
     expected = {
+        "AuthConfig",
         "EventSubscriber",
         "InMemorySessionStore",
         "MCPError",
         "MCPRouter",
-        "MCPToolRegistry",
-        "PromptRegistry",
-        "ResourceRegistry",
+        "OAuthConfig",
         "ServerIcon",
         "ServerInfo",
+        "SessionConfig",
         "SessionStore",
         "TextContent",
         "ToolError",
         "ToolFilter",
         "ToolResponse",
-        "create_mcp_router",
         "create_prm_router",
     }
 
-    actual = set(fastapi_mcp_router.__all__)
-
-    missing = expected - actual
+    missing = expected - set(fastapi_mcp_router.__all__)
     assert not missing, f"Missing from __all__: {missing}"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("module", "name"),
+    [
+        (fastapi_mcp_router, "create_mcp_router"),
+        (fastapi_mcp_router, "MCPToolRegistry"),
+        (fastapi_mcp_router, "PromptRegistry"),
+        (fastapi_mcp_router, "ResourceRegistry"),
+        (fastapi_mcp_router.router, "create_mcp_router"),
+    ],
+    ids=lambda value: value if isinstance(value, str) else value.__name__,
+)
+def test_removed_names_absent_from_module(module: ModuleType, name: str) -> None:
+    """Test each removed name is in neither __all__ nor the attributes of its module."""
+    assert name not in getattr(module, "__all__", ())
+    assert not hasattr(module, name)
 
 
 @pytest.mark.unit
@@ -91,71 +104,38 @@ def test_all_exports_importable_from_top_level():
 
 
 # ---------------------------------------------------------------------------
-# MCPToolRegistry + create_mcp_router() end-to-end tool call
+# MCPRouter end-to-end tool call
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture(name="compat_registry")
-def compat_registry_fixture() -> MCPToolRegistry:
-    """Create a registry with one echo tool for backwards-compat tests.
+@pytest.fixture(name="echo_tool")
+def echo_tool_fixture(mcp: MCPRouter) -> None:
+    """Register an 'echo' tool on the conftest router."""
 
-    Returns:
-        MCPToolRegistry with 'echo' tool registered.
-    """
-    registry = MCPToolRegistry()
-
-    @registry.tool()
+    @mcp.tool()
     async def echo(message: str) -> str:
         """Echo the message back."""
         return message
 
-    return registry
-
-
-@pytest_asyncio.fixture(name="compat_client")
-async def compat_client_fixture(
-    compat_registry: MCPToolRegistry,
-) -> AsyncGenerator[httpx2.AsyncClient]:
-    """Create an AsyncClient for the stateless MCPToolRegistry + create_mcp_router() app.
-
-    Replicates the conftest 'client' fixture pattern using the legacy API
-    to confirm it still works after the MCPRouter refactor.
-
-    Args:
-        compat_registry: Registry with echo tool provided by compat_registry_fixture.
-
-    Yields:
-        httpx2.AsyncClient configured with ASGITransport and base_url http://test.
-    """
-    fastapi_app = FastAPI()
-    mcp_router = create_mcp_router(compat_registry)
-    fastapi_app.include_router(mcp_router, prefix="/mcp")
-    transport = httpx2.ASGITransport(app=fastapi_app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as async_client:
-        yield async_client
-
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_mcptoolregistry_create_mcp_router_tool_call_succeeds(
-    compat_client: httpx2.AsyncClient,
+async def test_mcp_router_tool_call_succeeds(
+    echo_tool: None,
+    client: httpx2.AsyncClient,
 ) -> None:
-    """Test MCPToolRegistry + create_mcp_router() tool call returns expected result.
-
-    The full legacy path (register tool, build router, call via HTTP) works
-    identically after the MCPRouter refactor.
-    """
+    """Test the full path (register tool, build router, call via HTTP) returns the expected result."""
     payload = {
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
         "params": {
             "name": "echo",
-            "arguments": {"message": "hello backwards compat"},
+            "arguments": {"message": "hello world"},
         },
     }
 
-    response = await compat_client.post(
+    response = await client.post(
         "/mcp",
         json=payload,
         headers={
@@ -173,18 +153,16 @@ async def test_mcptoolregistry_create_mcp_router_tool_call_succeeds(
     content = result["content"]
     assert len(content) == 1
     assert content[0]["type"] == "text"
-    assert content[0]["text"] == "hello backwards compat"
+    assert content[0]["text"] == "hello world"
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_mcptoolregistry_create_mcp_router_tools_list_unchanged(
-    compat_client: httpx2.AsyncClient,
+async def test_mcp_router_tools_list_includes_registered_tool(
+    echo_tool: None,
+    client: httpx2.AsyncClient,
 ) -> None:
-    """Test tools/list returns the registered echo tool via the legacy API.
-
-    tools/list response format is unchanged after refactor.
-    """
+    """Test tools/list returns the registered echo tool."""
     payload = {
         "jsonrpc": "2.0",
         "id": 2,
@@ -192,7 +170,7 @@ async def test_mcptoolregistry_create_mcp_router_tools_list_unchanged(
         "params": {},
     }
 
-    response = await compat_client.post(
+    response = await client.post(
         "/mcp",
         json=payload,
         headers={
@@ -210,13 +188,13 @@ async def test_mcptoolregistry_create_mcp_router_tools_list_unchanged(
 
 
 # ---------------------------------------------------------------------------
-# Stateful legacy-API app works post-refactor
+# Stateful app built from config objects
 # ---------------------------------------------------------------------------
 
 
 @pytest_asyncio.fixture(name="session_client")
 async def session_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
-    """Create a stateful app using the legacy MCPToolRegistry + create_mcp_router() API.
+    """Create a stateful app using AuthConfig and SessionConfig(callbacks=...).
 
     Bearer auth plus SessionCallbacks exercise the
     stateful mode. Caller identity is set in FastAPI middleware, the
@@ -225,13 +203,6 @@ async def session_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
     Yields:
         httpx2.AsyncClient configured with ASGITransport and base_url http://test.
     """
-    registry = MCPToolRegistry()
-
-    @registry.tool()
-    async def ping_tool() -> str:
-        """Return pong."""
-        return "pong"
-
     session_store: dict[str, McpSessionData] = {}
 
     async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
@@ -269,6 +240,16 @@ async def session_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
         )
         return session_id
 
+    mcp_router = MCPRouter(
+        auth=AuthConfig(validator=auth_validator),
+        sessions=SessionConfig(callbacks=SessionCallbacks(getter, creator)),
+    )
+
+    @mcp_router.tool()
+    async def ping_tool() -> str:
+        """Return pong."""
+        return "pong"
+
     fastapi_app = FastAPI()
 
     @fastapi_app.middleware("http")
@@ -280,11 +261,6 @@ async def session_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
         response = await call_next(request)
         return response
 
-    mcp_router = create_mcp_router(
-        registry,
-        auth_validator=auth_validator,
-        session_callbacks=SessionCallbacks(getter, creator),
-    )
     fastapi_app.include_router(mcp_router, prefix="/mcp")
 
     transport = httpx2.ASGITransport(app=fastapi_app)
@@ -297,7 +273,7 @@ async def session_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
 async def test_session_client_fixture_pattern_tool_call_succeeds(
     session_client: httpx2.AsyncClient,
 ) -> None:
-    """Test a stateful legacy-API app handles a Bearer tools/call post-refactor.
+    """Test a stateful config-object app handles a Bearer tools/call.
 
     Tests that inject session_client and POST
     tools/call with Bearer auth still receive a successful JSON-RPC response.
@@ -356,7 +332,18 @@ async def test_session_client_fixture_pattern_tool_call_succeeds(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("name", ["StatelessConfig", "TelemetryConfig", "TaskConfig", "SessionCallbacks"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "StatelessConfig",
+        "TelemetryConfig",
+        "TaskConfig",
+        "SessionCallbacks",
+        "AuthConfig",
+        "OAuthConfig",
+        "SessionConfig",
+    ],
+)
 def test_config_export_present_and_importable(name: str) -> None:
     """Test each config class is in __all__ and importable from the top-level package."""
     assert name in fastapi_mcp_router.__all__

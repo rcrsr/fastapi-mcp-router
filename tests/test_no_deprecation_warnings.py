@@ -8,7 +8,8 @@ import warnings
 
 import pytest
 
-from fastapi_mcp_router import MCPToolRegistry, ResourceRegistry
+from fastapi_mcp_router.registry import MCPToolRegistry
+from fastapi_mcp_router.resources import ResourceRegistry
 
 # ---------------------------------------------------------------------------
 # AC-10: Async handler registration -> 0 DeprecationWarnings

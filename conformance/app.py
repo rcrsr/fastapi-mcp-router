@@ -21,6 +21,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from fastapi_mcp_router import (
     AudioContent,
+    AuthConfig,
     EmbeddedResource,
     ImageContent,
     InMemorySessionStore,
@@ -28,6 +29,7 @@ from fastapi_mcp_router import (
     MCPRouter,
     ProgressCallback,
     ServerInfo,
+    SessionConfig,
     StatelessConfig,
     TaskConfig,
     TextContent,
@@ -120,10 +122,9 @@ def _answer_name(answer: dict) -> str:
 
 
 mcp = MCPRouter(
-    auth_validator=_allow_all,
+    auth=AuthConfig(validator=_allow_all),
     server_info=ServerInfo(name="fastapi-mcp-router-conformance", version="0.0.0"),
-    session_store=InMemorySessionStore(),
-    sampling_enabled=True,
+    sessions=SessionConfig(store=InMemorySessionStore(), sampling_enabled=True),
     completion_handler=_complete,
     stateless=StatelessConfig(request_state_secret=_REQUEST_STATE_SECRET),
     tasks=TaskConfig(),
