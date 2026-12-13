@@ -770,7 +770,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
               unsupported version (-32022, data supported/requested);
               missing or different Mcp-Method (-32020); missing or different
               Mcp-Name for tools/call, prompts/get, resources/read, and (with
-              the tasks extension enabled) tasks/get, tasks/update,
+              a router built with ``tasks=``) tasks/get, tasks/update,
               tasks/cancel (-32020);
               Mcp-Param-* disagreeing with x-mcp-header arguments (-32020);
               invalid _meta logLevel (-32602)

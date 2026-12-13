@@ -17,6 +17,7 @@ from fastapi_mcp_router import (
     MCPError,
     MCPToolRegistry,
     ProgressCallback,
+    TaskConfig,
     ToolFilter,
     create_mcp_router,
 )
@@ -410,7 +411,7 @@ async def test_tool_filter_is_not_called_for_other_methods_or_rejected_requests(
             counter.registry,
             auth_validator=auth_validator,
             tool_filter=tool_filter,
-            extensions={"io.modelcontextprotocol/tasks": {}},
+            tasks=TaskConfig(),
         ),
         prefix="/mcp",
     )

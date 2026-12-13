@@ -633,8 +633,8 @@ _TASKS_KEY = "io.modelcontextprotocol/tasks"
 _DECLARED: dict[str, object] = {"extensions": {_TASKS_KEY: {}}}
 
 
-def _tasks_client(extensions: dict[str, dict[str, object]] | None) -> httpx2.AsyncClient:
-    router = create_mcp_router(MCPToolRegistry(), extensions=extensions)
+def _tasks_client(tasks: TaskConfig | None) -> httpx2.AsyncClient:
+    router = create_mcp_router(MCPToolRegistry(), tasks=tasks)
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
     return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test")
@@ -681,7 +681,7 @@ async def test_tasks_methods_are_not_found_without_the_extension(method, name_he
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["tasks/result", "tasks/list"])
 async def test_tasks_result_and_list_are_not_found_with_the_extension(method):
-    async with _tasks_client({_TASKS_KEY: {}}) as client:
+    async with _tasks_client(TaskConfig()) as client:
         response = await _task_rpc(client, method)
 
     assert response.status_code == 404
@@ -692,7 +692,7 @@ async def test_tasks_result_and_list_are_not_found_with_the_extension(method):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", _TASK_METHODS)
 async def test_tasks_method_without_client_declaration_requires_the_extension(method):
-    async with _tasks_client({_TASKS_KEY: {}}) as client:
+    async with _tasks_client(TaskConfig()) as client:
         response = await _task_rpc(client, method, caps={})
 
     assert response.status_code == 400
@@ -706,7 +706,7 @@ async def test_tasks_method_without_client_declaration_requires_the_extension(me
 @pytest.mark.parametrize("name_header", [None, "other"])
 @pytest.mark.parametrize("method", _TASK_METHODS)
 async def test_tasks_method_with_mismatched_mcp_name_is_header_mismatch(method, name_header):
-    async with _tasks_client({_TASKS_KEY: {}}) as client:
+    async with _tasks_client(TaskConfig()) as client:
         response = await _task_rpc(client, method, name_header=name_header)
 
     assert response.status_code == 400
@@ -717,7 +717,7 @@ async def test_tasks_method_with_mismatched_mcp_name_is_header_mismatch(method, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", _TASK_METHODS)
 async def test_tasks_method_with_unknown_task_id_is_invalid_params(method):
-    async with _tasks_client({_TASKS_KEY: {}}) as client:
+    async with _tasks_client(TaskConfig()) as client:
         response = await _task_rpc(client, method, extra={"taskId": "t-1", "inputResponses": {}})
 
     assert response.status_code == 200
@@ -729,7 +729,7 @@ async def test_tasks_method_with_unknown_task_id_is_invalid_params(method):
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_tasks_update_with_non_object_input_responses_is_invalid_params():
-    async with _tasks_client({_TASKS_KEY: {}}) as client:
+    async with _tasks_client(TaskConfig()) as client:
         response = await _task_rpc(client, "tasks/update", extra={"taskId": "t-1", "inputResponses": []})
 
     assert response.status_code == 200
@@ -739,7 +739,7 @@ async def test_tasks_update_with_non_object_input_responses_is_invalid_params():
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_tasks_get_without_task_id_is_invalid_params():
-    async with _tasks_client({_TASKS_KEY: {}}) as client:
+    async with _tasks_client(TaskConfig()) as client:
         response = await _task_rpc(client, "tasks/get", extra={}, name_header=None)
 
     assert response.status_code == 200
@@ -749,7 +749,7 @@ async def test_tasks_get_without_task_id_is_invalid_params():
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_tasks_methods_are_not_found_on_legacy_versions():
-    async with _tasks_client({_TASKS_KEY: {}}) as client:
+    async with _tasks_client(TaskConfig()) as client:
         response = await client.post(
             "/mcp",
             json={"jsonrpc": "2.0", "id": 1, "method": "tasks/get", "params": {"taskId": "t-1"}},
@@ -762,7 +762,7 @@ async def test_tasks_methods_are_not_found_on_legacy_versions():
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_server_discover_lists_the_extension_without_a_tasks_capability():
-    async with _tasks_client({_TASKS_KEY: {}}) as client:
+    async with _tasks_client(TaskConfig()) as client:
         response = await _task_rpc(client, "server/discover", name_header=None, extra={})
 
     capabilities = response.json()["result"]["capabilities"]
@@ -772,23 +772,8 @@ async def test_server_discover_lists_the_extension_without_a_tasks_capability():
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_initialize_omits_the_tasks_extension_key():
-    async with _tasks_client({_TASKS_KEY: {}, "io.example/other": {}}) as client:
-        response = await client.post(
-            "/mcp",
-            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
-            headers={"X-API-Key": "k"},
-        )
-
-    capabilities = response.json()["result"]["capabilities"]
-    assert capabilities["extensions"] == {"io.example/other": {}}
-    assert "tasks" not in capabilities
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
 async def test_initialize_omits_extensions_when_only_tasks_is_configured():
-    async with _tasks_client({_TASKS_KEY: {}}) as client:
+    async with _tasks_client(TaskConfig()) as client:
         response = await client.post(
             "/mcp",
             json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
@@ -822,10 +807,8 @@ async def _rpc(
     return await client.post("/mcp", json=body, headers=headers)
 
 
-def _tool_client(
-    registry: MCPToolRegistry, extensions: dict[str, dict[str, object]] | None, **router_kwargs: Any
-) -> httpx2.AsyncClient:
-    router = create_mcp_router(registry, extensions=extensions, **router_kwargs)
+def _tool_client(registry: MCPToolRegistry, tasks: TaskConfig | None, **router_kwargs: Any) -> httpx2.AsyncClient:
+    router = create_mcp_router(registry, tasks=tasks, **router_kwargs)
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
     return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test")
@@ -1081,7 +1064,7 @@ async def test_task_support_tool_with_extension_does_not_warn(caplog: pytest.Log
     gate = asyncio.Event()
     gate.set()
     with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
-        async with _tool_client(_escalating_registry(gate), {_TASKS_KEY: {}}) as client:
+        async with _tool_client(_escalating_registry(gate), TaskConfig()) as client:
             await _call(client, "work")
 
     assert _task_support_warnings(caplog) == []
@@ -1116,7 +1099,7 @@ async def test_required_tool_without_client_declaration_is_rejected_and_never_ru
         ran = True
         return "done"
 
-    async with _tool_client(registry, {_TASKS_KEY: {}}) as client:
+    async with _tool_client(registry, TaskConfig()) as client:
         response = await _call(client, "work", caps={})
 
     assert response.status_code == 400
@@ -1130,7 +1113,7 @@ async def test_required_tool_without_client_declaration_is_rejected_and_never_ru
 @pytest.mark.asyncio
 async def test_escalating_tool_returns_create_task_result_and_record_is_fetchable():
     gate = asyncio.Event()
-    async with _tool_client(_escalating_registry(gate), {_TASKS_KEY: {}}) as client:
+    async with _tool_client(_escalating_registry(gate), TaskConfig()) as client:
         response = await _call(client, "work")
         created = response.json()["result"]
         detail = await _get_task(client, created["taskId"])
@@ -1151,7 +1134,7 @@ async def test_escalating_tool_returns_create_task_result_and_record_is_fetchabl
 async def test_tool_error_after_escalation_completes_with_is_error_result():
     gate = asyncio.Event()
     gate.set()
-    async with _tool_client(_escalating_registry(gate, ToolError("nope")), {_TASKS_KEY: {}}) as client:
+    async with _tool_client(_escalating_registry(gate, ToolError("nope")), TaskConfig()) as client:
         created = (await _call(client, "work")).json()["result"]
         done = await _wait_for_status(client, created["taskId"], "completed")
 
@@ -1171,7 +1154,7 @@ async def test_tool_error_after_escalation_completes_with_is_error_result():
 async def test_protocol_and_registry_wrapped_errors_after_escalation_fail_the_task(outcome, expected):
     gate = asyncio.Event()
     gate.set()
-    async with _tool_client(_escalating_registry(gate, outcome), {_TASKS_KEY: {}}) as client:
+    async with _tool_client(_escalating_registry(gate, outcome), TaskConfig()) as client:
         created = (await _call(client, "work")).json()["result"]
         failed = await _wait_for_status(client, created["taskId"], "failed")
 
@@ -1194,7 +1177,7 @@ async def test_unexpected_exception_after_escalation_is_logged_and_fails_with_in
 
     monkeypatch.setattr(registry, "_call_tool", boom)
     with caplog.at_level("ERROR", logger="fastapi_mcp_router.router"):
-        async with _tool_client(registry, {_TASKS_KEY: {}}) as client:
+        async with _tool_client(registry, TaskConfig()) as client:
             created = (await _call(client, "work")).json()["result"]
             failed = await _wait_for_status(client, created["taskId"], "failed")
 
@@ -1225,7 +1208,7 @@ async def test_caller_cancellation_before_escalation_cancels_the_handler():
             raise
         return "done"
 
-    async with _tool_client(registry, {_TASKS_KEY: {}}) as client:
+    async with _tool_client(registry, TaskConfig()) as client:
         post = asyncio.ensure_future(_call(client, "work"))
         await asyncio.wait_for(started.wait(), timeout=2)
         post.cancel()
@@ -1245,7 +1228,7 @@ async def test_caller_cancellation_before_escalation_cancels_the_handler():
 async def test_cancel_while_running_marks_cancelled_and_is_idempotent():
     gate = asyncio.Event()
     cancelled = asyncio.Event()
-    async with _tool_client(_cancel_recording_registry(gate, cancelled), {_TASKS_KEY: {}}) as client:
+    async with _tool_client(_cancel_recording_registry(gate, cancelled), TaskConfig()) as client:
         created = (await _call(client, "work")).json()["result"]
         task_id = created["taskId"]
         first = await _rpc(client, "tasks/cancel", {"taskId": task_id}, name=task_id)
@@ -1279,7 +1262,7 @@ async def test_task_escalated_tool_keeps_yield_dependency_open_until_handler_end
         events.append("handler-end")
         return res
 
-    async with _tool_client(registry, {_TASKS_KEY: {}}) as client:
+    async with _tool_client(registry, TaskConfig()) as client:
         created = (await _call(client, "work")).json()["result"]
         task_id = created["taskId"]
         await asyncio.sleep(0.05)
@@ -1309,7 +1292,7 @@ def _elicit_registry() -> MCPToolRegistry:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_elicit_after_escalation_parks_task_until_updates_answer_it():
-    async with _tool_client(_elicit_registry(), {_TASKS_KEY: {}}) as client:
+    async with _tool_client(_elicit_registry(), TaskConfig()) as client:
         created = (await _call(client, "ask", caps=_FULL_CAPS)).json()["result"]
         task_id = created["taskId"]
         waiting = await _wait_for_status(client, task_id, "input_required", caps=_FULL_CAPS)
@@ -1334,7 +1317,7 @@ async def test_elicit_after_escalation_parks_task_until_updates_answer_it():
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_invalid_answer_after_escalation_is_rejected_and_task_stays_answerable():
-    async with _tool_client(_elicit_registry(), {_TASKS_KEY: {}}) as client:
+    async with _tool_client(_elicit_registry(), TaskConfig()) as client:
         task_id = (await _call(client, "ask", caps=_FULL_CAPS)).json()["result"]["taskId"]
         await _wait_for_status(client, task_id, "input_required", caps=_FULL_CAPS)
         rejected = await _rpc(
@@ -1377,7 +1360,7 @@ def _elicit_url_registry() -> MCPToolRegistry:
 @pytest.mark.asyncio
 async def test_elicit_url_after_escalation_parks_task_and_validates_answers():
     caps: dict[str, object] = {**_DECLARED, "elicitation": {"url": {}}}
-    async with _tool_client(_elicit_url_registry(), {_TASKS_KEY: {}}) as client:
+    async with _tool_client(_elicit_url_registry(), TaskConfig()) as client:
         task_id = (await _call(client, "pay", caps=caps)).json()["result"]["taskId"]
         waiting = await _wait_for_status(client, task_id, "input_required", caps=caps)
         rejected = await _rpc(
@@ -1412,7 +1395,7 @@ async def test_elicit_url_after_escalation_parks_task_and_validates_answers():
 async def test_router_shutdown_requests_handler_cancellation_before_returning():
     gate = asyncio.Event()
     handler_tasks: list[asyncio.Task[Any] | None] = []
-    mcp = MCPRouter(extensions={_TASKS_KEY: {}})
+    mcp = MCPRouter(tasks=TaskConfig())
 
     @mcp.tool(task_support="optional")
     async def work(ctx: ToolContext) -> str:
@@ -1436,7 +1419,7 @@ async def test_router_shutdown_requests_handler_cancellation_before_returning():
 async def test_router_shutdown_cancels_running_task_handlers():
     gate = asyncio.Event()
     cancelled = asyncio.Event()
-    mcp = MCPRouter(extensions={_TASKS_KEY: {}})
+    mcp = MCPRouter(tasks=TaskConfig())
 
     @mcp.tool(task_support="optional")
     async def work(ctx: ToolContext) -> str:
@@ -1471,7 +1454,7 @@ async def test_mrtr_round_then_escalation_composes_without_request_state():
         await ctx.start_task()
         return f"hello {answer['content']['name']}"
 
-    async with _tool_client(registry, {_TASKS_KEY: {}}) as client:
+    async with _tool_client(registry, TaskConfig()) as client:
         first = (await _call(client, "greet", caps=_FULL_CAPS)).json()["result"]
         second = (
             await _rpc(
@@ -1509,7 +1492,7 @@ async def test_handler_survives_an_sse_committed_post_ending():
         await gate.wait()
         return "done"
 
-    async with _tool_client(registry, {_TASKS_KEY: {}}) as client:
+    async with _tool_client(registry, TaskConfig()) as client:
         response = await _rpc(
             client,
             "tools/call",
@@ -1533,7 +1516,7 @@ async def test_handler_survives_an_sse_committed_post_ending():
 @pytest.mark.asyncio
 async def test_foreign_caller_cannot_see_the_task():
     gate = asyncio.Event()
-    async with _tool_client(_escalating_registry(gate), {_TASKS_KEY: {}}) as client:
+    async with _tool_client(_escalating_registry(gate), TaskConfig()) as client:
         task_id = (await _call(client, "work")).json()["result"]["taskId"]
         response = await _rpc(client, "tasks/get", {"taskId": task_id}, name=task_id, api_key="other")
         gate.set()
@@ -1553,9 +1536,7 @@ async def test_task_of_one_connection_is_hidden_from_another_under_the_same_oaut
         request.state.connection_id = api_key
         return True
 
-    async with _tool_client(
-        _escalating_registry(gate), {_TASKS_KEY: {}}, auth_validator=validator, tasks=TaskConfig(store=store)
-    ) as client:
+    async with _tool_client(_escalating_registry(gate), TaskConfig(store=store), auth_validator=validator) as client:
         task_id = (await _call(client, "work", api_key="u1")).json()["result"]["taskId"]
         foreign = await _rpc(client, "tasks/get", {"taskId": task_id}, name=task_id, api_key="u2")
         own = await _get_task(client, task_id, api_key="u1")
@@ -1587,7 +1568,7 @@ async def test_caller_cancelled_in_the_escalation_turn_leaves_the_task_running_t
             raise
         return "done"
 
-    async with _tool_client(registry, {_TASKS_KEY: {}}, tasks=TaskConfig(store=store)) as client:
+    async with _tool_client(registry, TaskConfig(store=store)) as client:
         post = asyncio.ensure_future(_call(client, "work"))
         holder["post"] = post
         with pytest.raises(asyncio.CancelledError):
@@ -1613,7 +1594,7 @@ async def test_handler_that_swallows_the_input_signal_before_start_task_still_re
         await gate.wait()
         return "done"
 
-    async with _tool_client(registry, {_TASKS_KEY: {}}) as client:
+    async with _tool_client(registry, TaskConfig()) as client:
         result = (await _call(client, "work", caps=_FULL_CAPS)).json()["result"]
         gate.set()
         await _wait_for_status(client, result["taskId"], "completed", caps=_FULL_CAPS)
@@ -1633,9 +1614,7 @@ def test_invalid_max_per_caller_is_rejected_at_config_construction(value: object
 async def test_failure_recording_the_result_fails_the_task_with_internal_error():
     gate = asyncio.Event()
     gate.set()
-    async with _tool_client(
-        _escalating_registry(gate), {_TASKS_KEY: {}}, tasks=TaskConfig(store=_CompletedWriteFailsTaskStore())
-    ) as client:
+    async with _tool_client(_escalating_registry(gate), TaskConfig(store=_CompletedWriteFailsTaskStore())) as client:
         task_id = (await _call(client, "work")).json()["result"]["taskId"]
         failed = await _wait_for_status(client, task_id, "failed")
 
@@ -1666,9 +1645,7 @@ async def test_store_errors_on_terminal_writes_leave_no_unretrieved_runner_excep
             raise outcome
         return "done"
 
-    async with _tool_client(
-        registry, {_TASKS_KEY: {}}, tasks=TaskConfig(store=_TerminalWritesFailTaskStore())
-    ) as client:
+    async with _tool_client(registry, TaskConfig(store=_TerminalWritesFailTaskStore())) as client:
         response = await _call(client, "work")
         for _ in range(20):
             await asyncio.sleep(0)
@@ -1683,9 +1660,7 @@ async def test_store_errors_on_terminal_writes_leave_no_unretrieved_runner_excep
 @pytest.mark.asyncio
 async def test_start_task_over_the_cap_fails_the_call_with_the_cap_error():
     gate = asyncio.Event()
-    router = create_mcp_router(
-        _escalating_registry(gate), extensions={_TASKS_KEY: {}}, tasks=TaskConfig(max_per_caller=1)
-    )
+    router = create_mcp_router(_escalating_registry(gate), tasks=TaskConfig(max_per_caller=1))
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
@@ -1700,7 +1675,7 @@ async def test_start_task_over_the_cap_fails_the_call_with_the_cap_error():
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_start_task_after_shutdown_is_refused():
-    mcp = MCPRouter(extensions={_TASKS_KEY: {}})
+    mcp = MCPRouter(tasks=TaskConfig())
 
     @mcp.tool(task_support="optional")
     async def work(ctx: ToolContext) -> str:
@@ -1735,9 +1710,7 @@ def test_shutdown_event_cancels_tasks_across_event_loops_without_leaking_pollers
         return "done"
 
     app = FastAPI()
-    app.include_router(
-        create_mcp_router(registry, extensions={_TASKS_KEY: {}}, shutdown_event=caller_event), prefix="/mcp"
-    )
+    app.include_router(create_mcp_router(registry, tasks=TaskConfig(), shutdown_event=caller_event), prefix="/mcp")
 
     def new_client() -> httpx2.AsyncClient:
         return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test")
@@ -1808,7 +1781,7 @@ def _ask_one_registry() -> MCPToolRegistry:
 @pytest.mark.asyncio
 async def test_store_sees_working_input_required_working_completed_over_http():
     store = _RecordingTaskStore()
-    async with _tool_client(_ask_one_registry(), {_TASKS_KEY: {}}, tasks=TaskConfig(store=store)) as client:
+    async with _tool_client(_ask_one_registry(), TaskConfig(store=store)) as client:
         task_id = (await _call(client, "ask_one", caps=_FULL_CAPS)).json()["result"]["taskId"]
         await _wait_for_status(client, task_id, "input_required", caps=_FULL_CAPS)
         await _rpc(
@@ -1823,9 +1796,7 @@ async def test_store_sees_working_input_required_working_completed_over_http():
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_rewritten_store_values_reach_tasks_get_and_the_handler():
-    async with _tool_client(
-        _ask_one_registry(), {_TASKS_KEY: {}}, tasks=TaskConfig(store=_RewritingTaskStore())
-    ) as client:
+    async with _tool_client(_ask_one_registry(), TaskConfig(store=_RewritingTaskStore())) as client:
         task_id = (await _call(client, "ask_one", caps=_FULL_CAPS)).json()["result"]["taskId"]
         await _wait_for_status(client, task_id, "input_required", caps=_FULL_CAPS)
         await _rpc(
@@ -1842,18 +1813,14 @@ async def test_active_task_cap_is_counted_by_the_shared_store_not_by_the_router(
     gate = asyncio.Event()
     shared = InMemoryTaskStore()
     async with (
-        _tool_client(
-            _escalating_registry(gate), {_TASKS_KEY: {}}, tasks=TaskConfig(store=shared, max_per_caller=1)
-        ) as first,
-        _tool_client(
-            _escalating_registry(gate), {_TASKS_KEY: {}}, tasks=TaskConfig(store=shared, max_per_caller=1)
-        ) as second,
+        _tool_client(_escalating_registry(gate), TaskConfig(store=shared, max_per_caller=1)) as first,
+        _tool_client(_escalating_registry(gate), TaskConfig(store=shared, max_per_caller=1)) as second,
     ):
         started = await _call(first, "work")
         refused = await _call(second, "work")
         gate.set()
     async with _tool_client(
-        _escalating_registry(gate), {_TASKS_KEY: {}}, tasks=TaskConfig(store=_FullTaskStore(), max_per_caller=None)
+        _escalating_registry(gate), TaskConfig(store=_FullTaskStore(), max_per_caller=None)
     ) as client:
         store_refused = await _call(client, "work")
 
@@ -1887,7 +1854,7 @@ async def test_terminal_write_happens_on_the_handler_task(outcome, status):
             raise outcome
         return "done"
 
-    async with _tool_client(registry, {_TASKS_KEY: {}}, tasks=TaskConfig(store=store)) as client:
+    async with _tool_client(registry, TaskConfig(store=store)) as client:
         task_id = (await _call(client, "work")).json()["result"]["taskId"]
         await _wait_for_status(client, task_id, status)
 
@@ -1897,23 +1864,21 @@ async def test_terminal_write_happens_on_the_handler_task(outcome, status):
 
 
 @pytest.mark.unit
-def test_tasks_config_without_the_tasks_extension_is_rejected_by_both_factories():
+def test_tasks_config_alone_is_accepted_by_both_factories():
     config = TaskConfig(store=InMemoryTaskStore())
-    with pytest.raises(ValueError, match="tasks requires"):
-        create_mcp_router(MCPToolRegistry(), tasks=config)
-    with pytest.raises(ValueError, match="tasks requires"):
-        MCPRouter(tasks=config)
-    with pytest.raises(ValueError, match="tasks requires"):
-        MCPRouter(extensions={"example.com/other": {}}, tasks=config)
+
+    create_mcp_router(MCPToolRegistry(), tasks=config)
+    MCPRouter(tasks=config)
+    MCPRouter(extensions={"example.com/other": {}}, tasks=config)
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("task_support", ["optional", "required"])
 @pytest.mark.parametrize("extensions", [None, {"example.com/other": {}}])
-def test_mcprouter_tool_task_support_without_tasks_extension_raises_value_error(task_support, extensions):
+def test_mcprouter_tool_task_support_without_tasks_config_raises_value_error(task_support, extensions):
     mcp = MCPRouter(extensions=extensions)
 
-    with pytest.raises(ValueError, match=rf"Tool slow_work: task_support=.*{TASKS_EXTENSION}"):
+    with pytest.raises(ValueError, match=r"Tool slow_work: task_support=.*tasks=TaskConfig\(\)"):
 
         @mcp.tool(name="slow_work", task_support=task_support)
         async def work(ctx: ToolContext) -> str:
@@ -1925,8 +1890,8 @@ def test_mcprouter_tool_task_support_without_tasks_extension_raises_value_error(
 
 @pytest.mark.unit
 @pytest.mark.parametrize("task_support", ["forbidden", "optional", "required"])
-def test_mcprouter_tool_task_support_with_tasks_extension_registers(task_support):
-    mcp = MCPRouter(extensions={TASKS_EXTENSION: {}})
+def test_mcprouter_tool_task_support_with_tasks_config_registers(task_support):
+    mcp = MCPRouter(tasks=TaskConfig())
 
     @mcp.tool(task_support=task_support)
     async def work(ctx: ToolContext) -> str:
@@ -2269,7 +2234,7 @@ async def test_caller_cancellation_during_router_task_create_cancels_the_record(
         await ctx.start_task()
         return "done"
 
-    async with _tool_client(registry, {_TASKS_KEY: {}}, tasks=TaskConfig(store=store)) as client:
+    async with _tool_client(registry, TaskConfig(store=store)) as client:
         post = asyncio.ensure_future(_call(client, "work"))
         await asyncio.wait_for(store.suspended.wait(), timeout=2)
         post.cancel()
@@ -2348,7 +2313,7 @@ async def test_task_handler_runs_once_after_start_task_despite_input_requests():
         answer = await ctx.elicit("name?", _NAME_SCHEMA, key="a")
         return f"hello {answer['content']['name']}"
 
-    async with _tool_client(registry, {_TASKS_KEY: {}}) as client:
+    async with _tool_client(registry, TaskConfig()) as client:
         created = (await _call(client, "ask_once", caps=_FULL_CAPS)).json()["result"]
         task_id = created["taskId"]
         await _wait_for_status(client, task_id, "input_required", caps=_FULL_CAPS)
@@ -2619,7 +2584,7 @@ class _EvalDeniedRedis(fakeredis.FakeAsyncRedis):
 @pytest.mark.asyncio
 async def test_tasks_call_with_failing_redis_store_hides_the_backend_host():
     store = RedisTaskStore(_EvalDeniedRedis())
-    async with _tool_client(_ask_one_registry(), {_TASKS_KEY: {}}, tasks=TaskConfig(store=store)) as client:
+    async with _tool_client(_ask_one_registry(), TaskConfig(store=store)) as client:
         response = await _call(client, "ask_one", caps=_FULL_CAPS)
 
     assert response.status_code == 200
@@ -2657,8 +2622,8 @@ async def test_tasks_update_through_another_router_completes_the_task(
 ):
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
     async with (
-        _tool_client(_ask_one_registry(), {_TASKS_KEY: {}}, tasks=TaskConfig(store=per_router_store())) as first,
-        _tool_client(_ask_one_registry(), {_TASKS_KEY: {}}, tasks=TaskConfig(store=per_router_store())) as second,
+        _tool_client(_ask_one_registry(), TaskConfig(store=per_router_store())) as first,
+        _tool_client(_ask_one_registry(), TaskConfig(store=per_router_store())) as second,
     ):
         task_id = (await _call(first, "ask_one", caps=_FULL_CAPS)).json()["result"]["taskId"]
         await _assert_task_key_when_redis(store_backend, redis_server, task_id)
@@ -2684,13 +2649,11 @@ async def test_tasks_cancel_through_another_router_cancels_the_handler(
     async with (
         _tool_client(
             _cancel_recording_registry(asyncio.Event(), cancelled),
-            {_TASKS_KEY: {}},
-            tasks=TaskConfig(store=per_router_store()),
+            TaskConfig(store=per_router_store()),
         ) as first,
         _tool_client(
             _cancel_recording_registry(asyncio.Event(), asyncio.Event()),
-            {_TASKS_KEY: {}},
-            tasks=TaskConfig(store=per_router_store()),
+            TaskConfig(store=per_router_store()),
         ) as second,
     ):
         task_id = (await _call(first, "work")).json()["result"]["taskId"]
@@ -2911,7 +2874,7 @@ async def test_task_get_succeeds_for_owner_after_tool_filter_starts_excluding_th
     def tool_filter(request: Request) -> list[str]:
         return excluding
 
-    async with _tool_client(_escalating_registry(gate), {_TASKS_KEY: {}}, tool_filter=tool_filter) as client:
+    async with _tool_client(_escalating_registry(gate), TaskConfig(), tool_filter=tool_filter) as client:
         task_id = (await _call(client, "work")).json()["result"]["taskId"]
         excluding.append("work")
         detail = await _get_task(client, task_id)
@@ -2970,3 +2933,138 @@ def test_task_config_rejects_non_store_object() -> None:
     """A store that is not a TaskStore raises ValueError naming its type."""
     with pytest.raises(ValueError, match="got dict"):
         TaskConfig(store={})  # ty: ignore[invalid-argument-type]
+
+
+_OTHER_EXTENSION = "io.example/other"
+
+
+def _entry_point_app(
+    entry_point: str,
+    *,
+    extensions: dict[str, dict[str, object]] | None = None,
+    tasks: TaskConfig | None = None,
+    task_support: Literal["forbidden", "optional", "required"] | None = None,
+) -> httpx2.AsyncClient:
+    """Build a client for one entry point, optionally with a tool registered before construction."""
+    app = FastAPI()
+    if entry_point == "router_class":
+        mcp = MCPRouter(extensions=extensions, tasks=tasks)
+        if task_support is not None:
+
+            @mcp.tool(task_support=task_support)
+            async def work(ctx: ToolContext) -> str:
+                return "done"
+
+        app.include_router(mcp, prefix="/mcp")
+    else:
+        registry = MCPToolRegistry()
+        if task_support is not None:
+
+            @registry.tool(task_support=task_support)
+            async def work(ctx: ToolContext) -> str:
+                return "done"
+
+        app.include_router(create_mcp_router(registry, extensions=extensions, tasks=tasks), prefix="/mcp")
+    return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("with_tasks", [False, True])
+@pytest.mark.parametrize("entry_point", ["router_class", "factory"])
+def test_extensions_containing_the_tasks_key_raise_value_error(entry_point: str, with_tasks: bool) -> None:
+    tasks = TaskConfig() if with_tasks else None
+    extensions: dict[str, dict[str, object]] = {TASKS_EXTENSION: {}}
+    with pytest.raises(ValueError, match="tasks= is the only way") as excinfo:
+        if entry_point == "router_class":
+            MCPRouter(extensions=extensions, tasks=tasks)
+        else:
+            create_mcp_router(MCPToolRegistry(), extensions=extensions, tasks=tasks)
+
+    assert repr(TASKS_EXTENSION) in str(excinfo.value)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry_point", ["router_class", "factory"])
+async def test_tasks_config_alone_advertises_and_routes_the_tasks_extension(entry_point: str) -> None:
+    async with _entry_point_app(entry_point, tasks=TaskConfig(), task_support="optional") as client:
+        discover = await _task_rpc(client, "server/discover", name_header=None, extra={})
+        listed = await _task_rpc(client, "tools/list", name_header=None, extra={})
+        routed = await _task_rpc(client, "tasks/get")
+
+    assert discover.json()["result"]["capabilities"]["extensions"] == {TASKS_EXTENSION: {}}
+    assert listed.json()["result"]["tools"][0]["execution"]["taskSupport"] == "optional"
+    assert _error(routed)["code"] != -32601
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry_point", ["router_class", "factory"])
+async def test_tasks_config_advertises_the_tasks_key_beside_other_extensions(entry_point: str) -> None:
+    async with _entry_point_app(entry_point, extensions={_OTHER_EXTENSION: {}}, tasks=TaskConfig()) as client:
+        discover = await _task_rpc(client, "server/discover", name_header=None, extra={})
+
+    extensions = discover.json()["result"]["capabilities"]["extensions"]
+    assert extensions == {_OTHER_EXTENSION: {}, TASKS_EXTENSION: {}}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry_point", ["router_class", "factory"])
+async def test_router_without_tasks_config_does_not_route_or_advertise_tasks(entry_point: str) -> None:
+    async with _entry_point_app(entry_point) as client:
+        routed = await _task_rpc(client, "tasks/get")
+        discover = await _task_rpc(client, "server/discover", name_header=None, extra={})
+
+    assert _error(routed)["code"] == -32601
+    assert "extensions" not in discover.json()["result"]["capabilities"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("entry_point", ["router_class", "factory"])
+def test_optional_task_support_tool_without_tasks_config_raises_value_error(entry_point: str) -> None:
+    with pytest.raises(ValueError, match=r"tasks=TaskConfig\(\)") as excinfo:
+        if entry_point == "router_class":
+            mcp = MCPRouter()
+
+            @mcp.tool(task_support="optional")
+            async def work(ctx: ToolContext) -> str:
+                return "done"
+
+        else:
+            registry = MCPToolRegistry()
+
+            @registry.tool(task_support="optional")
+            async def work(ctx: ToolContext) -> str:
+                return "done"
+
+            create_mcp_router(registry)
+
+    assert "to extensions" not in str(excinfo.value)
+    assert "Tool work: task_support='optional'" in str(excinfo.value)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("entry_point", ["router_class", "factory"])
+def test_construction_leaves_the_callers_extensions_unchanged(entry_point: str) -> None:
+    extensions: dict[str, dict[str, object]] = {_OTHER_EXTENSION: {"a": 1}}
+    if entry_point == "router_class":
+        MCPRouter(extensions=extensions, tasks=TaskConfig())
+    else:
+        create_mcp_router(MCPToolRegistry(), extensions=extensions, tasks=TaskConfig())
+
+    assert extensions == {_OTHER_EXTENSION: {"a": 1}}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry_point", ["router_class", "factory"])
+async def test_initialize_omits_the_tasks_key_when_tasks_config_is_set(entry_point: str) -> None:
+    async with _entry_point_app(entry_point, extensions={_OTHER_EXTENSION: {}}, tasks=TaskConfig()) as client:
+        response = await client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
+            headers={"X-API-Key": "k"},
+        )
+
+    assert response.json()["result"]["capabilities"]["extensions"] == {_OTHER_EXTENSION: {}}

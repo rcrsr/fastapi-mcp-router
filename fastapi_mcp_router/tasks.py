@@ -32,7 +32,7 @@ from fastapi_mcp_router.telemetry import log_tag
 
 logger = logging.getLogger(__name__)
 
-# Extension key that enables the tasks methods when present in `extensions`.
+# Extension key that `tasks=` advertises in server/discover; it must not be passed in `extensions`.
 TASKS_EXTENSION: Final = "io.modelcontextprotocol/tasks"
 
 TaskStatus = Literal["working", "input_required", "completed", "failed", "cancelled"]
@@ -194,7 +194,7 @@ class TaskConfig:
 
     Attributes:
         store: Where task records live. Defaults to an in-process store, which
-            makes tasks per-process. Requires TASKS_EXTENSION in ``extensions``.
+            makes tasks per-process.
         max_per_caller: Maximum non-terminal tasks one caller may hold
             (default 100); None means unlimited. Anonymous callers share one
             count. Over the limit ``ctx.start_task()`` raises MCPError -32000,
@@ -1290,7 +1290,7 @@ def _task_support_extension_problem(tool_name: str, task_support: str, tasks_ena
     Args:
         tool_name: Registered tool name.
         task_support: The tool's task_support value.
-        tasks_enabled: Whether TASKS_EXTENSION is among the router's extensions.
+        tasks_enabled: Whether ``tasks=`` was given.
 
     Returns:
         An error message when task_support is "optional" or "required" and the
@@ -1300,5 +1300,5 @@ def _task_support_extension_problem(tool_name: str, task_support: str, tasks_ena
         return None
     return (
         f"Tool {tool_name}: task_support={task_support!r} requires the {TASKS_EXTENSION} extension; "
-        f"add {TASKS_EXTENSION!r} to extensions, or use task_support='forbidden'"
+        "pass tasks=TaskConfig(), or use task_support='forbidden'"
     )

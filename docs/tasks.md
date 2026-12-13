@@ -6,14 +6,12 @@ The tasks extension (`io.modelcontextprotocol/tasks`) lets a tool turn a long-ru
 
 ## Enabling Tasks
 
-Add `TASKS_EXTENSION` to `extensions` and mark the tool with `task_support`:
+Pass `tasks=TaskConfig()` and mark the tool with `task_support`:
 
 ```python
-from fastapi_mcp_router import TASKS_EXTENSION, MCPRouter, ToolContext
+from fastapi_mcp_router import MCPRouter, TaskConfig, ToolContext
 
-mcp = MCPRouter(
-    extensions={TASKS_EXTENSION: {}},
-)
+mcp = MCPRouter(tasks=TaskConfig())
 
 
 @mcp.tool(task_support="optional")
@@ -25,11 +23,11 @@ async def build_report(ctx: ToolContext, topic: str) -> str:
 
 - **`task_support`:** `"forbidden"` (default), `"optional"`, or `"required"`. Any other value, or a non-`"forbidden"` value on a tool without a `ToolContext` parameter, raises `ValueError` at registration. `tools/list` shows `execution: {"taskSupport": ...}` only on `2026-07-28` requests, with tasks enabled, for tools that are not `"forbidden"`.
 - **`"required"` is a client-declaration check only:** It does not force the handler to call `start_task()`. A `"required"` handler that never calls it returns a plain result, and on a legacy protocol version the tool runs synchronously.
-- **Misconfiguration fails early:** `MCPRouter.tool` raises `ValueError` when `task_support` is not `"forbidden"` and `TASKS_EXTENSION` is not in `extensions`.
-- **Factory check:** `create_mcp_router` cannot stop a registry it did not build from gaining tools later, so when the extension is not enabled it raises `ValueError` at construction for a tool already registered with a `task_support` other than `"forbidden"` (including tools `tool_filter` hides, since the filter depends on the request); it logs one warning on the first `tools/call` for tools registered later.
+- **Misconfiguration fails early:** `MCPRouter.tool` raises `ValueError` when `task_support` is not `"forbidden"` and the router has no `tasks=TaskConfig()`. `tasks=` is the only way to enable tasks: listing `TASKS_EXTENSION` in `extensions` raises `ValueError`.
+- **Factory check:** `create_mcp_router` cannot stop a registry it did not build from gaining tools later, so when `tasks=` is not given it raises `ValueError` at construction for a tool already registered with a `task_support` other than `"forbidden"` (including tools `tool_filter` hides, since the filter depends on the request); it logs one warning on the first `tools/call` for tools registered later.
 - **`"required"` does not auto-escalate:** Code before `start_task()` can use multi round-trip retries (`sample()`, `elicit()`), so the router cannot know up front that a call should become a task; the handler decides by calling `start_task()`.
 - **Client declaration:** The client declares support with `_meta` `clientCapabilities.extensions` containing `TASKS_EXTENSION` (`io.modelcontextprotocol/tasks`). Calling a `"required"` tool without it returns `-32021` (HTTP 400) with `data.requiredCapabilities`; `tasks/*` calls without it do the same.
-- **Not advertised as `capabilities.tasks`:** The extension appears only under `capabilities.extensions`; the legacy `initialize` result omits it. `tasks/get`, `tasks/update`, and `tasks/cancel` exist only on stateless versions and only when the key is in `extensions`; otherwise they return `-32601` (HTTP 404).
+- **Not advertised as `capabilities.tasks`:** The extension appears only under `capabilities.extensions`; `server/discover` lists `TASKS_EXTENSION` with value `{}` when `tasks=` is set, and `initialize` never lists it. `tasks/get`, `tasks/update`, and `tasks/cancel` exist only on stateless versions and only when `tasks=` is given; otherwise they return `-32601` (HTTP 404).
 
 ## start_task Semantics
 
@@ -66,7 +64,7 @@ A handler becomes a task only by calling `await ctx.start_task()`. A handler tha
 
 ## Task Stores
 
-Task records live in a `TaskStore`. Each router creates an `InMemoryTaskStore` by default. Pass `tasks=TaskConfig(store=...)` to keep records elsewhere; it requires the tasks extension in `extensions`, otherwise `ValueError`.
+Task records live in a `TaskStore`. Each router creates an `InMemoryTaskStore` by default. Pass `tasks=TaskConfig(store=...)` to keep records elsewhere; `tasks=` alone enables the extension; do not also list `TASKS_EXTENSION` in `extensions` (`ValueError`).
 
 A store implements `create`, `get`, and `update` (compare-and-set on `TaskRecord.revision`); see the [reference](reference.md#taskstore). `create` raises `TaskExistsError` for a live duplicate `task_id` and leaves the stored record unchanged. `TaskStatus` is exported for typing records.
 
@@ -88,13 +86,10 @@ A store implements `create`, `get`, and `update` (compare-and-set on `TaskRecord
 ```python
 import redis.asyncio as aioredis
 
-from fastapi_mcp_router import MCPRouter, RedisTaskStore, TaskConfig, TASKS_EXTENSION
+from fastapi_mcp_router import MCPRouter, RedisTaskStore, TaskConfig
 
 client = aioredis.Redis.from_url("rediss://user:password@my-redis:6379")  # placeholder credentials
-router = MCPRouter(
-    extensions={TASKS_EXTENSION: {}},
-    tasks=TaskConfig(store=RedisTaskStore(client)),
-)
+router = MCPRouter(tasks=TaskConfig(store=RedisTaskStore(client)))
 ```
 
 The store holds owner identity, task inputs, and tool results in plaintext until `expires_at` plus 60 s, so Redis needs TLS (`rediss://`) and authentication or ACLs. The keyspace is shared per `key_prefix`, so give each app or environment its own `key_prefix` (or Redis database); see [Redis ACL](operations.md#redis-acl). Task `result` and `error` values must be JSON-strict (`NaN` and infinity raise `ValueError` from `update`, unlike `InMemoryTaskStore`). With `max_per_caller=None`, `create` purges all of an owner's expired records in one uncapped script run.

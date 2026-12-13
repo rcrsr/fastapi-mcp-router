@@ -758,7 +758,7 @@ class ResourceRegistry:
        decorated async function is called with matched URI parameters as kwargs.
        The URI template may contain ``{param}`` placeholders.
 
-    2. **Provider-based** via ``register_provider(prefix, provider)``: an
+    2. **Provider-based** via ``register_provider(prefix, provider=...)``: an
        instance of ``ResourceProvider`` handles all URIs that start with the
        given prefix.
 
@@ -789,6 +789,7 @@ class ResourceRegistry:
     def resource(
         self,
         uri_template: str,
+        *,
         name: str | None = None,
         description: str | None = None,
         mime_type: str | None = None,
@@ -875,7 +876,7 @@ class ResourceRegistry:
 
         return decorator
 
-    def register_provider(self, uri_prefix: str, provider: ResourceProvider) -> None:
+    def register_provider(self, uri_prefix: str, *, provider: ResourceProvider) -> None:
         """Register a ResourceProvider for all URIs starting with uri_prefix.
 
         Args:
@@ -895,7 +896,7 @@ class ResourceRegistry:
 
         Example:
             >>> provider = FileResourceProvider("/data/docs")
-            >>> registry.register_provider("file:///", provider)
+            >>> registry.register_provider("file:///", provider=provider)
         """
         if not iscoroutinefunction(provider.list_resources):
             raise TypeError(
@@ -922,7 +923,7 @@ class ResourceRegistry:
             >>> registry = ResourceRegistry()
             >>> registry._has_resources()
             False
-            >>> registry.register_provider("file://", FileResourceProvider("/tmp"))
+            >>> registry.register_provider("file://", provider=FileResourceProvider("/tmp"))
             >>> registry._has_resources()
             True
         """

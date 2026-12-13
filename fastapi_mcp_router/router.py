@@ -202,7 +202,7 @@ class _McpRuntime(_PostRuntime):
             legacy_sse: Whether to register the legacy SSE GET endpoint.
             shutdown_event: Optional event signalling graceful shutdown.
             stateless: Stateless request settings; None uses the defaults.
-            tasks: Tasks extension settings; None uses the defaults.
+            tasks: Tasks extension settings; None leaves tasks disabled.
             telemetry: OpenTelemetry settings; None uses the defaults.
             allowed_origins: Origins allowed besides loopback; see `create_mcp_router`.
             max_body_bytes: POST body size limit in bytes, or None; see `create_mcp_router`.
@@ -386,13 +386,14 @@ def create_mcp_router(
         extensions: Optional extension settings keyed by extension identifier,
             advertised as capabilities.extensions in server/discover (and in
             initialize, except the tasks key). Snapshotted at construction; None
-            or empty omits the key. Including TASKS_EXTENSION
-            enables tasks/get, tasks/update, and tasks/cancel on stateless
-            versions; it is never advertised as capabilities.tasks, and legacy
-            versions answer those methods with -32601. A registry tool whose
-            task_support is not "forbidden" raises ValueError at construction
-            when TASKS_EXTENSION is absent; a tool registered after construction
-            logs one warning on its first `tools/call` instead.
+            or empty omits the key. Must not contain TASKS_EXTENSION: pass
+            ``tasks=`` instead, which enables tasks/get, tasks/update, and
+            tasks/cancel on stateless versions and advertises the key in
+            server/discover; it is never advertised as capabilities.tasks, and
+            legacy versions answer those methods with -32601. A registry tool
+            whose task_support is not "forbidden" raises ValueError at
+            construction when ``tasks`` is None; a tool registered after
+            construction logs one warning on its first `tools/call` instead.
         event_subscriber: Optional callable that returns an async generator
             yielding (event_id, json_rpc_notification) tuples for a session.
             Takes (session_id, last_event_id) and returns AsyncGenerator. If
@@ -430,8 +431,9 @@ def create_mcp_router(
             automatically via its shutdown() method.
         stateless: Stateless request handling settings. None uses StatelessConfig
             defaults; see StatelessConfig.
-        tasks: Tasks extension settings. None uses TaskConfig defaults; see
-            TaskConfig. Requires TASKS_EXTENSION in ``extensions``.
+        tasks: Tasks extension settings; see TaskConfig. None leaves tasks
+            disabled; any TaskConfig, even ``TaskConfig()``, enables them and
+            advertises TASKS_EXTENSION in server/discover.
         telemetry: OpenTelemetry settings. None uses TelemetryConfig defaults;
             see TelemetryConfig.
         allowed_origins: Origins allowed to call the endpoint, as exact
@@ -471,9 +473,8 @@ def create_mcp_router(
         ValueError: If oauth_resource_metadata["resource"] is not a str holding an absolute http(s) URL with a
             host and no userinfo, query, fragment, whitespace, quote, backslash, brace, percent sign, non-ASCII
             character or unparsable port.
-        ValueError: If tasks is given without the tasks extension.
-        ValueError: If a registry tool has task_support other than "forbidden" and the tasks
-            extension is not in extensions.
+        ValueError: If extensions contains TASKS_EXTENSION; use ``tasks=`` instead.
+        ValueError: If a registry tool has task_support other than "forbidden" and tasks is None.
         ValueError: If extensions is not a dict or None, a key is not a
             non-empty string, a value is not a dict, or the mapping is not
             JSON-serializable.
@@ -629,8 +630,8 @@ class MCPRouter(APIRouter):
                 requests; passed through to create_mcp_router.
             stateless: Stateless request handling settings. None uses StatelessConfig
                 defaults; see StatelessConfig.
-            tasks: Tasks extension settings. None uses TaskConfig defaults; see
-                TaskConfig.
+            tasks: Tasks extension settings; see TaskConfig. None leaves tasks
+                disabled; a TaskConfig enables them.
             telemetry: OpenTelemetry settings. None uses TelemetryConfig defaults;
                 see TelemetryConfig.
             allowed_origins: Origins allowed besides loopback; passed through to
@@ -685,8 +686,7 @@ class MCPRouter(APIRouter):
         # app.include_router(mcp, prefix="/mcp") as expected.
         self.routes.extend(inner.routes)
         self._cancel_tasks: Callable[[], Awaitable[None]] | None = getattr(inner, _CANCEL_TASKS_ATTR, None)
-        # The inner router sets the cancel hook only when the tasks extension is enabled.
-        self._tasks_enabled = self._cancel_tasks is not None
+        self._tasks_enabled = tasks is not None
         self._scopes_enabled = granted_scopes is not None
 
     async def shutdown(self) -> None:
@@ -868,6 +868,7 @@ class MCPRouter(APIRouter):
     def tool(
         self,
         name: str | None = None,
+        *,
         description: str | None = None,
         input_schema: type[BaseModel] | None = None,
         annotations: ToolAnnotations | None = None,
@@ -911,17 +912,17 @@ class MCPRouter(APIRouter):
             task_support: Whether the tool may run as a task: "forbidden"
                 (default), "optional", or "required". Advertised as
                 execution.taskSupport in tools/list only on stateless versions
-                with the tasks extension enabled. Anything but "forbidden"
+                when the router was built with ``tasks=``. Anything but "forbidden"
                 needs a ToolContext parameter. "required" is enforced only by
                 the client-declaration check (-32021 when the client has not
-                declared the tasks extension) on a stateless request with the
-                extension enabled. It does not force the handler to call
+                declared the tasks extension) on a stateless request when the
+                router was built with ``tasks=``. It does not force the handler to call
                 start_task(): a handler that never does returns a plain
                 result, and on a legacy protocol version the tool runs
                 synchronously. "required" does not escalate a plain call to a
                 task; the handler decides.
-                Anything but "forbidden" also needs TASKS_EXTENSION in the
-                router's extensions; otherwise registration fails.
+                Anything but "forbidden" also needs ``tasks=`` on the router;
+                otherwise registration fails.
             scopes: Scope tokens a caller must hold to call the tool; see
                 MCPToolRegistry.tool. Needs granted_scopes on the router;
                 otherwise registration fails.
@@ -935,8 +936,8 @@ class MCPRouter(APIRouter):
             ValueError: If the tool name is not 1-128 ASCII characters from
                 [A-Za-z0-9_.-] or is already registered; if task_support is unknown,
                 or is not "forbidden" and
-                the function has no ToolContext parameter or the tasks
-                extension is not enabled; if scopes is given and the router has
+                the function has no ToolContext parameter or the router has no
+                ``tasks=``; if scopes is given and the router has
                 no granted_scopes, or scopes is invalid; or if input_schema is not a
                 Pydantic model class, cannot produce a JSON schema, or
                 disagrees with the handler; nothing is registered
@@ -983,7 +984,8 @@ class MCPRouter(APIRouter):
 
     def resource(
         self,
-        uri: str,
+        uri_template: str,
+        *,
         name: str | None = None,
         description: str | None = None,
         mime_type: str | None = None,
@@ -994,7 +996,7 @@ class MCPRouter(APIRouter):
         Delegates to the internal ResourceRegistry.
 
         Args:
-            uri: URI template string with optional {param} placeholders
+            uri_template: URI template string with optional {param} placeholders
             name: Resource name (defaults to function name)
             description: Resource description (defaults to function docstring)
             mime_type: Optional MIME type override
@@ -1008,9 +1010,9 @@ class MCPRouter(APIRouter):
             Decorator that returns the original function unchanged
 
         Raises:
-            TypeError: If uri is callable (bare decorator use) or the decorated
+            TypeError: If uri_template is callable (bare decorator use) or the decorated
                 function is not async
-            ValueError: If uri uses anything other than simple {name}
+            ValueError: If uri_template uses anything other than simple {name}
                 placeholders (e.g. {+path} or an unbalanced brace), has two
                 placeholders in one path segment, is already registered, or
                 disagrees with the handler's parameters
@@ -1018,13 +1020,13 @@ class MCPRouter(APIRouter):
                 a dict entry)
 
         Example:
-            >>> @mcp.resource(uri="docs://{slug}", name="Document")
+            >>> @mcp.resource("docs://{slug}", name="Document")
             >>> async def get_doc(slug: str) -> str:
             ...     '''Fetch a document by slug.'''
             ...     return f"Content of {slug}"
         """
         return self._resource_registry.resource(
-            uri_template=uri,
+            uri_template=uri_template,
             name=name,
             description=description,
             mime_type=mime_type,
@@ -1034,6 +1036,7 @@ class MCPRouter(APIRouter):
     def prompt(
         self,
         name: str | None = None,
+        *,
         description: str | None = None,
         icons: list[Icon] | None = None,
     ) -> Callable:
@@ -1070,7 +1073,7 @@ class MCPRouter(APIRouter):
             icons=icons,
         )
 
-    def add_resource_provider(self, uri_prefix: str, provider: "ResourceProvider") -> None:
+    def register_provider(self, uri_prefix: str, *, provider: "ResourceProvider") -> None:
         """Register a ResourceProvider for all URIs starting with uri_prefix.
 
         Delegates to the internal ResourceRegistry.
@@ -1086,10 +1089,10 @@ class MCPRouter(APIRouter):
                 "file://" or "file:///"
 
         Example:
-            >>> from fastapi_mcp_router.resources import FileResourceProvider
-            >>> mcp.add_resource_provider("file:///", FileResourceProvider("/data/docs"))
+            >>> from fastapi_mcp_router import FileResourceProvider
+            >>> mcp.register_provider("file:///", provider=FileResourceProvider("/data/docs"))
         """
-        self._resource_registry.register_provider(uri_prefix, provider)
+        self._resource_registry.register_provider(uri_prefix, provider=provider)
 
 
 def create_prm_router(

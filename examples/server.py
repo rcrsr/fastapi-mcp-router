@@ -54,14 +54,14 @@ async def countdown(seconds: int, progress: ProgressCallback) -> str:
 # ---------------------------------------------------------------------------
 
 
-@mcp.resource(uri="time://now", name="Current Time", description="Server UTC timestamp")
+@mcp.resource("time://now", name="Current Time", description="Server UTC timestamp")
 async def get_current_time() -> str:
     """Return the current UTC time as ISO-8601."""
     return datetime.now(UTC).isoformat()
 
 
 @mcp.resource(
-    uri="config://{key}",
+    "config://{key}",
     name="Config Value",
     description="Read a configuration key",
     mime_type="application/json",

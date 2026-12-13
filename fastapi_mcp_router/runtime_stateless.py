@@ -362,7 +362,7 @@ class _StatelessRuntime(_MethodsRuntime):
         queue until the server shuts down, the client disconnects, or the
         session expires.
 
-        When the tasks extension is enabled, ``notifications.taskIds`` opts in
+        When the router was built with ``tasks=``, ``notifications.taskIds`` opts in
         to ``notifications/tasks`` for the listed tasks: the ack echoes the
         agreed ids (owned, unexpired; others are silently omitted), a current
         state notification follows per agreed task, then one per status change.
@@ -448,7 +448,7 @@ class _StatelessRuntime(_MethodsRuntime):
         return rejection
 
     def _listen_task_ids_rejection(self, params: dict, request_id: object, notifications: dict) -> Response | None:
-        """Validate ``notifications.taskIds``, which only applies when the tasks extension is enabled.
+        """Validate ``notifications.taskIds``, which only applies when the router was built with ``tasks=``.
 
         Args:
             params: Parsed params from the body.

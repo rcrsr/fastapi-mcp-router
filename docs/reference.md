@@ -69,9 +69,9 @@ All parameters are keyword-only.
 | `completion_handler` | `Callable[..., Awaitable[object]] \| None` | `None` | Async `(ref, argument)` callback serving `completion/complete`; its presence advertises the `completions` capability on `server/discover` |
 | `legacy_sse` | `bool` | `False` | Register GET endpoint for legacy SSE transport. Requires `session_store` or `session_callbacks`; without `legacy_sse` there is no GET route |
 | `stateless` | `StatelessConfig \| None` | `None` | Stateless request handling settings; see [StatelessConfig](#statelessconfig). `None` uses the defaults |
-| `tasks` | `TaskConfig \| None` | `None` | Tasks extension settings; see [TaskConfig](#taskconfig). Requires the `TASKS_EXTENSION` key in `extensions` |
+| `tasks` | `TaskConfig \| None` | `None` | Tasks extension settings; see [TaskConfig](#taskconfig). Passing it is the only way to enable tasks, and it advertises `TASKS_EXTENSION` (value `{}`) in `server/discover` |
 | `telemetry` | `TelemetryConfig \| None` | `None` | OpenTelemetry settings; see [TelemetryConfig](#telemetryconfig). `None` uses the defaults |
-| `extensions` | `dict[str, dict[str, object]] \| None` | `None` | Extension settings keyed by extension identifier, advertised as `capabilities.extensions` in `server/discover` and in `initialize` (except the tasks key, which `initialize` omits). Deep-copied at construction. `None` or `{}` omits `capabilities.extensions` entirely |
+| `extensions` | `dict[str, dict[str, object]] \| None` | `None` | Extension settings keyed by extension identifier, advertised as `capabilities.extensions` in `server/discover` and in `initialize`. `initialize` never lists the tasks extension. Must not contain `TASKS_EXTENSION`; use `tasks=`. Deep-copied at construction. `None` or `{}` omits `capabilities.extensions` entirely |
 | `allowed_origins` | `Sequence[str] \| None` | `None` | Origins allowed besides loopback (`localhost`, `127.0.0.1`, `[::1]`), as exact `scheme://host[:port]` strings. A request whose `Origin` header is neither loopback nor listed gets 403 before authentication; requests without `Origin` pass. `None` or `[]` allows loopback only; `"*"` or `["*"]` disables the check. See [Origin Validation](auth.md#origin-validation) |
 | `max_body_bytes` | `int \| None` | `4194304` | Largest POST body in bytes (4 MiB). A larger body gets HTTP 413 with `-32600` and `id` null, after the Origin and authentication checks. `None` disables the limit |
 
@@ -86,7 +86,8 @@ All parameters are keyword-only.
 - `ValueError` if `oauth_resource_metadata["scopes_supported"]` is not a sequence of valid RFC 6749 scope tokens
 - `ValueError` if `granted_scopes` is given without `auth_validator`, or is not callable
 - `ValueError` if a tool registered on the router's registry declares `scopes` while `granted_scopes` is `None`
-- `ValueError` if `tasks` is given without the `TASKS_EXTENSION` key in `extensions`
+- `ValueError` if `extensions` contains `TASKS_EXTENSION` ("tasks= is the only way to enable tasks"), with or without `tasks=`
+- `ValueError` if a tool registered on the router's registry has a `task_support` other than `"forbidden"` and `tasks` is `None`
 - `ValueError` if `stateless.max_listen_streams_per_caller` is explicitly set (any value) and both `session_store` and `session_callbacks` are `None`
 - `ValueError` if `extensions` is not a dict or `None`, a key is not a non-empty string, a value is not a dict, or the mapping is not JSON-serializable
 - `ValueError` if `auth_validator` is not callable, is not an `async def`, or cannot accept three positional arguments
@@ -101,6 +102,7 @@ All parameters are keyword-only.
 ```python
 MCPRouter.tool(
     name: str | None = None,
+    *,
     description: str | None = None,
     input_schema: type[BaseModel] | None = None,
     annotations: ToolAnnotations | None = None,
@@ -126,13 +128,14 @@ Decorator. Registers an async function as an MCP tool. Delegates to internal `MC
 | `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`; `"required"` only checks the client declaration and does not force `start_task()`. Provisional. See [Tasks extension](protocol.md#tasks-extension-iomodelcontextprotocoltasks) |
 | `scopes` | `None` | Sequence of scope tokens a caller must all hold to call the tool; duplicates are removed, first-seen order kept. Requires a router built with `granted_scopes`: registering a tool with scopes on a router without it raises `ValueError`. Scopes are enforced only by a router built with `granted_scopes`, and are not advertised in `tools/list`. A caller missing one gets HTTP 403 `insufficient_scope`; see [Tool Scopes](auth.md#tool-scopes) |
 
-**Raises:** `TypeError` if the function is not async, or the decorator is used without parentheses (`@mcp.tool` instead of `@mcp.tool()`). `ValueError` if the tool name is not 1-128 ASCII characters from `A-Z a-z 0-9 _ - .` (an explicit `name=""` included) or is already registered (the same function registered twice included). `ValueError` if `input_schema` is a dict, an instance, a `RootModel` subclass or not a model class, its root schema is not an object, or the model and handler disagree. `ValueError` if `output_schema` is a dict, an instance or not a Pydantic model class, cannot produce a JSON schema, or the tool is an async generator and the model's root schema type is not array. `ValueError` if `annotations` is not a `ToolAnnotations` instance, or `icons` is not a list of `Icon` instances. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter, or `scopes` is a bare string, is empty, or holds a non-string or invalid RFC 6749 scope token. `ValueError` if `scopes` is given and the router has no `granted_scopes`. `ValueError` if `task_support` is not `"forbidden"` and `TASKS_EXTENSION` is not in the router's `extensions`.
+**Raises:** `TypeError` if the function is not async, or the decorator is used without parentheses (`@mcp.tool` instead of `@mcp.tool()`). `ValueError` if the tool name is not 1-128 ASCII characters from `A-Z a-z 0-9 _ - .` (an explicit `name=""` included) or is already registered (the same function registered twice included). `ValueError` if `input_schema` is a dict, an instance, a `RootModel` subclass or not a model class, its root schema is not an object, or the model and handler disagree. `ValueError` if `output_schema` is a dict, an instance or not a Pydantic model class, cannot produce a JSON schema, or the tool is an async generator and the model's root schema type is not array. `ValueError` if `annotations` is not a `ToolAnnotations` instance, or `icons` is not a list of `Icon` instances. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter, or `scopes` is a bare string, is empty, or holds a non-string or invalid RFC 6749 scope token. `ValueError` if `scopes` is given and the router has no `granted_scopes`. `ValueError` if `task_support` is not `"forbidden"` and the router has no `tasks=TaskConfig()`.
 
 #### resource()
 
 ```python
 MCPRouter.resource(
-    uri: str,
+    uri_template: str,
+    *,
     name: str | None = None,
     description: str | None = None,
     mime_type: str | None = None,
@@ -144,7 +147,7 @@ Decorator. Registers an async function as an MCP resource handler. URI supports 
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `uri` | (required) | URI or URI template string |
+| `uri_template` | (required) | URI or URI template string |
 | `name` | Function name | Resource display name |
 | `description` | Docstring | Resource description |
 | `mime_type` | `None` | MIME type for the content |
@@ -157,6 +160,7 @@ Decorator. Registers an async function as an MCP resource handler. URI supports 
 ```python
 MCPRouter.prompt(
     name: str | None = None,
+    *,
     description: str | None = None,
     icons: list[Icon] | None = None,
 ) -> Callable
@@ -172,10 +176,10 @@ Decorator. Registers a sync or async function as an MCP prompt. Arguments are au
 
 **Raises:** `TypeError` if the decorator is used without parentheses. `ValueError` if a prompt with the same name is already registered. `ValueError` if `icons` is not a list of `Icon` instances (a `dict` entry included).
 
-#### add_resource_provider()
+#### register_provider()
 
 ```python
-MCPRouter.add_resource_provider(uri_prefix: str, provider: ResourceProvider) -> None
+MCPRouter.register_provider(uri_prefix: str, *, provider: ResourceProvider) -> None
 ```
 
 Registers a `ResourceProvider` for all URIs starting with `uri_prefix`.
@@ -298,7 +302,7 @@ All other keyword arguments: see [MCPRouter](#mcprouter).
 
 **Returns:** `APIRouter` — mount with `app.include_router(router, prefix="/mcp")`.
 
-**Raises:** the `ValueError`s listed under [MCPRouter](#mcprouter). Also `ValueError` if a tool already registered on the supplied registry has a `task_support` other than `"forbidden"` and `TASKS_EXTENSION` is not in `extensions`; tools registered later log one warning on their first `tools/call`.
+**Raises:** the `ValueError`s listed under [MCPRouter](#mcprouter). Also `ValueError` if a tool already registered on the supplied registry has a `task_support` other than `"forbidden"` and `tasks` is `None`; tools registered later log one warning on their first `tools/call`.
 
 ## create_prm_router()
 
@@ -386,11 +390,11 @@ Frozen keyword-only dataclass grouping settings for stateless (`2026-07-28`) req
 from fastapi_mcp_router import TaskConfig
 ```
 
-Frozen keyword-only dataclass grouping settings for the tasks extension. Pass it as `tasks=` to `MCPRouter` or `create_mcp_router()`, together with the `TASKS_EXTENSION` key in `extensions`.
+Frozen keyword-only dataclass grouping settings for the tasks extension. Pass it as `tasks=` to `MCPRouter` or `create_mcp_router()`; `tasks=` alone enables the tasks extension, and `extensions` must not contain `TASKS_EXTENSION`.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `store` | `TaskStore \| None` | `None` | Where task records live when the tasks extension is enabled. `None` uses a new `InMemoryTaskStore`, so tasks are per process. Requires the `TASKS_EXTENSION` key in `extensions`. Only task state is shared through a custom store; see [Tasks extension](protocol.md#tasks-extension-iomodelcontextprotocoltasks) |
+| `store` | `TaskStore \| None` | `None` | Where task records live when the tasks extension is enabled. `None` uses a new `InMemoryTaskStore`, so tasks are per process. Only task state is shared through a custom store; see [Tasks extension](protocol.md#tasks-extension-iomodelcontextprotocoltasks) |
 | `max_per_caller` | `int \| None` | `100` | Maximum non-terminal tasks one caller may hold when the tasks extension is enabled (anonymous callers share one count); `None` is unlimited. Over the limit `ctx.start_task()` raises `MCPError` `-32000`. Each caller also retains at most twice this many records (finished ones are evicted oldest first, and only active tasks cause rejection). Counted per task store (per process with the default) |
 
 **Raises** at construction:
@@ -478,10 +482,10 @@ from fastapi_mcp_router import ServerIcon
 from fastapi_mcp_router import TASKS_EXTENSION
 ```
 
-The tasks extension identifier, `"io.modelcontextprotocol/tasks"`. Use it as the `extensions` key that enables tasks:
+The tasks extension identifier, `"io.modelcontextprotocol/tasks"`. Pass `tasks=TaskConfig()` to enable tasks; the router then advertises this identifier with value `{}` in `server/discover` `capabilities.extensions` (`initialize` never lists it). `extensions` must not contain it (`ValueError`):
 
 ```python
-mcp = MCPRouter(extensions={TASKS_EXTENSION: {}})
+mcp = MCPRouter(tasks=TaskConfig())
 ```
 
 See [Tasks](tasks.md).
@@ -509,6 +513,7 @@ Creates an empty registry. No arguments.
 ```python
 MCPToolRegistry.tool(
     name: str | None = None,
+    *,
     description: str | None = None,
     input_schema: type[BaseModel] | None = None,
     annotations: ToolAnnotations | None = None,
@@ -536,7 +541,7 @@ Decorator. Registers an async function as an MCP tool.
 
 **Raises:** `TypeError` if the function is not async, or the decorator is used without parentheses (`@mcp.tool` instead of `@mcp.tool()`). `ValueError` if the tool name is not 1-128 ASCII characters from `A-Z a-z 0-9 _ - .` (an explicit `name=""` included) or is already registered (the same function registered twice included). `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter, or `scopes` is a bare string, is empty, or holds a non-string or invalid RFC 6749 scope token. `ValueError` if `input_schema` is a dict, an instance, a `RootModel` subclass or not a model class, its root schema is not an object, or the model and handler disagree. `ValueError` if `output_schema` is a dict, an instance or not a Pydantic model class, cannot produce a JSON schema, or the tool is an async generator and the model's root schema type is not array. `ValueError` if `annotations` is not a `ToolAnnotations` instance, or `icons` is not a list of `Icon` instances.
 
-**Warning:** when `task_support` is not `"forbidden"` and the tasks extension is not enabled, `create_mcp_router` raises `ValueError` at construction for tools already registered; for tools registered later it logs one warning per tool per router on the first `tools/call`.
+**Warning:** when `task_support` is not `"forbidden"` and `tasks=` is not given, `create_mcp_router` raises `ValueError` at construction for tools already registered; for tools registered later it logs one warning per tool per router on the first `tools/call`.
 
 **Example — title and icons:**
 
@@ -597,6 +602,7 @@ ResourceRegistry()
 ```python
 ResourceRegistry.resource(
     uri_template: str,
+    *,
     name: str | None = None,
     description: str | None = None,
     mime_type: str | None = None,
@@ -619,7 +625,7 @@ Decorator. Registers an async function as a resource handler. The `uri_template`
 #### register_provider()
 
 ```python
-ResourceRegistry.register_provider(uri_prefix: str, provider: ResourceProvider) -> None
+ResourceRegistry.register_provider(uri_prefix: str, *, provider: ResourceProvider) -> None
 ```
 
 Registers a `ResourceProvider` for all URIs matching `uri_prefix`.
@@ -691,6 +697,7 @@ PromptRegistry()
 ```python
 PromptRegistry.prompt(
     name: str | None = None,
+    *,
     description: str | None = None,
     icons: list[Icon] | None = None,
 ) -> Callable
@@ -1000,7 +1007,7 @@ from fastapi_mcp_router import TaskExistsError
 from fastapi_mcp_router import ResourceProvider
 ```
 
-ABC for resource providers. Implement async `list_resources` and `read_resource`, plus `subscribe` and `unsubscribe`; `watch` is optional. Register one with [`add_resource_provider()`](#add_resource_provider).
+ABC for resource providers. Implement async `list_resources` and `read_resource`, plus `subscribe` and `unsubscribe`; `watch` is optional. Register one with [`MCPRouter.register_provider()`](#register_provider) or [`ResourceRegistry.register_provider()`](#register_provider-1).
 
 ## FileResourceProvider
 
@@ -1223,10 +1230,7 @@ class MyTaskStore(TaskStore):
     async def update(self, record): ...
 
 
-router = MCPRouter(
-    extensions={TASKS_EXTENSION: {}},
-    tasks=TaskConfig(store=MyTaskStore()),
-)
+router = MCPRouter(tasks=TaskConfig(store=MyTaskStore()))
 ```
 
 A shared store shares task state, so any worker can serve `tasks/get`, `tasks/update`, and `tasks/cancel`. The worker running the handler picks up a change within about 1 s by polling `get`, and pushes `notifications/tasks` for it to its own streams; a serving worker pushes its own writes to its own streams.

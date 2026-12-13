@@ -518,6 +518,7 @@ class MCPToolRegistry:
     def tool(
         self,
         name: str | None = None,
+        *,
         description: str | None = None,
         input_schema: type[BaseModel] | None = None,
         annotations: ToolAnnotations | None = None,
@@ -574,10 +575,10 @@ class MCPToolRegistry:
                 "optional" or "required". Anything other than "forbidden" needs a
                 ToolContext parameter, since the handler becomes a task by calling
                 ToolContext.start_task(). Emitted as execution.taskSupport in
-                tools/list only when the router has the tasks extension enabled.
+                tools/list only when the router was built with ``tasks=``.
                 "required" is enforced only by the client-declaration check
                 (-32021 when the client has not declared the tasks extension) on
-                a stateless request with the extension enabled. It does not force
+                a stateless request when the router was built with ``tasks=``. It does not force
                 the handler to call start_task(): a handler that never does
                 returns a plain result, and on a legacy protocol version the tool
                 runs synchronously. A router built from this registry by
@@ -988,8 +989,8 @@ class MCPToolRegistry:
                 "2026-07-28" on).
             tasks_enabled: When True, tools whose task_support is not
                 "forbidden" carry execution.taskSupport. The caller passes True
-                only for stateless protocol versions with the tasks extension
-                enabled; when False the output is unchanged.
+                only for stateless protocol versions with a router built
+                with ``tasks=``; when False the output is unchanged.
 
         Returns:
             Tool definition dict with name, description, inputSchema, and

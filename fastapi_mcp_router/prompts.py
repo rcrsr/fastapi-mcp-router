@@ -158,6 +158,7 @@ class PromptRegistry:
     def prompt(
         self,
         name: str | None = None,
+        *,
         description: str | None = None,
         icons: list[Icon] | None = None,
     ) -> Callable:

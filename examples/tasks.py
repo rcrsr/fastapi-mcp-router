@@ -11,13 +11,13 @@ import asyncio
 
 from fastapi import FastAPI
 
-from fastapi_mcp_router import TASKS_EXTENSION, MCPRouter, ServerInfo, ToolContext
+from fastapi_mcp_router import MCPRouter, ServerInfo, TaskConfig, ToolContext
 
 app = FastAPI(title="MCP Tasks Example")
 
 mcp = MCPRouter(
     server_info=ServerInfo(name="tasks-example", version="0.1.0"),
-    extensions={TASKS_EXTENSION: {}},
+    tasks=TaskConfig(),
 )
 
 

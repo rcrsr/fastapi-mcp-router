@@ -22,6 +22,7 @@ HEADING = re.compile(r"^#+\s+(.*)$")
 
 def _anchors(page: Path) -> set[str]:
     anchors: set[str] = set()
+    seen: dict[str, int] = {}
     in_fence = False
     for line in page.read_text(encoding="utf-8").splitlines():
         if line.startswith("```"):
@@ -29,7 +30,11 @@ def _anchors(page: Path) -> set[str]:
         match = None if in_fence else HEADING.match(line)
         if match:
             title = match.group(1).strip().lower().replace("\\", "")
-            anchors.add(re.sub(r"[^\w\- ]", "", title).replace(" ", "-"))
+            slug = re.sub(r"[^\w\- ]", "", title).replace(" ", "-")
+            # GitHub suffixes repeated heading slugs with -1, -2, and so on.
+            count = seen.get(slug, 0)
+            seen[slug] = count + 1
+            anchors.add(slug if count == 0 else f"{slug}-{count}")
     return anchors
 
 

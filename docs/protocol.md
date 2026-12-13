@@ -240,10 +240,10 @@ Any rejection is HTTP 400 with `-32020`.
 
 ## Tasks Extension (io.modelcontextprotocol/tasks)
 
-Enabled only when `TASKS_EXTENSION` (`"io.modelcontextprotocol/tasks"`) is a key of `extensions`, and only on stateless versions. It is never advertised as `capabilities.tasks`, and legacy `initialize` omits the key. A client declares it with `_meta` `clientCapabilities.extensions` containing the key.
+Enabled only by passing `tasks=TaskConfig()`, and only on stateless versions. `server/discover` lists `TASKS_EXTENSION` (`"io.modelcontextprotocol/tasks"`) under `capabilities.extensions` with value `{}`. It is never advertised as `capabilities.tasks`, and `initialize` never lists it. Listing the key in `extensions` raises `ValueError`. A client declares it with `_meta` `clientCapabilities.extensions` containing the key.
 
 - **`task_support`:** see `MCPRouter.tool()`. `"required"` is enforced only by the client-declaration check (`-32021`). It does not force the handler to call `start_task()`; a handler that never calls it returns a plain result. On a legacy version the tool runs synchronously.
-- **Misconfiguration:** `MCPRouter.tool` raises `ValueError` for a non-`"forbidden"` `task_support` without `TASKS_EXTENSION` in `extensions`. `create_mcp_router` raises `ValueError` at construction for tools already registered; it logs one warning on the first `tools/call` for tools registered later.
+- **Misconfiguration:** `MCPRouter.tool` raises `ValueError` for a non-`"forbidden"` `task_support` without `tasks=TaskConfig()`. `create_mcp_router` raises `ValueError` at construction for tools already registered; it logs one warning on the first `tools/call` for tools registered later.
 - **`tools/list`:** emits `execution: {"taskSupport": value}` only on stateless versions, with tasks enabled, for values other than `"forbidden"`. With tasks disabled the output is unchanged.
 - **`ToolContext.start_task()`:** `await ctx.start_task()` turns the call into a task and returns nothing. It is a no-op when unbound (tasks disabled, client did not declare, `"forbidden"` tool) or already called. The `tools/call` response is then `{resultType: "task", taskId, status: "working", createdAt, lastUpdatedAt, ttlMs}`. Code before the call re-runs on multi round-trip retries.
 - **`tasks/get`:** result `{resultType: "complete", taskId, status, createdAt, lastUpdatedAt, ttlMs}` plus `inputRequests` (`input_required`), `result` (`completed`), or `error` (`failed`: `code`, `message`, optional `data`). Timestamps are UTC ISO-8601 with milliseconds and a `Z` suffix.
