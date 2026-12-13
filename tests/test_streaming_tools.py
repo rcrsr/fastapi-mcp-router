@@ -3,7 +3,7 @@
 Covers AC-13, AC-15, AC-85, AC-91, EC-9, EC-10 (stateless mode).
 
 Generator tools return AsyncGenerator[dict, None]. In stateless mode the
-registry collects all yielded dicts into a single JSON-RPC response. Stateful
+router collects all yielded dicts into a single JSON-RPC response. Stateful
 POST collection is covered in test_stateful_post_generator.py.
 """
 
@@ -12,23 +12,15 @@ from collections.abc import AsyncGenerator
 
 import httpx2
 import pytest
-from fastapi import FastAPI
 
-from fastapi_mcp_router import MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router import MCPRouter
+from tests.conftest import mount_mcp
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
 _API_KEY_HEADERS = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
-
-
-def _make_stateless_app(registry: MCPToolRegistry) -> FastAPI:
-    """Create a minimal stateless FastAPI app with no auth."""
-    app = FastAPI()
-    router = create_mcp_router(registry)
-    app.include_router(router, prefix="/mcp")
-    return app
 
 
 # ---------------------------------------------------------------------------
@@ -40,16 +32,16 @@ def _make_stateless_app(registry: MCPToolRegistry) -> FastAPI:
 @pytest.mark.asyncio
 async def test_stateless_generator_tool_collects_all_dicts() -> None:
     """AC-13: Stateless POST tools/call returns all yielded dicts in a single response."""
-    registry = MCPToolRegistry()
+    mcp = MCPRouter()
 
-    @registry.tool()
+    @mcp.tool()
     async def multi_yield() -> AsyncGenerator[dict]:
         """Yield three result dicts."""
         yield {"step": 1, "value": "a"}
         yield {"step": 2, "value": "b"}
         yield {"step": 3, "value": "c"}
 
-    app = _make_stateless_app(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -85,15 +77,15 @@ async def test_stateless_generator_tool_collects_all_dicts() -> None:
 @pytest.mark.asyncio
 async def test_empty_generator_returns_empty_content() -> None:
     """AC-91: Generator that yields nothing produces content list with empty JSON array."""
-    registry = MCPToolRegistry()
+    mcp = MCPRouter()
 
-    @registry.tool()
+    @mcp.tool()
     async def empty_gen() -> AsyncGenerator[dict]:
         """Yield nothing."""
         return
         yield  # make it an async generator
 
-    app = _make_stateless_app(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -125,16 +117,16 @@ async def test_empty_generator_returns_empty_content() -> None:
 @pytest.mark.parametrize("yield_first", [True, False])
 async def test_generator_exception_produces_tool_error(yield_first: bool) -> None:
     """AC-15/AC-85/EC-10: Generator raising mid-stream or before its first yield produces isError: true."""
-    registry = MCPToolRegistry()
+    mcp = MCPRouter()
 
-    @registry.tool()
+    @mcp.tool()
     async def failing_gen() -> AsyncGenerator[dict]:
         """Raise mid-stream, or before yielding anything."""
         if yield_first:
             yield {"ok": True}
         raise ValueError("mid-stream failure")
 
-    app = _make_stateless_app(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -166,15 +158,15 @@ async def test_generator_exception_produces_tool_error(yield_first: bool) -> Non
 @pytest.mark.asyncio
 async def test_generator_non_dict_yield_produces_tool_error() -> None:
     """EC-9: Generator yielding a non-dict value produces isError: true."""
-    registry = MCPToolRegistry()
+    mcp = MCPRouter()
 
-    # The registry enforces non-dict yields at runtime during collection.
-    @registry.tool()
+    # The router enforces non-dict yields at runtime during collection.
+    @mcp.tool()
     async def bad_yield_gen() -> AsyncGenerator[dict]:  # type: ignore[return]
         """Yield a string instead of a dict."""
-        yield "not a dict"  # type: ignore[misc]
+        yield "not a dict"  # ty: ignore[invalid-yield]
 
-    app = _make_stateless_app(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(

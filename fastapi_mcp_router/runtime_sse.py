@@ -433,7 +433,7 @@ class _SseRuntime(_RuntimeBase):
         if self.session_store is not None:
             return await self._open_store_stream(self.session_store, request, api_key, bearer_token)
 
-        # _check_legacy_sse_options guarantees a session source: a store handled above, else callbacks.
+        # SessionConfig guarantees a session source on the GET route: a store was handled above, so callbacks are set.
         session_callbacks = cast(SessionCallbacks, self.session_callbacks)
 
         # API key connections are stateless - SSE only available for OAuth
@@ -562,7 +562,7 @@ class _SseRuntime(_RuntimeBase):
         refresh_failures = _StoreFailures()
 
         try:
-            while self.shutdown_event is None or not self.shutdown_event.is_set():
+            while not self.shutdown_event.is_set():
                 event, messages = await feed.next_tick(_SSE_POLL_SECONDS)
                 if event is None:
                     keepalive_ticks += 1
@@ -704,14 +704,14 @@ class _SseRuntime(_RuntimeBase):
         """Build the 401 answer for a session request whose auth validator set no identity.
 
         Returns:
-            401 JSONResponse, with a resource_metadata challenge when oauth_resource_metadata is configured.
+            401 JSONResponse, with a resource_metadata challenge when oauth is configured.
         """
         logger.warning("Cannot create session: neither oauth_client_id nor connection_id found in request.state")
         logger.warning(
             "Auth validator must set request.state.oauth_client_id (OAuth) or request.state.connection_id (API key)"
         )
         headers: dict[str, str] = {}
-        if self.oauth_resource_metadata is not None:
+        if self.oauth is not None:
             headers["WWW-Authenticate"] = self._bearer_challenge(scope=self.challenge_scope)
         return JSONResponse(
             status_code=401,
@@ -818,7 +818,7 @@ class _SseRuntime(_RuntimeBase):
         )
         try:
             keepalive_ticks = 0
-            while self.shutdown_event is None or not self.shutdown_event.is_set():
+            while not self.shutdown_event.is_set():
                 event = await feed.next_event(_SSE_POLL_SECONDS)
                 if event is not None:
                     yield f"id: {event[0]}\nevent: message\ndata: {json.dumps(event[1])}\n\n"
@@ -834,7 +834,7 @@ class _SseRuntime(_RuntimeBase):
                     keepalive_ticks = 0
 
             # Shutdown requested — notify client and close stream.
-            if self.shutdown_event is not None and self.shutdown_event.is_set():
+            if self.shutdown_event.is_set():
                 await feed.cancel_pending()
                 yield ": server-shutdown\n\n"
         except asyncio.CancelledError:

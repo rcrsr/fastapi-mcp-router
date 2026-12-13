@@ -342,7 +342,7 @@ class SamplingManager:
         if session_store is None:
             raise MCPError(
                 code=-32601,
-                message="Sampling requires stateful mode (session_store must not be None)",
+                message="Sampling requires stateful mode (pass sessions=SessionConfig(store=...))",
             )
         self._session_store = session_store
         self._sampling_enabled = sampling_enabled
@@ -645,7 +645,7 @@ class MCPLoggingHandler:
         if session_store is None:
             raise MCPError(
                 code=-32601,
-                message="Logging requires stateful mode (session_store must not be None)",
+                message="Logging requires stateful mode (pass sessions=SessionConfig(store=...))",
             )
         self._session_store = session_store
         self._levels: dict[str, str] = {}

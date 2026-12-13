@@ -8,8 +8,7 @@ import httpx2
 import pytest
 from fastapi import FastAPI, Request
 
-from fastapi_mcp_router import MCPRouter, SessionCallbacks, create_mcp_router
-from fastapi_mcp_router.registry import MCPToolRegistry
+from fastapi_mcp_router import AuthConfig, MCPRouter, SessionCallbacks, SessionConfig
 
 _ORIGIN = "https://app.example.com"
 _VALID_CREDENTIALS = {"X-API-Key": "valid-key"}
@@ -37,31 +36,18 @@ async def _validate_auth(request: Request, api_key: str | None, bearer_token: st
     return api_key == "valid-key"
 
 
-def _build_app(allowed_origins: object = None, *, use_class: bool = False) -> FastAPI:
+def _build_app(allowed_origins: object = None) -> FastAPI:
     """Mount an authenticated MCP router configured with ``allowed_origins``."""
     app = FastAPI()
     origins = cast(Sequence[str] | None, allowed_origins)
-    if use_class:
-        app.include_router(
-            MCPRouter(
-                auth_validator=_validate_auth,
-                session_callbacks=_stub_callbacks(),
-                legacy_sse=True,
-                allowed_origins=origins,
-            ),
-            prefix="/mcp",
-        )
-    else:
-        app.include_router(
-            create_mcp_router(
-                MCPToolRegistry(),
-                auth_validator=_validate_auth,
-                session_callbacks=_stub_callbacks(),
-                legacy_sse=True,
-                allowed_origins=origins,
-            ),
-            prefix="/mcp",
-        )
+    app.include_router(
+        MCPRouter(
+            auth=AuthConfig(validator=_validate_auth),
+            sessions=SessionConfig(callbacks=_stub_callbacks(), legacy_sse=True),
+            allowed_origins=origins,
+        ),
+        prefix="/mcp",
+    )
     return app
 
 
@@ -161,20 +147,6 @@ async def test_wildcard_disables_origin_check(verb: str, allowed: object, origin
 @pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("verb", ["POST", "GET", "DELETE"])
-async def test_mcp_router_forwards_allowed_origins(verb: str) -> None:
-    """MCPRouter passes allowed_origins on: a listed origin is allowed, others are not."""
-    app = _build_app([_ORIGIN], use_class=True)
-
-    allowed = await _send(app, verb, _VALID_CREDENTIALS, _ORIGIN)
-    denied = await _send(app, verb, _VALID_CREDENTIALS, "https://evil.example")
-
-    assert allowed.status_code == _ALLOWED_STATUS[verb]
-    assert denied.status_code == 403
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-@pytest.mark.parametrize("verb", ["POST", "GET", "DELETE"])
 @pytest.mark.parametrize("headers", [_VALID_CREDENTIALS, {}], ids=["with_credentials", "without_credentials"])
 async def test_foreign_origin_gets_json_rpc_forbidden(origin_app: FastAPI, verb: str, headers: dict[str, str]) -> None:
     """A foreign origin gets 403 with a JSON-RPC error, ahead of authentication."""
@@ -228,7 +200,6 @@ async def test_lookalike_or_malformed_origin_is_forbidden(origin_app: FastAPI, v
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("use_class", [False, True], ids=["create_mcp_router", "MCPRouter"])
 @pytest.mark.parametrize(
     "bad",
     [
@@ -258,10 +229,10 @@ async def test_lookalike_or_malformed_origin_is_forbidden(origin_app: FastAPI, v
         "empty_port",
     ],
 )
-def test_invalid_allowed_origins_raise_value_error(bad: object, use_class: bool) -> None:
-    """A misconfigured allowed_origins raises ValueError naming it, from both entry points."""
+def test_invalid_allowed_origins_raise_value_error(bad: object) -> None:
+    """A misconfigured allowed_origins raises ValueError naming it."""
     with pytest.raises(ValueError, match="allowed_origins") as exc_info:
-        _build_app(bad, use_class=use_class)
+        _build_app(bad)
 
     assert repr(bad) in str(exc_info.value)
 

@@ -20,7 +20,7 @@ import httpx2
 import pytest
 from fastapi import FastAPI
 
-from fastapi_mcp_router import MCPRouter
+from fastapi_mcp_router import MCPRouter, SessionConfig
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.redis_session_store import RedisSessionStore
 from fastapi_mcp_router.session_store import _QUEUE_MAX, _UNSET, Session, SubscriptionResult
@@ -1152,7 +1152,7 @@ async def test_initialize_redis_failure_response_hides_redis_host():
     with patch("fastapi_mcp_router.redis_session_store._aioredis_runtime", new=object()):
         store = RedisSessionStore(redis_client=redis_mock)
     app = FastAPI()
-    app.include_router(MCPRouter(session_store=store), prefix="/mcp")
+    app.include_router(MCPRouter(sessions=SessionConfig(store=store)), prefix="/mcp")
 
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post(

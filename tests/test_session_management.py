@@ -14,23 +14,19 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
-from fastapi_mcp_router import Icon, MCPToolRegistry, SessionCallbacks, create_mcp_router
+from fastapi_mcp_router import AuthConfig, Icon, MCPRouter, SessionCallbacks, SessionConfig
 from fastapi_mcp_router.types import McpSessionData
 
 # Test fixtures
 
 
-@pytest.fixture(name="registry")
-def registry_fixture() -> MCPToolRegistry:
-    """Create tool registry with test tool."""
-    registry = MCPToolRegistry()
+def _register_tools(mcp: MCPRouter) -> None:
+    """Register the test ping tool on mcp."""
 
-    @registry.tool()
+    @mcp.tool()
     async def ping() -> str:
         """Simple ping tool."""
         return "pong"
-
-    return registry
 
 
 @pytest.fixture(name="session_store")
@@ -70,7 +66,6 @@ def make_jsonrpc_request(
 
 @pytest.mark.integration
 def test_oauth_initialize_creates_session_and_returns_header(
-    registry: MCPToolRegistry,
     session_store: dict[str, McpSessionData],
     connection_id: UUID,
 ):
@@ -109,11 +104,11 @@ def test_oauth_initialize_creates_session_and_returns_header(
         response = await call_next(request)
         return response
 
-    mcp_router = create_mcp_router(
-        registry,
-        auth_validator=auth_validator,
-        session_callbacks=SessionCallbacks(getter, creator),
+    mcp_router = MCPRouter(
+        auth=AuthConfig(validator=auth_validator),
+        sessions=SessionConfig(callbacks=SessionCallbacks(getter, creator)),
     )
+    _register_tools(mcp_router)
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
 
@@ -150,20 +145,13 @@ def test_oauth_initialize_creates_session_and_returns_header(
 def test_oauth_session_callbacks_path_does_not_persist_negotiated_protocol_version(
     connection_id: UUID,
 ):
-    """Documents a known limitation: unlike session_store, the callback-based
-    session_callbacks path has no way to persist the protocol
+    """Documents a known limitation: unlike SessionConfig(store=...), the callback-based
+    SessionConfig(callbacks=...) path has no way to persist the protocol
     version negotiated at initialize (McpSessionData has no protocol_version
     field, and SessionCallbacks.creator is not passed one). A later request that omits
     the header re-negotiates from scratch and defaults to 2025-03-26, so
     icons gated on 2025-11-25 are omitted even though the session originally
     negotiated 2025-11-25. See _resolve_session's docstring in router.py."""
-    registry = MCPToolRegistry()
-
-    @registry.tool(icons=[Icon(src="https://example.com/icon.png")])
-    async def icon_tool() -> str:
-        """Tool with icon."""
-        return "ok"
-
     session_store: dict[str, McpSessionData] = {}
 
     async def getter(session_id: str) -> McpSessionData | None:
@@ -192,11 +180,16 @@ def test_oauth_session_callbacks_path_does_not_persist_negotiated_protocol_versi
             request.state.connection_id = connection_id
         return await call_next(request)
 
-    mcp_router = create_mcp_router(
-        registry,
-        auth_validator=auth_validator,
-        session_callbacks=SessionCallbacks(getter, creator),
+    mcp_router = MCPRouter(
+        auth=AuthConfig(validator=auth_validator),
+        sessions=SessionConfig(callbacks=SessionCallbacks(getter, creator)),
     )
+
+    @mcp_router.tool(icons=[Icon(src="https://example.com/icon.png")])
+    async def icon_tool() -> str:
+        """Tool with icon."""
+        return "ok"
+
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
 
@@ -220,7 +213,6 @@ def test_oauth_session_callbacks_path_does_not_persist_negotiated_protocol_versi
 
 @pytest.mark.integration
 def test_oauth_initialize_without_connection_id_returns_401(
-    registry: MCPToolRegistry,
     session_store: dict[str, McpSessionData],
 ):
     """Test OAuth initialize returns 401 when auth_validator doesn't set connection_id."""
@@ -246,11 +238,11 @@ def test_oauth_initialize_without_connection_id_returns_401(
         return bearer_token == "valid-token"
 
     app = FastAPI()
-    mcp_router = create_mcp_router(
-        registry,
-        auth_validator=auth_validator,
-        session_callbacks=SessionCallbacks(getter, creator),
+    mcp_router = MCPRouter(
+        auth=AuthConfig(validator=auth_validator),
+        sessions=SessionConfig(callbacks=SessionCallbacks(getter, creator)),
     )
+    _register_tools(mcp_router)
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
 
@@ -273,7 +265,7 @@ def test_oauth_initialize_without_connection_id_returns_401(
     assert "error" in data
     assert data["error"] == "unauthorized"
     assert "identity" in data["error_description"].lower()
-    # WWW-Authenticate is absent when oauth_resource_metadata is not configured
+    # WWW-Authenticate is absent when oauth is not configured
     assert "WWW-Authenticate" not in response.headers
 
 
@@ -283,7 +275,6 @@ def test_oauth_initialize_without_connection_id_returns_401(
     [("tools/call", {"name": "ping", "arguments": {}}), ("ping", None), ("tools/list", None)],
 )
 def test_oauth_request_without_session_id_returns_400(
-    registry: MCPToolRegistry,
     session_store: dict[str, McpSessionData],
     method: str,
     params: dict[str, object] | None,
@@ -311,11 +302,11 @@ def test_oauth_request_without_session_id_returns_400(
         return bearer_token == "valid-token"
 
     app = FastAPI()
-    mcp_router = create_mcp_router(
-        registry,
-        auth_validator=auth_validator,
-        session_callbacks=SessionCallbacks(getter, creator),
+    mcp_router = MCPRouter(
+        auth=AuthConfig(validator=auth_validator),
+        sessions=SessionConfig(callbacks=SessionCallbacks(getter, creator)),
     )
+    _register_tools(mcp_router)
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
 
@@ -346,7 +337,6 @@ def test_oauth_request_without_session_id_returns_400(
     ids=["tools-call", "ping", "tools-list"],
 )
 def test_oauth_request_with_valid_session_succeeds(
-    registry: MCPToolRegistry,
     session_store: dict[str, McpSessionData],
     connection_id: UUID,
     method: str,
@@ -392,11 +382,11 @@ def test_oauth_request_with_valid_session_succeeds(
         request.state.connection_id = connection_id
         return await call_next(request)
 
-    mcp_router = create_mcp_router(
-        registry,
-        auth_validator=auth_validator,
-        session_callbacks=SessionCallbacks(getter, creator),
+    mcp_router = MCPRouter(
+        auth=AuthConfig(validator=auth_validator),
+        sessions=SessionConfig(callbacks=SessionCallbacks(getter, creator)),
     )
+    _register_tools(mcp_router)
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
 
@@ -416,7 +406,6 @@ def test_oauth_request_with_valid_session_succeeds(
 
 @pytest.mark.integration
 def test_oauth_tools_call_with_expired_session_returns_404(
-    registry: MCPToolRegistry,
     session_store: dict[str, McpSessionData],
 ):
     """Test OAuth tools/call with expired/nonexistent session returns 404."""
@@ -442,11 +431,11 @@ def test_oauth_tools_call_with_expired_session_returns_404(
         return bearer_token == "valid-token"
 
     app = FastAPI()
-    mcp_router = create_mcp_router(
-        registry,
-        auth_validator=auth_validator,
-        session_callbacks=SessionCallbacks(getter, creator),
+    mcp_router = MCPRouter(
+        auth=AuthConfig(validator=auth_validator),
+        sessions=SessionConfig(callbacks=SessionCallbacks(getter, creator)),
     )
+    _register_tools(mcp_router)
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
 
@@ -474,7 +463,6 @@ def test_oauth_tools_call_with_expired_session_returns_404(
 
 @pytest.mark.integration
 def test_api_key_connections_bypass_session_validation(
-    registry: MCPToolRegistry,
     session_store: dict[str, McpSessionData],
 ):
     """Test API key connections remain stateless and don't require sessions."""
@@ -504,11 +492,11 @@ def test_api_key_connections_bypass_session_validation(
         return False
 
     app = FastAPI()
-    mcp_router = create_mcp_router(
-        registry,
-        auth_validator=auth_validator,
-        session_callbacks=SessionCallbacks(getter, creator),
+    mcp_router = MCPRouter(
+        auth=AuthConfig(validator=auth_validator),
+        sessions=SessionConfig(callbacks=SessionCallbacks(getter, creator)),
     )
+    _register_tools(mcp_router)
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
 
@@ -536,7 +524,6 @@ def test_api_key_connections_bypass_session_validation(
 
 @pytest.mark.integration
 def test_oauth_sse_without_connection_id_returns_401(
-    registry: MCPToolRegistry,
     session_store: dict[str, McpSessionData],
 ):
     """Test OAuth SSE (GET) returns 401 when auth_validator doesn't set connection_id."""
@@ -562,12 +549,11 @@ def test_oauth_sse_without_connection_id_returns_401(
         return bearer_token == "valid-token"
 
     app = FastAPI()
-    mcp_router = create_mcp_router(
-        registry,
-        auth_validator=auth_validator,
-        session_callbacks=SessionCallbacks(getter, creator),
-        legacy_sse=True,
+    mcp_router = MCPRouter(
+        auth=AuthConfig(validator=auth_validator),
+        sessions=SessionConfig(callbacks=SessionCallbacks(getter, creator), legacy_sse=True),
     )
+    _register_tools(mcp_router)
     app.include_router(mcp_router, prefix="/mcp")
     client = TestClient(app)
 
@@ -584,5 +570,5 @@ def test_oauth_sse_without_connection_id_returns_401(
     assert "error" in data
     assert data["error"] == "unauthorized"
     assert "identity" in data["error_description"].lower()
-    # WWW-Authenticate is absent when oauth_resource_metadata is not configured
+    # WWW-Authenticate is absent when oauth is not configured
     assert "WWW-Authenticate" not in response.headers

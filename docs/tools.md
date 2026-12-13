@@ -4,7 +4,7 @@ Read this page when you write a tool. A tool is an async function the model can 
 
 ## Registration
 
-Decorate any async function with `@mcp.tool()` or `@registry.tool()`. The decorator:
+Decorate any async function with `@mcp.tool()`. The decorator:
 
 1. Extracts the function name as the tool name (override with `name=`)
 2. Uses the docstring as the description (override with `description=`)
@@ -99,7 +99,7 @@ When `output_schema` is set, `tools/call` returns both `structuredContent` and b
 
 ## Dependency Injection
 
-The registry auto-injects several FastAPI and MCP types when they appear in a tool signature:
+The router auto-injects several FastAPI and MCP types when they appear in a tool signature:
 
 | Type | Source | Behavior |
 |------|--------|----------|

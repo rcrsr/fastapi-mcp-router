@@ -17,11 +17,10 @@ from uuid import uuid4
 
 import httpx2
 import pytest
-import pytest_asyncio
 from fastapi import FastAPI, HTTPException
 from opentelemetry import baggage, context, trace
 
-from fastapi_mcp_router import MCPToolRegistry, TelemetryConfig, ToolError, create_mcp_router
+from fastapi_mcp_router import AuthConfig, MCPRouter, TelemetryConfig, ToolError
 from fastapi_mcp_router.telemetry import log_tag, record_span_error, trace_context_from_meta
 
 # ---------------------------------------------------------------------------
@@ -189,21 +188,17 @@ def test_get_meter_returns_meter_when_otel_available() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest_asyncio.fixture(name="telemetry_registry")
-async def telemetry_registry_fixture() -> MCPToolRegistry:
-    """Create a registry with one echo tool for telemetry integration tests.
+def _register_echo(mcp: MCPRouter) -> None:
+    """Register one echo tool for telemetry integration tests.
 
-    Returns:
-        MCPToolRegistry with an 'echo' tool registered.
+    Args:
+        mcp: Router to register the 'echo' tool on.
     """
-    registry = MCPToolRegistry()
 
-    @registry.tool()
+    @mcp.tool()
     async def echo(message: str) -> str:
         """Echo the message back."""
         return message
-
-    return registry
 
 
 # ---------------------------------------------------------------------------
@@ -213,9 +208,7 @@ async def telemetry_registry_fixture() -> MCPToolRegistry:
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_tools_call_span_has_correct_attributes(
-    telemetry_registry: MCPToolRegistry,
-) -> None:
+async def test_tools_call_span_has_correct_attributes() -> None:
     """tools/call request sets four span attributes per OTel RPC semantic conventions.
 
     Covers AC-9: rpc.system.name=jsonrpc, rpc.method=tools/call,
@@ -227,7 +220,8 @@ async def test_tools_call_span_has_correct_attributes(
 
     with patch("fastapi_mcp_router.router.get_tracer", return_value=mock_tracer):
         fastapi_app = FastAPI()
-        mcp_router = create_mcp_router(telemetry_registry, telemetry=TelemetryConfig(enabled=True))
+        mcp_router = MCPRouter(telemetry=TelemetryConfig(enabled=True))
+        _register_echo(mcp_router)
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
         transport = httpx2.ASGITransport(app=fastapi_app)
@@ -250,16 +244,15 @@ async def test_tools_call_span_has_correct_attributes(
 @pytest.mark.asyncio
 @pytest.mark.integration
 @pytest.mark.parametrize("tool_name", ["no_such_tool\nforged", "x" * 500])
-async def test_tools_call_span_name_omits_unknown_tool_name(
-    telemetry_registry: MCPToolRegistry, tool_name: str
-) -> None:
+async def test_tools_call_span_name_omits_unknown_tool_name(tool_name: str) -> None:
     """An unregistered or oversized tool name never reaches the span name or attribute."""
     mock_tracer = _make_mock_tracer()
     mock_span = mock_tracer.start_as_current_span.return_value.__enter__.return_value
 
     with patch("fastapi_mcp_router.router.get_tracer", return_value=mock_tracer):
         fastapi_app = FastAPI()
-        mcp_router = create_mcp_router(telemetry_registry, telemetry=TelemetryConfig(enabled=True))
+        mcp_router = MCPRouter(telemetry=TelemetryConfig(enabled=True))
+        _register_echo(mcp_router)
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
         transport = httpx2.ASGITransport(app=fastapi_app)
@@ -281,9 +274,7 @@ async def test_tools_call_span_name_omits_unknown_tool_name(
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_telemetry_config_disabled_suppresses_spans(
-    telemetry_registry: MCPToolRegistry,
-) -> None:
+async def test_telemetry_config_disabled_suppresses_spans() -> None:
     """TelemetryConfig(enabled=False) means get_tracer returns None and no span is created.
 
     TelemetryConfig(enabled=False) suppresses all MCP spans even with
@@ -296,7 +287,8 @@ async def test_telemetry_config_disabled_suppresses_spans(
     with patch("fastapi_mcp_router.telemetry._otel_trace", mock_trace_module):
         fastapi_app = FastAPI()
         # TelemetryConfig(enabled=False) must prevent get_tracer from calling trace.get_tracer.
-        mcp_router = create_mcp_router(telemetry_registry, telemetry=TelemetryConfig(enabled=False))
+        mcp_router = MCPRouter(telemetry=TelemetryConfig(enabled=False))
+        _register_echo(mcp_router)
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
         transport = httpx2.ASGITransport(app=fastapi_app)
@@ -321,9 +313,7 @@ async def test_telemetry_config_disabled_suppresses_spans(
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_request_counter_incremented_with_rpc_method(
-    telemetry_registry: MCPToolRegistry,
-) -> None:
+async def test_request_counter_incremented_with_rpc_method() -> None:
     """Each JSON-RPC request increments mcp.server.request.count with rpc.method attribute.
 
     Covers AC-12: counter.add(1, {"rpc.method": method}) called for tools/call.
@@ -336,7 +326,8 @@ async def test_request_counter_incremented_with_rpc_method(
         patch("fastapi_mcp_router.router.get_meter", return_value=mock_meter),
     ):
         fastapi_app = FastAPI()
-        mcp_router = create_mcp_router(telemetry_registry, telemetry=TelemetryConfig(enabled=True))
+        mcp_router = MCPRouter(telemetry=TelemetryConfig(enabled=True))
+        _register_echo(mcp_router)
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
         transport = httpx2.ASGITransport(app=fastapi_app)
@@ -361,9 +352,7 @@ async def test_request_counter_incremented_with_rpc_method(
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_request_counter_incremented_for_initialize(
-    telemetry_registry: MCPToolRegistry,
-) -> None:
+async def test_request_counter_incremented_for_initialize() -> None:
     """initialize request increments mcp.server.request.count with rpc.method=initialize.
 
     Covers AC-12: counter incremented for every JSON-RPC method, not just tools/call.
@@ -376,7 +365,8 @@ async def test_request_counter_incremented_for_initialize(
         patch("fastapi_mcp_router.router.get_meter", return_value=mock_meter),
     ):
         fastapi_app = FastAPI()
-        mcp_router = create_mcp_router(telemetry_registry, telemetry=TelemetryConfig(enabled=True))
+        mcp_router = MCPRouter(telemetry=TelemetryConfig(enabled=True))
+        _register_echo(mcp_router)
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
         transport = httpx2.ASGITransport(app=fastapi_app)
@@ -403,9 +393,7 @@ async def test_request_counter_incremented_for_initialize(
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_request_counter_labels_unknown_method_as_unknown_on_legacy_path(
-    telemetry_registry: MCPToolRegistry,
-) -> None:
+async def test_request_counter_labels_unknown_method_as_unknown_on_legacy_path() -> None:
     """A client-supplied unhandled method is labelled "unknown" on the legacy path.
 
     Using the raw method string as the label would make metric cardinality unbounded.
@@ -418,7 +406,8 @@ async def test_request_counter_labels_unknown_method_as_unknown_on_legacy_path(
         patch("fastapi_mcp_router.router.get_meter", return_value=mock_meter),
     ):
         fastapi_app = FastAPI()
-        mcp_router = create_mcp_router(telemetry_registry, telemetry=TelemetryConfig(enabled=True))
+        mcp_router = MCPRouter(telemetry=TelemetryConfig(enabled=True))
+        _register_echo(mcp_router)
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
         transport = httpx2.ASGITransport(app=fastapi_app)
@@ -440,9 +429,7 @@ async def test_request_counter_labels_unknown_method_as_unknown_on_legacy_path(
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_span_creation_failure_does_not_break_request(
-    telemetry_registry: MCPToolRegistry,
-) -> None:
+async def test_span_creation_failure_does_not_break_request() -> None:
     """Span creation raising an exception still delivers a valid JSON-RPC response.
 
     Covers AC-22 and EC-4: OTel span creation failure does not prevent
@@ -453,7 +440,8 @@ async def test_span_creation_failure_does_not_break_request(
 
     with patch("fastapi_mcp_router.router.get_tracer", return_value=broken_tracer):
         fastapi_app = FastAPI()
-        mcp_router = create_mcp_router(telemetry_registry, telemetry=TelemetryConfig(enabled=True))
+        mcp_router = MCPRouter(telemetry=TelemetryConfig(enabled=True))
+        _register_echo(mcp_router)
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
         transport = httpx2.ASGITransport(app=fastapi_app)
@@ -474,7 +462,6 @@ async def test_span_creation_failure_does_not_break_request(
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_span_creation_failure_log_escapes_forged_line(
-    telemetry_registry: MCPToolRegistry,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A newline in the span creation error cannot forge a log line."""
@@ -486,7 +473,8 @@ async def test_span_creation_failure_log_escapes_forged_line(
         patch("fastapi_mcp_router.router.get_tracer", return_value=broken_tracer),
     ):
         fastapi_app = FastAPI()
-        mcp_router = create_mcp_router(telemetry_registry, telemetry=TelemetryConfig(enabled=True))
+        mcp_router = MCPRouter(telemetry=TelemetryConfig(enabled=True))
+        _register_echo(mcp_router)
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
         transport = httpx2.ASGITransport(app=fastapi_app)
@@ -509,9 +497,7 @@ async def test_span_creation_failure_log_escapes_forged_line(
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_tracer_receives_start_as_current_span_call_per_tools_call(
-    telemetry_registry: MCPToolRegistry,
-) -> None:
+async def test_tracer_receives_start_as_current_span_call_per_tools_call() -> None:
     """Tracer's start_as_current_span is invoked for each tools/call request.
 
     Covers AC-13: the router calls start_as_current_span, which inherits
@@ -522,7 +508,8 @@ async def test_tracer_receives_start_as_current_span_call_per_tools_call(
 
     with patch("fastapi_mcp_router.router.get_tracer", return_value=mock_tracer):
         fastapi_app = FastAPI()
-        mcp_router = create_mcp_router(telemetry_registry, telemetry=TelemetryConfig(enabled=True))
+        mcp_router = MCPRouter(telemetry=TelemetryConfig(enabled=True))
+        _register_echo(mcp_router)
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
         transport = httpx2.ASGITransport(app=fastapi_app)
@@ -548,9 +535,7 @@ async def test_tracer_receives_start_as_current_span_call_per_tools_call(
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_non_tools_call_methods_do_not_create_span(
-    telemetry_registry: MCPToolRegistry,
-) -> None:
+async def test_non_tools_call_methods_do_not_create_span() -> None:
     """initialize and tools/list do not invoke start_as_current_span.
 
     Covers AC-17: span creation is scoped to tools/call only; the tracer
@@ -561,7 +546,8 @@ async def test_non_tools_call_methods_do_not_create_span(
 
     with patch("fastapi_mcp_router.router.get_tracer", return_value=mock_tracer):
         fastapi_app = FastAPI()
-        mcp_router = create_mcp_router(telemetry_registry, telemetry=TelemetryConfig(enabled=True))
+        mcp_router = MCPRouter(telemetry=TelemetryConfig(enabled=True))
+        _register_echo(mcp_router)
         fastapi_app.include_router(mcp_router, prefix="/mcp")
 
         transport = httpx2.ASGITransport(app=fastapi_app)
@@ -709,14 +695,14 @@ async def _post_trace_probe(
     seen_baggage: list[object] | None = None,
 ) -> list[int]:
     """Call a tool that reports the current trace id and return the reported ids."""
-    registry = MCPToolRegistry()
 
-    @registry.tool()
-    async def probe() -> str:
-        """Return the current trace id."""
-        if seen_baggage is not None:
-            seen_baggage.append(baggage.get_baggage("user"))
-        return str(_current_trace_id())
+    def register_probe(mcp: MCPRouter) -> None:
+        @mcp.tool()
+        async def probe() -> str:
+            """Return the current trace id."""
+            if seen_baggage is not None:
+                seen_baggage.append(baggage.get_baggage("user"))
+            return str(_current_trace_id())
 
     params: dict = {"name": "probe", "arguments": {}}
     if meta is not None:
@@ -737,8 +723,10 @@ async def _post_trace_probe(
     if patcher:
         patcher.start()
     try:
+        mcp = MCPRouter(telemetry=telemetry)
+        register_probe(mcp)
         app = FastAPI()
-        app.include_router(create_mcp_router(registry, telemetry=telemetry), prefix="/mcp")
+        app.include_router(mcp, prefix="/mcp")
         transport = httpx2.ASGITransport(app=app)
         async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
             bodies = [body]
@@ -900,18 +888,22 @@ def test_log_tag_matches_documented_formula(value: str) -> None:
     assert log_tag(value) == hashlib.sha256(value.encode(errors="surrogatepass")).hexdigest()[:8]
 
 
-async def _post_tools_call_with_real_use_span(registry: MCPToolRegistry, tool_name: str, args: dict) -> tuple:
-    """Post a tools/call whose span is driven by the real OTel use_span; return (response, span)."""
+async def _post_tools_call_with_real_use_span(
+    register: Callable[[MCPRouter], None], tool_name: str, args: dict
+) -> tuple:
+    """Post a tools/call whose span is driven by the real OTel use_span; return (response, span).
+
+    The router is built inside the patched tracer, so ``register`` adds the tools to it.
+    """
     span = MagicMock(spec=trace.Span)
     tracer = MagicMock()
     tracer.start_as_current_span = MagicMock(side_effect=lambda name: trace.use_span(span, end_on_exit=True))
 
     with patch("fastapi_mcp_router.router.get_tracer", return_value=tracer):
+        mcp = MCPRouter(telemetry=TelemetryConfig(enabled=True))
+        register(mcp)
         fastapi_app = FastAPI()
-        fastapi_app.include_router(
-            create_mcp_router(registry, telemetry=TelemetryConfig(enabled=True)),
-            prefix="/mcp",
-        )
+        fastapi_app.include_router(mcp, prefix="/mcp")
         transport = httpx2.ASGITransport(app=fastapi_app)
         async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
             response = await client.post(
@@ -926,14 +918,14 @@ async def _post_tools_call_with_real_use_span(registry: MCPToolRegistry, tool_na
 @pytest.mark.integration
 async def test_tools_call_span_omits_exception_text_on_failure() -> None:
     """A failing tool marks the span ERROR without a description, event or exception text."""
-    registry = MCPToolRegistry()
 
-    @registry.tool()
-    async def boom() -> str:
-        """Raise an internal error."""
-        raise RuntimeError("secret-token-123")
+    def register(mcp: MCPRouter) -> None:
+        @mcp.tool()
+        async def boom() -> str:
+            """Raise an internal error."""
+            raise RuntimeError("secret-token-123")
 
-    response, span = await _post_tools_call_with_real_use_span(registry, "boom", {})
+    response, span = await _post_tools_call_with_real_use_span(register, "boom", {})
 
     assert response.status_code == 200
     assert response.json()["error"]["code"] == -32603
@@ -949,9 +941,9 @@ async def test_tools_call_span_omits_exception_text_on_failure() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_tools_call_span_records_no_error_on_success(telemetry_registry: MCPToolRegistry) -> None:
+async def test_tools_call_span_records_no_error_on_success() -> None:
     """A successful tool call sets no status and records no exception."""
-    response, span = await _post_tools_call_with_real_use_span(telemetry_registry, "echo", {"message": "hi"})
+    response, span = await _post_tools_call_with_real_use_span(_register_echo, "echo", {"message": "hi"})
 
     assert "result" in response.json()
     span.set_status.assert_not_called()
@@ -960,24 +952,20 @@ async def test_tools_call_span_records_no_error_on_success(telemetry_registry: M
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_tools_call_span_reports_type_error_for_bad_tool_filter_result(
-    telemetry_registry: MCPToolRegistry,
-) -> None:
+async def test_tools_call_span_reports_type_error_for_bad_tool_filter_result() -> None:
     """A tool_filter that returns a non-list marks the span ERROR with error.type TypeError."""
     span = MagicMock(spec=trace.Span)
     tracer = MagicMock()
     tracer.start_as_current_span = MagicMock(side_effect=lambda name: trace.use_span(span, end_on_exit=True))
 
     with patch("fastapi_mcp_router.router.get_tracer", return_value=tracer):
-        app = FastAPI()
-        app.include_router(
-            create_mcp_router(
-                telemetry_registry,
-                telemetry=TelemetryConfig(enabled=True),
-                tool_filter=lambda request: "echo",  # ty: ignore[invalid-argument-type]
-            ),
-            prefix="/mcp",
+        mcp = MCPRouter(
+            telemetry=TelemetryConfig(enabled=True),
+            tool_filter=lambda request: "echo",  # ty: ignore[invalid-argument-type]
         )
+        _register_echo(mcp)
+        app = FastAPI()
+        app.include_router(mcp, prefix="/mcp")
         transport = httpx2.ASGITransport(app=app)
         async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
             await client.post(
@@ -995,14 +983,14 @@ async def test_tools_call_span_reports_type_error_for_bad_tool_filter_result(
 @pytest.mark.integration
 async def test_tools_call_span_leaves_status_unset_for_tool_error() -> None:
     """A ToolError is an isError result, not a failed span: status stays unset."""
-    registry = MCPToolRegistry()
 
-    @registry.tool()
-    async def refuse() -> str:
-        """Raise a recoverable tool error."""
-        raise ToolError("nope")
+    def register(mcp: MCPRouter) -> None:
+        @mcp.tool()
+        async def refuse() -> str:
+            """Raise a recoverable tool error."""
+            raise ToolError("nope")
 
-    response, span = await _post_tools_call_with_real_use_span(registry, "refuse", {})
+    response, span = await _post_tools_call_with_real_use_span(register, "refuse", {})
 
     assert response.json()["result"]["isError"] is True
     span.set_status.assert_not_called()
@@ -1013,13 +1001,6 @@ async def test_tools_call_span_leaves_status_unset_for_tool_error() -> None:
 @pytest.mark.integration
 async def test_tools_call_span_marks_error_on_stateless_failure() -> None:
     """A 2026-07-28 tool failure marks the span ERROR with the wrapped error class name."""
-    registry = MCPToolRegistry()
-
-    @registry.tool()
-    async def boom() -> str:
-        """Raise an internal error."""
-        raise RuntimeError("secret-token-123")
-
     span = MagicMock(spec=trace.Span)
     tracer = MagicMock()
     tracer.start_as_current_span = MagicMock(side_effect=lambda name: trace.use_span(span, end_on_exit=True))
@@ -1036,8 +1017,15 @@ async def test_tools_call_span_marks_error_on_stateless_failure() -> None:
     }
 
     with patch("fastapi_mcp_router.router.get_tracer", return_value=tracer):
+        mcp = MCPRouter(telemetry=TelemetryConfig(enabled=True))
+
+        @mcp.tool()
+        async def boom() -> str:
+            """Raise an internal error."""
+            raise RuntimeError("secret-token-123")
+
         app = FastAPI()
-        app.include_router(create_mcp_router(registry, telemetry=TelemetryConfig(enabled=True)), prefix="/mcp")
+        app.include_router(mcp, prefix="/mcp")
         transport = httpx2.ASGITransport(app=app)
         async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
             await client.post("/mcp", json=body, headers=headers)
@@ -1079,12 +1067,6 @@ async def _post_scoped_tools_call(
     Returns:
         The response, the span mock, and the tracer mock.
     """
-    registry = MCPToolRegistry()
-
-    @registry.tool(scopes=["s"])
-    async def scoped() -> str:
-        """Scoped tool."""
-        return "ok"
 
     async def validator(request: object, api_key: str | None, bearer_token: str | None) -> bool:
         return True
@@ -1101,17 +1083,22 @@ async def _post_scoped_tools_call(
     if tool_filter is not None:
         options["tool_filter"] = tool_filter
     with patch("fastapi_mcp_router.router.get_tracer", return_value=tracer):
-        app = FastAPI()
-        app.include_router(
-            create_mcp_router(
-                registry,
-                auth_validator=validator,
-                granted_scopes=reader if reader is not None else (lambda ctx: granted or []),
-                telemetry=TelemetryConfig(enabled=True),
-                **options,
+        mcp = MCPRouter(
+            auth=AuthConfig(
+                validator=validator,
+                granted_scopes=reader if reader is not None else (lambda ctx: granted or []),  # ty: ignore[invalid-argument-type]
             ),
-            prefix="/mcp",
+            telemetry=TelemetryConfig(enabled=True),
+            **options,
         )
+
+        @mcp.tool(scopes=["s"])
+        async def scoped() -> str:
+            """Scoped tool."""
+            return "ok"
+
+        app = FastAPI()
+        app.include_router(mcp, prefix="/mcp")
         transport = httpx2.ASGITransport(app=app)
         async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
             response = await client.post("/mcp", json=body, headers=headers)

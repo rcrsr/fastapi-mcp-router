@@ -1,5 +1,5 @@
 """
-Docstring presence checks for public symbols added by the 0.4.0 spec-compliance work.
+Docstring presence checks for the public spec-compliance symbols.
 
 These are cheap containment checks (non-empty `__doc__`), not content assertions;
 asserting on docstring text would make this test brittle against copy edits.

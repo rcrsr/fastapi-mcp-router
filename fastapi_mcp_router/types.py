@@ -33,7 +33,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Seque
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TypedDict
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
 from fastapi import Request
@@ -723,17 +723,6 @@ _MIN_REQUEST_STATE_SECRET_BYTES = 32
 _DEFAULT_REQUEST_STATE_TTL_SECONDS = 300
 
 
-class _DefaultListenCap(int):
-    """An int marking the listen-stream cap as left at its default.
-
-    It behaves as a plain int; only its type tells ``StatelessConfig`` the caller did not set the cap.
-    ``dataclasses.replace`` copies the same object, so a copied default config stays default.
-    """
-
-
-_DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER = _DefaultListenCap(10)
-
-
 @dataclass(frozen=True, kw_only=True)
 class StatelessConfig:
     """Settings for stateless (2026-07-28) request handling.
@@ -750,30 +739,14 @@ class StatelessConfig:
         request_state_ttl_seconds: Seconds a requestState token stays valid
             (default 300). Tokens are signed, not encrypted, and not single-use,
             so a token can be replayed until it expires.
-        max_listen_streams_per_caller: Maximum concurrently open
-            subscriptions/listen streams and legacy GET streams (store-backed
-            and callback-mode) per caller, counted together (default 10); None
-            means unlimited. Anonymous callers share one count. Over the limit
-            a listen request fails with -32000 at HTTP 429 and a legacy GET
-            returns 429 too_many_streams. The count is per process
-            (per worker), not shared across workers. Setting it explicitly (any
-            value, including the default or None) without a session_store or
-            session_callbacks makes create_mcp_router raise ValueError.
 
     Raises:
         ValueError: If the secret is not str, bytes, bytearray, or None, or is
-            shorter than 32 bytes; the TTL is not an int greater than 0; or the
-            stream cap is not a positive int or None.
+            shorter than 32 bytes; or the TTL is not an int greater than 0.
     """
 
     request_state_secret: str | bytes | bytearray | None = field(default=None, repr=False, compare=False)
     request_state_ttl_seconds: int = _DEFAULT_REQUEST_STATE_TTL_SECONDS
-    max_listen_streams_per_caller: int | None = _DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER
-
-    @property
-    def _max_listen_streams_explicit(self) -> bool:
-        """Whether the caller set the stream cap, as opposed to leaving the default (10)."""
-        return type(self.max_listen_streams_per_caller) is not _DefaultListenCap
 
     def __post_init__(self) -> None:
         """Validate and normalize fields, raising ValueError on bad configuration."""
@@ -792,9 +765,6 @@ class StatelessConfig:
             raise ValueError("StatelessConfig.request_state_ttl_seconds must be an int.")
         if ttl <= 0:
             raise ValueError("StatelessConfig.request_state_ttl_seconds must be greater than 0.")
-        cap = self.max_listen_streams_per_caller
-        if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0):
-            raise ValueError("StatelessConfig.max_listen_streams_per_caller must be a positive int or None.")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -941,3 +911,184 @@ def _scope_tokens(value: object, *, what: str) -> tuple[str, ...]:
         if not item or not all(_is_scope_char(char) for char in item):
             raise ValueError(f"{what} has an invalid scope token: {item!r}")
     return tuple(dict.fromkeys(items))
+
+
+_PRM_WELL_KNOWN = "/.well-known/oauth-protected-resource"
+
+
+def _is_valid_base_url(value: str) -> bool:
+    """Return whether ``value`` is an absolute http(s) URL with a host and no unsafe characters.
+
+    Args:
+        value: Configured base_url.
+
+    Returns:
+        False for a non-http(s) or scheme-less value, a missing host, or any whitespace,
+        quote, or control character; True otherwise.
+    """
+    if any(char.isspace() or char in "\"'" or not char.isprintable() for char in value):
+        return False
+    try:
+        parts = urlsplit(value)
+        if parts.query or parts.fragment or "?" in value or "#" in value or "@" in parts.netloc:
+            return False
+        return parts.scheme in ("http", "https") and bool(parts.hostname)
+    except ValueError:
+        return False
+
+
+def _resource_metadata_path(resource: object) -> str:
+    """Return the well-known PRM path for ``resource``, with the resource path inserted.
+
+    Args:
+        resource: The protected resource URL.
+
+    Returns:
+        ``/.well-known/oauth-protected-resource`` followed by the resource URL path, or the
+        bare suffix when that path is empty or ``/``.
+
+    Raises:
+        ValueError: If ``resource`` is not a str holding an absolute http(s) URL with a host
+            and no userinfo, query, fragment, dot-segment, empty path segment, whitespace, quote,
+            backslash, ``{``, ``}``, ``%``, non-ASCII character, or unparsable port.
+    """
+    message = (
+        "OAuthConfig.resource must be an absolute http(s) URL with a host, no userinfo, query, "
+        "fragment, dot or empty path segments, whitespace, quotes, backslash, braces, percent-encoding "
+        f"or non-ASCII characters, got {resource!r}."
+    )
+    if not isinstance(resource, str):
+        raise ValueError(message)
+    if any(char.isspace() or char in "\"'\\{}%" or not char.isascii() or not char.isprintable() for char in resource):
+        raise ValueError(message)
+    try:
+        parts = urlsplit(resource)
+        _ = parts.port
+    except ValueError as e:
+        raise ValueError(message) from e
+    if (
+        parts.scheme not in ("http", "https")
+        or not parts.hostname
+        or parts.query
+        or parts.fragment
+        or "?" in resource
+        or "#" in resource
+        or "@" in parts.netloc
+    ):
+        raise ValueError(message)
+    path = parts.path
+    segments = path.split("/")[1:]
+    if any(segment in (".", "..") for segment in segments) or "" in segments[:-1]:
+        raise ValueError(message)
+    return _PRM_WELL_KNOWN if path in ("", "/") else _PRM_WELL_KNOWN + path
+
+
+def _check_validator_shape(validator: object, *, label: str) -> None:
+    """Raise ValueError unless ``validator`` can be awaited with ``(request, api_key, bearer_token)``.
+
+    Nested ``functools.partial`` wrappers are unwrapped first. A callable object passes when its
+    ``__call__`` is ``async def``. Sync functions, async generators, and sync wrappers that return
+    awaitables are rejected. Callables without an inspectable signature skip only the arity check.
+
+    Args:
+        validator: The candidate validator.
+        label: Name of the validated setting, used in error messages.
+
+    Raises:
+        ValueError: When the value is not callable, is not an ``async def``, or cannot be called
+            positionally with three arguments.
+    """
+    if not callable(validator):
+        raise ValueError(f"{label} must be an async callable, got {type(validator).__name__}.")
+    name = _callable_label(validator)
+    if not _is_async_callable(validator):
+        raise ValueError(f"{label} must be an `async def` (request, api_key, bearer_token) callable, got {name}.")
+    try:
+        signature = inspect.signature(validator)
+    except (TypeError, ValueError):
+        return
+    try:
+        signature.bind(None, None, None)
+    except TypeError as e:
+        raise ValueError(
+            f"{label} is called with (request, api_key, bearer_token) but {name} "
+            f"cannot accept three positional arguments: {e}"
+        ) from e
+
+
+@dataclass(frozen=True, kw_only=True)
+class AuthConfig:
+    """Authentication settings.
+
+    Attributes:
+        validator: ``async def`` callable ``(request, api_key, bearer_token)`` that verifies credentials.
+        granted_scopes: Synchronous reader of the scopes granted to the caller, given
+            ``request.state.auth_context``; None disables scope enforcement.
+
+    Raises:
+        ValueError: If validator is not an ``async def`` callable that accepts three positional
+            arguments, or granted_scopes is not a synchronous callable.
+    """
+
+    validator: AuthValidator
+    granted_scopes: ScopeReader | None = None
+
+    def __post_init__(self) -> None:
+        """Validate fields, raising ValueError on bad configuration."""
+        _check_validator_shape(self.validator, label="AuthConfig.validator")
+        reader = self.granted_scopes
+        if reader is not None:
+            if not callable(reader):
+                raise ValueError("AuthConfig.granted_scopes must be callable.")
+            if _is_async_callable(reader):
+                raise ValueError("AuthConfig.granted_scopes must be a synchronous callable, not an async def.")
+
+
+@dataclass(frozen=True, kw_only=True)
+class OAuthConfig:
+    """OAuth protected-resource metadata (RFC 9728) and the 401 challenge URL.
+
+    Attributes:
+        base_url: Public origin of this server. The ``resource_metadata`` URL in the 401 challenge is
+            ``base_url`` plus the well-known path with the resource path inserted; the Host header is
+            never used.
+        resource: Protected resource identifier URL.
+        authorization_servers: Authorization server issuer URLs; normalized to a tuple.
+        scopes_supported: Scope tokens advertised in the metadata and the challenge; normalized to a
+            de-duplicated tuple. Empty means no ``scope`` in the challenge.
+
+    Raises:
+        ValueError: If base_url or resource is not a valid absolute http(s) URL, authorization_servers
+            is not a non-empty sequence of non-empty strings, or scopes_supported holds an invalid token.
+    """
+
+    base_url: str
+    resource: str
+    authorization_servers: Sequence[str]
+    scopes_supported: Sequence[str] = ()
+
+    def __post_init__(self) -> None:
+        """Validate and normalize fields, raising ValueError on bad configuration."""
+        base_url = self.base_url
+        if not isinstance(base_url, str) or not _is_valid_base_url(base_url):
+            raise ValueError(
+                "OAuthConfig.base_url must be an absolute http(s) URL with a host and no whitespace, quotes, "
+                f"control characters, userinfo, query or fragment, got {base_url!r}."
+            )
+        _resource_metadata_path(self.resource)
+        servers = self.authorization_servers
+        if (
+            isinstance(servers, str | bytes)
+            or not isinstance(servers, Sequence)
+            or not servers
+            or not all(isinstance(server, str) and server for server in servers)
+        ):
+            raise ValueError(
+                f"OAuthConfig.authorization_servers must be a non-empty sequence of non-empty strings, got {servers!r}."
+            )
+        object.__setattr__(self, "authorization_servers", tuple(servers))
+        scopes = self.scopes_supported
+        if isinstance(scopes, Sequence) and not isinstance(scopes, str | bytes) and not scopes:
+            object.__setattr__(self, "scopes_supported", ())
+        else:
+            object.__setattr__(self, "scopes_supported", _scope_tokens(scopes, what="OAuthConfig.scopes_supported"))

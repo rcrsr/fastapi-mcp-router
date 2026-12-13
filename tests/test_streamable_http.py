@@ -1,13 +1,13 @@
 """Integration tests for Streamable HTTP (POST endpoint SSE responses).
 
 Tests the POST /mcp endpoint's ability to return StreamingResponse when the
-client sends Accept: text/event-stream and a session_store is configured.
+client sends Accept: text/event-stream and sessions are configured.
 
 Covers:
 - POST with Accept: text/event-stream + method=initialize returns
   StreamingResponse with Content-Type: text/event-stream and Mcp-Session-Id header.
 - POST with Accept: application/json returns JSONResponse (existing behavior).
-- Initialize stores clientInfo and capabilities from params; session_store.get() reflects them.
+- Initialize stores clientInfo and capabilities from params; the session store reflects them.
 - legacy_sse=False (default) omits GET endpoint; GET returns 405.
 - legacy_sse=True serves both GET SSE and POST Streamable HTTP simultaneously.
 
@@ -28,19 +28,20 @@ from fastapi import FastAPI, Request
 from starlette.requests import ClientDisconnect
 
 from fastapi_mcp_router import (
+    AuthConfig,
     InMemorySessionStore,
     MCPError,
-    MCPToolRegistry,
+    MCPRouter,
     ProgressCallback,
     SessionCallbacks,
+    SessionConfig,
     ToolContext,
-    create_mcp_router,
     runtime_methods,
     runtime_stateless,
     runtime_tasks,
 )
 from fastapi_mcp_router import streams as streams_module
-from tests.conftest import SseCapture, bearer_identity
+from tests.conftest import SseCapture, accept_any_credential, accept_test_key, asgi_client, bearer_identity, mount_mcp
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -48,24 +49,16 @@ from tests.conftest import SseCapture, bearer_identity
 
 
 def _build_stateful_app(store: InMemorySessionStore) -> FastAPI:
-    """Create a FastAPI app configured with the given session_store.
+    """Create a FastAPI app configured with the given SessionConfig.store.
 
     Args:
-        store: InMemorySessionStore instance to pass to create_mcp_router.
+        store: InMemorySessionStore instance to pass to the session config.
 
     Returns:
-        FastAPI app with POST /mcp endpoint and session_store enabled.
+        FastAPI app with POST /mcp endpoint and sessions enabled.
     """
-    registry = MCPToolRegistry()
 
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        """Accept any request with X-API-Key or Bearer token."""
-        return api_key is not None or bearer_token is not None
-
-    router = create_mcp_router(registry, session_store=store, auth_validator=auth_validator)
-    app = FastAPI()
-    app.include_router(router, prefix="/mcp")
-    return app
+    return mount_mcp(MCPRouter(auth=AuthConfig(validator=accept_any_credential), sessions=SessionConfig(store=store)))
 
 
 async def _post_initialize(
@@ -267,11 +260,9 @@ def _build_legacy_sse_app() -> FastAPI:
             request.state.oauth_client_id, request.state.connection_id = bearer_identity(auth_header)
         return await call_next(request)
 
-    mcp_router = create_mcp_router(
-        MCPToolRegistry(),
-        auth_validator=auth_validator,
-        session_callbacks=SessionCallbacks(getter, creator),
-        legacy_sse=True,
+    mcp_router = MCPRouter(
+        auth=AuthConfig(validator=auth_validator),
+        sessions=SessionConfig(callbacks=SessionCallbacks(getter, creator), legacy_sse=True),
     )
     fastapi_app.include_router(mcp_router, prefix="/mcp")
     return fastapi_app
@@ -362,20 +353,19 @@ async def test_legacy_sse_true_serves_both_get_and_post() -> None:
 
 
 # ---------------------------------------------------------------------------
-# POST with Accept: text/event-stream but session_store=None
+# POST with Accept: text/event-stream but no SessionConfig.store
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_post_sse_accept_stateless_returns_json_response() -> None:
-    """POST Accept: text/event-stream with session_store=None returns JSONResponse.
+    """POST Accept: text/event-stream without SessionConfig.store returns JSONResponse.
 
-    When no session_store is configured, the router cannot create sessions.
+    When no SessionConfig.store is configured, the router cannot create sessions.
     SSE requests fall through to JSONResponse (fallback behavior).
     """
-    registry = MCPToolRegistry()
-    router = create_mcp_router(registry)
+    router = MCPRouter()
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
 
@@ -402,7 +392,7 @@ async def test_post_sse_accept_stateless_returns_json_response() -> None:
         f"Expected application/json fallback for stateless SSE request, got: {content_type!r}"
     )
     assert "text/event-stream" not in content_type, (
-        f"Did not expect text/event-stream when session_store=None, got: {content_type!r}"
+        f"Did not expect text/event-stream without SessionConfig.store, got: {content_type!r}"
     )
     data = response.json()
     assert data.get("jsonrpc") == "2.0"
@@ -522,9 +512,15 @@ async def test_mcp_2025_06_18_full_lifecycle_initialize_sse_then_tools_call() ->
 
     This test verifies the full Streamable HTTP round-trip.
     """
-    registry = MCPToolRegistry()
+    store = InMemorySessionStore()
 
-    @registry.tool()
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        """Accept any request with X-API-Key header."""
+        return api_key is not None
+
+    router = MCPRouter(auth=AuthConfig(validator=auth_validator), sessions=SessionConfig(store=store))
+
+    @router.tool()
     async def greet(name: str) -> str:
         """Return a greeting for the given name.
 
@@ -536,13 +532,6 @@ async def test_mcp_2025_06_18_full_lifecycle_initialize_sse_then_tools_call() ->
         """
         return f"Hello, {name}!"
 
-    store = InMemorySessionStore()
-
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        """Accept any request with X-API-Key header."""
-        return api_key is not None
-
-    router = create_mcp_router(registry, session_store=store, auth_validator=auth_validator)
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
 
@@ -728,24 +717,16 @@ def _call_body(name: str, request_id: int = 7, meta: dict[str, object] | None = 
     return {"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": params}
 
 
-def _stream_app(registry: MCPToolRegistry, store: InMemorySessionStore, sampling: bool = True) -> FastAPI:
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        return api_key == "test-key"
-
-    router = create_mcp_router(
-        registry,
-        session_store=store,
-        sampling_enabled=sampling,
-        auth_validator=auth_validator,
+def _make_stream_router(store: InMemorySessionStore) -> MCPRouter:
+    return MCPRouter(
+        auth=AuthConfig(validator=accept_test_key),
+        sessions=SessionConfig(store=store, sampling_enabled=True),
     )
-    app = FastAPI()
-    app.include_router(router, prefix="/mcp")
-    return app
 
 
 async def _initialize(app: FastAPI, capabilities: dict[str, object] | None = None) -> str:
     """Initialize a session over JSON and return its session ID."""
-    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+    async with asgi_client(app) as client:
         response = await client.post(
             "/mcp",
             headers=_AUTH_HEADERS,
@@ -760,16 +741,17 @@ async def _initialize(app: FastAPI, capabilities: dict[str, object] | None = Non
 
 
 async def _post_json(app: FastAPI, session_id: str, body: dict[str, object]) -> httpx2.Response:
-    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+    async with asgi_client(app) as client:
         return await client.post("/mcp", headers={**_AUTH_HEADERS, "Mcp-Session-Id": session_id}, json=body)
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_sse_tools_call_streams_progress_and_log_before_result() -> None:
-    registry = MCPToolRegistry()
+    store = InMemorySessionStore()
+    mcp = _make_stream_router(store)
 
-    @registry.tool()
+    @mcp.tool()
     async def work(ctx: ToolContext) -> str:
         """Report progress and log."""
         await ctx.report_progress(1, 3, "one")
@@ -778,8 +760,7 @@ async def test_sse_tools_call_streams_progress_and_log_before_result() -> None:
         await ctx.report_progress(3, 3, "three")
         return "done"
 
-    store = InMemorySessionStore()
-    app = _stream_app(registry, store)
+    app = mount_mcp(mcp)
     sid = await _initialize(app)
 
     call = _start_call(app, sid, _call_body("work", meta={"progressToken": 42}))
@@ -802,17 +783,17 @@ async def test_sse_tools_call_streams_progress_and_log_before_result() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_sse_tools_call_streams_injected_progress_callback_frames() -> None:
-    registry = MCPToolRegistry()
+    store = InMemorySessionStore()
+    mcp = _make_stream_router(store)
 
-    @registry.tool()
+    @mcp.tool()
     async def work(progress: ProgressCallback) -> str:
         """Report progress via the injected callback."""
         await progress(1, 2, "a")
         await progress(2, 2, "b")
         return "done"
 
-    store = InMemorySessionStore()
-    app = _stream_app(registry, store)
+    app = mount_mcp(mcp)
     sid = await _initialize(app)
 
     call = _start_call(app, sid, _call_body("work", meta={"progressToken": "tok"}))
@@ -827,16 +808,16 @@ async def test_sse_tools_call_streams_injected_progress_callback_frames() -> Non
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_sse_tools_call_sampling_round_trip_while_call_open() -> None:
-    registry = MCPToolRegistry()
+    store = InMemorySessionStore()
+    mcp = _make_stream_router(store)
 
-    @registry.tool()
+    @mcp.tool()
     async def ask(ctx: ToolContext) -> str:
         """Ask the client LLM."""
         reply = await ctx.sample([{"role": "user", "content": {"type": "text", "text": "hi"}}], max_tokens=10)
         return reply["content"]["text"]
 
-    store = InMemorySessionStore()
-    app = _stream_app(registry, store)
+    app = mount_mcp(mcp)
     sid = await _initialize(app, {"sampling": {}})
 
     call = _start_call(app, sid, _call_body("ask"))
@@ -883,16 +864,16 @@ async def test_sse_tools_call_elicitation_round_trip_forwards_schema_unchanged()
         },
         "required": ["color"],
     }
-    registry = MCPToolRegistry()
+    store = InMemorySessionStore()
+    mcp = _make_stream_router(store)
 
-    @registry.tool()
+    @mcp.tool()
     async def pick(ctx: ToolContext) -> str:
         """Elicit a colour."""
         answer = await ctx.elicit("Pick one", schema)
         return f"{answer['action']}:{answer['content']['color']}"
 
-    store = InMemorySessionStore()
-    app = _stream_app(registry, store)
+    app = mount_mcp(mcp)
     sid = await _initialize(app, {"elicitation": {}})
 
     call = _start_call(app, sid, _call_body("pick"))
@@ -915,16 +896,16 @@ async def test_sse_tools_call_elicitation_round_trip_forwards_schema_unchanged()
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_json_mode_progress_still_uses_session_queue() -> None:
-    registry = MCPToolRegistry()
+    store = InMemorySessionStore()
+    mcp = _make_stream_router(store)
 
-    @registry.tool()
+    @mcp.tool()
     async def work(ctx: ToolContext) -> str:
         """Report progress."""
         await ctx.report_progress(1, 2, "half")
         return "done"
 
-    store = InMemorySessionStore()
-    app = _stream_app(registry, store)
+    app = mount_mcp(mcp)
     sid = await _initialize(app)
 
     response = await _post_json(app, sid, _call_body("work", meta={"progressToken": "tok"}))
@@ -938,15 +919,15 @@ async def test_json_mode_progress_still_uses_session_queue() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_mcp_error_from_tool_matches_between_sse_and_json_paths() -> None:
-    registry = MCPToolRegistry()
+    store = InMemorySessionStore()
+    mcp = _make_stream_router(store)
 
-    @registry.tool()
+    @mcp.tool()
     async def boom() -> str:
         """Raise a protocol error."""
         raise MCPError(code=-32602, message="bad thing", data={"field": "x"})
 
-    store = InMemorySessionStore()
-    app = _stream_app(registry, store)
+    app = mount_mcp(mcp)
     sid = await _initialize(app)
 
     call = _start_call(app, sid, _call_body("boom"))
@@ -961,16 +942,16 @@ async def test_mcp_error_from_tool_matches_between_sse_and_json_paths() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_client_error_reply_makes_sample_raise_with_client_code() -> None:
-    registry = MCPToolRegistry()
+    store = InMemorySessionStore()
+    mcp = _make_stream_router(store)
 
-    @registry.tool()
+    @mcp.tool()
     async def ask(ctx: ToolContext) -> str:
         """Ask the client LLM and surface a protocol failure."""
         await ctx.sample([{"role": "user", "content": {"type": "text", "text": "hi"}}], max_tokens=10)
         return "unreachable"
 
-    store = InMemorySessionStore()
-    app = _stream_app(registry, store)
+    app = mount_mcp(mcp)
     sid = await _initialize(app, {"sampling": {}})
 
     call = _start_call(app, sid, _call_body("ask"))
@@ -989,16 +970,16 @@ async def test_client_error_reply_makes_sample_raise_with_client_code() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_sample_without_client_sampling_capability_returns_32601() -> None:
-    registry = MCPToolRegistry()
+    store = InMemorySessionStore()
+    mcp = _make_stream_router(store)
 
-    @registry.tool()
+    @mcp.tool()
     async def ask(ctx: ToolContext) -> str:
         """Ask the client LLM."""
         await ctx.sample([], max_tokens=10)
         return "unreachable"
 
-    store = InMemorySessionStore()
-    app = _stream_app(registry, store)
+    app = mount_mcp(mcp)
     sid = await _initialize(app, {})
 
     call = _start_call(app, sid, _call_body("ask"))
@@ -1011,23 +992,21 @@ async def test_sample_without_client_sampling_capability_returns_32601() -> None
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_stateless_context_log_is_noop_and_elicit_returns_32601() -> None:
-    registry = MCPToolRegistry()
+    mcp = MCPRouter()
 
-    @registry.tool()
+    @mcp.tool()
     async def logs(ctx: ToolContext) -> str:
         """Log without a session."""
         await ctx.log("info", "ignored")
         return "ok"
 
-    @registry.tool()
+    @mcp.tool()
     async def asks(ctx: ToolContext) -> str:
         """Elicit without a session."""
         await ctx.elicit("name?", {"type": "object"})
         return "unreachable"
 
-    app = FastAPI()
-    app.include_router(create_mcp_router(registry), prefix="/mcp")
-    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+    async with asgi_client(mount_mcp(mcp)) as client:
         logged = await client.post("/mcp", headers=_SSE_HEADERS, json=_call_body("logs"))
         elicited = await client.post("/mcp", headers=_SSE_HEADERS, json=_call_body("asks"))
 
@@ -1056,9 +1035,10 @@ async def test_disconnect_closes_stream_and_routes_late_log_to_session_queue(
 ) -> None:
     gate = asyncio.Event()
     reached_end = asyncio.Event()
-    registry = MCPToolRegistry()
+    store = InMemorySessionStore()
+    mcp = _make_stream_router(store)
 
-    @registry.tool()
+    @mcp.tool()
     async def slow(ctx: ToolContext) -> str:
         """Wait for a gate, log, then finish."""
         await gate.wait()
@@ -1066,8 +1046,7 @@ async def test_disconnect_closes_stream_and_routes_late_log_to_session_queue(
         reached_end.set()
         return "done"
 
-    store = InMemorySessionStore()
-    app = _stream_app(registry, store)
+    app = mount_mcp(mcp)
     sid = await _initialize(app)
 
     with caplog.at_level("WARNING", logger="fastapi_mcp_router.router"):
@@ -1093,15 +1072,6 @@ async def test_disconnect_with_blocked_send_moves_all_queued_logs_to_session_que
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     emitted = asyncio.Event()
-    registry = MCPToolRegistry()
-
-    @registry.tool()
-    async def chatty(ctx: ToolContext) -> str:
-        """Emit three logs."""
-        for index in range(3):
-            await ctx.log("info", f"msg-{index}")
-        emitted.set()
-        return "done"
 
     class _YieldingStore(InMemorySessionStore):
         async def enqueue_message(self, session_id: str, message: dict) -> None:
@@ -1109,7 +1079,17 @@ async def test_disconnect_with_blocked_send_moves_all_queued_logs_to_session_que
             await super().enqueue_message(session_id, message)
 
     store = _YieldingStore()
-    app = _stream_app(registry, store)
+    mcp = _make_stream_router(store)
+
+    @mcp.tool()
+    async def chatty(ctx: ToolContext) -> str:
+        """Emit three logs."""
+        for index in range(3):
+            await ctx.log("info", f"msg-{index}")
+        emitted.set()
+        return "done"
+
+    app = mount_mcp(mcp)
     sid = await _initialize(app)
 
     with caplog.at_level("WARNING", logger="fastapi_mcp_router.router"):
@@ -1131,15 +1111,6 @@ async def test_disconnect_with_blocked_send_moves_all_queued_logs_to_session_que
 @pytest.mark.asyncio
 async def test_failing_enqueue_does_not_drop_remaining_leftovers(caplog: pytest.LogCaptureFixture) -> None:
     emitted = asyncio.Event()
-    registry = MCPToolRegistry()
-
-    @registry.tool()
-    async def chatty(ctx: ToolContext) -> str:
-        """Emit three logs."""
-        for index in range(3):
-            await ctx.log("info", f"msg-{index}")
-        emitted.set()
-        return "done"
 
     class _FlakyStore(InMemorySessionStore):
         armed = False
@@ -1150,7 +1121,17 @@ async def test_failing_enqueue_does_not_drop_remaining_leftovers(caplog: pytest.
             await super().enqueue_message(session_id, message)
 
     store = _FlakyStore()
-    app = _stream_app(registry, store)
+    mcp = _make_stream_router(store)
+
+    @mcp.tool()
+    async def chatty(ctx: ToolContext) -> str:
+        """Emit three logs."""
+        for index in range(3):
+            await ctx.log("info", f"msg-{index}")
+        emitted.set()
+        return "done"
+
+    app = mount_mcp(mcp)
     sid = await _initialize(app)
     store.armed = True
 
@@ -1171,9 +1152,10 @@ async def test_failing_enqueue_does_not_drop_remaining_leftovers(caplog: pytest.
 @pytest.mark.parametrize("with_token", [True, False], ids=["progress_token", "no_progress_token"])
 async def test_cancelled_notification_ends_stream_without_response_frame(with_token: bool) -> None:
     started = asyncio.Event()
-    registry = MCPToolRegistry()
+    store = InMemorySessionStore()
+    mcp = _make_stream_router(store)
 
-    @registry.tool()
+    @mcp.tool()
     async def loop(ctx: ToolContext) -> str:
         """Report progress until cancelled."""
         started.set()
@@ -1181,8 +1163,7 @@ async def test_cancelled_notification_ends_stream_without_response_frame(with_to
             await ctx.report_progress(1, 2)
             await asyncio.sleep(0.01)
 
-    store = InMemorySessionStore()
-    app = _stream_app(registry, store)
+    app = mount_mcp(mcp)
     sid = await _initialize(app)
 
     meta: dict[str, object] | None = {"progressToken": "tok"} if with_token else None
@@ -1210,16 +1191,16 @@ async def test_cancelled_notification_ends_stream_without_response_frame(with_to
 async def test_sse_unserializable_log_payload_is_rejected_and_stream_still_responds(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    registry = MCPToolRegistry()
+    store = InMemorySessionStore()
+    mcp = _make_stream_router(store)
 
-    @registry.tool()
+    @mcp.tool()
     async def bad_log(ctx: ToolContext) -> str:
         """Log a payload JSON cannot encode."""
         await ctx.log("info", {"when": datetime.now()})
         return "unreachable"
 
-    store = InMemorySessionStore()
-    app = _stream_app(registry, store)
+    app = mount_mcp(mcp)
     sid = await _initialize(app)
 
     with caplog.at_level("ERROR"):
@@ -1310,15 +1291,15 @@ async def test_request_stream_send_rejects_nan_payload() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_sse_success_frame_equals_json_path_response() -> None:
-    registry = MCPToolRegistry()
+    store = InMemorySessionStore()
+    mcp = _make_stream_router(store)
 
-    @registry.tool()
+    @mcp.tool()
     async def echo() -> dict:
         """Return structured data."""
         return {"a": 1, "b": [1, 2]}
 
-    store = InMemorySessionStore()
-    app = _stream_app(registry, store)
+    app = mount_mcp(mcp)
     sid = await _initialize(app)
 
     call = _start_call(app, sid, _call_body("echo"))
@@ -1333,18 +1314,18 @@ async def test_sse_success_frame_equals_json_path_response() -> None:
 async def test_sse_tools_call_refreshes_session_while_running(monkeypatch: pytest.MonkeyPatch) -> None:
     """A long streamed tool call keeps its session fresh so a create sweep cannot expire it."""
     monkeypatch.setattr("fastapi_mcp_router.runtime_sse._session_refresh_seconds", lambda _store, _ceiling: 0.05)
-    registry = MCPToolRegistry()
     store = InMemorySessionStore(ttl_seconds=100)
+    mcp = _make_stream_router(store)
     release = asyncio.Event()
 
-    @registry.tool()
+    @mcp.tool()
     async def slow(ctx: ToolContext) -> str:
         """Wait until released."""
         await ctx.report_progress(1, 2, "start")
         await release.wait()
         return "done"
 
-    app = _stream_app(registry, store)
+    app = mount_mcp(mcp)
     sid = await _initialize(app)
 
     call = _start_call(app, sid, _call_body("slow", meta={"progressToken": 1}))

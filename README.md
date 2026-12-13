@@ -16,7 +16,7 @@ Add MCP to the FastAPI app you already run. The MCP endpoint is an `APIRouter`: 
 - **Nothing new to install.** The only requirements are FastAPI and Pydantic, which your app already has. Redis and OpenTelemetry are opt-in extras.
 - **Current spec, verified.** Serves `2026-07-28` (stateless) down to `2025-03-26` from one endpoint. Passes every server scenario of the [official MCP conformance suite](https://github.com/modelcontextprotocol/conformance) for `2025-06-18`, `2025-11-25`, and `2026-07-28` with zero expected failures. Each run's job summary on the [Conformance workflow](https://github.com/rcrsr/fastapi-mcp-router/actions/workflows/conformance.yml) shows the per-version scenario and check counts. Reproduce it with `bash conformance/run.sh`.
 - **Runs on AWS Lambda.** Stateless requests need no session and no sticky routing; wrap the app with Mangum. See [AWS Lambda](docs/operations.md#aws-lambda).
-- **Safe defaults.** `Origin` validation is on by default, sessions and tasks are bound to the caller that created them, only loopback clients connect without an `auth_validator`, POST bodies are capped at 4 MiB and sessions at 10,000, and unhandled exception text is logged instead of returned to clients.
+- **Safe defaults.** `Origin` validation is on by default, sessions and tasks are bound to the caller that created them, only loopback clients connect without an `AuthConfig`, POST bodies are capped at 4 MiB and sessions at 10,000, and unhandled exception text is logged instead of returned to clients.
 - **No lock-in.** Tools are regular async functions. Call them from tests, scripts, or other endpoints without MCP.
 
 ## Install
@@ -71,7 +71,7 @@ That's it. Your FastAPI app now speaks MCP over Streamable HTTP.
 - **Generator tools**: write the tool as an async generator (`async def` with `yield`); the router collects the yields into one result.
 - **Sessions**: in-memory and Redis stores for stateful connections.
 - **ToolContext**: one injected handle for progress, logging, sampling, elicitation, and tasks.
-- **Auth**: `auth_validator` callback and OAuth 2.1 Protected Resource Metadata (RFC 9728).
+- **Auth**: `auth=AuthConfig(validator=...)` callback and OAuth 2.1 Protected Resource Metadata (RFC 9728).
 - **Origin validation**: on by default; allow browser origins with `allowed_origins`. See [Origin Validation](docs/auth.md#origin-validation).
 - **OpenTelemetry**: spans and counters with `pip install fastapi-mcp-router[otel]`.
 
@@ -91,7 +91,7 @@ For a team adding MCP to an existing FastAPI app. Facts are from each project's 
 **Choose something else when you need:**
 
 - **STDIO transport or an MCP client library.** This library is an HTTP server only. FastMCP and the SDK ship both.
-- **A built-in OAuth server, OAuth proxy, or identity-provider integrations.** This library validates credentials through your `auth_validator` and serves Protected Resource Metadata; it does not issue tokens or register clients. FastMCP has these built in.
+- **A built-in OAuth server, OAuth proxy, or identity-provider integrations.** This library validates credentials through your `AuthConfig.validator` and serves Protected Resource Metadata; it does not issue tokens or register clients. FastMCP has these built in.
 - **Tools generated from an OpenAPI spec or from existing endpoints.** Tools here are written by hand, by design: a tool serves a model and an endpoint serves a developer. See [Designing Tools](docs/tool-design.md). FastMCP imports OpenAPI specs.
 - **Server composition, proxying, or managed hosting.** FastMCP provides them.
 

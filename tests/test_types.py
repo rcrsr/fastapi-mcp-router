@@ -6,8 +6,8 @@ Covers Icon validation, server_info handling, and the config classes.
 
 import base64
 import dataclasses
+import functools
 import json
-import pickle
 import re
 from importlib.metadata import PackageNotFoundError
 from typing import cast
@@ -17,11 +17,15 @@ import pytest
 
 import fastapi_mcp_router
 from fastapi_mcp_router import (
-    MCPToolRegistry,
+    AuthConfig,
+    InMemorySessionStore,
+    MCPRouter,
+    OAuthConfig,
     ServerInfo,
+    SessionCallbacks,
+    SessionConfig,
     StatelessConfig,
     TelemetryConfig,
-    create_mcp_router,
 )
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.methods import handle_initialize, handle_server_discover
@@ -232,15 +236,14 @@ def test_handle_initialize_rejects_server_icon_with_unsafe_svg_data_uri() -> Non
 
 
 @pytest.mark.unit
-def test_create_mcp_router_rejects_invalid_server_info_icon_at_construction() -> None:
-    """create_mcp_router validates server_info icons once, fails fast with ValueError."""
-    registry = MCPToolRegistry()
+def test_mcp_router_rejects_invalid_server_info_icon_at_construction() -> None:
+    """MCPRouter validates server_info icons once, fails fast with ValueError."""
     server_info: ServerInfo = {
         "name": "my-server",
         "icons": [{"src": "http://example.com/icon.png"}],
     }
     with pytest.raises(ValueError, match="Invalid server_info icon"):
-        create_mcp_router(registry, server_info=server_info)
+        MCPRouter(server_info=server_info)
 
 
 @pytest.mark.unit
@@ -303,7 +306,6 @@ def test_config_defaults_match_documented_values() -> None:
     telemetry = TelemetryConfig()
 
     assert (stateless.request_state_secret, stateless.request_state_ttl_seconds) == (None, 300)
-    assert stateless.max_listen_streams_per_caller == 10
     assert (telemetry.enabled, telemetry.extract_trace_context, telemetry.extract_baggage) == (True, False, False)
 
 
@@ -315,22 +317,6 @@ def test_config_defaults_match_documented_values() -> None:
         ({"request_state_secret": b"short"}, "StatelessConfig.request_state_secret must be at least 32 bytes."),
         ({"request_state_ttl_seconds": 0}, "StatelessConfig.request_state_ttl_seconds must be greater than 0."),
         ({"request_state_ttl_seconds": -1}, "StatelessConfig.request_state_ttl_seconds must be greater than 0."),
-        (
-            {"max_listen_streams_per_caller": 0},
-            "StatelessConfig.max_listen_streams_per_caller must be a positive int or None.",
-        ),
-        (
-            {"max_listen_streams_per_caller": -1},
-            "StatelessConfig.max_listen_streams_per_caller must be a positive int or None.",
-        ),
-        (
-            {"max_listen_streams_per_caller": True},
-            "StatelessConfig.max_listen_streams_per_caller must be a positive int or None.",
-        ),
-        (
-            {"max_listen_streams_per_caller": 1.5},
-            "StatelessConfig.max_listen_streams_per_caller must be a positive int or None.",
-        ),
     ],
 )
 def test_stateless_config_rejects_invalid_value(kwargs: dict[str, object], message: str) -> None:
@@ -385,43 +371,11 @@ def test_stateless_config_normalizes_secret_to_bytes(secret: str | bytes | bytea
 
 
 @pytest.mark.unit
-def test_stateless_config_replace_keeps_default_cap_non_explicit() -> None:
-    """Test dataclasses.replace on a default config leaves the cap non-explicit, so no session store is needed."""
-    copied = dataclasses.replace(StatelessConfig(), request_state_ttl_seconds=60)
-
-    assert copied.max_listen_streams_per_caller == 10
-    assert not copied._max_listen_streams_explicit
-    create_mcp_router(MCPToolRegistry(), stateless=copied)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("cap", [10, 5, None])
-def test_stateless_config_replace_keeps_explicit_cap_explicit(cap: int | None) -> None:
-    """Test dataclasses.replace on a config with an explicit cap keeps it explicit."""
-    copied = dataclasses.replace(StatelessConfig(max_listen_streams_per_caller=cap), request_state_ttl_seconds=60)
-
-    assert copied._max_listen_streams_explicit
-    with pytest.raises(ValueError, match="max_listen_streams_per_caller requires session_store or session_callbacks"):
-        create_mcp_router(MCPToolRegistry(), stateless=copied)
-
-
-@pytest.mark.unit
-def test_stateless_config_default_cap_behaves_as_int() -> None:
-    """Test the default cap is an int equal to 10, reprs as 10, and survives pickling as non-explicit."""
-    config = StatelessConfig()
-    cap = config.max_listen_streams_per_caller
-
-    assert isinstance(cap, int)
-    assert repr(cap) == "10"
-    assert not pickle.loads(pickle.dumps(config))._max_listen_streams_explicit
-
-
-@pytest.mark.unit
-def test_stateless_config_cap_reads_as_plain_value() -> None:
-    """Test the cap reads as 10 by default, and as the given value, including None, when set."""
-    assert StatelessConfig().max_listen_streams_per_caller == 10
-    assert StatelessConfig(max_listen_streams_per_caller=None).max_listen_streams_per_caller is None
-    assert StatelessConfig(max_listen_streams_per_caller=10) == StatelessConfig()
+def test_stateless_config_has_no_listen_cap_field() -> None:
+    """The listen-stream cap lives on SessionConfig, not StatelessConfig."""
+    assert "max_listen_streams_per_caller" not in {f.name for f in dataclasses.fields(StatelessConfig)}
+    with pytest.raises(TypeError, match="max_listen_streams_per_caller"):
+        StatelessConfig(max_listen_streams_per_caller=1)  # ty: ignore[unknown-argument]
 
 
 @pytest.mark.unit
@@ -485,3 +439,329 @@ def test_config_positional_construction_raises_type_error() -> None:
         StatelessConfig("x" * 32)  # ty: ignore[too-many-positional-arguments]
     with pytest.raises(TypeError):
         TelemetryConfig(True)  # ty: ignore[too-many-positional-arguments]
+    with pytest.raises(TypeError):
+        AuthConfig(_validator)  # ty: ignore[missing-argument, too-many-positional-arguments]
+    with pytest.raises(TypeError):
+        OAuthConfig("https://x.com", "https://x.com/a", ["https://auth.x.com"])  # ty: ignore[missing-argument, too-many-positional-arguments]
+    with pytest.raises(TypeError):
+        SessionConfig(None)  # ty: ignore[too-many-positional-arguments]
+
+
+async def _validator(request: object, api_key: str | None, bearer_token: str | None) -> bool:
+    return True
+
+
+async def _callback(*args: object) -> None:
+    return None
+
+
+def _scopes(auth_context: object) -> list[str]:
+    return ["read"]
+
+
+def _oauth(**overrides: object) -> OAuthConfig:
+    fields: dict[str, object] = {
+        "base_url": "https://api.example.com",
+        "resource": "https://api.example.com/mcp",
+        "authorization_servers": ["https://auth.example.com"],
+    }
+    fields.update(overrides)
+    return OAuthConfig(**fields)  # ty: ignore[invalid-argument-type]
+
+
+def _callbacks() -> SessionCallbacks:
+    return SessionCallbacks(getter=_callback, creator=_callback)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+def test_accept_auth_config_with_validator_only() -> None:
+    config = AuthConfig(validator=_validator)
+
+    assert config.validator is _validator
+    assert config.granted_scopes is None
+
+
+@pytest.mark.unit
+def test_accept_auth_config_with_granted_scopes() -> None:
+    assert AuthConfig(validator=_validator, granted_scopes=_scopes).granted_scopes is _scopes
+
+
+@pytest.mark.unit
+def test_accept_auth_config_with_partial_of_async_validator() -> None:
+    async def keyed_validator(key: str, request: object, api_key: str | None, bearer_token: str | None) -> bool:
+        return True
+
+    validator = functools.partial(keyed_validator, "k")
+
+    assert AuthConfig(validator=validator).validator is validator
+
+
+@pytest.mark.unit
+def test_accept_auth_config_with_async_call_object() -> None:
+    class CallableValidator:
+        async def __call__(self, request: object, api_key: str | None, bearer_token: str | None) -> bool:
+            return True
+
+    validator = CallableValidator()
+
+    assert AuthConfig(validator=validator).validator is validator
+
+
+@pytest.mark.unit
+def test_reject_auth_config_validator_partial_of_sync_function() -> None:
+    def sync_keyed(key: str, request: object, api_key: object, bearer_token: object) -> bool:
+        return True
+
+    with pytest.raises(ValueError, match=r"AuthConfig\.validator must be an `async def` .* got partial"):
+        AuthConfig(validator=functools.partial(sync_keyed, "k"))  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+def test_reject_auth_config_validator_not_callable() -> None:
+    with pytest.raises(ValueError, match=re.escape("AuthConfig.validator must be an async callable, got str.")):
+        AuthConfig(validator="nope")  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+def test_reject_auth_config_validator_missing_value() -> None:
+    with pytest.raises(ValueError, match=re.escape("AuthConfig.validator must be an async callable, got NoneType.")):
+        AuthConfig(validator=None)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+def test_reject_auth_config_validator_sync() -> None:
+    def sync_validator(request: object, api_key: object, bearer_token: object) -> bool:
+        return True
+
+    with pytest.raises(ValueError, match=r"AuthConfig\.validator must be an `async def` .* got .*sync_validator"):
+        AuthConfig(validator=sync_validator)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+def test_reject_auth_config_validator_wrong_arity() -> None:
+    async def two_args(request: object, api_key: object) -> bool:
+        return True
+
+    with pytest.raises(
+        ValueError, match=r"AuthConfig\.validator is called with .* cannot accept three positional"
+    ) as e:
+        AuthConfig(validator=two_args)  # ty: ignore[invalid-argument-type]
+    assert isinstance(e.value.__cause__, TypeError)
+
+
+@pytest.mark.unit
+def test_reject_auth_config_granted_scopes_not_callable() -> None:
+    with pytest.raises(ValueError, match=re.escape("AuthConfig.granted_scopes must be callable.")):
+        AuthConfig(validator=_validator, granted_scopes="read")  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+def test_reject_auth_config_granted_scopes_async() -> None:
+    async def reader(auth_context: object) -> list[str]:
+        return []
+
+    with pytest.raises(
+        ValueError, match=re.escape("AuthConfig.granted_scopes must be a synchronous callable, not an async def.")
+    ):
+        AuthConfig(validator=_validator, granted_scopes=reader)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+def test_normalize_oauth_config_sequences_to_tuples() -> None:
+    config = _oauth(authorization_servers=["https://auth.example.com"], scopes_supported=["read", "write", "read"])
+
+    assert config.authorization_servers == ("https://auth.example.com",)
+    assert config.scopes_supported == ("read", "write")
+
+
+@pytest.mark.unit
+def test_accept_oauth_config_without_scopes_supported() -> None:
+    assert _oauth().scopes_supported == ()
+
+
+@pytest.mark.unit
+def test_hash_oauth_config() -> None:
+    assert hash(_oauth()) == hash(_oauth())
+    assert _oauth() == _oauth()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "base_url",
+    ["api.example.com", "ftp://x.com", "https://", "https://a b.com", "https://u@x.com", "https://x.com?q=1", "x'y", 5],
+)
+def test_reject_oauth_config_base_url_invalid(base_url: object) -> None:
+    expected = (
+        "OAuthConfig.base_url must be an absolute http(s) URL with a host and no whitespace, quotes, control "
+        "characters, userinfo, query or fragment, got " + repr(base_url) + "."
+    )
+    with pytest.raises(ValueError, match=re.escape(expected)):
+        _oauth(base_url=base_url)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "resource",
+    [
+        "https://x.com/a/../b",
+        "https://x.com/a%20b",
+        "https://x.com/a?q",
+        "ftp://x.com/a",
+        "https://x.com//a/b",
+        "https://x.com/a\\b",
+        "https://x.com/{a}",
+        "https://x.com/é",
+        "https://x.com:abc/a",
+        "not a url",
+        "",
+        5,
+    ],
+)
+def test_reject_oauth_config_resource_invalid(resource: object) -> None:
+    expected = (
+        "OAuthConfig.resource must be an absolute http(s) URL with a host, no userinfo, query, fragment, dot or "
+        "empty path segments, whitespace, quotes, backslash, braces, percent-encoding or non-ASCII characters, "
+        "got " + repr(resource) + "."
+    )
+    with pytest.raises(ValueError, match=re.escape(expected)):
+        _oauth(resource=resource)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "resource", ["https://x.com/a/b", "https://x.com:8443/a", "https://x.com/a/", "https://x.com/"]
+)
+def test_accept_oauth_config_resource_with_path_port_or_trailing_slash(resource: str) -> None:
+    assert _oauth(resource=resource).resource == resource
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("servers", [[], "https://auth.example.com", [""], [5], None])
+def test_reject_oauth_config_authorization_servers_invalid(servers: object) -> None:
+    expected = (
+        "OAuthConfig.authorization_servers must be a non-empty sequence of non-empty strings, got "
+        + repr(servers)
+        + "."
+    )
+    with pytest.raises(ValueError, match=re.escape(expected)):
+        _oauth(authorization_servers=servers)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("scopes", ["read", ["bad scope"], [5], [""], {"a"}])
+def test_reject_oauth_config_scopes_supported_invalid(scopes: object) -> None:
+    with pytest.raises(ValueError, match=r"OAuthConfig\.scopes_supported"):
+        _oauth(scopes_supported=scopes)
+
+
+@pytest.mark.unit
+def test_accept_session_config_with_store() -> None:
+    store = InMemorySessionStore()
+    config = SessionConfig(store=store)
+
+    assert config.store is store
+    assert config.callbacks is None
+    assert config.legacy_sse is False
+    assert config.sampling_enabled is False
+    assert config.max_listen_streams_per_caller == 10
+
+
+@pytest.mark.unit
+def test_accept_session_config_with_optional_settings() -> None:
+    def subscriber(*args: object) -> None:
+        return None
+
+    store = InMemorySessionStore()
+    legacy = SessionConfig(store=store, legacy_sse=True, event_subscriber=subscriber)  # ty: ignore[invalid-argument-type]
+    sampling = SessionConfig(store=store, sampling_enabled=True)
+    capped = SessionConfig(store=store, max_listen_streams_per_caller=5)
+
+    assert legacy.event_subscriber is subscriber
+    assert sampling.sampling_enabled is True
+    assert capped.max_listen_streams_per_caller == 5
+
+
+@pytest.mark.unit
+def test_accept_session_config_with_callbacks_and_no_cap() -> None:
+    config = SessionConfig(callbacks=_callbacks(), max_listen_streams_per_caller=None)
+
+    assert config.max_listen_streams_per_caller is None
+
+
+@pytest.mark.unit
+def test_reject_session_config_source_missing() -> None:
+    with pytest.raises(ValueError, match=re.escape("SessionConfig requires store or callbacks; pass exactly one.")):
+        SessionConfig()
+
+
+@pytest.mark.unit
+def test_reject_session_config_source_both() -> None:
+    with pytest.raises(
+        ValueError,
+        match=re.escape("SessionConfig.store and SessionConfig.callbacks are mutually exclusive; pass one."),
+    ):
+        SessionConfig(store=InMemorySessionStore(), callbacks=_callbacks())
+
+
+@pytest.mark.unit
+def test_reject_session_config_store_class() -> None:
+    expected = (
+        "SessionConfig.store must be a SessionStore instance, got the class InMemorySessionStore. "
+        "Pass an instance, e.g. store=InMemorySessionStore()."
+    )
+    with pytest.raises(ValueError, match=re.escape(expected)):
+        SessionConfig(store=InMemorySessionStore)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+def test_reject_session_config_store_wrong_type() -> None:
+    with pytest.raises(ValueError, match=re.escape("SessionConfig.store must be a SessionStore instance, got dict.")):
+        SessionConfig(store={})  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+def test_reject_session_config_callbacks_wrong_type() -> None:
+    with pytest.raises(
+        ValueError, match=re.escape("SessionConfig.callbacks must be a SessionCallbacks instance, got dict.")
+    ):
+        SessionConfig(callbacks={})  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+def test_reject_session_config_legacy_sse_not_bool() -> None:
+    with pytest.raises(ValueError, match=re.escape("SessionConfig.legacy_sse must be a bool.")):
+        SessionConfig(store=InMemorySessionStore(), legacy_sse=1)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+def test_reject_session_config_sampling_enabled_not_bool() -> None:
+    with pytest.raises(ValueError, match=re.escape("SessionConfig.sampling_enabled must be a bool.")):
+        SessionConfig(store=InMemorySessionStore(), sampling_enabled="yes")  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+def test_reject_session_config_event_subscriber_without_legacy_sse() -> None:
+    expected = (
+        "SessionConfig.event_subscriber requires legacy_sse=True; "
+        "its events are delivered only on the legacy GET stream."
+    )
+    with pytest.raises(ValueError, match=re.escape(expected)):
+        SessionConfig(store=InMemorySessionStore(), event_subscriber=lambda *a: None)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+def test_reject_session_config_sampling_enabled_with_callbacks() -> None:
+    expected = (
+        "SessionConfig.sampling_enabled=True requires store; callback-managed sessions cannot carry sampling requests."
+    )
+    with pytest.raises(ValueError, match=re.escape(expected)):
+        SessionConfig(callbacks=_callbacks(), sampling_enabled=True)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("cap", [0, -1, True, "5", 1.5])
+def test_reject_session_config_max_listen_streams_invalid(cap: object) -> None:
+    with pytest.raises(
+        ValueError, match=re.escape("SessionConfig.max_listen_streams_per_caller must be a positive int or None.")
+    ):
+        SessionConfig(store=InMemorySessionStore(), max_listen_streams_per_caller=cap)  # ty: ignore[invalid-argument-type]

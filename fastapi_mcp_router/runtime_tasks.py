@@ -60,7 +60,6 @@ from fastapi_mcp_router.tasks import (
     TaskStatus,
     _create_task_result,
     _task_detail,
-    _task_support_extension_problem,
     _TaskSupervisor,
     _validate_input,
 )
@@ -144,7 +143,7 @@ class _StatelessToolContext:
         tool_name: str,
         input_round: _InputRound,
         task_run: _TaskRun | None,
-        shutdown_event: asyncio.Event | None,
+        shutdown_event: asyncio.Event,
     ) -> None:
         """Capture what the bound callbacks need.
 
@@ -154,7 +153,7 @@ class _StatelessToolContext:
             tool_name: Tool or prompt name, used as the default log logger name.
             input_round: Answers available to this run; receives the recorded requests.
             task_run: Escalation state when the call may become a task, else None.
-            shutdown_event: Event signalling server shutdown, or None.
+            shutdown_event: Event signalling server shutdown.
         """
         self.meta = cast(dict[str, object], params["_meta"])
         self.client_caps = cast(dict[str, object], self.meta[_META_CLIENT_CAPABILITIES])
@@ -224,7 +223,7 @@ class _StatelessToolContext:
             async with run.start_lock:
                 if run.task_id is not None:
                     return
-                if self.shutdown_event is not None and self.shutdown_event.is_set():
+                if self.shutdown_event.is_set():
                     raise MCPError(code=-32603, message="Server is shutting down")
                 created = await run.supervisor.start(run.owner, cast(asyncio.Task[dict[str, object]], run.runner))
                 run.created = created
@@ -430,12 +429,6 @@ class _TasksRuntime(_RuntimeBase):
                 self._push_to_feed(feed, message, record.task_id)
         except Exception:
             logger.exception("Failed to queue task notification for task %s", log_tag(record.task_id))
-
-    def _warn_task_support_mismatch(self, tool_name: str, task_support: str) -> None:
-        problem = _task_support_extension_problem(tool_name, task_support, self._task_supervisor is not None)
-        if problem is not None and tool_name not in self._task_support_warned:
-            self._task_support_warned.add(tool_name)
-            logger.warning("%s; this tool runs synchronously", problem)
 
     def _build_stateless_tool_context(
         self,

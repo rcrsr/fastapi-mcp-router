@@ -18,67 +18,64 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
 from fastapi_mcp_router import (
+    AuthConfig,
     AuthValidator,
     InMemorySessionStore,
     MCPError,
-    MCPToolRegistry,
+    MCPRouter,
+    OAuthConfig,
     SessionCallbacks,
+    SessionConfig,
     ToolError,
     __version__,
-    create_mcp_router,
 )
 from fastapi_mcp_router.session import SamplingManager
 from fastapi_mcp_router.stateless import _negotiate_protocol_version
 from fastapi_mcp_router.types import McpSessionData, ServerInfo
-from tests.conftest import bearer_identity
+from tests.conftest import accept_test_key, api_key_router, bearer_identity
 
 # Test fixtures
 
 
-@pytest.fixture(name="registry")
-def registry_fixture() -> MCPToolRegistry:
-    """Create tool registry with test tools."""
-    registry = MCPToolRegistry()
+def _register_tools(mcp: MCPRouter) -> None:
+    """Register the standard test tools on mcp."""
 
-    @registry.tool()
+    @mcp.tool()
     async def add(a: int, b: int) -> int:
         """Add two numbers together."""
         return a + b
 
-    @registry.tool()
+    @mcp.tool()
     async def echo(message: str) -> str:
         """Echo back a message."""
         return message
 
-    @registry.tool()
+    @mcp.tool()
     async def get_dict(key: str, value: str) -> dict[str, str]:
         """Return a dictionary with key and value."""
         return {key: value}
 
-    @registry.tool()
+    @mcp.tool()
     async def error_tool(should_error: bool = True) -> str:
         """Tool that raises ToolError when should_error is True."""
         if should_error:
             raise ToolError("This is a tool error")
         return "success"
 
-    @registry.tool()
+    @mcp.tool()
     async def mcp_error_tool(should_error: bool = True) -> str:
         """Tool that raises MCPError when should_error is True."""
         if should_error:
             raise MCPError(code=-32000, message="This is an MCP error")
         return "success"
 
-    return registry
 
-
-@pytest.fixture(name="app")
-def app_fixture(registry: MCPToolRegistry) -> FastAPI:
-    """Create test FastAPI app with MCP router."""
-    app = FastAPI()
-    mcp_router = create_mcp_router(registry)
-    app.include_router(mcp_router, prefix="/mcp")
-    return app
+@pytest.fixture(name="mcp")
+def mcp_fixture() -> MCPRouter:
+    """Create a router with the standard test tools."""
+    mcp = MCPRouter()
+    _register_tools(mcp)
+    return mcp
 
 
 @pytest.fixture(name="client")
@@ -90,12 +87,10 @@ def client_fixture(app: FastAPI) -> TestClient:
 # Helper functions
 
 
-def _legacy_get_client(registry: MCPToolRegistry) -> TestClient:
+def _legacy_get_client() -> TestClient:
     """Build a client for a router that serves the legacy GET stream from an in-memory store."""
     app = FastAPI()
-    app.include_router(
-        create_mcp_router(registry, session_store=InMemorySessionStore(), legacy_sse=True), prefix="/mcp"
-    )
+    app.include_router(MCPRouter(sessions=SessionConfig(store=InMemorySessionStore(), legacy_sse=True)), prefix="/mcp")
     return TestClient(app)
 
 
@@ -277,15 +272,15 @@ class _Score(BaseModel):
 @pytest.mark.integration
 def test_tools_list_after_params_version_initialize_keeps_output_schema():
     """A header-less tools/list on a session negotiated from params keeps 2025-11-25 output, such as outputSchema."""
-    registry = MCPToolRegistry()
+    mcp = MCPRouter(sessions=SessionConfig(store=InMemorySessionStore()))
 
-    @registry.tool(output_schema=_Score)
+    @mcp.tool(output_schema=_Score)
     async def score() -> dict:
         """Return a score."""
         return {"score": 1.0}
 
     app = FastAPI()
-    app.include_router(create_mcp_router(registry, session_store=InMemorySessionStore()), prefix="/mcp")
+    app.include_router(mcp, prefix="/mcp")
     stateful_client = TestClient(app)
     init = make_jsonrpc_request(method="initialize", params={"protocolVersion": "2025-11-25"})
     init_response = stateful_client.post("/mcp", json=init, headers={"X-API-Key": "test-api-key"})
@@ -320,7 +315,7 @@ def test_initialize_server_info(client: TestClient):
 
 
 @pytest.mark.integration
-def test_initialize_custom_server_info(registry: MCPToolRegistry):
+def test_initialize_custom_server_info():
     """Test custom server_info merges with defaults and returns icons."""
     app = FastAPI()
     custom_info: ServerInfo = {
@@ -331,8 +326,7 @@ def test_initialize_custom_server_info(registry: MCPToolRegistry):
         "websiteUrl": "https://example.com",
         "icons": [{"src": "https://example.com/icon.svg", "mimeType": "image/svg+xml"}],
     }
-    mcp_router = create_mcp_router(registry, server_info=custom_info)
-    app.include_router(mcp_router, prefix="/mcp")
+    app.include_router(MCPRouter(server_info=custom_info), prefix="/mcp")
     client = TestClient(app)
 
     request = make_jsonrpc_request(method="initialize", params={})
@@ -347,12 +341,11 @@ def test_initialize_custom_server_info(registry: MCPToolRegistry):
 
 
 @pytest.mark.integration
-def test_initialize_partial_server_info_merges_defaults(registry: MCPToolRegistry):
+def test_initialize_partial_server_info_merges_defaults():
     """Test partial server_info preserves default name/version when not overridden."""
     app = FastAPI()
     partial_info: ServerInfo = {"title": "Just a Title"}  # Only override title
-    mcp_router = create_mcp_router(registry, server_info=partial_info)
-    app.include_router(mcp_router, prefix="/mcp")
+    app.include_router(MCPRouter(server_info=partial_info), prefix="/mcp")
     client = TestClient(app)
 
     request = make_jsonrpc_request(method="initialize", params={})
@@ -820,19 +813,13 @@ def test_successful_response_has_correct_jsonrpc_format(client: TestClient):
 
 
 @pytest.mark.integration
-def test_tool_with_no_parameters(client: TestClient, registry: MCPToolRegistry):
+def test_tool_with_no_parameters(client: TestClient, mcp: MCPRouter):
     """Test calling tool with no parameters."""
 
-    @registry.tool()
+    @mcp.tool()
     async def no_params() -> str:
         """Tool with no parameters."""
         return "success"
-
-    # Re-create router with updated registry
-    app = FastAPI()
-    mcp_router = create_mcp_router(registry)
-    app.include_router(mcp_router, prefix="/mcp")
-    client = TestClient(app)
 
     request = make_jsonrpc_request(
         method="tools/call",
@@ -968,9 +955,9 @@ def test_post_endpoint_with_invalid_auth_header_returns_401(client: TestClient):
 
 
 @pytest.mark.integration
-def test_get_endpoint_requires_authentication(registry: MCPToolRegistry):
+def test_get_endpoint_requires_authentication():
     """Test GET /mcp returns 401 when no authentication headers provided."""
-    client = _legacy_get_client(registry)
+    client = _legacy_get_client()
     response = client.get("/mcp")
 
     assert response.status_code == 401
@@ -982,9 +969,9 @@ def test_get_endpoint_requires_authentication(registry: MCPToolRegistry):
 
 
 @pytest.mark.integration
-def test_get_endpoint_with_bearer_token_without_session_id_returns_400(registry: MCPToolRegistry):
+def test_get_endpoint_with_bearer_token_without_session_id_returns_400():
     """Test an authenticated GET /mcp without Mcp-Session-Id is told to initialize first."""
-    client = _legacy_get_client(registry)
+    client = _legacy_get_client()
 
     response = client.get("/mcp", headers={"Authorization": "Bearer test-token"})
 
@@ -993,9 +980,9 @@ def test_get_endpoint_with_bearer_token_without_session_id_returns_400(registry:
 
 
 @pytest.mark.integration
-def test_get_endpoint_with_invalid_auth_header_returns_401(registry: MCPToolRegistry):
+def test_get_endpoint_with_invalid_auth_header_returns_401():
     """Test GET /mcp returns 401 when Authorization header lacks Bearer prefix."""
-    client = _legacy_get_client(registry)
+    client = _legacy_get_client()
     response = client.get("/mcp", headers={"Authorization": "Basic credentials"})
 
     assert response.status_code == 401
@@ -1035,23 +1022,18 @@ async def test_client_disconnect_during_body_read_returns_gracefully(
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_tool_raises_unexpected_exception_returns_32603(
-    registry: MCPToolRegistry,
-) -> None:
+async def test_tool_raises_unexpected_exception_returns_32603() -> None:
     """Test tool raising RuntimeError returns JSON-RPC error code -32603."""
+    fastapi_app = FastAPI()
 
-    @registry.tool()
+    mcp = api_key_router()
+
+    @mcp.tool()
     async def boom() -> str:
         """Tool that always raises RuntimeError."""
         raise RuntimeError("unexpected failure")
 
-    fastapi_app = FastAPI()
-
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        return api_key == "test-key"
-
-    mcp_router = create_mcp_router(registry, auth_validator=auth_validator)
-    fastapi_app.include_router(mcp_router, prefix="/mcp")
+    fastapi_app.include_router(mcp, prefix="/mcp")
 
     transport = httpx2.ASGITransport(app=fastapi_app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as local_client:
@@ -1071,7 +1053,6 @@ async def test_tool_raises_unexpected_exception_returns_32603(
 @pytest.mark.integration
 async def test_session_creation_failure_returns_500() -> None:
     """A creator returning None causes HTTP 500 with internal_error JSON."""
-    registry = MCPToolRegistry()
 
     async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         return bearer_token is not None
@@ -1092,15 +1073,16 @@ async def test_session_creation_failure_returns_500() -> None:
         response = await call_next(request)
         return response
 
-    mcp_router = create_mcp_router(
-        registry,
-        auth_validator=auth_validator,
-        session_callbacks=SessionCallbacks(
-            getter,
-            cast("Callable[[UUID | None, UUID | None], Awaitable[str]]", broken_creator),
+    mcp = MCPRouter(
+        auth=AuthConfig(validator=auth_validator),
+        sessions=SessionConfig(
+            callbacks=SessionCallbacks(
+                getter,
+                cast("Callable[[UUID | None, UUID | None], Awaitable[str]]", broken_creator),
+            )
         ),
     )
-    fastapi_app.include_router(mcp_router, prefix="/mcp")
+    fastapi_app.include_router(mcp, prefix="/mcp")
 
     transport = httpx2.ASGITransport(app=fastapi_app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as local_client:
@@ -1146,21 +1128,18 @@ async def test_notifications_cancelled_returns_202(
 @pytest.mark.asyncio
 @pytest.mark.integration
 @pytest.mark.parametrize("arguments", [[1, 2], "invalid"], ids=["array", "string"])
-async def test_tools_call_with_non_object_arguments_returns_32602(registry: MCPToolRegistry, arguments: object) -> None:
+async def test_tools_call_with_non_object_arguments_returns_32602(arguments: object) -> None:
     """Test tools/call with non-object arguments returns JSON-RPC error -32602."""
+    fastapi_app = FastAPI()
 
-    @registry.tool()
+    mcp = api_key_router()
+
+    @mcp.tool()
     async def noop(x: int) -> int:
         """No-op tool."""
         return x
 
-    fastapi_app = FastAPI()
-
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        return api_key == "test-key"
-
-    mcp_router = create_mcp_router(registry, auth_validator=auth_validator)
-    fastapi_app.include_router(mcp_router, prefix="/mcp")
+    fastapi_app.include_router(mcp, prefix="/mcp")
 
     transport = httpx2.ASGITransport(app=fastapi_app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as local_client:
@@ -1191,14 +1170,9 @@ async def test_unexpected_error_in_handler_returns_32603(error: Exception) -> No
     Patches handle_tools_list to raise the error, simulating one that escapes
     the normal MCPError wrapping.
     """
-    registry = MCPToolRegistry()
     app = FastAPI()
 
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        return api_key == "test-key"
-
-    mcp_router = create_mcp_router(registry, auth_validator=auth_validator)
-    app.include_router(mcp_router, prefix="/mcp")
+    app.include_router(api_key_router(), prefix="/mcp")
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -1228,12 +1202,12 @@ async def test_sampling_reply_post_returns_202_empty_and_resolves_waiting_call()
     replies: list[httpx2.Response] = []
     headers = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
 
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        return api_key == "test-key"
+    mcp = MCPRouter(
+        auth=AuthConfig(validator=accept_test_key),
+        sessions=SessionConfig(store=store, sampling_enabled=True),
+    )
 
-    registry = MCPToolRegistry()
-
-    @registry.tool()
+    @mcp.tool()
     async def ask(sampling_manager: SamplingManager) -> dict:
         """Issue a sampling request and wait for the client's reply."""
         sampled.append(
@@ -1244,10 +1218,7 @@ async def test_sampling_reply_post_returns_202_empty_and_resolves_waiting_call()
         return {"sampled": True}
 
     app = FastAPI()
-    app.include_router(
-        create_mcp_router(registry, session_store=store, sampling_enabled=True, auth_validator=auth_validator),
-        prefix="/mcp",
-    )
+    app.include_router(mcp, prefix="/mcp")
 
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         init = await client.post(
@@ -1295,16 +1266,16 @@ def test_unhandled_notification_returns_202_empty_not_method_not_found(client: T
 @pytest.mark.integration
 def test_tools_call_without_id_is_accepted_and_tool_not_executed() -> None:
     calls: list[str] = []
-    registry = MCPToolRegistry()
+    mcp = MCPRouter()
 
-    @registry.tool()
+    @mcp.tool()
     async def side_effect() -> str:
         """Record that it ran."""
         calls.append("ran")
         return "ran"
 
     app = FastAPI()
-    app.include_router(create_mcp_router(registry), prefix="/mcp")
+    app.include_router(mcp, prefix="/mcp")
     test_client = TestClient(app)
     request = make_jsonrpc_request("tools/call", {"name": "side_effect", "arguments": {}}, request_id=None)
 
@@ -1318,7 +1289,7 @@ def test_tools_call_without_id_is_accepted_and_tool_not_executed() -> None:
 def _make_stateful_client(store: InMemorySessionStore) -> TestClient:
     """Create a stateful test client backed by the given session store."""
     app = FastAPI()
-    app.include_router(create_mcp_router(MCPToolRegistry(), session_store=store), prefix="/mcp")
+    app.include_router(MCPRouter(sessions=SessionConfig(store=store)), prefix="/mcp")
     return TestClient(app)
 
 
@@ -1382,7 +1353,7 @@ def test_post_without_credentials_and_no_validator_hints_at_auth_validator(clien
     assert response.status_code == 401
     description = response.json()["error_description"]
     assert "X-API-Key" in description
-    assert "auth_validator" in description
+    assert "auth validator" in description
 
 
 @pytest.mark.integration
@@ -1399,14 +1370,14 @@ def test_post_proxied_without_validator_keeps_generic_description(client: TestCl
 
 
 @pytest.mark.integration
-def test_post_rejected_by_validator_keeps_generic_description(registry: MCPToolRegistry):
+def test_post_rejected_by_validator_keeps_generic_description():
     """A configured validator that rejects the caller never reveals the hint."""
 
     async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         return False
 
     app = FastAPI()
-    app.include_router(create_mcp_router(registry, auth_validator=auth_validator), prefix="/mcp")
+    app.include_router(MCPRouter(auth=AuthConfig(validator=auth_validator)), prefix="/mcp")
 
     response = TestClient(app).post(
         "/mcp",
@@ -1419,9 +1390,9 @@ def test_post_rejected_by_validator_keeps_generic_description(registry: MCPToolR
 
 
 @pytest.mark.integration
-def test_get_without_credentials_and_no_validator_hints_at_header(registry: MCPToolRegistry):
+def test_get_without_credentials_and_no_validator_hints_at_header():
     """GET on the stream endpoint gives the same local-auth hint."""
-    client = _legacy_get_client(registry)
+    client = _legacy_get_client()
     response = client.get("/mcp")
 
     assert response.status_code == 401
@@ -1451,12 +1422,13 @@ def test_delete_proxied_without_validator_keeps_generic_description():
 
 
 @pytest.mark.integration
-def test_hint_response_keeps_error_resource_metadata_and_challenge(registry: MCPToolRegistry):
+def test_hint_response_keeps_error_resource_metadata_and_challenge():
     """The hint changes only error_description; every other part matches the generic 401."""
-    metadata: dict[str, object] = {
-        "resource": "https://api.example.io/mcp",
-        "authorization_servers": ["https://auth.example.io"],
-    }
+    oauth = OAuthConfig(
+        base_url="https://api.example.io",
+        resource="https://api.example.io/mcp",
+        authorization_servers=["https://auth.example.io"],
+    )
 
     async def reject(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         return False
@@ -1464,9 +1436,7 @@ def test_hint_response_keeps_error_resource_metadata_and_challenge(registry: MCP
     def post_without_credentials(validator: AuthValidator | None = None) -> httpx2.Response:
         app = FastAPI()
         app.include_router(
-            create_mcp_router(
-                registry, base_url="https://api.example.io", oauth_resource_metadata=metadata, auth_validator=validator
-            ),
+            MCPRouter(oauth=oauth, auth=AuthConfig(validator=validator) if validator is not None else None),
             prefix="/mcp",
         )
         return TestClient(app).post(
@@ -1478,7 +1448,7 @@ def test_hint_response_keeps_error_resource_metadata_and_challenge(registry: MCP
     hinted = post_without_credentials()
     generic = post_without_credentials(validator=reject)
 
-    assert "auth_validator" in hinted.json()["error_description"]
+    assert "auth validator" in hinted.json()["error_description"]
     assert generic.json()["error_description"] == _GENERIC_401_DESCRIPTION
     assert {k: v for k, v in hinted.json().items() if k != "error_description"} == {
         k: v for k, v in generic.json().items() if k != "error_description"

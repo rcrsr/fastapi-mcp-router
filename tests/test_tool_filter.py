@@ -13,15 +13,18 @@ from fastapi import FastAPI, Request
 from pydantic import Field
 
 from fastapi_mcp_router import (
+    AuthConfig,
     InMemorySessionStore,
     MCPError,
-    MCPToolRegistry,
+    MCPRouter,
     ProgressCallback,
+    SessionConfig,
     TaskConfig,
     ToolFilter,
-    create_mcp_router,
 )
 from fastapi_mcp_router.methods import handle_tools_call
+from fastapi_mcp_router.registry import MCPToolRegistry
+from tests.conftest import accept_any_credential
 
 BEARER = {"Authorization": "Bearer tok"}
 API_KEY = {"X-API-Key": "key"}
@@ -51,26 +54,36 @@ TRANSPORTS = [
 @dataclass
 class _Fixture:
     calls: list[str]
-    registry: MCPToolRegistry
 
 
-@pytest.fixture(name="counter")
-def counter_fixture() -> _Fixture:
-    calls: list[str] = []
-    registry = MCPToolRegistry()
+def _register_tools(target: MCPRouter | MCPToolRegistry, calls: list[str]) -> None:
+    """Register the visible and hidden probe tools; ``hidden`` records its region in ``calls``."""
 
-    @registry.tool()
+    @target.tool()
     async def visible() -> str:
         """Always listed."""
         return "visible"
 
-    @registry.tool()
+    @target.tool()
     async def hidden(region: Annotated[str, Field(json_schema_extra={"x-mcp-header": "Region"})] = "") -> str:
         """Hidden from bearer callers."""
         calls.append(region)
         return "hidden-ok"
 
-    return _Fixture(calls=calls, registry=registry)
+
+def _store_sessions(enabled: bool) -> SessionConfig | None:
+    """Session config backed by an in-memory store, or None when disabled."""
+    return SessionConfig(store=InMemorySessionStore()) if enabled else None
+
+
+async def _accept_all(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+    """Accept every request, including one with no credential (unlike the conftest validator)."""
+    return True
+
+
+@pytest.fixture(name="counter")
+def counter_fixture() -> _Fixture:
+    return _Fixture(calls=[])
 
 
 def _is_bearer(request: Request) -> bool:
@@ -110,18 +123,15 @@ def _raising_filter(
 
 
 def _build_app(counter: _Fixture, transport: _Transport, is_async: bool = False) -> FastAPI:
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        return api_key is not None or bearer_token is not None
-
     tool_filter = _bearer_filter(is_async)
 
     app = FastAPI()
-    router = create_mcp_router(
-        counter.registry,
-        auth_validator=auth_validator,
+    router = MCPRouter(
+        auth=AuthConfig(validator=accept_any_credential),
         tool_filter=tool_filter,
-        session_store=InMemorySessionStore() if transport.store else None,
+        sessions=_store_sessions(transport.store),
     )
+    _register_tools(router, counter.calls)
     app.include_router(router, prefix="/mcp")
     return app
 
@@ -288,10 +298,12 @@ async def test_handle_tools_call_rejects_excluded_tool_without_invoking_handler(
     from fastapi_mcp_router import MCPError
 
     request = Request({"type": "http", "headers": []})
+    registry = MCPToolRegistry()
+    _register_tools(registry, counter.calls)
 
     with pytest.raises(MCPError) as exc_info:
         await handle_tools_call(
-            counter.registry,
+            registry,
             {"name": "hidden", "arguments": {}},
             request,
             BackgroundTasks(),
@@ -321,19 +333,14 @@ async def test_tools_call_runs_tool_filter_once_per_request(
         filter_calls.append(request)
         return ["hidden"]
 
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        return True
-
-    app = FastAPI()
-    app.include_router(
-        create_mcp_router(
-            counter.registry,
-            auth_validator=auth_validator,
-            tool_filter=async_filter if is_async else sync_filter,
-            session_store=InMemorySessionStore() if transport.store else None,
-        ),
-        prefix="/mcp",
+    mcp = MCPRouter(
+        auth=AuthConfig(validator=_accept_all),
+        tool_filter=async_filter if is_async else sync_filter,
+        sessions=_store_sessions(transport.store),
     )
+    _register_tools(mcp, counter.calls)
+    app = FastAPI()
+    app.include_router(mcp, prefix="/mcp")
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         # Store transports run initialize first; only the tools/call is counted below.
         status, body = await _call(client, transport, BEARER, "visible")
@@ -359,16 +366,14 @@ async def test_tool_filter_reads_auth_context(transport: _Transport, method: str
     async def tool_filter(request: Request) -> list[str] | None:
         return None if request.state.auth_context["role"] == "admin" else ["hidden"]
 
-    app = FastAPI()
-    app.include_router(
-        create_mcp_router(
-            counter.registry,
-            auth_validator=auth_validator,
-            tool_filter=tool_filter,
-            session_store=InMemorySessionStore() if transport.store else None,
-        ),
-        prefix="/mcp",
+    mcp = MCPRouter(
+        auth=AuthConfig(validator=auth_validator),
+        tool_filter=tool_filter,
+        sessions=_store_sessions(transport.store),
     )
+    _register_tools(mcp, counter.calls)
+    app = FastAPI()
+    app.include_router(mcp, prefix="/mcp")
     name = "hidden" if method == "tools/call" else None
     arguments = {"region": "eu"} if method == "tools/call" else None
     region = "eu" if transport.stateless and method == "tools/call" else None
@@ -405,16 +410,10 @@ async def test_tool_filter_is_not_called_for_other_methods_or_rejected_requests(
     async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         return api_key == "key"
 
+    mcp = MCPRouter(auth=AuthConfig(validator=auth_validator), tool_filter=tool_filter, tasks=TaskConfig())
+    _register_tools(mcp, counter.calls)
     app = FastAPI()
-    app.include_router(
-        create_mcp_router(
-            counter.registry,
-            auth_validator=auth_validator,
-            tool_filter=tool_filter,
-            tasks=TaskConfig(),
-        ),
-        prefix="/mcp",
-    )
+    app.include_router(mcp, prefix="/mcp")
     stateless_meta = {META_VERSION: STATELESS_VERSION, META_CAPS: {"extensions": {"io.modelcontextprotocol/tasks": {}}}}
     stateless_headers = {
         **API_KEY,
@@ -456,16 +455,7 @@ async def test_tool_filter_is_not_called_for_other_methods_or_rejected_requests(
 @pytest.mark.asyncio
 async def test_tool_filter_cancelled_while_running_stops_the_tools_call() -> None:
     """A cancel that arrives while an async tool_filter is still running is honoured by the tool."""
-    registry = MCPToolRegistry()
     finished: list[str] = []
-
-    @registry.tool()
-    async def slow(progress: ProgressCallback) -> str:
-        """Report progress, which raises once the request is cancelled."""
-        await progress(1, 2, None)
-        finished.append("slow")
-        return "slow"
-
     filter_started = asyncio.Event()
     filter_release = asyncio.Event()
 
@@ -474,19 +464,21 @@ async def test_tool_filter_cancelled_while_running_stops_the_tools_call() -> Non
         await filter_release.wait()
         return None
 
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        return True
+    mcp = MCPRouter(
+        auth=AuthConfig(validator=_accept_all),
+        tool_filter=tool_filter,
+        sessions=SessionConfig(store=InMemorySessionStore()),
+    )
+
+    @mcp.tool()
+    async def slow(progress: ProgressCallback) -> str:
+        """Report progress, which raises once the request is cancelled."""
+        await progress(1, 2, None)
+        finished.append("slow")
+        return "slow"
 
     app = FastAPI()
-    app.include_router(
-        create_mcp_router(
-            registry,
-            auth_validator=auth_validator,
-            tool_filter=tool_filter,
-            session_store=InMemorySessionStore(),
-        ),
-        prefix="/mcp",
-    )
+    app.include_router(mcp, prefix="/mcp")
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
         init_response = await client.post("/mcp", json=init, headers={**BEARER, "Accept": "application/json"})
@@ -516,16 +508,7 @@ async def test_tool_filter_cancelled_while_running_stops_the_tools_call() -> Non
 @pytest.mark.asyncio
 async def test_tool_filter_cancelled_while_running_stops_scoped_tools_call() -> None:
     """A cancel that arrives while the filter runs ahead of a scoped call is honoured by the tool."""
-    registry = MCPToolRegistry()
     finished: list[str] = []
-
-    @registry.tool(scopes=["s"])
-    async def slow(progress: ProgressCallback) -> str:
-        """Report progress, which raises once the request is cancelled."""
-        await progress(1, 2, None)
-        finished.append("slow")
-        return "slow"
-
     filter_started = asyncio.Event()
     filter_release = asyncio.Event()
 
@@ -534,20 +517,21 @@ async def test_tool_filter_cancelled_while_running_stops_scoped_tools_call() -> 
         await filter_release.wait()
         return None
 
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        return True
+    mcp = MCPRouter(
+        auth=AuthConfig(validator=_accept_all, granted_scopes=lambda ctx: ["s"]),
+        tool_filter=tool_filter,
+        sessions=SessionConfig(store=InMemorySessionStore()),
+    )
+
+    @mcp.tool(scopes=["s"])
+    async def slow(progress: ProgressCallback) -> str:
+        """Report progress, which raises once the request is cancelled."""
+        await progress(1, 2, None)
+        finished.append("slow")
+        return "slow"
 
     app = FastAPI()
-    app.include_router(
-        create_mcp_router(
-            registry,
-            auth_validator=auth_validator,
-            granted_scopes=lambda ctx: ["s"],
-            tool_filter=tool_filter,
-            session_store=InMemorySessionStore(),
-        ),
-        prefix="/mcp",
-    )
+    app.include_router(mcp, prefix="/mcp")
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
         init_response = await client.post("/mcp", json=init, headers={**BEARER, "Accept": "application/json"})
@@ -587,13 +571,10 @@ async def test_tool_filter_returning_malformed_result_returns_internal_error(
     def tool_filter(request: Request) -> list[str] | None:
         return cast("list[str] | None", result)
 
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        return True
-
+    mcp = MCPRouter(auth=AuthConfig(validator=_accept_all), tool_filter=tool_filter)
+    _register_tools(mcp, counter.calls)
     app = FastAPI()
-    app.include_router(
-        create_mcp_router(counter.registry, auth_validator=auth_validator, tool_filter=tool_filter), prefix="/mcp"
-    )
+    app.include_router(mcp, prefix="/mcp")
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         name = "hidden" if method == "tools/call" else None
         status, body = await _call(client, TRANSPORTS[0], BEARER, name, {} if name else None, method=method)
@@ -613,36 +594,29 @@ def _legacy_named_filter(is_oauth) -> list[str] | None:
 
 @pytest.mark.unit
 @pytest.mark.parametrize("tool_filter", [_legacy_is_oauth_filter, _legacy_named_filter], ids=["annotated", "named"])
-def test_create_mcp_router_rejects_legacy_is_oauth_tool_filter(
-    tool_filter: Callable[..., object], counter: _Fixture
-) -> None:
+def test_mcp_router_rejects_legacy_is_oauth_tool_filter(tool_filter: Callable[..., object]) -> None:
     """A filter written for the removed (is_oauth: bool) signature fails at construction, not open at runtime."""
     with pytest.raises(ValueError, match="tool_filter"):
-        create_mcp_router(counter.registry, tool_filter=cast("ToolFilter", tool_filter))
+        MCPRouter(tool_filter=cast("ToolFilter", tool_filter))
 
 
 @pytest.mark.unit
-def test_create_mcp_router_accepts_tool_filter_without_inspectable_signature(counter: _Fixture) -> None:
+def test_mcp_router_accepts_tool_filter_without_inspectable_signature() -> None:
     """Callables whose signature cannot be inspected are not rejected."""
-    create_mcp_router(counter.registry, tool_filter=cast("ToolFilter", dict.fromkeys))
+    MCPRouter(tool_filter=cast("ToolFilter", dict.fromkeys))
 
 
 async def _call_with_raising_filter(
     exc: Exception, transport: _Transport, is_async: bool, method: str, counter: _Fixture
 ) -> tuple[int, dict[str, Any]]:
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        return True
-
-    app = FastAPI()
-    app.include_router(
-        create_mcp_router(
-            counter.registry,
-            auth_validator=auth_validator,
-            tool_filter=_raising_filter(exc, is_async),
-            session_store=InMemorySessionStore() if transport.store else None,
-        ),
-        prefix="/mcp",
+    mcp = MCPRouter(
+        auth=AuthConfig(validator=_accept_all),
+        tool_filter=_raising_filter(exc, is_async),
+        sessions=_store_sessions(transport.store),
     )
+    _register_tools(mcp, counter.calls)
+    app = FastAPI()
+    app.include_router(mcp, prefix="/mcp")
     region = "eu" if transport.stateless else None
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         name = "hidden" if method == "tools/call" else None
@@ -695,13 +669,10 @@ async def test_tool_filter_returning_generator_still_hides_the_tool(counter: _Fi
     def tool_filter(request: Request) -> list[str] | None:
         return cast("list[str] | None", (name for name in ["hidden"]))
 
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        return True
-
+    mcp = MCPRouter(auth=AuthConfig(validator=_accept_all), tool_filter=tool_filter)
+    _register_tools(mcp, counter.calls)
     app = FastAPI()
-    app.include_router(
-        create_mcp_router(counter.registry, auth_validator=auth_validator, tool_filter=tool_filter), prefix="/mcp"
-    )
+    app.include_router(mcp, prefix="/mcp")
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         status, body = await _call(client, TRANSPORTS[0], BEARER, "hidden", {})
 

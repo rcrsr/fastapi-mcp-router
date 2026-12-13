@@ -24,13 +24,12 @@ from collections.abc import Callable
 
 import httpx2
 import pytest
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 
-from fastapi_mcp_router import Icon, InMemorySessionStore, MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router import AuthConfig, Icon, InMemorySessionStore, MCPRouter, SessionConfig
 from fastapi_mcp_router.methods import handle_tools_list
-from fastapi_mcp_router.prompts import PromptRegistry
-from fastapi_mcp_router.resources import ResourceRegistry
-from tests.conftest import SseCapture
+from fastapi_mcp_router.registry import MCPToolRegistry
+from tests.conftest import SseCapture, accept_any_credential, mount_mcp
 
 _ENTRY_COUNT = 105
 
@@ -43,85 +42,62 @@ def _make_tool(index: int) -> Callable:
     return handler
 
 
-def _build_many_entries_registries() -> tuple[MCPToolRegistry, ResourceRegistry, PromptRegistry]:
-    """Build registries each populated with more than one page of entries.
+def _register_many_entries(mcp: MCPRouter) -> None:
+    """Register more than one page of tools, resources, resource templates and prompts.
 
-    Returns:
-        Tuple of (tool_registry, resource_registry, prompt_registry), each
-        holding _ENTRY_COUNT registered entries.
+    Args:
+        mcp: Router to populate with _ENTRY_COUNT entries of each kind.
     """
-    registry = MCPToolRegistry()
     for i in range(_ENTRY_COUNT):
-        registry.tool(name=f"tool_{i:03d}")(_make_tool(i))
+        mcp.tool(name=f"tool_{i:03d}")(_make_tool(i))
 
-    resource_registry = ResourceRegistry()
     for i in range(_ENTRY_COUNT):
 
         async def resource_handler() -> str:
             """Test resource handler."""
             return "content"
 
-        resource_registry.resource(uri_template=f"item://{i:03d}", name=f"resource_{i:03d}")(resource_handler)
+        mcp.resource(uri_template=f"item://{i:03d}", name=f"resource_{i:03d}")(resource_handler)
 
         async def template_handler(id: str) -> str:
             """Test templated resource handler."""
             return id
 
-        resource_registry.resource(uri_template=f"tmpl://{i:03d}/{{id}}", name=f"template_{i:03d}")(template_handler)
+        mcp.resource(uri_template=f"tmpl://{i:03d}/{{id}}", name=f"template_{i:03d}")(template_handler)
 
-    prompt_registry = PromptRegistry()
     for i in range(_ENTRY_COUNT):
 
         async def prompt_handler() -> list[dict]:
             """Test prompt handler."""
             return [{"role": "user", "content": "hi"}]
 
-        prompt_registry.prompt(name=f"prompt_{i:03d}")(prompt_handler)
-
-    return registry, resource_registry, prompt_registry
+        mcp.prompt(name=f"prompt_{i:03d}")(prompt_handler)
 
 
 def _build_stateless_app() -> FastAPI:
-    """Build a stateless app (no auth, no session_store) with many entries.
+    """Build a stateless app (no auth, no session store) with many entries.
 
     Returns:
         FastAPI app with MCP router mounted at /mcp.
     """
-    registry, resource_registry, prompt_registry = _build_many_entries_registries()
-    router = create_mcp_router(
-        registry,
-        resource_registry=resource_registry,
-        prompt_registry=prompt_registry,
-    )
-    app = FastAPI()
-    app.include_router(router, prefix="/mcp")
-    return app
+    mcp = MCPRouter()
+    _register_many_entries(mcp)
+    return mount_mcp(mcp)
 
 
 def _build_stateful_app(store: InMemorySessionStore) -> FastAPI:
-    """Build a stateful app (session_store configured) with many entries.
+    """Build a stateful app (session store configured) with many entries.
 
     Args:
-        store: InMemorySessionStore instance to pass to create_mcp_router.
+        store: InMemorySessionStore instance to pass to the SessionConfig.
 
     Returns:
         FastAPI app with MCP router mounted at /mcp.
     """
-    registry, resource_registry, prompt_registry = _build_many_entries_registries()
 
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        return api_key is not None or bearer_token is not None
-
-    router = create_mcp_router(
-        registry,
-        resource_registry=resource_registry,
-        prompt_registry=prompt_registry,
-        session_store=store,
-        auth_validator=auth_validator,
-    )
-    app = FastAPI()
-    app.include_router(router, prefix="/mcp")
-    return app
+    mcp = MCPRouter(auth=AuthConfig(validator=accept_any_credential), sessions=SessionConfig(store=store))
+    _register_many_entries(mcp)
+    return mount_mcp(mcp)
 
 
 def _rpc_body(method: str, cursor: str | None = None) -> dict[str, object]:
@@ -413,16 +389,15 @@ async def test_sse_final_page_frame_omits_next_cursor_key() -> None:
 @pytest.mark.integration
 async def test_tools_list_omits_title_and_icons_when_unset() -> None:
     """A tool registered without title/icons has neither key on tools/list (never null)."""
-    registry = MCPToolRegistry()
+    mcp = MCPRouter()
 
-    @registry.tool()
+    @mcp.tool()
     async def plain_tool() -> str:
         """A tool with no title or icons."""
         return "ok"
 
-    router = create_mcp_router(registry)
     app = FastAPI()
-    app.include_router(router, prefix="/mcp")
+    app.include_router(mcp, prefix="/mcp")
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(
@@ -439,16 +414,15 @@ async def test_tools_list_omits_title_and_icons_when_unset() -> None:
 @pytest.mark.integration
 async def test_tools_list_includes_icons_when_negotiated_version_supports_them() -> None:
     """A tool registered with icons emits them on tools/list when the client negotiates 2025-11-25."""
-    registry = MCPToolRegistry()
+    mcp = MCPRouter()
 
-    @registry.tool(icons=[Icon(src="https://example.com/icon.png")])
+    @mcp.tool(icons=[Icon(src="https://example.com/icon.png")])
     async def icon_tool() -> str:
         """A tool with an icon."""
         return "ok"
 
-    router = create_mcp_router(registry)
     app = FastAPI()
-    app.include_router(router, prefix="/mcp")
+    app.include_router(mcp, prefix="/mcp")
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(
@@ -467,16 +441,15 @@ async def test_tools_list_includes_icons_when_negotiated_version_supports_them()
 @pytest.mark.parametrize("protocol_version", ["2025-06-18", "2025-03-26"])
 async def test_tools_list_omits_icons_for_versions_below_2025_11_25(protocol_version: str) -> None:
     """A tool with icons has the key uniformly omitted on tools/list below the 2025-11-25 gate."""
-    registry = MCPToolRegistry()
+    mcp = MCPRouter()
 
-    @registry.tool(icons=[Icon(src="https://example.com/icon.png")])
+    @mcp.tool(icons=[Icon(src="https://example.com/icon.png")])
     async def icon_tool() -> str:
         """A tool with an icon."""
         return "ok"
 
-    router = create_mcp_router(registry)
     app = FastAPI()
-    app.include_router(router, prefix="/mcp")
+    app.include_router(mcp, prefix="/mcp")
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(

@@ -1,19 +1,25 @@
 """
 Shared test fixtures and helper classes for fastapi-mcp-router test suite.
 
-Provides four pytest fixtures used across integration test files:
-- registry: empty MCPToolRegistry per test
-- app: stateless FastAPI app with MCP router mounted at /mcp
+Provides pytest fixtures used across integration test files:
+- mcp: empty MCPRouter per test
+- app: stateless FastAPI app with the mcp router mounted at /mcp
 - client: AsyncClient for the stateless app (no auth)
-- auth_client: AsyncClient for app with X-API-Key auth validator (stateless)
+- auth_mcp: empty MCPRouter with an X-API-Key auth validator (stateless)
+- auth_client: AsyncClient for an app that mounts auth_mcp
 
 Also provides shared helpers:
+- asgi_client: builds an httpx2.AsyncClient bound to a FastAPI app over ASGITransport, with optional default headers
+- mount_mcp: mounts an MCPRouter at /mcp on a new FastAPI app
+- accept_test_key: auth validator that accepts X-API-Key: test-key
+- accept_any_credential: auth validator that accepts any API key or bearer token
+- api_key_router: MCPRouter whose auth validator is accept_test_key
 - bearer_identity: derives a distinct (oauth_client_id, connection_id) pair from an Authorization header value
 - SseCapture: ASGI middleware that captures SSE response headers and body chunks
 """
 
 import asyncio
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 import httpx2
@@ -21,7 +27,7 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI, Request
 
-from fastapi_mcp_router import MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router import AuthConfig, MCPRouter
 
 
 def bearer_identity(authorization: str) -> tuple[UUID, UUID]:
@@ -32,30 +38,57 @@ def bearer_identity(authorization: str) -> tuple[UUID, UUID]:
     return uuid5(NAMESPACE_URL, f"oauth:{authorization}"), uuid5(NAMESPACE_URL, f"conn:{authorization}")
 
 
-@pytest.fixture(name="registry")
-def registry_fixture() -> MCPToolRegistry:
-    """Create an empty tool registry scoped to one test.
+def asgi_client(app: FastAPI, *, headers: Mapping[str, str] | None = None) -> httpx2.AsyncClient:
+    """Build an AsyncClient that talks to the app over ASGITransport with base_url http://test.
+
+    `headers` are sent with every request from the client.
+    """
+    return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test", headers=headers)
+
+
+def mount_mcp(mcp: MCPRouter) -> FastAPI:
+    """Mount the router at /mcp on a new FastAPI app."""
+    fastapi_app = FastAPI()
+    fastapi_app.include_router(mcp, prefix="/mcp")
+    return fastapi_app
+
+
+async def accept_test_key(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+    """Accept requests with X-API-Key: test-key."""
+    return api_key == "test-key"
+
+
+async def accept_any_credential(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+    """Accept any request that carries an API key or a bearer token."""
+    return api_key is not None or bearer_token is not None
+
+
+def api_key_router() -> MCPRouter:
+    """Create an MCPRouter whose auth validator accepts X-API-Key: test-key."""
+    return MCPRouter(auth=AuthConfig(validator=accept_test_key))
+
+
+@pytest.fixture(name="mcp")
+def mcp_fixture() -> MCPRouter:
+    """Create an empty MCPRouter scoped to one test.
 
     Returns:
-        A new MCPToolRegistry with no tools registered.
+        A new MCPRouter with no tools registered.
     """
-    return MCPToolRegistry()
+    return MCPRouter()
 
 
 @pytest.fixture(name="app")
-def app_fixture(registry: MCPToolRegistry) -> FastAPI:
-    """Create a stateless FastAPI app with MCP router mounted at /mcp.
+def app_fixture(mcp: MCPRouter) -> FastAPI:
+    """Create a stateless FastAPI app with the mcp router mounted at /mcp.
 
     Args:
-        registry: Empty MCPToolRegistry provided by the registry fixture.
+        mcp: Empty MCPRouter provided by the mcp fixture.
 
     Returns:
-        FastAPI app with MCP router included at prefix /mcp.
+        FastAPI app with the router included at prefix /mcp.
     """
-    fastapi_app = FastAPI()
-    mcp_router = create_mcp_router(registry)
-    fastapi_app.include_router(mcp_router, prefix="/mcp")
-    return fastapi_app
+    return mount_mcp(mcp)
 
 
 @pytest_asyncio.fixture(name="client")
@@ -68,35 +101,31 @@ async def client_fixture(app: FastAPI) -> AsyncGenerator[httpx2.AsyncClient]:
     Yields:
         httpx2.AsyncClient configured with ASGITransport and base_url http://test.
     """
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as async_client:
+    async with asgi_client(app) as async_client:
         yield async_client
 
 
-@pytest_asyncio.fixture(name="auth_client")
-async def auth_client_fixture(registry: MCPToolRegistry) -> AsyncGenerator[httpx2.AsyncClient]:
-    """Create an AsyncClient for an app with X-API-Key auth validation (stateless).
+@pytest.fixture(name="auth_mcp")
+def auth_mcp_fixture() -> MCPRouter:
+    """Create an empty MCPRouter that accepts requests with X-API-Key: test-key (stateless).
 
-    The app accepts requests with X-API-Key: test-key. No session callbacks
-    are provided, keeping the app in stateless mode.
+    Returns:
+        A new MCPRouter with an API-key auth validator and no tools registered.
+    """
+    return api_key_router()
+
+
+@pytest_asyncio.fixture(name="auth_client")
+async def auth_client_fixture(auth_mcp: MCPRouter) -> AsyncGenerator[httpx2.AsyncClient]:
+    """Create an AsyncClient for an app that mounts auth_mcp at /mcp.
 
     Args:
-        registry: Empty MCPToolRegistry provided by the registry fixture.
+        auth_mcp: MCPRouter with the API-key validator.
 
     Yields:
         httpx2.AsyncClient configured with ASGITransport and base_url http://test.
     """
-
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        """Accept requests with X-API-Key: test-key."""
-        return api_key == "test-key"
-
-    fastapi_app = FastAPI()
-    mcp_router = create_mcp_router(registry, auth_validator=auth_validator)
-    fastapi_app.include_router(mcp_router, prefix="/mcp")
-
-    transport = httpx2.ASGITransport(app=fastapi_app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as async_client:
+    async with asgi_client(mount_mcp(auth_mcp)) as async_client:
         yield async_client
 
 

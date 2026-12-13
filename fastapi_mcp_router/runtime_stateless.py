@@ -623,7 +623,7 @@ class _StatelessRuntime(_MethodsRuntime):
         last_keepalive = time.monotonic()
         refresh_seconds = _session_refresh_seconds(state.store, _LISTEN_KEEPALIVE_SECONDS)
         try:
-            while self.shutdown_event is None or not self.shutdown_event.is_set():
+            while not self.shutdown_event.is_set():
                 pending_tasks = state.task_feed[:]
                 del state.task_feed[:]
                 for frame in state.frames_for(pending_tasks):

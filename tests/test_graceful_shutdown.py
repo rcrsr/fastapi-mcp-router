@@ -1,6 +1,6 @@
 """Graceful shutdown tests for SSE streams.
 
-Tests verify that setting shutdown_event causes SSE generators to exit
+Tests verify that calling MCPRouter.shutdown() causes SSE generators to exit
 and yield a server-shutdown comment.
 """
 
@@ -14,7 +14,7 @@ import httpx2
 import pytest
 from fastapi import FastAPI, Request
 
-from fastapi_mcp_router import MCPRouter, MCPToolRegistry, SessionCallbacks, create_mcp_router
+from fastapi_mcp_router import AuthConfig, MCPRouter, SessionCallbacks, SessionConfig
 from fastapi_mcp_router.types import EventSubscriber, McpSessionData
 from tests.conftest import SseCapture, bearer_identity
 
@@ -24,18 +24,15 @@ from tests.conftest import SseCapture, bearer_identity
 
 
 def _build_app(
-    shutdown_event: asyncio.Event,
     event_subscriber: EventSubscriber | None = None,
-) -> tuple[FastAPI, dict[str, McpSessionData]]:
-    """Build a FastAPI app wired to a caller-owned shutdown_event.
+) -> tuple[FastAPI, MCPRouter]:
+    """Build a FastAPI app mounting a stateful MCPRouter.
 
     Args:
-        shutdown_event: Event passed to create_mcp_router; caller sets it to
-            trigger graceful shutdown.
         event_subscriber: Optional EventSubscriber passed through to the router.
 
     Returns:
-        Tuple of (FastAPI app, session_store dict).
+        Tuple of (FastAPI app, MCPRouter); awaiting router.shutdown() triggers graceful shutdown.
     """
     session_store: dict[str, McpSessionData] = {}
 
@@ -100,17 +97,15 @@ def _build_app(
             request.state.oauth_client_id, request.state.connection_id = bearer_identity(auth_header)
         return await call_next(request)
 
-    mcp_router = create_mcp_router(
-        MCPToolRegistry(),
-        auth_validator=auth_validator,
-        session_callbacks=SessionCallbacks(getter, creator),
-        event_subscriber=event_subscriber,
-        legacy_sse=True,
-        shutdown_event=shutdown_event,
+    mcp_router = MCPRouter(
+        auth=AuthConfig(validator=auth_validator),
+        sessions=SessionConfig(
+            callbacks=SessionCallbacks(getter, creator), event_subscriber=event_subscriber, legacy_sse=True
+        ),
     )
     fastapi_app.include_router(mcp_router, prefix="/mcp")
 
-    return fastapi_app, session_store
+    return fastapi_app, mcp_router
 
 
 async def _create_session(client: httpx2.AsyncClient) -> str:
@@ -140,20 +135,18 @@ async def _create_session(client: httpx2.AsyncClient) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Test 1: shutdown_event stops event_stream (with event_subscriber)
+# Test 1: shutdown() stops event_stream (with event_subscriber)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_shutdown_event_stops_event_stream() -> None:
-    """Setting shutdown_event terminates the SSE stream and yields server-shutdown.
+async def test_shutdown_stops_event_stream() -> None:
+    """Calling shutdown() terminates the SSE stream and yields server-shutdown.
 
-    Creates a router with a blocking event_subscriber (never yields) and a
-    caller-owned shutdown_event. After the stream starts, sets the event and
-    verifies the response completes with a server-shutdown comment.
+    Creates a router with a blocking event_subscriber (never yields).
+    After the stream starts, awaits shutdown() and verifies the response completes with a server-shutdown comment.
     """
-    shutdown_event = asyncio.Event()
 
     async def blocking_subscriber(
         session_id: str,
@@ -168,7 +161,7 @@ async def test_shutdown_event_stops_event_stream() -> None:
         await asyncio.Event().wait()
         yield  # pragma: no cover  — makes this an async generator
 
-    fastapi_app, _ = _build_app(shutdown_event, event_subscriber=blocking_subscriber)
+    fastapi_app, mcp = _build_app(event_subscriber=blocking_subscriber)
     transport = httpx2.ASGITransport(app=fastapi_app)
 
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -192,7 +185,7 @@ async def test_shutdown_event_stops_event_stream() -> None:
         await asyncio.wait_for(capture.headers_received.wait(), timeout=5.0)
 
         # Trigger graceful shutdown.
-        shutdown_event.set()
+        await mcp.shutdown()
 
         # Stream must terminate without an external cancel.
         await asyncio.wait_for(sse_task, timeout=5.0)
@@ -203,22 +196,20 @@ async def test_shutdown_event_stops_event_stream() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Test 2: shutdown_event stops keepalive-only stream (event_subscriber=None)
+# Test 2: shutdown() stops keepalive-only stream (event_subscriber=None)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_shutdown_event_stops_keepalive_only_stream() -> None:
-    """Setting shutdown_event terminates a keepalive-only SSE stream.
+async def test_shutdown_stops_keepalive_only_stream() -> None:
+    """Calling shutdown() terminates a keepalive-only SSE stream.
 
     Creates a router with no event_subscriber so the generator runs the
-    keepalive-only branch. After the stream starts, sets the shutdown_event
+    keepalive-only branch. After the stream starts, awaits shutdown()
     and verifies the response completes with a server-shutdown comment.
     """
-    shutdown_event = asyncio.Event()
-
-    fastapi_app, _ = _build_app(shutdown_event, event_subscriber=None)
+    fastapi_app, mcp = _build_app(event_subscriber=None)
     transport = httpx2.ASGITransport(app=fastapi_app)
 
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -242,7 +233,7 @@ async def test_shutdown_event_stops_keepalive_only_stream() -> None:
         await asyncio.wait_for(capture.headers_received.wait(), timeout=5.0)
 
         # Trigger graceful shutdown; the tick loop notices it within one tick.
-        shutdown_event.set()
+        await mcp.shutdown()
 
         # Stream must terminate without an external cancel.
         await asyncio.wait_for(sse_task, timeout=5.0)
@@ -277,21 +268,20 @@ async def test_mcp_router_shutdown_method() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Test: caller-owned shutdown_event may be bound to a different event loop
+# Test: the router's shutdown event may be bound to a different event loop
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.integration
-def test_keepalive_only_stream_honours_shutdown_event_across_event_loops(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A keepalive-only SSE stream ends on a shutdown_event first used in another loop.
+def test_keepalive_only_stream_honours_shutdown_across_event_loops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A keepalive-only SSE stream ends on shutdown() when the event was first used in another loop.
 
-    Loop 1 opens and cancels a stream, which binds the caller-owned event to
-    that loop under waiting; loop 2 opens a stream, sets the event, and the
+    Loop 1 opens and cancels a stream, which binds the router's event to
+    that loop under waiting; loop 2 opens a stream, awaits shutdown(), and the
     stream must still close with a server-shutdown comment.
     """
     monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_POLL_SECONDS", 0.01)
-    shutdown_event = asyncio.Event()
-    fastapi_app, _ = _build_app(shutdown_event, event_subscriber=None)
+    fastapi_app, mcp = _build_app(event_subscriber=None)
     headers_template = {"Authorization": "Bearer test-token"}
 
     async def open_stream() -> tuple[SseCapture, asyncio.Task[httpx2.Response], httpx2.AsyncClient]:
@@ -314,7 +304,7 @@ def test_keepalive_only_stream_honours_shutdown_event_across_event_loops(monkeyp
     async def second_loop() -> tuple[SseCapture, httpx2.Response]:
         capture, task, sse_client = await open_stream()
         await asyncio.sleep(0.1)  # let the stream block before the event is set
-        shutdown_event.set()
+        await mcp.shutdown()
         response = await asyncio.wait_for(task, timeout=5.0)
         await sse_client.aclose()
         return capture, response

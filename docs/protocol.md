@@ -26,7 +26,7 @@ The router dispatches the inbound methods below. On legacy stateful sessions it 
 | `notifications/initialized` | Notification | Post-init acknowledgment (returns 202) |
 | `notifications/cancelled` | Notification | Request cancellation |
 | `server/discover` | Request | Capabilities and versions (`2026-07-28` only) |
-| `subscriptions/listen` | Request | Notification stream (`2026-07-28`, needs `session_store`); `_meta` `clientInfo` plus `clientCapabilities` over 16,384 bytes get `-32602` at HTTP 400 |
+| `subscriptions/listen` | Request | Notification stream (`2026-07-28`, needs a session store); `_meta` `clientInfo` plus `clientCapabilities` over 16,384 bytes get `-32602` at HTTP 400 |
 | `tasks/get`, `tasks/update`, `tasks/cancel` | Request | Task polling and control (`2026-07-28`, tasks enabled) |
 
 ## Protocol Version Negotiation
@@ -44,11 +44,11 @@ Anything else is legacy and runs the 2025 negotiation described below, unchanged
 
 Negotiation is driven by the `MCP-Protocol-Version` HTTP header on every request, and by `params.protocolVersion` first on `initialize` (`_validate_protocol_version`). The router does not reject unknown or future-looking values outright. It **clamps** the requested version to the highest version in its legacy whitelist that is `<=` the requested version, using ISO-date lexicographic comparison (`_negotiate_protocol_version`, whitelist in `_SUPPORTED_PROTOCOL_VERSIONS`).
 
-On `initialize`, a non-empty string `params.protocolVersion` wins over the header. A date-shaped value `>= 2025-03-26` is clamped to the highest whitelist version `<=` it (`_negotiate_initialize_version`). Any other string (below `2025-03-26`, or not date-shaped such as `draft`) negotiates `2025-03-26` and never errors. A non-string value (number, null, object, list, bool) returns `-32602` "Invalid params: protocolVersion must be a string" at HTTP 200. An empty string or a missing key falls back to the header, then to `2025-03-26`. All other methods read the header only. The negotiated version is stored on a `session_store` session, so later requests without the header keep it; the `SessionCallbacks` path still derives later requests from the header.
+On `initialize`, a non-empty string `params.protocolVersion` wins over the header. A date-shaped value `>= 2025-03-26` is clamped to the highest whitelist version `<=` it (`_negotiate_initialize_version`). Any other string (below `2025-03-26`, or not date-shaped such as `draft`) negotiates `2025-03-26` and never errors. A non-string value (number, null, object, list, bool) returns `-32602` "Invalid params: protocolVersion must be a string" at HTTP 200. An empty string or a missing key falls back to the header, then to `2025-03-26`. All other methods read the header only. The negotiated version is stored on a `SessionConfig(store=...)` session, so later requests without the header keep it; the `SessionCallbacks` path still derives later requests from the header.
 
 Legacy whitelist (highest to lowest): `2025-11-25`, `2025-06-18`, `2025-03-26`.
 
-The router does not serve `2024-11-05` or its HTTP+SSE transport (a GET stream that announces a separate POST endpoint). A header naming `2024-11-05` or older is rejected on every request, except an `initialize` with a non-empty body `params.protocolVersion`, which is negotiated from the body; a body `2024-11-05` negotiates up to `2025-03-26`. `legacy_sse=True` adds the Streamable HTTP GET stream, not that transport: the stream sends no `endpoint` event.
+The router does not serve `2024-11-05` or its HTTP+SSE transport (a GET stream that announces a separate POST endpoint). A header naming `2024-11-05` or older is rejected on every request, except an `initialize` with a non-empty body `params.protocolVersion`, which is negotiated from the body; a body `2024-11-05` negotiates up to `2025-03-26`. `SessionConfig(legacy_sse=True)` adds the Streamable HTTP GET stream, not that transport: the stream sends no `endpoint` event.
 
 Header negotiation applies to every request, and to `initialize` without a body version:
 
@@ -86,7 +86,7 @@ There is no `initialize` handshake and no `Mcp-Session-Id`. The version, client 
 - **Not routable:** `initialize`, `ping`, `logging/setLevel`, `resources/subscribe`, and `resources/unsubscribe`. `subscriptions/listen` replaces the subscribe methods.
 - **Origin check:** The [Origin check](auth.md#origin-validation) runs first inside the handler, before everything below, and returns 403 for a disallowed Origin. A `rate_limit_dependency` and Starlette's 405 for an unregistered method run earlier.
 - **GET and DELETE:** With a stateless `MCP-Protocol-Version` header they return HTTP 405 with `Allow: POST`, without authenticating.
-- **Legacy DELETE:** It does authenticate. Missing or invalid credentials return 401, and a session owned by a different caller returns 404. With callback sessions and no `SessionCallbacks.deleter`, DELETE returns 405 after authentication, with `Allow: GET, POST` when `legacy_sse=True`, else `Allow: POST`.
+- **Legacy DELETE:** It does authenticate. Missing or invalid credentials return 401, and a session owned by a different caller returns 404. With callback sessions and no `SessionCallbacks.deleter`, DELETE returns 405 after authentication, with `Allow: GET, POST` when `SessionConfig(legacy_sse=True)`, else `Allow: POST`.
 - **POST:** Authentication runs after the Origin check, exactly as for legacy requests.
 
 ## Pagination
@@ -177,11 +177,11 @@ Every error response in this table is a JSON-RPC envelope echoing the request `i
 }
 ```
 
-`capabilities` lists `tools` and `logging` always, plus `resources`, `prompts`, and `completions` when those features are configured. When a `session_store` is set, `tools` and `prompts` also carry `listChanged: true`, and `resources` carries `subscribe: true` and `listChanged: true` (on `2026-07-28`, `subscribe` means resource subscriptions through `subscriptions/listen` `resourceSubscriptions`; `resources/subscribe` itself is not routable); the example above shows the shape without a store. The same table decides which methods are routable. The server info is the default name/version merged with the router's `server_info`.
+`capabilities` lists `tools` and `logging` always, plus `resources`, `prompts`, and `completions` when those features are configured. When `sessions=SessionConfig(store=...)` is set, `tools` and `prompts` also carry `listChanged: true`, and `resources` carries `subscribe: true` and `listChanged: true` (on `2026-07-28`, `subscribe` means resource subscriptions through `subscriptions/listen` `resourceSubscriptions`; `resources/subscribe` itself is not routable); the example above shows the shape without a store. The same table decides which methods are routable. The server info is the default name/version merged with the router's `server_info`.
 
 ## subscriptions/listen
 
-Available on `2026-07-28` only when a `session_store` is configured (otherwise `-32601`). The POST must send `Accept: text/event-stream` (otherwise HTTP 400, `-32600`) and `params.notifications`, an object with these optional keys:
+Available on `2026-07-28` only when a session store is configured (otherwise `-32601`). The POST must send `Accept: text/event-stream` (otherwise HTTP 400, `-32600`) and `params.notifications`, an object with these optional keys:
 
 | Key | Type | Effect |
 |-----|------|--------|
@@ -199,7 +199,7 @@ Available on `2026-07-28` only when a `session_store` is configured (otherwise `
 | Tasks extension enabled, and a `taskIds` key (even `[]`) from a client that did not declare the extension | 400 | `-32021` |
 | `taskIds` is not an array of strings, or has more than 100 ids | 400 | `-32602` |
 | Request `id` is neither a string nor an integer | 400 | `-32600` |
-| Caller is over `StatelessConfig.max_listen_streams_per_caller` open streams (listen, legacy GET store streams and callback-mode legacy GET streams share the count) | 429 | `-32000` |
+| Caller is over `SessionConfig.max_listen_streams_per_caller` open streams (listen, legacy GET store streams and callback-mode legacy GET streams share the count) | 429 | `-32000` |
 | `_meta` `clientInfo` plus `clientCapabilities` exceed 16,384 bytes of compact JSON (checked before a stream slot is taken, so it returns 400 even for a caller at the stream cap) | 400 | `-32602` |
 | The session store cannot create the listen session (for example `max_sessions` or `max_sessions_per_caller` of `InMemorySessionStore` or `RedisSessionStore`, reached; unlike the stream cap above, which returns 429) | 200 | `-32000` |
 
@@ -243,7 +243,7 @@ Any rejection is HTTP 400 with `-32020`.
 Enabled only by passing `tasks=TaskConfig()`, and only on stateless versions. `server/discover` lists `TASKS_EXTENSION` (`"io.modelcontextprotocol/tasks"`) under `capabilities.extensions` with value `{}`. It is never advertised as `capabilities.tasks`, and `initialize` never lists it. Listing the key in `extensions` raises `ValueError`. A client declares it with `_meta` `clientCapabilities.extensions` containing the key.
 
 - **`task_support`:** see `MCPRouter.tool()`. `"required"` is enforced only by the client-declaration check (`-32021`). It does not force the handler to call `start_task()`; a handler that never calls it returns a plain result. On a legacy version the tool runs synchronously.
-- **Misconfiguration:** `MCPRouter.tool` raises `ValueError` for a non-`"forbidden"` `task_support` without `tasks=TaskConfig()`. `create_mcp_router` raises `ValueError` at construction for tools already registered; it logs one warning on the first `tools/call` for tools registered later.
+- **Misconfiguration:** `MCPRouter.tool` raises `ValueError` for a non-`"forbidden"` `task_support` without `tasks=TaskConfig()`.
 - **`tools/list`:** emits `execution: {"taskSupport": value}` only on stateless versions, with tasks enabled, for values other than `"forbidden"`. With tasks disabled the output is unchanged.
 - **`ToolContext.start_task()`:** `await ctx.start_task()` turns the call into a task and returns nothing. It is a no-op when unbound (tasks disabled, client did not declare, `"forbidden"` tool) or already called. The `tools/call` response is then `{resultType: "task", taskId, status: "working", createdAt, lastUpdatedAt, ttlMs}`. Code before the call re-runs on multi round-trip retries.
 - **`tasks/get`:** result `{resultType: "complete", taskId, status, createdAt, lastUpdatedAt, ttlMs}` plus `inputRequests` (`input_required`), `result` (`completed`), or `error` (`failed`: `code`, `message`, optional `data`). Timestamps are UTC ISO-8601 with milliseconds and a `Z` suffix.
@@ -253,7 +253,7 @@ Enabled only by passing `tasks=TaskConfig()`, and only on stateless versions. `s
 - **Storage:** Task records live in a `TaskStore` (default `InMemoryTaskStore`: process memory, lost on restart) and are bound to the creating caller.
 - **Retention:** Each caller retains at most twice `TaskConfig.max_per_caller` records in total. A new task past that evicts the caller's oldest finished records first.
 - **Shared store:** Only task state is in the store. With a shared custom store any worker can serve `tasks/get`, `tasks/update`, and `tasks/cancel`. The worker running the handler picks up a cancellation or stored answer within about 1 s. The running handler and pending input stay in that worker.
-- **`notifications/tasks`:** A `subscriptions/listen` stream that agreed `taskIds` receives frames whose `params` equal the `tasks/get` result without `resultType`. It gets one per status change, including `input_required` and terminal states. Pushes need a `session_store` and are best effort at shutdown.
+- **`notifications/tasks`:** A `subscriptions/listen` stream that agreed `taskIds` receives frames whose `params` equal the `tasks/get` result without `resultType`. It gets one per status change, including `input_required` and terminal states. Pushes need `SessionConfig(store=...)` and are best effort at shutdown.
 - **Push delivery:** The worker running the handler pushes the changes it writes, plus the remote cancels and answers its watcher picks up (within about 1 s). A worker that serves `tasks/update` or `tasks/cancel` also pushes its own writes to its own streams. Frame order, not `lastUpdatedAt`, is authoritative.
 
 | Condition | HTTP | Code |
@@ -286,7 +286,7 @@ Standard JSON-RPC codes plus the codes this library defines:
 Legacy versions answer every JSON-RPC error with HTTP 200, with these exceptions on every version:
 
 - **403:** a disallowed Origin (see [Origin Validation](auth.md#origin-validation)), or a `tools/call` of a scoped tool by a caller without its scopes, `insufficient_scope` (see [Tool Scopes](auth.md#tool-scopes)).
-- **401:** an authentication failure. Without an `auth_validator`, that includes every request that is not a direct loopback request (see [Authentication](auth.md#auth-validator)).
+- **401:** an authentication failure. Without `auth=`, that includes every request that is not a direct loopback request (see [Authentication](auth.md#auth-validator)).
 - **413:** a body over `max_body_bytes`.
 
-The handler checks Origin (403), then authentication (401), then the body size (413). An `auth_validator` exception is not a JSON-RPC error: FastAPI renders it (see [Using fastapi-oauth-server](auth.md#using-fastapi-oauth-server)). The order of `2026-07-28` checks is under [Stateless request validation and errors](#stateless-request-validation-and-errors). All HTTP statuses are summarized in [HTTP Status Codes](router.md#http-status-codes).
+The handler checks Origin (403), then authentication (401), then the body size (413). An `AuthConfig.validator` exception is not a JSON-RPC error: FastAPI renders it (see [Using fastapi-oauth-server](auth.md#using-fastapi-oauth-server)). The order of `2026-07-28` checks is under [Stateless request validation and errors](#stateless-request-validation-and-errors). All HTTP statuses are summarized in [HTTP Status Codes](router.md#http-status-codes).

@@ -2,7 +2,7 @@
 
 Covers AC-7, AC-8, AC-9, EC-4 from the Phase 2 specification (IR-3).
 
-In stateful POST mode (session_store provided + Mcp-Session-Id header),
+In stateful POST mode (`sessions=SessionConfig(...)` provided + Mcp-Session-Id header),
 generator tools must have all yielded items collected into the POST response
 body as a JSON array. Non-generator tools follow the existing code path.
 """
@@ -12,9 +12,9 @@ from collections.abc import AsyncGenerator
 
 import httpx2
 import pytest
-from fastapi import FastAPI, Request
 
-from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router import AuthConfig, InMemorySessionStore, MCPRouter, SessionConfig
+from tests.conftest import accept_test_key, mount_mcp
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -23,29 +23,17 @@ from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, create_mcp
 _HEADERS = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
 
 
-def _make_stateful_app(registry: MCPToolRegistry) -> FastAPI:
-    """Create a minimal stateful FastAPI app backed by InMemorySessionStore.
-
-    Args:
-        registry: Tool registry containing registered tool handlers.
+def _make_router() -> MCPRouter:
+    """Create a minimal stateful MCPRouter backed by InMemorySessionStore.
 
     Returns:
-        FastAPI application with MCP router mounted at /mcp.
+        MCPRouter with an API-key validator and no tools registered.
     """
 
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        """Accept requests with X-API-Key: test-key."""
-        return api_key == "test-key"
-
-    store = InMemorySessionStore()
-    app = FastAPI()
-    router = create_mcp_router(
-        registry,
-        session_store=store,
-        auth_validator=auth_validator,
+    return MCPRouter(
+        sessions=SessionConfig(store=InMemorySessionStore()),
+        auth=AuthConfig(validator=accept_test_key),
     )
-    app.include_router(router, prefix="/mcp")
-    return app
 
 
 async def _initialize_session(client: httpx2.AsyncClient) -> str:
@@ -108,16 +96,16 @@ async def _call_tool(
 @pytest.mark.asyncio
 async def test_stateful_post_generator_three_items_collected() -> None:
     """AC-7: Generator yielding 3 TextContent dicts in stateful POST → 3-item list in response."""
-    registry = MCPToolRegistry()
+    mcp = _make_router()
 
-    @registry.tool()
+    @mcp.tool()
     async def three_items() -> AsyncGenerator[dict]:
         """Yield three content dicts."""
         yield {"type": "text", "text": "first"}
         yield {"type": "text", "text": "second"}
         yield {"type": "text", "text": "third"}
 
-    app = _make_stateful_app(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
@@ -140,15 +128,15 @@ async def test_stateful_post_generator_three_items_collected() -> None:
 @pytest.mark.asyncio
 async def test_stateful_post_generator_zero_items_returns_empty_list() -> None:
     """A generator yielding nothing in a stateful POST returns one text block holding the JSON array "[]"."""
-    registry = MCPToolRegistry()
+    mcp = _make_router()
 
-    @registry.tool()
+    @mcp.tool()
     async def empty_gen() -> AsyncGenerator[dict]:
         """Yield nothing."""
         return
         yield  # make this an async generator
 
-    app = _make_stateful_app(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
@@ -169,14 +157,14 @@ async def test_stateful_post_generator_zero_items_returns_empty_list() -> None:
 @pytest.mark.asyncio
 async def test_stateful_post_plain_value_tool_unchanged() -> None:
     """AC-9: Non-generator tool in stateful POST returns existing text-content format."""
-    registry = MCPToolRegistry()
+    mcp = _make_router()
 
-    @registry.tool()
+    @mcp.tool()
     async def plain_tool(value: str) -> dict:
         """Return a simple dict."""
         return {"echo": value}
 
-    app = _make_stateful_app(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
@@ -200,15 +188,15 @@ async def test_stateful_post_plain_value_tool_unchanged() -> None:
 @pytest.mark.asyncio
 async def test_stateful_post_generator_raises_mid_iteration_returns_is_error() -> None:
     """EC-4: Generator raising mid-iteration in stateful POST → isError: true response."""
-    registry = MCPToolRegistry()
+    mcp = _make_router()
 
-    @registry.tool()
+    @mcp.tool()
     async def crashing_gen() -> AsyncGenerator[dict]:
         """Yield one item then raise."""
         yield {"partial": True}
         raise ValueError("mid-iteration crash")
 
-    app = _make_stateful_app(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         session_id = await _initialize_session(client)
@@ -240,17 +228,18 @@ _YIELD_SHAPES = [
 @pytest.mark.parametrize("items", _YIELD_SHAPES)
 async def test_session_generator_result_equals_sessionless_result(items: list[dict]) -> None:
     """A generator tool yields the same JSON-RPC result with and without a session."""
-    registry = MCPToolRegistry()
+    mcp = _make_router()
 
-    @registry.tool()
+    @mcp.tool()
     async def gen() -> AsyncGenerator[dict]:
         """Yield the parametrized items."""
         for item in items:
             yield item
 
-    session_app = _make_stateful_app(registry)
-    sessionless_app = FastAPI()
-    sessionless_app.include_router(create_mcp_router(registry), prefix="/mcp")
+    session_app = mount_mcp(mcp)
+    sessionless = MCPRouter()
+    sessionless.tool()(gen)
+    sessionless_app = mount_mcp(sessionless)
 
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=session_app), base_url="http://test") as client:
         session_id = await _initialize_session(client)

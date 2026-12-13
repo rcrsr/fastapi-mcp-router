@@ -17,10 +17,18 @@ from unittest.mock import AsyncMock, patch
 
 import httpx2
 import pytest
-from fastapi import FastAPI, Request
 
-from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, ProgressCallback, ToolContext, create_mcp_router
+from fastapi_mcp_router import (
+    AuthConfig,
+    InMemorySessionStore,
+    MCPRouter,
+    ProgressCallback,
+    SessionConfig,
+    ToolContext,
+)
+from fastapi_mcp_router.registry import MCPToolRegistry
 from fastapi_mcp_router.session import ProgressTracker
+from tests.conftest import accept_test_key, api_key_router, mount_mcp
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -29,37 +37,15 @@ from fastapi_mcp_router.session import ProgressTracker
 _HEADERS = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
 
 
-def _make_stateless_app(registry: MCPToolRegistry) -> FastAPI:
-    """Create a minimal stateless FastAPI app with API-key auth."""
-
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        """Accept requests with X-API-Key: test-key."""
-        return api_key == "test-key"
-
-    app = FastAPI()
-    router = create_mcp_router(registry, auth_validator=auth_validator)
-    app.include_router(router, prefix="/mcp")
-    return app
+@pytest.fixture(name="registry")
+def registry_fixture() -> MCPToolRegistry:
+    """Create a bare tool registry for unit tests of registry behaviour."""
+    return MCPToolRegistry()
 
 
-def _make_stateful_app(
-    registry: MCPToolRegistry,
-    store: InMemorySessionStore,
-) -> FastAPI:
-    """Create a stateful FastAPI app backed by InMemorySessionStore."""
-
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        """Accept requests with X-API-Key: test-key."""
-        return api_key == "test-key"
-
-    app = FastAPI()
-    router = create_mcp_router(
-        registry,
-        session_store=store,
-        auth_validator=auth_validator,
-    )
-    app.include_router(router, prefix="/mcp")
-    return app
+def _make_stateful_router(store: InMemorySessionStore) -> MCPRouter:
+    """Create a stateful MCPRouter backed by the given store."""
+    return MCPRouter(sessions=SessionConfig(store=store), auth=AuthConfig(validator=accept_test_key))
 
 
 async def _initialize_session(client: httpx2.AsyncClient) -> str:
@@ -89,9 +75,8 @@ async def _initialize_session(client: httpx2.AsyncClient) -> str:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_progress_callback_injected_as_callable() -> None:
+async def test_progress_callback_injected_as_callable(registry: MCPToolRegistry) -> None:
     """registry._call_tool() injects a callable for progress: ProgressCallback param."""
-    registry = MCPToolRegistry()
     received: list[object] = []
 
     @registry.tool()
@@ -106,15 +91,14 @@ async def test_progress_callback_injected_as_callable() -> None:
     cb = received[0]
     assert callable(cb), "progress must be callable"
     # No-op: calling it must not raise
-    progress_cb: ProgressCallback = cb  # type: ignore[assignment]
+    progress_cb: ProgressCallback = cb  # ty: ignore[invalid-assignment]
     await progress_cb(1, 10, "step")
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_progress_callback_not_in_schema() -> None:
+async def test_progress_callback_not_in_schema(registry: MCPToolRegistry) -> None:
     """progress: ProgressCallback is excluded from the tool's input schema."""
-    registry = MCPToolRegistry()
 
     @registry.tool()
     async def schema_tool(value: str, progress: ProgressCallback) -> dict:
@@ -123,7 +107,7 @@ async def test_progress_callback_not_in_schema() -> None:
 
     tools = registry.list_tools()
     assert len(tools) == 1
-    schema_props = tools[0]["inputSchema"]["properties"]  # type: ignore[index]
+    schema_props = tools[0]["inputSchema"]["properties"]  # ty: ignore[not-subscriptable]
     assert "value" in schema_props, "user param must appear in schema"
     assert "progress" not in schema_props, "ProgressCallback must be excluded from schema"
 
@@ -137,16 +121,16 @@ async def test_progress_callback_not_in_schema() -> None:
 @pytest.mark.asyncio
 async def test_stateful_progress_enqueued_as_notification() -> None:
     """Tool calling progress in stateful mode enqueues notifications/progress."""
-    registry = MCPToolRegistry()
+    store = InMemorySessionStore()
+    mcp = _make_stateful_router(store)
 
-    @registry.tool()
+    @mcp.tool()
     async def reporting_tool(progress: ProgressCallback) -> dict:
         """Tool that emits a progress notification."""
         await progress(1, 10, "step 1")
         return {"done": True}
 
-    store = InMemorySessionStore()
-    app = _make_stateful_app(registry, store)
+    app = mount_mcp(mcp)
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -187,16 +171,16 @@ async def test_stateful_progress_enqueued_as_notification() -> None:
 @pytest.mark.asyncio
 async def test_stateful_progress_without_token_emits_nothing() -> None:
     """Without _meta.progressToken no progress notification is queued and the tool still returns."""
-    registry = MCPToolRegistry()
+    store = InMemorySessionStore()
+    mcp = _make_stateful_router(store)
 
-    @registry.tool()
+    @mcp.tool()
     async def reporting_tool_no_token(progress: ProgressCallback) -> dict:
         """Tool that reports progress without a client-supplied token."""
         await progress(2, 5, None)
         return {"done": True}
 
-    store = InMemorySessionStore()
-    app = _make_stateful_app(registry, store)
+    app = mount_mcp(mcp)
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -227,9 +211,9 @@ async def test_stateful_progress_without_token_emits_nothing() -> None:
 @pytest.mark.asyncio
 async def test_stateless_progress_dropped_tool_continues() -> None:
     """Progress calls in stateless mode are no-ops; tool returns its result."""
-    registry = MCPToolRegistry()
+    mcp = api_key_router()
 
-    @registry.tool()
+    @mcp.tool()
     async def stateless_progress_tool(progress: ProgressCallback) -> dict:
         """Tool that calls progress multiple times in stateless mode."""
         await progress(1, 3, "first")
@@ -237,7 +221,7 @@ async def test_stateless_progress_dropped_tool_continues() -> None:
         await progress(3, 3, "third")
         return {"result": "complete"}
 
-    app = _make_stateless_app(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -269,14 +253,14 @@ async def test_stateless_progress_dropped_tool_continues() -> None:
 @pytest.mark.asyncio
 async def test_tool_without_progress_stateless_unaffected() -> None:
     """Tool with no progress parameter works normally in stateless mode."""
-    registry = MCPToolRegistry()
+    mcp = api_key_router()
 
-    @registry.tool()
+    @mcp.tool()
     async def no_progress_tool(value: str) -> dict:
         """Tool with no progress parameter."""
         return {"echo": value}
 
-    app = _make_stateless_app(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -307,16 +291,16 @@ async def test_tool_without_progress_stateless_unaffected() -> None:
 @pytest.mark.asyncio
 async def test_progress_error_does_not_break_tool() -> None:
     """enqueue_message raising RuntimeError is swallowed; tool returns result."""
-    registry = MCPToolRegistry()
+    store = InMemorySessionStore()
+    mcp = _make_stateful_router(store)
 
-    @registry.tool()
+    @mcp.tool()
     async def error_progress_tool(progress: ProgressCallback) -> dict:
         """Tool that calls progress; enqueue raises RuntimeError."""
         await progress(1, 2, "step")
         return {"finished": True}
 
-    store = InMemorySessionStore()
-    app = _make_stateful_app(registry, store)
+    app = mount_mcp(mcp)
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -349,19 +333,20 @@ async def test_progress_error_does_not_break_tool() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _make_cancel_probe_registry(
+def _make_cancel_probe_router(
+    store: InMemorySessionStore,
     seen: list[bool],
     started: asyncio.Event | None = None,
     release: asyncio.Event | None = None,
-) -> MCPToolRegistry:
-    """Build a registry whose tool records whether progress raised CancelledError.
+) -> MCPRouter:
+    """Build a stateful router whose tool records whether progress raised CancelledError.
 
     When started and release are given, the tool signals started and waits for
     release before it reports progress, so a test can cancel while it is in flight.
     """
-    registry = MCPToolRegistry()
+    mcp = _make_stateful_router(store)
 
-    @registry.tool()
+    @mcp.tool()
     async def probe_tool(progress: ProgressCallback) -> dict:
         """Record whether the progress callback signals cancellation."""
         if started is not None and release is not None:
@@ -374,7 +359,7 @@ def _make_cancel_probe_registry(
             seen.append(True)
         return {"ok": True}
 
-    return registry
+    return mcp
 
 
 async def _cancel(client: httpx2.AsyncClient, session_id: str, request_id: str | int) -> None:
@@ -442,7 +427,7 @@ async def test_cancelling_token_value_does_not_cancel_request() -> None:
     seen: list[bool] = []
     started, release = asyncio.Event(), asyncio.Event()
     store = InMemorySessionStore()
-    app = _make_stateful_app(_make_cancel_probe_registry(seen, started, release), store)
+    app = mount_mcp(_make_cancel_probe_router(store, seen, started, release))
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -460,7 +445,7 @@ async def test_cancellation_is_scoped_to_session() -> None:
     seen: list[bool] = []
     started, release = asyncio.Event(), asyncio.Event()
     store = InMemorySessionStore()
-    app = _make_stateful_app(_make_cancel_probe_registry(seen, started, release), store)
+    app = mount_mcp(_make_cancel_probe_router(store, seen, started, release))
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -480,18 +465,18 @@ async def test_reused_id_not_precancelled_after_uncancelled_call() -> None:
     """A cancellation landing in flight on a tool that never reports progress is cleared at call end."""
     seen: list[bool] = []
     store = InMemorySessionStore()
-    registry = _make_cancel_probe_registry(seen)
+    mcp = _make_cancel_probe_router(store, seen)
     release = asyncio.Event()
     started = asyncio.Event()
 
-    @registry.tool()
+    @mcp.tool()
     async def slow_tool() -> dict:
         """Wait until released without ever calling progress."""
         started.set()
         await release.wait()
         return {"ok": True}
 
-    app = _make_stateful_app(registry, store)
+    app = mount_mcp(mcp)
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -533,7 +518,7 @@ async def test_cancelled_request_raises_in_progress_and_emits_nothing(request_id
     seen: list[bool] = []
     started, release = asyncio.Event(), asyncio.Event()
     store = InMemorySessionStore()
-    app = _make_stateful_app(_make_cancel_probe_registry(seen, started, release), store)
+    app = mount_mcp(_make_cancel_probe_router(store, seen, started, release))
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -550,11 +535,12 @@ async def test_cancelled_request_raises_in_progress_and_emits_nothing(request_id
 @pytest.mark.asyncio
 async def test_cancellation_through_ctx_report_progress() -> None:
     """ctx.report_progress raises CancelledError for a cancelled tools/call id."""
-    registry = MCPToolRegistry()
+    store = InMemorySessionStore()
+    mcp = _make_stateful_router(store)
     seen: list[bool] = []
     started, release = asyncio.Event(), asyncio.Event()
 
-    @registry.tool()
+    @mcp.tool()
     async def ctx_tool(ctx: ToolContext) -> dict:
         """Record whether ctx.report_progress signals cancellation."""
         started.set()
@@ -566,8 +552,7 @@ async def test_cancellation_through_ctx_report_progress() -> None:
             seen.append(True)
         return {"ok": True}
 
-    store = InMemorySessionStore()
-    app = _make_stateful_app(registry, store)
+    app = mount_mcp(mcp)
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -600,7 +585,7 @@ async def test_cancellation_on_sse_tools_call_path() -> None:
     seen: list[bool] = []
     started, release = asyncio.Event(), asyncio.Event()
     store = InMemorySessionStore()
-    app = _make_stateful_app(_make_cancel_probe_registry(seen, started, release), store)
+    app = mount_mcp(_make_cancel_probe_router(store, seen, started, release))
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -618,10 +603,11 @@ async def test_cancellation_on_sse_tools_call_path() -> None:
 @pytest.mark.asyncio
 async def test_cancelled_json_mode_call_returns_202_instead_of_raising() -> None:
     """A JSON-mode call cancelled via notifications/cancelled returns 202, not an error."""
-    registry = MCPToolRegistry()
+    store = InMemorySessionStore()
+    mcp = _make_stateful_router(store)
     started, release = asyncio.Event(), asyncio.Event()
 
-    @registry.tool()
+    @mcp.tool()
     async def cancellable(progress: ProgressCallback) -> dict:
         """Let the CancelledError from the progress callback escape."""
         started.set()
@@ -629,8 +615,7 @@ async def test_cancelled_json_mode_call_returns_202_instead_of_raising() -> None
         await progress(1, 2, "check")
         return {"unreachable": True}
 
-    store = InMemorySessionStore()
-    app = _make_stateful_app(registry, store)
+    app = mount_mcp(mcp)
 
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         session_id = await _initialize_session(client)
@@ -661,17 +646,17 @@ async def test_cancelled_json_mode_call_returns_202_instead_of_raising() -> None
 async def test_server_task_cancellation_of_json_mode_call_propagates() -> None:
     """Cancelling the server task itself (not the client) propagates CancelledError."""
     started = asyncio.Event()
-    registry = MCPToolRegistry()
+    store = InMemorySessionStore()
+    mcp = _make_stateful_router(store)
 
-    @registry.tool()
+    @mcp.tool()
     async def hang() -> dict:
         """Wait until the server task is cancelled."""
         started.set()
         await asyncio.sleep(30)
         return {}
 
-    store = InMemorySessionStore()
-    app = _make_stateful_app(registry, store)
+    app = mount_mcp(mcp)
 
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         session_id = await _initialize_session(client)
@@ -723,7 +708,7 @@ async def test_cancel_before_call_does_not_precancel_later_call_with_same_id() -
     """A cancel for an id that is not in flight is dropped and does not cancel a later call reusing the id."""
     seen: list[bool] = []
     store = InMemorySessionStore()
-    app = _make_stateful_app(_make_cancel_probe_registry(seen), store)
+    app = mount_mcp(_make_cancel_probe_router(store, seen))
 
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         session_id = await _initialize_session(client)
@@ -739,7 +724,7 @@ async def test_cancelling_string_id_does_not_cancel_integer_id() -> None:
     """Cancelling "31" leaves the in-flight integer id 31 alone; cancelling 31 cancels it (positive control)."""
     seen: list[bool] = []
     started, release = asyncio.Event(), asyncio.Event()
-    app = _make_stateful_app(_make_cancel_probe_registry(seen, started, release), InMemorySessionStore())
+    app = mount_mcp(_make_cancel_probe_router(InMemorySessionStore(), seen, started, release))
 
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         session_id = await _initialize_session(client)
@@ -758,7 +743,7 @@ async def test_cancel_with_non_scalar_id_is_ignored(bad_id: object) -> None:
     """A cancel carrying a bool, float, list or dict id is acknowledged and cancels nothing."""
     seen: list[bool] = []
     started, release = asyncio.Event(), asyncio.Event()
-    app = _make_stateful_app(_make_cancel_probe_registry(seen, started, release), InMemorySessionStore())
+    app = mount_mcp(_make_cancel_probe_router(InMemorySessionStore(), seen, started, release))
 
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         session_id = await _initialize_session(client)
@@ -775,16 +760,16 @@ async def test_cancel_with_non_scalar_id_is_ignored(bad_id: object) -> None:
 )
 async def test_progress_token_must_be_string_or_non_bool_int(token: object, expected_notifications: int) -> None:
     """Only str and non-bool int tokens are echoed; any other type is treated as absent."""
-    registry = MCPToolRegistry()
+    store = InMemorySessionStore()
+    mcp = _make_stateful_router(store)
 
-    @registry.tool()
+    @mcp.tool()
     async def token_tool(progress: ProgressCallback) -> dict:
         """Emit one progress notification."""
         await progress(1, 2, None)
         return {"done": True}
 
-    store = InMemorySessionStore()
-    app = _make_stateful_app(registry, store)
+    app = mount_mcp(mcp)
 
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         session_id = await _initialize_session(client)

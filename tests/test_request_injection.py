@@ -7,35 +7,20 @@ import pytest
 from fastapi import Depends, FastAPI, Header, Request
 from fastapi.testclient import TestClient
 
-from fastapi_mcp_router import MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router import MCPRouter
 
 
-@pytest.fixture
-def app() -> FastAPI:
-    """Create FastAPI app with MCP router for testing."""
-    app_instance = FastAPI()
-    return app_instance
-
-
-@pytest.fixture
-def registry() -> MCPToolRegistry:
-    """Create fresh tool registry for each test."""
-    return MCPToolRegistry()
-
-
-@pytest.fixture
-def client(app: FastAPI, registry: MCPToolRegistry) -> TestClient:
+@pytest.fixture(name="client")
+def client_fixture(app: FastAPI) -> TestClient:
     """Create test client with MCP router."""
-    mcp_router = create_mcp_router(registry)
-    app.include_router(mcp_router, prefix="/mcp")
     return TestClient(app)
 
 
 @pytest.mark.integration
-def test_tool_with_request_parameter_receives_request(registry: MCPToolRegistry, client: TestClient):
+def test_tool_with_request_parameter_receives_request(mcp: MCPRouter, client: TestClient):
     """Test that tools with Request parameter receive the Request object."""
 
-    @registry.tool()
+    @mcp.tool()
     async def tool_with_request(request: Request, message: str) -> dict[str, str]:
         """Tool that requires Request parameter."""
         api_key = request.headers.get("x-api-key", "no-key")
@@ -70,10 +55,10 @@ def test_tool_with_request_parameter_receives_request(registry: MCPToolRegistry,
 
 
 @pytest.mark.integration
-def test_tool_with_request_and_optional_params(registry: MCPToolRegistry, client: TestClient):
+def test_tool_with_request_and_optional_params(mcp: MCPRouter, client: TestClient):
     """Test that Request injection works with optional parameters."""
 
-    @registry.tool()
+    @mcp.tool()
     async def tool_with_optional(request: Request, name: str, count: int | None = None) -> dict[str, object]:
         """Tool with Request and optional parameters."""
         user_agent = request.headers.get("user-agent", "unknown")
@@ -107,10 +92,10 @@ def test_tool_with_request_and_optional_params(registry: MCPToolRegistry, client
 
 
 @pytest.mark.integration
-def test_tool_with_request_in_middle_of_params(registry: MCPToolRegistry, client: TestClient):
+def test_tool_with_request_in_middle_of_params(mcp: MCPRouter, client: TestClient):
     """Test that Request injection works when Request is not the first parameter."""
 
-    @registry.tool()
+    @mcp.tool()
     async def tool_request_middle(first: str, request: Request, second: str) -> dict[str, str]:
         """Tool with Request parameter in the middle."""
         path = request.url.path
@@ -143,7 +128,7 @@ def test_tool_with_request_in_middle_of_params(registry: MCPToolRegistry, client
 
 
 @pytest.mark.integration
-def test_tool_with_depends_resolves_dependency(registry: MCPToolRegistry, client: TestClient):
+def test_tool_with_depends_resolves_dependency(mcp: MCPRouter, client: TestClient):
     """Test that tools with Depends() parameter resolve the dependency at runtime."""
 
     # Define a sync dependency function
@@ -151,7 +136,7 @@ def test_tool_with_depends_resolves_dependency(registry: MCPToolRegistry, client
         """Extract user from X-User header."""
         return request.headers.get("x-user", "anonymous")
 
-    @registry.tool()
+    @mcp.tool()
     async def tool_with_depends(
         request: Request, message: str, user: str = Depends(get_user_from_header)
     ) -> dict[str, str]:
@@ -188,7 +173,7 @@ def test_tool_with_depends_resolves_dependency(registry: MCPToolRegistry, client
 
 
 @pytest.mark.integration
-def test_tool_with_async_depends_resolves_dependency(registry: MCPToolRegistry, client: TestClient):
+def test_tool_with_async_depends_resolves_dependency(mcp: MCPRouter, client: TestClient):
     """Test that tools with async Depends() parameter resolve the dependency."""
 
     # Define an async dependency function
@@ -197,7 +182,7 @@ def test_tool_with_async_depends_resolves_dependency(registry: MCPToolRegistry, 
         api_key = request.headers.get("x-api-key", "none")
         return {"api_key": api_key, "authenticated": api_key != "none"}
 
-    @registry.tool()
+    @mcp.tool()
     async def tool_with_async_depends(
         request: Request,
         data: str,
@@ -236,14 +221,14 @@ def test_tool_with_async_depends_resolves_dependency(registry: MCPToolRegistry, 
 
 
 @pytest.mark.integration
-def test_tool_depends_without_request_in_dependency(registry: MCPToolRegistry, client: TestClient):
+def test_tool_depends_without_request_in_dependency(mcp: MCPRouter, client: TestClient):
     """Test Depends() with a dependency that doesn't need Request."""
 
     def get_config() -> dict[str, str]:
         """Simple dependency without Request."""
         return {"version": "1.0", "env": "test"}
 
-    @registry.tool()
+    @mcp.tool()
     async def tool_simple_depends(
         request: Request, action: str, config: dict[str, str] = Depends(get_config)
     ) -> dict[str, object]:
@@ -299,10 +284,10 @@ def _list_tools(client: TestClient) -> list[dict]:
 
 
 @pytest.mark.integration
-def test_tool_with_request_parameter_auto_schema_receives_request(registry: MCPToolRegistry, client: TestClient):
+def test_tool_with_request_parameter_auto_schema_receives_request(mcp: MCPRouter, client: TestClient):
     """A Request parameter is hidden from the generated schema and injected at call time."""
 
-    @registry.tool()
+    @mcp.tool()
     async def auto_schema_request(request: Request, message: str) -> dict[str, str]:
         """Tool whose schema is generated from its signature."""
         return {"message": message, "api_key": request.headers.get("x-api-key", "no-key")}
@@ -317,14 +302,14 @@ def test_tool_with_request_parameter_auto_schema_receives_request(registry: MCPT
 
 
 @pytest.mark.integration
-def test_tool_with_annotated_depends_resolves_dependency(registry: MCPToolRegistry, client: TestClient):
+def test_tool_with_annotated_depends_resolves_dependency(mcp: MCPRouter, client: TestClient):
     """An Annotated Depends parameter is hidden from the schema and resolved from the request."""
 
     def get_user(request: Request) -> str:
         """Read the user from the X-User header."""
         return request.headers.get("x-user", "anonymous")
 
-    @registry.tool()
+    @mcp.tool()
     async def annotated_depends(message: str, user: Annotated[str, Depends(get_user)]) -> dict[str, str]:
         """Tool using Annotated Depends."""
         return {"message": message, "user": user}
@@ -338,14 +323,14 @@ def test_tool_with_annotated_depends_resolves_dependency(registry: MCPToolRegist
 
 
 @pytest.mark.integration
-def test_tool_with_annotated_depends_rejects_client_value(registry: MCPToolRegistry, client: TestClient):
+def test_tool_with_annotated_depends_rejects_client_value(mcp: MCPRouter, client: TestClient):
     """A client cannot override an Annotated Depends parameter through arguments."""
 
     def get_user(request: Request) -> str:
         """Read the user from the X-User header."""
         return request.headers.get("x-user", "anonymous")
 
-    @registry.tool()
+    @mcp.tool()
     async def annotated_depends_guard(message: str, user: Annotated[str, Depends(get_user)]) -> dict[str, str]:
         """Tool using Annotated Depends."""
         return {"message": message, "user": user}
@@ -360,14 +345,14 @@ def test_tool_with_annotated_depends_rejects_client_value(registry: MCPToolRegis
 
 
 @pytest.mark.integration
-def test_tool_with_annotated_depends_kwargs_overwrites_client_value(registry: MCPToolRegistry, client: TestClient):
+def test_tool_with_annotated_depends_kwargs_overwrites_client_value(mcp: MCPRouter, client: TestClient):
     """A **kwargs tool gets the dependency result in place of a client-supplied value."""
 
     def get_user(request: Request) -> str:
         """Read the user from the X-User header."""
         return request.headers.get("x-user", "anonymous")
 
-    @registry.tool()
+    @mcp.tool()
     async def annotated_depends_kwargs(
         message: str, user: Annotated[str, Depends(get_user)], **extra: object
     ) -> dict[str, object]:
@@ -397,7 +382,7 @@ def _call_2025_11_25(client: TestClient, name: str, headers: dict[str, str]) -> 
 
 
 @pytest.mark.integration
-def test_tool_depends_uses_app_dependency_overrides(app: FastAPI, registry: MCPToolRegistry, client: TestClient):
+def test_tool_depends_uses_app_dependency_overrides(app: FastAPI, mcp: MCPRouter, client: TestClient):
     """app.dependency_overrides replaces a dependency used by a tool."""
 
     def real_dep() -> str:
@@ -406,7 +391,7 @@ def test_tool_depends_uses_app_dependency_overrides(app: FastAPI, registry: MCPT
     def fake_dep() -> str:
         return "fake"
 
-    @registry.tool()
+    @mcp.tool()
     async def overridden(got: Annotated[str, Depends(real_dep)]) -> str:
         return got
 
@@ -418,13 +403,13 @@ def test_tool_depends_uses_app_dependency_overrides(app: FastAPI, registry: MCPT
 
 
 @pytest.mark.integration
-def test_tool_depends_header_reads_request_header(registry: MCPToolRegistry, client: TestClient):
+def test_tool_depends_header_reads_request_header(mcp: MCPRouter, client: TestClient):
     """Header() inside a dependency reads the header of the HTTP request."""
 
     def tenant(x_tenant: Annotated[str, Header()]) -> str:
         return x_tenant
 
-    @registry.tool()
+    @mcp.tool()
     async def whoami(got: Annotated[str, Depends(tenant)]) -> str:
         return got
 
@@ -434,13 +419,13 @@ def test_tool_depends_header_reads_request_header(registry: MCPToolRegistry, cli
 
 
 @pytest.mark.integration
-def test_tool_depends_missing_header_is_invalid_params_json_rpc_error(registry: MCPToolRegistry, client: TestClient):
+def test_tool_depends_missing_header_is_invalid_params_json_rpc_error(mcp: MCPRouter, client: TestClient):
     """A missing required Header() is a -32602 JSON-RPC error at HTTP 200, not an isError result."""
 
     def tenant(x_tenant: Annotated[str, Header()]) -> str:
         return x_tenant
 
-    @registry.tool()
+    @mcp.tool()
     async def whoami(got: Annotated[str, Depends(tenant)]) -> str:
         return got
 

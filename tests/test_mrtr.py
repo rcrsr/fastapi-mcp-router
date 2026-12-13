@@ -18,19 +18,19 @@ from typing import Any, cast
 import httpx2
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 
 from fastapi_mcp_router import (
+    AuthConfig,
     InMemorySessionStore,
     MCPError,
     MCPRouter,
-    MCPToolRegistry,
+    SessionConfig,
     StatelessConfig,
     ToolContext,
-    create_mcp_router,
 )
-from fastapi_mcp_router.prompts import PromptRegistry
 from fastapi_mcp_router.protocol import decode_request_state, encode_request_state
+from tests.conftest import accept_test_key, asgi_client, mount_mcp
 
 VERSION = "2026-07-28"
 META_VERSION = "io.modelcontextprotocol/protocolVersion"
@@ -58,44 +58,44 @@ def _sampled(text: str) -> dict[str, object]:
     return {"role": "assistant", "content": {"type": "text", "text": text}, "model": "m"}
 
 
-def _register_tools(registry: MCPToolRegistry) -> None:
-    @registry.tool()
+def _register_tools(mcp: MCPRouter) -> None:
+    @mcp.tool()
     async def ask(ctx: ToolContext) -> str:
         """Elicit a name."""
         answer = await ctx.elicit("Your name?", NAME_SCHEMA, key="name")
         return f"hello {answer['content']['name']}"
 
-    @registry.tool()
+    @mcp.tool()
     async def ask_keys(ctx: ToolContext) -> str:
         """Report the keys of the elicited content."""
         answer = await ctx.elicit("Your name?", NAME_SCHEMA, key="name")
         return ",".join(sorted(answer["content"]))
 
-    @registry.tool()
+    @mcp.tool()
     async def ask_other(ctx: ToolContext) -> str:
         """Same as ask, under another name."""
         answer = await ctx.elicit("Your name?", NAME_SCHEMA, key="name")
         return f"hello {answer['content']['name']}"
 
-    @registry.tool()
+    @mcp.tool()
     async def ask_about(topic: str, ctx: ToolContext) -> str:
         """Elicit a name about a topic."""
         answer = await ctx.elicit(f"Name for {topic}?", NAME_SCHEMA, key="name")
         return f"{topic}:{answer['content']['name']}"
 
-    @registry.tool()
+    @mcp.tool()
     async def sample(ctx: ToolContext) -> str:
         """Ask the client for a sample."""
         answer = await ctx.sample(SAMPLE_MESSAGES, max_tokens=5, system_prompt="be brief", key="sample")
         return str(answer["content"]["text"])
 
-    @registry.tool()
+    @mcp.tool()
     async def roots(ctx: ToolContext) -> str:
         """Ask the client for its roots."""
         answer = await ctx.list_roots(key="roots")
         return str(answer["roots"][0]["uri"])
 
-    @registry.tool()
+    @mcp.tool()
     async def batch(ctx: ToolContext) -> str:
         """Ask three questions concurrently with default keys."""
         answers = await asyncio.gather(
@@ -105,14 +105,14 @@ def _register_tools(registry: MCPToolRegistry) -> None:
         )
         return ",".join(a["content"]["name"] for a in answers)
 
-    @registry.tool()
+    @mcp.tool()
     async def two_steps(ctx: ToolContext) -> str:
         """Ask two sequential questions."""
         first = await ctx.elicit("step one?", NAME_SCHEMA, key="step1")
         second = await ctx.elicit("step two?", NAME_SCHEMA, key="step2")
         return f"{first['content']['name']}+{second['content']['name']}"
 
-    @registry.tool()
+    @mcp.tool()
     async def swallower(ctx: ToolContext) -> str:
         """Catch everything around an elicitation."""
         try:
@@ -121,13 +121,13 @@ def _register_tools(registry: MCPToolRegistry) -> None:
             return "swallowed"
         return f"hello {answer['content']['name']}"
 
-    @registry.tool()
+    @mcp.tool()
     async def pay(ctx: ToolContext) -> str:
         """Send the user to a payment page."""
         answer = await ctx.elicit_url(PAY_MESSAGE, PAY_URL, key="pay")
         return json.dumps(answer, sort_keys=True)
 
-    @registry.tool()
+    @mcp.tool()
     async def form_and_url(ctx: ToolContext) -> str:
         """Ask a form question and a URL question in one round."""
         form, url = await asyncio.gather(
@@ -135,14 +135,14 @@ def _register_tools(registry: MCPToolRegistry) -> None:
         )
         return f"{form['content']['name']}:{url['action']}"
 
-    @registry.tool()
+    @mcp.tool()
     async def progress_then_pay(ctx: ToolContext) -> str:
         """Report progress before sending the user to a URL."""
         await ctx.report_progress(1, 2, "working")
         answer = await ctx.elicit_url(PAY_MESSAGE, PAY_URL, key="pay")
         return answer["action"]
 
-    @registry.tool()
+    @mcp.tool()
     async def progress_then_ask(ctx: ToolContext) -> str:
         """Report progress before eliciting."""
         await ctx.report_progress(1, 2, "working")
@@ -150,39 +150,29 @@ def _register_tools(registry: MCPToolRegistry) -> None:
         return f"hello {answer['content']['name']}"
 
 
-def _build_prompts() -> PromptRegistry:
-    prompts = PromptRegistry()
-
-    @prompts.prompt()
+def _register_prompts(mcp: MCPRouter) -> None:
+    @mcp.prompt()
     async def intro(ctx: ToolContext) -> list[dict[str, object]]:
         """Greet the person the client names."""
         answer = await ctx.elicit("Who?", NAME_SCHEMA, key="who")
         return [{"role": "user", "content": {"type": "text", "text": f"hi {answer['content']['name']}"}}]
 
-    return prompts
+
+def _make_router(secret: str | bytes | None = SECRET) -> MCPRouter:
+    mcp = MCPRouter(stateless=StatelessConfig(request_state_secret=secret))
+    _register_prompts(mcp)
+    return mcp
 
 
-def _build_app(secret: str | bytes | None = SECRET, registry: MCPToolRegistry | None = None) -> FastAPI:
-    tools = registry if registry is not None else MCPToolRegistry()
-    if registry is None:
-        _register_tools(tools)
-    router = create_mcp_router(
-        tools,
-        prompt_registry=_build_prompts(),
-        stateless=StatelessConfig(request_state_secret=secret),
-    )
-    app = FastAPI()
-    app.include_router(router, prefix="/mcp")
-    return app
-
-
-def _client(app: FastAPI) -> httpx2.AsyncClient:
-    return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test")
+def _build_app(secret: str | bytes | None = SECRET) -> FastAPI:
+    mcp = _make_router(secret)
+    _register_tools(mcp)
+    return mount_mcp(mcp)
 
 
 @pytest_asyncio.fixture(name="client")
 async def client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
-    async with _client(_build_app()) as client:
+    async with asgi_client(_build_app()) as client:
         yield client
 
 
@@ -548,16 +538,11 @@ def _start_sse_call(app: FastAPI, session_id: str, body: dict[str, object]) -> _
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_session_router_still_sends_elicitation_request_frame_and_ignores_key() -> None:
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        return api_key == API_KEY
-
-    registry = MCPToolRegistry()
-    _register_tools(registry)
-    router = create_mcp_router(registry, session_store=InMemorySessionStore(), auth_validator=auth_validator)
-    app = FastAPI()
-    app.include_router(router, prefix="/mcp")
+    mcp = MCPRouter(sessions=SessionConfig(store=InMemorySessionStore()), auth=AuthConfig(validator=accept_test_key))
+    _register_tools(mcp)
+    app = mount_mcp(mcp)
     auth = {"X-API-Key": API_KEY}
-    async with _client(app) as client:
+    async with asgi_client(app) as client:
         init = await client.post(
             "/mcp",
             headers=auth,
@@ -600,7 +585,7 @@ async def test_session_router_still_sends_elicitation_request_frame_and_ignores_
 @pytest.mark.asyncio
 async def test_random_secret_warns_once_across_input_required_responses(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.WARNING, logger="fastapi_mcp_router.router")
-    async with _client(_build_app(secret=None)) as client:
+    async with asgi_client(_build_app(secret=None)) as client:
         first = _result(await _call(client, "ask"))
         second = _result(await _call(client, "ask"))
 
@@ -712,7 +697,6 @@ def test_short_secret_is_rejected_at_construction(secret: str | bytes) -> None:
 @pytest.mark.parametrize("secret", [b"x" * 32, "x" * 32])
 def test_secret_of_exactly_32_bytes_is_accepted(secret: str | bytes) -> None:
     config = StatelessConfig(request_state_secret=secret)
-    create_mcp_router(MCPToolRegistry(), stateless=config)
     MCPRouter(stateless=config)
 
 
@@ -770,17 +754,17 @@ async def test_sse_committed_call_delivers_input_required_as_final_frame(client:
 
 
 def _drifting_app() -> FastAPI:
-    registry = MCPToolRegistry()
+    mcp = _make_router()
     runs: list[int] = []
 
-    @registry.tool()
+    @mcp.tool()
     async def drifting(ctx: ToolContext) -> str:
         """Ask a question whose text changes with every run."""
         runs.append(1)
         answer = await ctx.elicit(f"Delete {len(runs)}?", NAME_SCHEMA, key="confirm")
         return f"deleted {answer['content']['name']}"
 
-    @registry.tool()
+    @mcp.tool()
     async def drifting_first(ctx: ToolContext) -> str:
         """Ask a first question that changes once the second has been reached."""
         runs.append(1)
@@ -789,7 +773,7 @@ def _drifting_app() -> FastAPI:
         second = await ctx.elicit("b", NAME_SCHEMA, key="b")
         return f"{first['content']['name']}+{second['content']['name']}"
 
-    @registry.tool()
+    @mcp.tool()
     async def same_key_twice(ctx: ToolContext) -> str:
         """Reuse one key for two different questions."""
         with contextlib.suppress(BaseException):
@@ -797,19 +781,19 @@ def _drifting_app() -> FastAPI:
         await ctx.elicit("y?", NAME_SCHEMA, key="k")
         return "unreachable"
 
-    @registry.tool()
+    @mcp.tool()
     async def gather_swallower(ctx: ToolContext) -> str:
         """Gather an elicitation with return_exceptions so the signal is swallowed."""
         results = await asyncio.gather(ctx.elicit("Your name?", NAME_SCHEMA, key="name"), return_exceptions=True)
         return f"done {len(results)}"
 
-    return _build_app(registry=registry)
+    return mount_mcp(mcp)
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_fresh_answer_for_a_changed_question_is_not_applied() -> None:
-    async with _client(_drifting_app()) as client:
+    async with asgi_client(_drifting_app()) as client:
         first = _result(await _call(client, "drifting"))
 
         retry = _result(
@@ -823,7 +807,7 @@ async def test_fresh_answer_for_a_changed_question_is_not_applied() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_carried_answer_for_a_changed_question_is_asked_again() -> None:
-    async with _client(_drifting_app()) as client:
+    async with asgi_client(_drifting_app()) as client:
         first = _result(await _call(client, "drifting_first"))
         second = _result(
             await _call(client, "drifting_first", responses={"a": _accepted("A")}, state=first["requestState"])
@@ -840,7 +824,7 @@ async def test_carried_answer_for_a_changed_question_is_asked_again() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_same_key_with_different_params_in_one_run_is_invalid_params() -> None:
-    async with _client(_drifting_app()) as client:
+    async with asgi_client(_drifting_app()) as client:
         body = (await _call(client, "same_key_twice")).json()
 
     assert body["error"]["code"] == -32602
@@ -850,7 +834,7 @@ async def test_same_key_with_different_params_in_one_run_is_invalid_params() -> 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_handler_swallowing_signal_with_gather_still_yields_input_required() -> None:
-    async with _client(_drifting_app()) as client:
+    async with asgi_client(_drifting_app()) as client:
         result = _result(await _call(client, "gather_swallower"))
 
     assert result["resultType"] == "input_required"
@@ -860,14 +844,11 @@ async def test_handler_swallowing_signal_with_gather_still_yields_input_required
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_configured_ttl_expires_request_state(monkeypatch: pytest.MonkeyPatch) -> None:
-    tools = MCPToolRegistry()
-    _register_tools(tools)
+    mcp = MCPRouter(stateless=StatelessConfig(request_state_secret=SECRET, request_state_ttl_seconds=10))
+    _register_tools(mcp)
     app = FastAPI()
-    app.include_router(
-        create_mcp_router(tools, stateless=StatelessConfig(request_state_secret=SECRET, request_state_ttl_seconds=10)),
-        prefix="/mcp",
-    )
-    async with _client(app) as client:
+    app.include_router(mcp, prefix="/mcp")
+    async with asgi_client(app) as client:
         first = _result(await _call(client, "ask"))
         now = time.time()
         monkeypatch.setattr(time, "time", lambda: now + 11)
@@ -995,9 +976,9 @@ async def test_form_and_url_capabilities_serve_both_modes(client: httpx2.AsyncCl
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_same_key_for_form_and_url_elicitation_is_invalid_params() -> None:
-    registry = MCPToolRegistry()
+    mcp = _make_router()
 
-    @registry.tool()
+    @mcp.tool()
     async def mixed(ctx: ToolContext) -> str:
         """Reuse one key for a form and a URL request."""
         with contextlib.suppress(BaseException):
@@ -1005,7 +986,7 @@ async def test_same_key_for_form_and_url_elicitation_is_invalid_params() -> None
         await ctx.elicit_url(PAY_MESSAGE, PAY_URL, key="k")
         return "unreachable"
 
-    async with _client(_build_app(registry=registry)) as client:
+    async with asgi_client(mount_mcp(mcp)) as client:
         body = (await _call(client, "mixed", caps={"elicitation": {"form": {}, "url": {}}})).json()
 
     assert body["error"]["code"] == -32602
@@ -1015,16 +996,16 @@ async def test_same_key_for_form_and_url_elicitation_is_invalid_params() -> None
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_changed_url_invalidates_the_carried_answer() -> None:
-    registry = MCPToolRegistry()
+    mcp = _make_router()
     target = {"url": "https://example.com/a"}
 
-    @registry.tool()
+    @mcp.tool()
     async def moving(ctx: ToolContext) -> str:
         """Send the user to a URL that the test can change."""
         answer = await ctx.elicit_url(PAY_MESSAGE, target["url"], key="pay")
         return answer["action"]
 
-    async with _client(_build_app(registry=registry)) as client:
+    async with asgi_client(mount_mcp(mcp)) as client:
         first = _result(await _call(client, "moving", caps=URL_CAPS))
         target["url"] = "https://example.com/b"
         retry = _result(
@@ -1054,16 +1035,11 @@ async def test_url_elicitation_over_sse_sends_no_completion_or_request_frames(cl
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_legacy_session_elicit_url_is_method_not_found_and_sends_no_frame() -> None:
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        return api_key == API_KEY
-
-    registry = MCPToolRegistry()
-    _register_tools(registry)
-    router = create_mcp_router(registry, session_store=InMemorySessionStore(), auth_validator=auth_validator)
-    app = FastAPI()
-    app.include_router(router, prefix="/mcp")
+    mcp = MCPRouter(sessions=SessionConfig(store=InMemorySessionStore()), auth=AuthConfig(validator=accept_test_key))
+    _register_tools(mcp)
+    app = mount_mcp(mcp)
     auth = {"X-API-Key": API_KEY}
-    async with _client(app) as client:
+    async with asgi_client(app) as client:
         init = await client.post(
             "/mcp",
             headers=auth,
@@ -1090,10 +1066,10 @@ async def test_legacy_session_elicit_url_is_method_not_found_and_sends_no_frame(
 
 
 def _run_counting_app() -> tuple[FastAPI, list[int]]:
-    registry = MCPToolRegistry()
+    mcp = _make_router()
     runs: list[int] = []
 
-    @registry.tool()
+    @mcp.tool()
     async def sequential(ctx: ToolContext) -> str:
         """Ask two keyed questions one after the other."""
         runs.append(1)
@@ -1101,7 +1077,7 @@ def _run_counting_app() -> tuple[FastAPI, list[int]]:
         second = await ctx.elicit("b?", NAME_SCHEMA, key="b")
         return f"{first['content']['name']}+{second['content']['name']}"
 
-    @registry.tool()
+    @mcp.tool()
     async def batched(ctx: ToolContext) -> str:
         """Ask two keyed questions concurrently."""
         runs.append(1)
@@ -1110,14 +1086,14 @@ def _run_counting_app() -> tuple[FastAPI, list[int]]:
         )
         return f"{first['content']['name']}+{second['content']['name']}"
 
-    return _build_app(registry=registry), runs
+    return mount_mcp(mcp), runs
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_sequential_asks_rerun_handler_once_per_round() -> None:
     app, runs = _run_counting_app()
-    async with _client(app) as client:
+    async with asgi_client(app) as client:
         first = _result(await _call(client, "sequential"))
         second = _result(
             await _call(client, "sequential", responses={"a": _accepted("A")}, state=first["requestState"])
@@ -1138,7 +1114,7 @@ async def test_sequential_asks_rerun_handler_once_per_round() -> None:
 @pytest.mark.asyncio
 async def test_batched_asks_rerun_handler_once() -> None:
     app, runs = _run_counting_app()
-    async with _client(app) as client:
+    async with asgi_client(app) as client:
         first = _result(await _call(client, "batched"))
         second = _result(
             await _call(

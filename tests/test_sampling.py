@@ -4,9 +4,9 @@ Covers:
 - sampling/createMessage sends request to client via SSE
 - Client sampling response correlated by request ID
 - 60s sampling timeout produces MCPError -32603
-- Sampling requires session_store + sampling_enabled=True
-- Sampling without stateful mode (no session_store) → MCPError -32601
-- Sampling without sampling_enabled=True → MCPError -32601
+- Sampling requires SessionConfig(store=..., sampling_enabled=True)
+- Sampling without stateful mode (no SessionConfig store) → MCPError -32601
+- Sampling without SessionConfig(sampling_enabled=True) → MCPError -32601
 """
 
 import asyncio
@@ -15,10 +15,10 @@ from unittest.mock import patch
 
 import httpx2
 import pytest
-from fastapi import FastAPI, Request
 
-from fastapi_mcp_router import InMemorySessionStore, MCPError, MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router import AuthConfig, InMemorySessionStore, MCPError, MCPRouter, SessionConfig
 from fastapi_mcp_router.session import SamplingManager
+from tests.conftest import accept_test_key, api_key_router, mount_mcp
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -27,38 +27,12 @@ from fastapi_mcp_router.session import SamplingManager
 _HEADERS = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
 
 
-def _make_stateless_app(registry: MCPToolRegistry) -> FastAPI:
-    """Create a minimal stateless FastAPI app with API-key auth."""
-
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        """Accept requests with X-API-Key: test-key."""
-        return api_key == "test-key"
-
-    app = FastAPI()
-    router = create_mcp_router(registry, auth_validator=auth_validator)
-    app.include_router(router, prefix="/mcp")
-    return app
-
-
-def _make_sampling_app(
-    registry: MCPToolRegistry,
-    store: InMemorySessionStore,
-) -> FastAPI:
-    """Create a stateful FastAPI app with sampling_enabled=True."""
-
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        """Accept requests with X-API-Key: test-key."""
-        return api_key == "test-key"
-
-    app = FastAPI()
-    router = create_mcp_router(
-        registry,
-        session_store=store,
-        sampling_enabled=True,
-        auth_validator=auth_validator,
+def _make_sampling_router(store: InMemorySessionStore, *, sampling_enabled: bool = True) -> MCPRouter:
+    """Create a stateful MCPRouter with sampling configured."""
+    return MCPRouter(
+        sessions=SessionConfig(store=store, sampling_enabled=sampling_enabled),
+        auth=AuthConfig(validator=accept_test_key),
     )
-    app.include_router(router, prefix="/mcp")
-    return app
 
 
 async def _initialize_session(client: httpx2.AsyncClient) -> str:
@@ -263,7 +237,7 @@ def test_sampling_manager_requires_session_store() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Sampling requires session_store + sampling_enabled=True (integration)
+# Sampling requires SessionConfig(store=..., sampling_enabled=True) (integration)
 # ---------------------------------------------------------------------------
 
 
@@ -271,14 +245,14 @@ def test_sampling_manager_requires_session_store() -> None:
 @pytest.mark.asyncio
 async def test_sampling_tool_in_stateless_router_raises_mcp_error() -> None:
     """Tool with required sampling_manager param in stateless mode → MCPError -32601."""
-    registry = MCPToolRegistry()
+    mcp = api_key_router()
 
-    @registry.tool()
+    @mcp.tool()
     async def tool_needs_sampling(sampling_manager: SamplingManager) -> dict:
         """Tool requiring a SamplingManager injection."""
         return {"ok": True}
 
-    app = _make_stateless_app(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -302,9 +276,11 @@ async def test_sampling_tool_in_stateless_router_raises_mcp_error() -> None:
 @pytest.mark.asyncio
 async def test_sampling_tool_with_sampling_disabled_raises_mcp_error() -> None:
     """Tool calling create_message when sampling_enabled=False → MCPError -32601."""
-    registry = MCPToolRegistry()
+    store = InMemorySessionStore()
+    # sampling_enabled=False: SamplingManager is created but disabled
+    mcp = _make_sampling_router(store, sampling_enabled=False)
 
-    @registry.tool()
+    @mcp.tool()
     async def tool_calls_sampling(sampling_manager: SamplingManager) -> dict:
         """Tool that attempts to call sampling even when disabled."""
         await sampling_manager.create_message(
@@ -313,21 +289,7 @@ async def test_sampling_tool_with_sampling_disabled_raises_mcp_error() -> None:
         )
         return {"ok": True}
 
-    store = InMemorySessionStore()
-
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        """Accept requests with X-API-Key: test-key."""
-        return api_key == "test-key"
-
-    # sampling_enabled=False: SamplingManager is created but disabled
-    app = FastAPI()
-    router = create_mcp_router(
-        registry,
-        session_store=store,
-        sampling_enabled=False,
-        auth_validator=auth_validator,
-    )
-    app.include_router(router, prefix="/mcp")
+    app = mount_mcp(mcp)
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -362,17 +324,13 @@ async def test_sampling_full_roundtrip_via_http() -> None:
         "content": {"type": "text", "text": "pong"},
     }
 
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        """Accept requests with X-API-Key: test-key."""
-        return api_key == "test-key"
-
     # session_id is captured in the tool closure after initialize completes.
     # Use a mutable container so the inner function can reference it.
     session_id_holder: list[str] = []
 
-    registry = MCPToolRegistry()
+    mcp = _make_sampling_router(store)
 
-    @registry.tool()
+    @mcp.tool()
     async def sampling_tool_with_session(sampling_manager: SamplingManager) -> dict:
         """Tool that uses the session_id captured from initialize and issues a sampling request."""
         resp = await sampling_manager.create_message(
@@ -382,14 +340,7 @@ async def test_sampling_full_roundtrip_via_http() -> None:
         result_holder.append(resp)
         return {"sampled": True}
 
-    app = FastAPI()
-    router = create_mcp_router(
-        registry,
-        session_store=store,
-        sampling_enabled=True,
-        auth_validator=auth_validator,
-    )
-    app.include_router(router, prefix="/mcp")
+    app = mount_mcp(mcp)
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -571,16 +522,16 @@ async def test_sampling_http_reply_without_matching_session_header_is_ignored_wi
     store = InMemorySessionStore()
     results: list[dict] = []
     session_id_holder: list[str] = []
-    registry = MCPToolRegistry()
+    mcp = _make_sampling_router(store)
 
-    @registry.tool()
+    @mcp.tool()
     async def sample_tool(sampling_manager: SamplingManager) -> dict:
         """Issue a sampling request to the initialised session."""
         resp = await sampling_manager.create_message(session_id_holder[0], messages=[], max_tokens=5)
         results.append(resp)
         return {"sampled": True}
 
-    app = _make_sampling_app(registry, store)
+    app = mount_mcp(mcp)
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         session_id = await _initialize_session(client)
         other_session_id = await _initialize_session(client)

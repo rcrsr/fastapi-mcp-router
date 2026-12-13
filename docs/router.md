@@ -1,10 +1,10 @@
 # Router Setup and Request Modes
 
-Read this page to create the router and to learn the three request modes that every other page refers to. All MCP traffic flows through one prefix (for example `/mcp`) as JSON-RPC 2.0 over HTTP POST. With `legacy_sse=True` and a session store or callbacks, a GET endpoint registers alongside POST for older MCP clients. New to MCP? Start with [Concepts](concepts.md).
+Read this page to create the router and to learn the three request modes that every other page refers to. All MCP traffic flows through one prefix (for example `/mcp`) as JSON-RPC 2.0 over HTTP POST. With `SessionConfig(legacy_sse=True, ...)`, a GET endpoint registers alongside POST for older MCP clients. New to MCP? Start with [Concepts](concepts.md).
 
-## Two Ways to Create a Router
+## Creating a Router
 
-### MCPRouter (Recommended)
+### MCPRouter
 
 `MCPRouter` extends FastAPI's `APIRouter`. It creates internal registries for tools, resources, and prompts and exposes `@mcp.tool()`, `@mcp.resource()`, and `@mcp.prompt()` decorators directly:
 
@@ -25,32 +25,6 @@ async def search(query: str) -> list[dict]:
 app.include_router(mcp, prefix="/mcp")
 ```
 
-### create_mcp_router() Factory
-
-The factory function accepts external registry instances. Use this when you need to share registries across modules or compose from multiple sources:
-
-```python
-from fastapi_mcp_router import MCPToolRegistry, ResourceRegistry, PromptRegistry, create_mcp_router
-
-tools = MCPToolRegistry()
-resources = ResourceRegistry()
-prompts = PromptRegistry()
-
-
-@tools.tool()
-async def ping() -> str:
-    """Health check."""
-    return "pong"
-
-
-router = create_mcp_router(
-    tools,
-    resource_registry=resources,
-    prompt_registry=prompts,
-)
-app.include_router(router, prefix="/mcp")
-```
-
 ## Request Modes
 
 Every request runs in one of three modes. The mode decides what sessions, streams, and `ToolContext` do. Other pages link here instead of repeating these rules.
@@ -59,8 +33,8 @@ Every request runs in one of three modes. The mode decides what sessions, stream
 
 | Mode | Applies when | Sessions | Response | Lambda |
 |------|--------------|----------|----------|--------|
-| Legacy stateless | A `2025-*` request and no `session_store` | No | JSON | Yes |
-| Legacy stateful | A `2025-*` request and a `session_store` | `Mcp-Session-Id` | JSON or SSE by `Accept` | No |
+| Legacy stateless | A `2025-*` request and no `sessions=` store | No | JSON | Yes |
+| Legacy stateful | A `2025-*` request and `sessions=SessionConfig(store=...)` | `Mcp-Session-Id` | JSON or SSE by `Accept` | No |
 | Stateless `2026-07-28` | The request names `2026-07-28` or later | No | JSON, or SSE on the POST's own stream | Yes |
 
 A fourth state, **inside a task**, applies after a handler calls `ctx.start_task()`; see [Tasks](tasks.md).
@@ -95,9 +69,9 @@ mcp = MCPRouter(
 
 ## Transport Summary
 
-- **Transport**: Streamable HTTP (POST with JSON or SSE response). Legacy SSE GET via `legacy_sse=True`, which needs a `session_store` or `session_callbacks` (construction raises `ValueError` otherwise).
+- **Transport**: Streamable HTTP (POST with JSON or SSE response). Legacy SSE GET via `SessionConfig(legacy_sse=True)`, which `SessionConfig` accepts only with a `store` or `callbacks`.
 - **Header**: Send `MCP-Protocol-Version` on every POST. On `initialize`, a string `params.protocolVersion` is negotiated first and the header is only the fallback; every other method uses the header alone, and a request with neither is treated as legacy `2025-03-26`; see [Legacy Negotiation](protocol.md#legacy-negotiation-2025-03-26-to-2025-11-25)
-- **Listening**: On 2026-07-28 with a `session_store`, `subscriptions/listen` streams notifications over SSE (see [Listening for notifications](sessions.md#listening-for-notifications-2026-07-28))
+- **Listening**: On 2026-07-28 with a session store, `subscriptions/listen` streams notifications over SSE (see [Listening for notifications](sessions.md#listening-for-notifications-2026-07-28))
 - **Methods**: The full list is under [Methods](protocol.md#methods)
 
 ### HTTP Status Codes
@@ -108,7 +82,7 @@ Most JSON-RPC errors return HTTP 200 with an `error` body. These are the excepti
 |--------|------|------|
 | 403 | Disallowed `Origin` header, on every version; see [Origin Validation](auth.md#origin-validation) | JSON-RPC `-32000` |
 | 403 | A scoped tool called without its scope, on every version; see [Tool Scopes](auth.md#tool-scopes) | JSON-RPC `-32000` plus `WWW-Authenticate: Bearer error="insufficient_scope"` |
-| 401 | No `auth_validator` and the request is not a direct loopback peer with a credential header, or the validator rejects it | Auth challenge |
+| 401 | No `auth=` and the request is not a direct loopback peer with a credential header, or the validator rejects it | Auth challenge |
 | 413 | POST body over `max_body_bytes` | JSON-RPC `-32600`, `id` null |
 | 400 | `2026-07-28` only: request validation fails, a client capability is missing (`-32021`), or a `subscriptions/listen` check fails | JSON-RPC error |
 | 404 | `2026-07-28` only: the method cannot be routed | JSON-RPC error |

@@ -28,7 +28,6 @@ from fastapi_mcp_router.methods import (
 from fastapi_mcp_router.prompts import PromptRegistry
 from fastapi_mcp_router.protocol import (
     _is_wire_id,
-    json_rpc_error,
 )
 from fastapi_mcp_router.registry import (
     ToolDefinition,
@@ -341,9 +340,8 @@ class _MethodsRuntime(_TasksRuntime):
             excluded: Tool names tool_filter hid for this request, or None.
 
         Returns:
-            The rejection response paired with the MCPError it encodes: the 403
-            insufficient_scope response, or a -32603 response for a scoped tool with
-            no scope reader; None when the call may proceed.
+            The 403 insufficient_scope response paired with the MCPError it encodes;
+            None when the call may proceed.
 
         Raises:
             TypeError: When the scope reader returns a str, bytes, or a non-str item.
@@ -352,12 +350,10 @@ class _MethodsRuntime(_TasksRuntime):
         tool = self.registry._get_tool(tool_name) if isinstance(tool_name, str) else None
         if tool is None or not tool.scopes or tool.name in (excluded or ()):
             return None
-        if self.granted_scopes is None:
-            if tool.name not in self._scope_warned:
-                self._scope_warned.add(tool.name)
-                logger.error("Tool %s declares scopes but granted_scopes is not set; pass granted_scopes", tool.name)
-            return json_rpc_error(request_id, -32603, "Internal error"), MCPError(-32603, "Internal error")
-        values = self.granted_scopes(request.state.auth_context)
+        # Registration rejects a scoped tool when no reader is configured, so one exists here.
+        assert self.granted_scopes is not None, "scoped tool registered without a granted_scopes reader"
+        reader = self.granted_scopes
+        values = reader(request.state.auth_context)
         if isinstance(values, str | bytes):
             raise TypeError("granted_scopes must return an iterable of scope strings")
         granted = list(values)  # materialize once: a generator would be consumed by the validation
@@ -433,8 +429,6 @@ class _MethodsRuntime(_TasksRuntime):
                     else await self._excluded_by_filter(call.request)
                 )
                 called_tool = self.registry._get_tool(tool_name) if isinstance(tool_name, str) else None
-                if called_tool is not None and tool_name not in (excluded or ()):
-                    self._warn_task_support_mismatch(called_tool.name, called_tool.task_support)
                 if call.protocol_version in _STATELESS_PROTOCOL_VERSIONS:
                     return await self._call_tool_stateless(call, tool_name, called_tool, excluded)
                 return await self._call_tool_stateful(call, tool_name, excluded, cancel_key)
@@ -739,7 +733,7 @@ class _MethodsRuntime(_TasksRuntime):
         Raises:
             MCPError: -32601 Method not found.
         """
-        if self.resource_registry is None or not self.resource_registry._has_resources():
+        if not self.resource_registry._has_resources():
             raise MCPError(-32601, f"Method not found: {method}")
         return self.resource_registry
 
@@ -752,7 +746,7 @@ class _MethodsRuntime(_TasksRuntime):
         Raises:
             MCPError: -32601 Method not found.
         """
-        if self.prompt_registry is None or not self.prompt_registry._has_prompts():
+        if not self.prompt_registry._has_prompts():
             raise MCPError(-32601, f"Method not found: {method}")
         return self.prompt_registry
 

@@ -4,7 +4,7 @@ This page lists behavior that is deliberate, not a bug or a gap. Each entry give
 
 ## Request modes
 
-- **Stateless by default; a `session_store` turns on stateful mode.** There is no `stateful` flag: passing a store is the switch, and every stateful feature (streams, notifications, subscriptions) needs one. `2026-07-28` requests are always stateless. Tool code is the same in every mode, so an app moves to or from Lambda without edits. See [Request Modes](router.md#request-modes).
+- **Stateless by default; `sessions=SessionConfig(store=...)` turns on stateful mode.** There is no `stateful` flag: passing a store is the switch, and every stateful feature (streams, notifications, subscriptions) needs one. `2026-07-28` requests are always stateless. Tool code is the same in every mode, so an app moves to or from Lambda without edits. See [Request Modes](router.md#request-modes).
 
 ## Tools and dependencies
 
@@ -26,7 +26,7 @@ This page lists behavior that is deliberate, not a bug or a gap. Each entry give
 ## Security defaults
 
 - **Origin validation is on by default.** The MCP spec requires it to stop DNS rebinding. Set `allowed_origins=["*"]` to turn it off. See [Origin Validation](auth.md#origin-validation).
-- **Without `auth_validator`, only local callers get in.** The router accepts only a direct loopback peer with no proxy-forwarding header and a non-empty credential; everything else gets 401. This keeps the quickstart from becoming an open server once deployed. See [Auth Validator](auth.md#auth-validator).
+- **Without an `AuthConfig`, only local callers get in.** The router accepts only a direct loopback peer with no proxy-forwarding header and a non-empty credential; everything else gets 401. This keeps the quickstart from becoming an open server once deployed. See [Auth Validator](auth.md#auth-validator).
 - **Sessions and tasks belong to the caller that created them.** Another caller gets 404 for a session and `-32602` "Unknown task" for a task, the same as an unknown ID, so IDs cannot be probed. See [Session Ownership](sessions.md#session-ownership).
 - **Resource limits are on by default.** `max_body_bytes` is 4 MiB, `max_sessions` is 10,000, and `max_sessions_per_caller` is 1,000. Pass `None` to opt out. `FileResourceProvider` reads are capped at 10 MB with no opt-out. See [Reverse Proxies and Body Limits](operations.md#reverse-proxies-and-body-limits) and [Provider-Based Resources](resources-prompts.md#provider-based-resources).
 - **Session limits on Redis Cluster are soft.** Concurrent bindings can overshoot slightly, because Cluster pipelines are not transactional. Keys are not hash-tagged to fix this, since that would rename every key. On standalone Redis the per-caller limit is strict. The session and subscriber indexes are supersets that the store checks against the session records, so a stale index entry never lists a session that is gone. See [Session Stores](sessions.md#session-stores).

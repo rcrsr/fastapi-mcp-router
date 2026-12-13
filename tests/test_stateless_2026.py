@@ -2,7 +2,7 @@
 
 Covers per-request validation, server/discover, result stamping, session
 isolation, GET/DELETE rejection, tool ordering, and capability/routing
-consistency, through both create_mcp_router and the MCPRouter class.
+consistency, through the MCPRouter class.
 """
 
 import asyncio
@@ -18,16 +18,15 @@ from fastapi import Depends, FastAPI, Request
 from pydantic import Field
 
 from fastapi_mcp_router import (
+    AuthConfig,
     InMemorySessionStore,
     MCPRouter,
-    MCPToolRegistry,
     ProgressCallback,
+    SessionConfig,
     TelemetryConfig,
     ToolContext,
-    create_mcp_router,
 )
-from fastapi_mcp_router.prompts import PromptRegistry
-from fastapi_mcp_router.resources import ResourceRegistry
+from tests.conftest import asgi_client, mount_mcp
 
 AUTH = {"X-API-Key": "test-key"}
 VERSION = "2026-07-28"
@@ -91,57 +90,47 @@ async def _post(
 
 
 def _client(app: FastAPI) -> httpx2.AsyncClient:
-    return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test", headers=AUTH)
+    return asgi_client(app, headers=AUTH)
 
 
-def _build_app(
-    registry: MCPToolRegistry,
+def _make_router(
     *,
     resources: bool = False,
     prompts: bool = False,
     completion: bool = False,
     session_store: InMemorySessionStore | None = None,
     legacy_sse: bool = False,
-) -> FastAPI:
-    resource_registry = ResourceRegistry()
-    prompt_registry = PromptRegistry()
+) -> MCPRouter:
+    async def complete(ref: dict, argument: dict) -> dict[str, object]:
+        return {"values": ["a"]}
+
+    mcp = MCPRouter(
+        completion_handler=complete if completion else None,
+        sessions=(SessionConfig(store=session_store, legacy_sse=legacy_sse) if session_store is not None else None),
+    )
     if resources:
 
-        @resource_registry.resource("docs://readme", name="readme")
+        @mcp.resource("docs://readme", name="readme")
         async def readme() -> str:
             return "hello"
 
     if prompts:
 
-        @prompt_registry.prompt()
+        @mcp.prompt()
         async def greet(who: str) -> list[dict[str, object]]:
             """Greet someone."""
             return [{"role": "user", "content": {"type": "text", "text": f"hi {who}"}}]
 
-    async def complete(ref: dict, argument: dict) -> dict[str, object]:
-        return {"values": ["a"]}
-
-    app = FastAPI()
-    router = create_mcp_router(
-        registry,
-        resource_registry=resource_registry,
-        prompt_registry=prompt_registry,
-        completion_handler=complete if completion else None,
-        session_store=session_store,
-        legacy_sse=legacy_sse,
-    )
-    app.include_router(router, prefix="/mcp")
-    return app
+    return mcp
 
 
-@pytest.fixture(name="tool_registry")
-def tool_registry_fixture(registry: MCPToolRegistry) -> MCPToolRegistry:
-    @registry.tool()
+def _register_tools(mcp: MCPRouter) -> None:
+    @mcp.tool()
     async def echo(message: str) -> str:
         """Echo a message."""
         return message
 
-    @registry.tool()
+    @mcp.tool()
     async def regional(
         region: Annotated[str, Field(json_schema_extra={"x-mcp-header": "Region"})],
         count: Annotated[int, Field(json_schema_extra={"x-mcp-header": "Count"})] = 0,
@@ -149,12 +138,12 @@ def tool_registry_fixture(registry: MCPToolRegistry) -> MCPToolRegistry:
         """Tool whose arguments are mirrored into headers."""
         return f"{region}:{count}"
 
-    return registry
-
 
 @pytest_asyncio.fixture(name="stateless_client")
-async def stateless_client_fixture(tool_registry: MCPToolRegistry) -> AsyncGenerator[httpx2.AsyncClient]:
-    async with _client(_build_app(tool_registry, resources=True, prompts=True, completion=True)) as client:
+async def stateless_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
+    mcp = _make_router(resources=True, prompts=True, completion=True)
+    _register_tools(mcp)
+    async with _client(mount_mcp(mcp)) as client:
         yield client
 
 
@@ -391,7 +380,7 @@ async def test_unknown_tool_name_is_invalid_params_at_http_200(stateless_client:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_resources_list_without_resource_registry_is_http_404(client: httpx2.AsyncClient) -> None:
+async def test_resources_list_without_resources_registered_is_http_404(client: httpx2.AsyncClient) -> None:
     response = await _post(client, "resources/list")
 
     assert response.status_code == 404
@@ -461,13 +450,13 @@ async def test_surrounding_whitespace_in_header_values_is_accepted(stateless_cli
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_stateless_request_never_touches_session_store_or_returns_session_id(
-    tool_registry: MCPToolRegistry,
-) -> None:
+async def test_stateless_request_never_touches_session_store_or_returns_session_id() -> None:
     store = _SpyStore()
     session = await store.create("2025-06-18", {}, {})
     store.calls.clear()
-    app = _build_app(tool_registry, session_store=store)
+    mcp = _make_router(session_store=store)
+    _register_tools(mcp)
+    app = mount_mcp(mcp)
     headers = _headers("tools/call", "echo", **{"Mcp-Session-Id": session.session_id})
     sse_headers = {**headers, "Accept": "text/event-stream"}
 
@@ -489,8 +478,10 @@ async def test_stateless_request_never_touches_session_store_or_returns_session_
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_get_and_delete_with_stateless_header_are_405_allow_post(tool_registry: MCPToolRegistry) -> None:
-    app = _build_app(tool_registry, session_store=InMemorySessionStore(), legacy_sse=True)
+async def test_get_and_delete_with_stateless_header_are_405_allow_post() -> None:
+    mcp = _make_router(session_store=InMemorySessionStore(), legacy_sse=True)
+    _register_tools(mcp)
+    app = mount_mcp(mcp)
 
     async with _client(app) as client:
         get_response = await client.get("/mcp", headers={"MCP-Protocol-Version": VERSION})
@@ -512,9 +503,11 @@ async def test_get_without_legacy_sse_is_405(client: httpx2.AsyncClient) -> None
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_legacy_delete_still_returns_204(tool_registry: MCPToolRegistry) -> None:
+async def test_legacy_delete_still_returns_204() -> None:
     store = InMemorySessionStore()
-    app = _build_app(tool_registry, session_store=store)
+    mcp = _make_router(session_store=store)
+    _register_tools(mcp)
+    app = mount_mcp(mcp)
     headers = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
     init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
 
@@ -530,15 +523,13 @@ async def test_legacy_delete_still_returns_204(tool_registry: MCPToolRegistry) -
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_tools_list_keeps_registration_order_across_calls(
-    client: httpx2.AsyncClient, registry: MCPToolRegistry
-) -> None:
-    @registry.tool()
+async def test_tools_list_keeps_registration_order_across_calls(client: httpx2.AsyncClient, mcp: MCPRouter) -> None:
+    @mcp.tool()
     async def zeta() -> str:
         """Last alphabetically, registered first."""
         return "z"
 
-    @registry.tool()
+    @mcp.tool()
     async def alpha() -> str:
         """First alphabetically, registered second."""
         return "a"
@@ -577,10 +568,10 @@ _FEATURE_REQUESTS: dict[str, list[tuple[str, dict[str, object], str | None]]] = 
 @pytest.mark.parametrize("prompts", [False, True])
 @pytest.mark.parametrize("completion", [False, True])
 async def test_advertised_capabilities_are_routable_and_others_are_404(
-    registry: MCPToolRegistry, resources: bool, prompts: bool, completion: bool
+    resources: bool, prompts: bool, completion: bool
 ) -> None:
     enabled = {"resources": resources, "prompts": prompts, "completions": completion}
-    app = _build_app(registry, resources=resources, prompts=prompts, completion=completion)
+    app = mount_mcp(_make_router(resources=resources, prompts=prompts, completion=completion))
 
     async with _client(app) as client:
         discover = await _post(client, "server/discover")
@@ -614,8 +605,7 @@ async def test_mcp_router_class_serves_stateless_flow() -> None:
     async def readme() -> str:
         return "hello"
 
-    app = FastAPI()
-    app.include_router(mcp, prefix="/mcp")
+    app = mount_mcp(mcp)
 
     async with _client(app) as client:
         discover = await _post(client, "server/discover")
@@ -657,22 +647,21 @@ def _frames(response: httpx2.Response) -> list[dict[str, Any]]:
     return [json.loads(line[len("data: ") :]) for line in response.text.splitlines() if line.startswith("data: ")]
 
 
-@pytest.fixture(name="context_registry")
-def context_registry_fixture(registry: MCPToolRegistry) -> MCPToolRegistry:
-    @registry.tool()
+def _register_context_tools(mcp: MCPRouter) -> None:
+    @mcp.tool()
     async def work(ctx: ToolContext) -> str:
         """Report two progress steps."""
         await ctx.report_progress(1, 2, "half")
         await ctx.report_progress(2, 2)
         return "finished"
 
-    @registry.tool()
+    @mcp.tool()
     async def callback_work(progress: ProgressCallback) -> str:
         """Report progress through the injected callback."""
         await progress(1, 1, "via callback")
         return "finished"
 
-    @registry.tool()
+    @mcp.tool()
     async def chatty(ctx: ToolContext) -> str:
         """Log at three levels."""
         await ctx.log("info", "one")
@@ -680,24 +669,24 @@ def context_registry_fixture(registry: MCPToolRegistry) -> MCPToolRegistry:
         await ctx.log("error", "three")
         return "finished"
 
-    @registry.tool()
+    @mcp.tool()
     async def sampler(ctx: ToolContext) -> str:
         """Ask the client for a sample."""
         await ctx.sample([{"role": "user", "content": {"type": "text", "text": "hi"}}], max_tokens=5)
         return "unreachable"
 
-    @registry.tool()
+    @mcp.tool()
     async def asker(ctx: ToolContext) -> str:
         """Ask the user for input."""
         await ctx.elicit("name?", {"type": "object", "properties": {}})
         return "unreachable"
 
-    return registry
-
 
 @pytest_asyncio.fixture(name="context_client")
-async def context_client_fixture(context_registry: MCPToolRegistry) -> AsyncGenerator[httpx2.AsyncClient]:
-    async with _client(_build_app(context_registry)) as client:
+async def context_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
+    mcp = MCPRouter()
+    _register_context_tools(mcp)
+    async with _client(mount_mcp(mcp)) as client:
         yield client
 
 
@@ -823,9 +812,9 @@ async def test_disconnect_mid_call_cancels_the_tool_without_running_later_steps(
     gate = asyncio.Event()
     started = asyncio.Event()
     outcome: dict[str, bool] = {"cancelled": False, "post_gate": False}
-    registry = MCPToolRegistry()
+    mcp = MCPRouter()
 
-    @registry.tool()
+    @mcp.tool()
     async def blocker(ctx: ToolContext) -> str:
         """Report progress, then wait on a gate that never opens."""
         await ctx.report_progress(1, 2)
@@ -838,7 +827,7 @@ async def test_disconnect_mid_call_cancels_the_tool_without_running_later_steps(
         outcome["post_gate"] = True
         return "unreachable"
 
-    app = _build_app(registry)
+    app = mount_mcp(mcp)
     body = json.dumps(_body("tools/call", _call_params("blocker", {META_TOKEN: "t"}))).encode()
     header_map = {**AUTH, **_headers("tools/call", "blocker"), "Accept": SSE_ACCEPT, "content-type": "application/json"}
     scope = {
@@ -894,10 +883,12 @@ async def test_disconnect_mid_call_cancels_the_tool_without_running_later_steps(
 @pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["tools/list", "tools/call", "server/discover"])
-async def test_stateless_request_without_credentials_is_401(tool_registry: MCPToolRegistry, method: str) -> None:
+async def test_stateless_request_without_credentials_is_401(method: str) -> None:
+    mcp = MCPRouter()
+    _register_tools(mcp)
     params = _params(name="echo", arguments={"message": "hi"}) if method == "tools/call" else _params()
     name = "echo" if method == "tools/call" else None
-    transport = httpx2.ASGITransport(app=_build_app(tool_registry))
+    transport = httpx2.ASGITransport(app=mount_mcp(mcp))
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.post("/mcp", json=_body(method, params), headers=_headers(method, name))
 
@@ -908,12 +899,13 @@ async def test_stateless_request_without_credentials_is_401(tool_registry: MCPTo
 @pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["tools/list", "tools/call", "server/discover"])
-async def test_stateless_request_rejected_by_auth_validator_is_401(tool_registry: MCPToolRegistry, method: str) -> None:
+async def test_stateless_request_rejected_by_auth_validator_is_401(method: str) -> None:
     async def reject(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         return False
 
-    app = FastAPI()
-    app.include_router(create_mcp_router(tool_registry, auth_validator=reject), prefix="/mcp")
+    mcp = MCPRouter(auth=AuthConfig(validator=reject))
+    _register_tools(mcp)
+    app = mount_mcp(mcp)
     params = _params(name="echo", arguments={"message": "hi"}) if method == "tools/call" else _params()
     name = "echo" if method == "tools/call" else None
     async with _client(app) as client:
@@ -925,7 +917,7 @@ async def test_stateless_request_rejected_by_auth_validator_is_401(tool_registry
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_unroutable_method_is_counted_under_a_fixed_label(tool_registry: MCPToolRegistry) -> None:
+async def test_unroutable_method_is_counted_under_a_fixed_label() -> None:
     from unittest.mock import MagicMock, patch
 
     counter = MagicMock()
@@ -935,8 +927,9 @@ async def test_unroutable_method_is_counted_under_a_fixed_label(tool_registry: M
         patch("fastapi_mcp_router.router.get_tracer", return_value=None),
         patch("fastapi_mcp_router.router.get_meter", return_value=meter),
     ):
-        app = FastAPI()
-        app.include_router(create_mcp_router(tool_registry, telemetry=TelemetryConfig(enabled=True)), prefix="/mcp")
+        mcp = MCPRouter(telemetry=TelemetryConfig(enabled=True))
+        _register_tools(mcp)
+        app = mount_mcp(mcp)
         async with _client(app) as client:
             unroutable = await _post(client, "attacker/chosen-1")
             routable = await _post(client, "tools/list")
@@ -949,11 +942,13 @@ async def test_unroutable_method_is_counted_under_a_fixed_label(tool_registry: M
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_unexpected_error_does_not_echo_exception_text(tool_registry: MCPToolRegistry) -> None:
+async def test_unexpected_error_does_not_echo_exception_text() -> None:
     from unittest.mock import patch
 
-    app = _build_app(tool_registry)
-    with patch.object(tool_registry, "_call_tool", side_effect=RuntimeError("db password=hunter2")):
+    mcp = MCPRouter()
+    _register_tools(mcp)
+    app = mount_mcp(mcp)
+    with patch.object(mcp._tool_registry, "_call_tool", side_effect=RuntimeError("db password=hunter2")):
         async with _client(app) as client:
             response = await _post(client, "tools/call", _params(name="echo", arguments={"message": "x"}), name="echo")
 
@@ -1000,15 +995,14 @@ async def test_prompts_get_with_one_input_request_runs_dependency_teardown_twice
         finally:
             events.append("teardown")
 
-    prompt_registry = PromptRegistry()
+    mcp = MCPRouter()
 
-    @prompt_registry.prompt()
+    @mcp.prompt()
     async def intro(ctx: ToolContext, db: Annotated[str, Depends(resource)]) -> list[dict[str, object]]:
         answer = await ctx.elicit("Who?", {"type": "object", "properties": {}}, key="who")
         return [{"role": "user", "content": {"type": "text", "text": f"{db} {answer['action']}"}}]
 
-    app = FastAPI()
-    app.include_router(create_mcp_router(MCPToolRegistry(), prompt_registry=prompt_registry), prefix="/mcp")
+    app = mount_mcp(mcp)
     meta = {**_meta(), META_CAPS: {"elicitation": {}}}
 
     async with _client(app) as client:

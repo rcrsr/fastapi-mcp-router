@@ -9,10 +9,11 @@ import httpx2
 import pytest
 from fastapi import FastAPI, Request
 
-from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router import AuthConfig, InMemorySessionStore, MCPRouter, SessionConfig
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.redis_session_store import RedisSessionStore
 from fastapi_mcp_router.session_store import Session, SessionStore
+from tests.conftest import mount_mcp
 
 
 @pytest.fixture(name="redis_store")
@@ -98,22 +99,19 @@ def test_session_store_subclass_without_peek_raises_type_error() -> None:
 
 def _build_app(store: InMemorySessionStore) -> FastAPI:
     """Build an app whose API key identifies the caller."""
-    registry = MCPToolRegistry()
-
-    @registry.tool()
-    async def dummy() -> dict:
-        """Dummy tool."""
-        return {}
 
     async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept any API key."""
         return api_key is not None
 
-    app = FastAPI()
-    app.include_router(
-        create_mcp_router(registry, session_store=store, auth_validator=auth_validator, legacy_sse=True), prefix="/mcp"
-    )
-    return app
+    mcp = MCPRouter(auth=AuthConfig(validator=auth_validator), sessions=SessionConfig(store=store, legacy_sse=True))
+
+    @mcp.tool()
+    async def dummy() -> dict:
+        """Dummy tool."""
+        return {}
+
+    return mount_mcp(mcp)
 
 
 async def _initialize(client: httpx2.AsyncClient) -> str:

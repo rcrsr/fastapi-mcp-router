@@ -4,11 +4,11 @@
 - prompts/list returns name, description, arguments
 - prompts/get calls handler with validated args and returns messages
 - initialize includes prompts capability when prompts registered
-- No prompts -> no prompts capability; prompt methods return -32601
+- No prompts -> no prompts capability
+- No prompts registered -> MCPError -32601 from prompts/list and prompts/get
 - Missing required argument -> MCPError -32602
 - Prompt not found -> MCPError -32602
 - Handler raises -> MCPError -32603
-- No prompts registered, method called -> MCPError -32601
 """
 
 from collections.abc import AsyncGenerator
@@ -21,14 +21,14 @@ from pydantic import ValidationError
 
 from fastapi_mcp_router import (
     Icon,
-    MCPToolRegistry,
-    PromptRegistry,
+    MCPRouter,
     ToolContext,
     ToolError,
-    create_mcp_router,
     injection,
 )
 from fastapi_mcp_router.exceptions import MCPError, _InputRequired
+from fastapi_mcp_router.prompts import PromptRegistry
+from tests.conftest import mount_mcp
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -54,35 +54,6 @@ def make_jsonrpc(
     if params is not None:
         body["params"] = params
     return body
-
-
-def build_app_with_prompts(prompt_registry: PromptRegistry) -> FastAPI:
-    """Create a FastAPI app with MCP router and the given prompt registry.
-
-    Args:
-        prompt_registry: PromptRegistry to attach to the MCP router
-
-    Returns:
-        FastAPI app with MCP router mounted at /mcp
-    """
-    registry = MCPToolRegistry()
-    app = FastAPI()
-    mcp_router = create_mcp_router(registry, prompt_registry=prompt_registry)
-    app.include_router(mcp_router, prefix="/mcp")
-    return app
-
-
-def build_app_no_prompts() -> FastAPI:
-    """Create a FastAPI app with MCP router and no prompt registry.
-
-    Returns:
-        FastAPI app with MCP router mounted at /mcp, no prompt support
-    """
-    registry = MCPToolRegistry()
-    app = FastAPI()
-    mcp_router = create_mcp_router(registry)
-    app.include_router(mcp_router, prefix="/mcp")
-    return app
 
 
 MCP_HEADERS = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
@@ -157,14 +128,14 @@ def test_prompt_decorator_uses_docstring_as_default_description() -> None:
 @pytest.mark.asyncio
 async def test_prompts_list_returns_name_description_arguments() -> None:
     """prompts/list response includes name, description, arguments fields."""
-    prompt_registry = PromptRegistry()
+    mcp = MCPRouter()
 
-    @prompt_registry.prompt()
+    @mcp.prompt()
     async def greet_user(username: str, lang: str = "en") -> list[dict]:
         """Greet a user."""
         return [{"role": "user", "content": f"Hello {username}"}]
 
-    app = build_app_with_prompts(prompt_registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -193,14 +164,14 @@ async def test_prompts_list_returns_name_description_arguments() -> None:
 @pytest.mark.asyncio
 async def test_prompts_get_calls_handler_and_returns_messages() -> None:
     """prompts/get returns messages list with role and content."""
-    prompt_registry = PromptRegistry()
+    mcp = MCPRouter()
 
-    @prompt_registry.prompt()
+    @mcp.prompt()
     async def greet_user(username: str) -> list[dict]:
         """Greet a user."""
         return [{"role": "user", "content": f"Hello {username}"}]
 
-    app = build_app_with_prompts(prompt_registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -225,14 +196,14 @@ async def test_prompts_get_calls_handler_and_returns_messages() -> None:
 @pytest.mark.asyncio
 async def test_prompts_get_sync_handler_works() -> None:
     """Sync handler works the same as async handler."""
-    prompt_registry = PromptRegistry()
+    mcp = MCPRouter()
 
-    @prompt_registry.prompt()
+    @mcp.prompt()
     def sync_prompt(topic: str) -> list[dict]:
         """A sync prompt handler."""
         return [{"role": "assistant", "content": f"Topic: {topic}"}]
 
-    app = build_app_with_prompts(prompt_registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -255,15 +226,15 @@ async def test_prompts_get_sync_handler_works() -> None:
 @pytest.mark.asyncio
 async def test_prompts_get_dict_content_passed_through() -> None:
     """Dict content blocks (image, resource) are forwarded unchanged."""
-    prompt_registry = PromptRegistry()
+    mcp = MCPRouter()
     image_block = {"type": "image", "data": "aGk=", "mimeType": "image/png"}
 
-    @prompt_registry.prompt()
+    @mcp.prompt()
     async def image_prompt() -> list[dict]:
         """Prompt with an image block."""
         return [{"role": "user", "content": image_block}]
 
-    app = build_app_with_prompts(prompt_registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -298,14 +269,14 @@ async def test_get_prompt_non_iterable_result_wraps_as_mcp_error_32603() -> None
 @pytest.mark.asyncio
 async def test_prompts_get_message_not_dict_returns_32603() -> None:
     """prompts/get returns -32603 when a returned message isn't a dict."""
-    prompt_registry = PromptRegistry()
+    mcp = MCPRouter()
 
-    @prompt_registry.prompt()
+    @mcp.prompt()
     async def malformed_prompt() -> list:
         """A prompt that returns a message that isn't a dict."""
         return ["not a dict"]
 
-    app = build_app_with_prompts(prompt_registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -329,14 +300,14 @@ async def test_prompts_get_message_not_dict_returns_32603() -> None:
 @pytest.mark.asyncio
 async def test_initialize_includes_prompts_capability_when_registry_has_prompts() -> None:
     """initialize result.capabilities.prompts exists when prompts registered."""
-    prompt_registry = PromptRegistry()
+    mcp = MCPRouter()
 
-    @prompt_registry.prompt()
+    @mcp.prompt()
     async def example_prompt(text: str) -> list[dict]:
         """Example prompt."""
         return [{"role": "user", "content": text}]
 
-    app = build_app_with_prompts(prompt_registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -361,32 +332,9 @@ async def test_initialize_includes_prompts_capability_when_registry_has_prompts(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_initialize_no_prompts_capability_when_no_registry() -> None:
-    """initialize result.capabilities has no prompts key when no registry."""
-    app = build_app_no_prompts()
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.post(
-            "/mcp",
-            json=make_jsonrpc(
-                "initialize",
-                params={"protocolVersion": "2025-06-18", "clientInfo": {}, "capabilities": {}},
-            ),
-            headers=MCP_HEADERS,
-        )
-
-    assert resp.status_code == 200
-    body = resp.json()
-    capabilities = body["result"]["capabilities"]
-    assert "prompts" not in capabilities
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_initialize_no_prompts_capability_when_empty_registry() -> None:
-    """initialize result.capabilities has no prompts key when registry is empty."""
-    empty_registry = PromptRegistry()
-    app = build_app_with_prompts(empty_registry)
+async def test_initialize_omits_prompts_capability_when_none_registered() -> None:
+    """initialize omits capabilities.prompts when no prompts are registered."""
+    app = mount_mcp(MCPRouter())
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -405,15 +353,15 @@ async def test_initialize_no_prompts_capability_when_empty_registry() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Prompts methods return -32601 when no registry
+# Prompts methods return -32601 when no prompts are registered
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_prompts_list_returns_32601_when_no_registry() -> None:
-    """prompts/list returns -32601 when no prompt registry provided."""
-    app = build_app_no_prompts()
+async def test_prompts_list_returns_32601_when_none_registered() -> None:
+    """prompts/list returns -32601 when no prompts are registered."""
+    app = mount_mcp(MCPRouter())
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -429,9 +377,9 @@ async def test_prompts_list_returns_32601_when_no_registry() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_prompts_get_returns_32601_when_no_registry() -> None:
-    """prompts/get returns -32601 when no prompt registry provided."""
-    app = build_app_no_prompts()
+async def test_prompts_get_returns_32601_when_none_registered() -> None:
+    """prompts/get returns -32601 when no prompts are registered."""
+    app = mount_mcp(MCPRouter())
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -475,14 +423,14 @@ async def test_get_prompt_missing_required_arg_raises_mcp_error_32602() -> None:
 @pytest.mark.asyncio
 async def test_prompts_get_missing_required_arg_returns_32602() -> None:
     """prompts/get returns -32602 when required arg is absent."""
-    prompt_registry = PromptRegistry()
+    mcp = MCPRouter()
 
-    @prompt_registry.prompt()
+    @mcp.prompt()
     async def greet_user(username: str) -> list[dict]:
         """Greet a user."""
         return [{"role": "user", "content": f"Hello {username}"}]
 
-    app = build_app_with_prompts(prompt_registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -521,14 +469,14 @@ async def test_get_prompt_not_found_raises_mcp_error_32602() -> None:
 @pytest.mark.asyncio
 async def test_prompts_get_unknown_prompt_returns_32602() -> None:
     """prompts/get with unknown name returns -32602."""
-    prompt_registry = PromptRegistry()
+    mcp = MCPRouter()
 
-    @prompt_registry.prompt()
+    @mcp.prompt()
     async def known_prompt(text: str) -> list[dict]:
         """A known prompt."""
         return [{"role": "user", "content": text}]
 
-    app = build_app_with_prompts(prompt_registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(
@@ -573,14 +521,14 @@ async def test_get_prompt_handler_raises_wraps_as_mcp_error_32603() -> None:
 @pytest.mark.asyncio
 async def test_prompts_get_handler_exception_returns_32603(caplog: pytest.LogCaptureFixture) -> None:
     """prompts/get returns a generic -32603 and logs the traceback server-side."""
-    prompt_registry = PromptRegistry()
+    mcp = MCPRouter()
 
-    @prompt_registry.prompt()
+    @mcp.prompt()
     async def error_prompt(arg: str) -> list[dict]:
         """A prompt that always fails."""
         raise RuntimeError("secret path /srv/app/keys/prod.pem")
 
-    app = build_app_with_prompts(prompt_registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     with caplog.at_level("ERROR", logger="fastapi_mcp_router.prompts"):
         async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -614,31 +562,12 @@ def test_has_prompts_returns_false_for_empty_registry() -> None:
     assert registry._has_prompts() is False
 
 
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_prompts_list_returns_32601_when_registry_is_empty() -> None:
-    """prompts/list returns -32601 when the prompt registry has no prompts."""
-    empty_registry = PromptRegistry()
-    app = build_app_with_prompts(empty_registry)
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.post(
-            "/mcp",
-            json=make_jsonrpc("prompts/list"),
-            headers=MCP_HEADERS,
-        )
-
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["error"]["code"] == -32601
-
-
 # ---------------------------------------------------------------------------
 # Icons: version-gated emission on prompts/list
 # ---------------------------------------------------------------------------
 
 
-def _register_prompt_with_icon(registry: PromptRegistry) -> None:
+def _register_prompt_with_icon(registry: PromptRegistry | MCPRouter) -> None:
     @registry.prompt(icons=[Icon(src="https://example.com/icon.png")])
     async def icon_prompt(topic: str) -> list[dict]:
         """Prompt with an icon."""
@@ -672,10 +601,10 @@ def test_list_prompts_omits_icons_below_negotiated_version(protocol_version: str
 @pytest.mark.asyncio
 async def test_prompts_list_endpoint_emits_icons_when_negotiated_version_supports_them() -> None:
     """prompts/list over HTTP emits icons at negotiated version 2025-11-25."""
-    registry = PromptRegistry()
-    _register_prompt_with_icon(registry)
+    mcp = MCPRouter()
+    _register_prompt_with_icon(mcp)
 
-    app = build_app_with_prompts(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     headers = {**MCP_HEADERS, "MCP-Protocol-Version": "2025-11-25"}
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -689,10 +618,10 @@ async def test_prompts_list_endpoint_emits_icons_when_negotiated_version_support
 @pytest.mark.asyncio
 async def test_prompts_list_endpoint_omits_icons_below_negotiated_version() -> None:
     """prompts/list over HTTP omits icons when negotiated version is below 2025-11-25."""
-    registry = PromptRegistry()
-    _register_prompt_with_icon(registry)
+    mcp = MCPRouter()
+    _register_prompt_with_icon(mcp)
 
-    app = build_app_with_prompts(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post("/mcp", json=make_jsonrpc("prompts/list"), headers=MCP_HEADERS)
@@ -711,10 +640,10 @@ async def test_prompts_list_endpoint_omits_icons_when_no_protocol_version_header
     exercises the default-negotiation path used when a client sends no
     header at all.
     """
-    registry = PromptRegistry()
-    _register_prompt_with_icon(registry)
+    mcp = MCPRouter()
+    _register_prompt_with_icon(mcp)
 
-    app = build_app_with_prompts(registry)
+    app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     headers = {k: v for k, v in MCP_HEADERS.items() if k != "MCP-Protocol-Version"}
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -831,10 +760,6 @@ async def test_get_prompt_input_required_signal_passes_through_unwrapped() -> No
 # ---------------------------------------------------------------------------
 
 
-def _app_with(registry: PromptRegistry) -> FastAPI:
-    return build_app_with_prompts(registry)
-
-
 async def _get_prompt_rpc(app: FastAPI, name: str, arguments: dict[str, object], headers: dict[str, str] | None = None):
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -923,7 +848,7 @@ async def test_get_prompt_solves_nested_dependencies() -> None:
 @pytest.mark.asyncio
 async def test_get_prompt_honors_dependency_overrides() -> None:
     # Arrange
-    registry = PromptRegistry()
+    mcp = MCPRouter()
 
     def real() -> str:
         return "real"
@@ -931,11 +856,11 @@ async def test_get_prompt_honors_dependency_overrides() -> None:
     def fake() -> str:
         return "fake"
 
-    @registry.prompt()
+    @mcp.prompt()
     async def ask(dep: Annotated[str, Depends(real)]) -> list[dict]:
         return [{"role": "user", "content": dep}]
 
-    app = _app_with(registry)
+    app = mount_mcp(mcp)
     app.dependency_overrides[real] = fake
 
     # Act
@@ -949,17 +874,17 @@ async def test_get_prompt_honors_dependency_overrides() -> None:
 @pytest.mark.asyncio
 async def test_get_prompt_reads_header_dependency_from_request() -> None:
     # Arrange
-    registry = PromptRegistry()
+    mcp = MCPRouter()
 
     def tenant(x_tenant: Annotated[str, Header()]) -> str:
         return x_tenant
 
-    @registry.prompt()
+    @mcp.prompt()
     async def ask(t: Annotated[str, Depends(tenant)]) -> list[dict]:
         return [{"role": "user", "content": t}]
 
     # Act
-    response = await _get_prompt_rpc(_app_with(registry), "ask", {}, {"X-Tenant": "acme"})
+    response = await _get_prompt_rpc(mount_mcp(mcp), "ask", {}, {"X-Tenant": "acme"})
 
     # Assert
     assert response.json()["result"]["messages"][0]["content"]["text"] == "acme"
@@ -969,14 +894,14 @@ async def test_get_prompt_reads_header_dependency_from_request() -> None:
 @pytest.mark.asyncio
 async def test_get_prompt_injects_request() -> None:
     # Arrange
-    registry = PromptRegistry()
+    mcp = MCPRouter()
 
-    @registry.prompt()
+    @mcp.prompt()
     async def ask(request: Request) -> list[dict]:
         return [{"role": "user", "content": request.url.path}]
 
     # Act
-    response = await _get_prompt_rpc(_app_with(registry), "ask", {})
+    response = await _get_prompt_rpc(mount_mcp(mcp), "ask", {})
 
     # Assert
     assert response.json()["result"]["messages"][0]["content"]["text"] == "/mcp"
@@ -1196,25 +1121,25 @@ async def test_prompts_get_calls_dependency_solver_only_with_depends(
         return await real(**kwargs)
 
     monkeypatch.setattr(injection, "solve_dependencies", spy)
-    registry = PromptRegistry()
+    mcp = MCPRouter()
 
     def dep() -> str:
         return "d"
 
     if with_depends:
 
-        @registry.prompt()
+        @mcp.prompt()
         async def ask(a: Annotated[str, Depends(dep)]) -> list[dict]:
             return []
 
     else:
 
-        @registry.prompt()
+        @mcp.prompt()
         async def ask() -> list[dict]:
             return []
 
     # Act
-    response = await _get_prompt_rpc(_app_with(registry), "ask", {})
+    response = await _get_prompt_rpc(mount_mcp(mcp), "ask", {})
 
     # Assert
     assert "error" not in response.json()
@@ -1226,17 +1151,17 @@ async def test_prompts_get_calls_dependency_solver_only_with_depends(
 @pytest.mark.asyncio
 async def test_prompts_get_dependency_tool_error_returns_internal_error() -> None:
     # Arrange
-    registry = PromptRegistry()
+    mcp = MCPRouter()
 
     def dep() -> str:
         raise ToolError("boom")
 
-    @registry.prompt()
+    @mcp.prompt()
     async def ask(a: Annotated[str, Depends(dep)]) -> list[dict]:
         return []
 
     # Act
-    response = await _get_prompt_rpc(_app_with(registry), "ask", {})
+    response = await _get_prompt_rpc(mount_mcp(mcp), "ask", {})
 
     # Assert
     assert response.json()["error"]["code"] == -32603

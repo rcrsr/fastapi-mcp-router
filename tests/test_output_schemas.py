@@ -2,7 +2,7 @@
 
 import json
 import logging
-from collections.abc import AsyncGenerator, Awaitable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -16,16 +16,19 @@ from fastapi import BackgroundTasks, FastAPI, Request
 from pydantic import BaseModel, ConfigDict, Field, RootModel, computed_field
 
 from fastapi_mcp_router import (
+    AuthConfig,
     InMemorySessionStore,
-    MCPToolRegistry,
+    MCPRouter,
+    SessionConfig,
     StatelessConfig,
     ToolContext,
     ToolError,
-    create_mcp_router,
 )
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.methods import handle_tools_call
-from tests.test_streamable_http import _call_body, _initialize, _start_call, _stream_app
+from fastapi_mcp_router.registry import MCPToolRegistry
+from tests.conftest import accept_test_key, asgi_client, mount_mcp
+from tests.test_streamable_http import _call_body, _initialize, _start_call
 
 _HEADERS = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
 
@@ -70,21 +73,20 @@ async def output_schema_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
     Yields:
         httpx2.AsyncClient configured with ASGITransport and base_url http://test.
     """
-    registry = MCPToolRegistry()
+    mcp = MCPRouter()
 
-    @registry.tool(output_schema=_Score)
+    @mcp.tool(output_schema=_Score)
     async def analyze(text: str) -> dict:
         """Analyze text and return a score."""
         return {"score": 0.95}
 
-    @registry.tool()
+    @mcp.tool()
     async def plain(message: str) -> str:
         """Echo back a message."""
         return message
 
     fastapi_app = FastAPI()
-    mcp_router = create_mcp_router(registry)
-    fastapi_app.include_router(mcp_router, prefix="/mcp")
+    fastapi_app.include_router(mcp, prefix="/mcp")
 
     transport = httpx2.ASGITransport(app=fastapi_app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as async_client:
@@ -207,34 +209,31 @@ _VALUE_IDS = ["list", "empty-list", "string", "zero", "false", "null", "empty-di
 
 
 def _build_value_app() -> FastAPI:
-    registry = MCPToolRegistry()
+    mcp = MCPRouter(stateless=StatelessConfig(request_state_secret=_REQUEST_STATE_SECRET))
 
-    @registry.tool(output_schema=_ANY_VALUE_SCHEMA)
+    @mcp.tool(output_schema=_ANY_VALUE_SCHEMA)
     async def echo_value(value: object) -> object:
         """Return the value unchanged."""
         return value
 
-    @registry.tool(output_schema=_ARRAY_SCHEMA)
+    @mcp.tool(output_schema=_ARRAY_SCHEMA)
     async def numbers() -> list[int]:
         """Return a list of integers."""
         return [1, 2]
 
-    @registry.tool()
+    @mcp.tool()
     async def plain_list() -> list[int]:
         """Return a list without an output schema."""
         return [1, 2]
 
-    @registry.tool(output_schema=_ARRAY_SCHEMA)
+    @mcp.tool(output_schema=_ARRAY_SCHEMA)
     async def ask_then_list(ctx: ToolContext) -> list[int]:
         """Elicit a name, then return a list."""
         await ctx.elicit("Your name?", _NAME_SCHEMA, key="name")
         return [1, 2]
 
     app = FastAPI()
-    app.include_router(
-        create_mcp_router(registry, stateless=StatelessConfig(request_state_secret=_REQUEST_STATE_SECRET)),
-        prefix="/mcp",
-    )
+    app.include_router(mcp, prefix="/mcp")
     return app
 
 
@@ -365,15 +364,15 @@ async def test_object_output_model_with_defs_is_emitted_intact() -> None:
 
     schema = Outer.model_json_schema(mode="serialization")
     assert "$defs" in schema
-    registry = MCPToolRegistry()
+    mcp = MCPRouter()
 
-    @registry.tool(output_schema=Outer)
+    @mcp.tool(output_schema=Outer)
     async def get_item() -> dict[str, object]:
         """Return an item."""
         return {"item": {"id": 1}}
 
     app = FastAPI()
-    app.include_router(create_mcp_router(registry), prefix="/mcp")
+    app.include_router(mcp, prefix="/mcp")
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, headers=_HEADERS)
 
@@ -478,170 +477,177 @@ def _make_item() -> _Item:
     return _Item.model_validate({"itemId": 3, "when": datetime(2026, 1, 1)})
 
 
-def _build_serialization_registry() -> MCPToolRegistry:
-    registry = MCPToolRegistry()
+def _register_serialization_tools(target: MCPRouter | MCPToolRegistry) -> None:
 
-    @registry.tool(output_schema=_AnyValue)
+    @target.tool(output_schema=_AnyValue)
     async def returns_opaque() -> object:
         """Return a value json cannot encode."""
         return _Opaque()
 
-    @registry.tool(output_schema=RootModel[float])
+    @target.tool(output_schema=RootModel[float])
     async def returns_nan() -> float:
         """Return NaN, which is not valid JSON."""
         return float("nan")
 
-    @registry.tool(output_schema=_CountList)
+    @target.tool(output_schema=_CountList)
     async def gen_items() -> AsyncGenerator[dict]:
         """Yield two dicts."""
         for item in _ITEMS:
             yield item
 
-    @registry.tool(output_schema=_ObjectList)
+    @target.tool(output_schema=_ObjectList)
     async def gen_bad() -> AsyncGenerator[dict]:
         """Yield a dict holding a non-serializable value."""
         yield {"when": _Opaque()}
 
-    @registry.tool()
+    @target.tool()
     async def plain_opaque() -> dict[str, object]:
         """Return a dict json cannot encode, without an output schema."""
         return {"when": _Opaque()}
 
-    @registry.tool()
+    @target.tool()
     async def plain_nan() -> dict[str, object]:
         """Return NaN inside a dict, without an output schema."""
         return {"x": float("nan")}
 
-    @registry.tool()
+    @target.tool()
     async def raw_wire() -> dict[str, object]:
         """Return wire format whose structuredContent json cannot encode."""
         return {"structuredContent": {"when": _Opaque()}, "content": []}
 
-    @registry.tool()
+    @target.tool()
     async def gen_plain_bad() -> AsyncGenerator[dict]:
         """Yield a non-serializable dict without an output schema."""
         yield {"when": _Opaque()}
 
-    @registry.tool()
+    @target.tool()
     async def gen_plain() -> AsyncGenerator[dict]:
         """Yield two dicts without an output schema."""
         for item in _ITEMS:
             yield item
 
-    @registry.tool(output_schema=_Item)
+    @target.tool(output_schema=_Item)
     async def returns_model() -> _Item:
         """Return a model with an output schema."""
         return _Item.model_validate({"itemId": 3, "when": datetime(2026, 1, 1)})
 
-    @registry.tool()
+    @target.tool()
     async def plain_model() -> _Item:
         """Return a model without an output schema."""
         return _Item.model_validate({"itemId": 3, "when": datetime(2026, 1, 1)})
 
-    @registry.tool()
+    @target.tool()
     async def raw_wire_model() -> dict[str, object]:
         """Return wire format whose structuredContent is a model."""
         return {"structuredContent": _Item.model_validate({"itemId": 3, "when": datetime(2026, 1, 1)}), "content": []}
 
-    @registry.tool()
+    @target.tool()
     async def gen_plain_model() -> AsyncGenerator[dict]:
         """Yield a dict holding a model, without an output schema."""
         yield {"item": _Item.model_validate({"itemId": 3, "when": datetime(2026, 1, 1)})}
 
-    @registry.tool()
+    @target.tool()
     async def raw_wire_dropped_bad() -> dict[str, object]:
         """Return wire format with an unencodable list structuredContent and text content."""
         return {"structuredContent": [_Opaque()], "content": [{"type": "text", "text": "x"}]}
 
-    @registry.tool()
+    @target.tool()
     async def plain_cyclic() -> object:
         """Return a self-referential dict, without an output schema."""
         cyclic: dict[str, object] = {}
         cyclic["self"] = cyclic
         return cyclic
 
-    @registry.tool(output_schema=_AnyValue)
+    @target.tool(output_schema=_AnyValue)
     async def schema_cyclic() -> object:
         """Return a self-referential dict, with an output schema."""
         cyclic: dict[str, object] = {}
         cyclic["self"] = cyclic
         return cyclic
 
-    @registry.tool(output_schema=_IntX)
+    @target.tool(output_schema=_IntX)
     async def schema_mismatch() -> object:
         """Return a value that violates its own output schema."""
         return {"x": "a"}
 
-    @registry.tool(output_schema=_User)
+    @target.tool(output_schema=_User)
     async def returns_user_subclass() -> object:
         """Return a subclass instance holding an undeclared secret field."""
         return _UserLogin(name="ann", password="hunter2")
 
-    @registry.tool()
+    @target.tool()
     async def plain_tuple_model() -> object:
         """Return a tuple holding a model, without an output schema."""
         return (_make_item(),)
 
-    @registry.tool(output_schema=_ItemList)
+    @target.tool(output_schema=_ItemList)
     async def schema_tuple_model() -> object:
         """Return a tuple holding a model, with an output schema."""
         return (_make_item(),)
 
-    @registry.tool()
+    @target.tool()
     async def plain_dict_models() -> object:
         """Return a dict holding models, without an output schema."""
         item = _make_item()
         return {"item": item, "items": [item]}
 
-    @registry.tool(output_schema=_DictModels)
+    @target.tool(output_schema=_DictModels)
     async def schema_dict_models() -> object:
         """Return a dict holding models, with an output schema."""
         item = _make_item()
         return {"item": item, "items": [item]}
 
-    @registry.tool(output_schema=_WireShaped)
+    @target.tool(output_schema=_WireShaped)
     async def schema_wire_shaped_model() -> object:
         """Return wire format whose structuredContent is a model, with an output schema."""
         return {"structuredContent": _make_item(), "content": []}
 
-    @registry.tool()
+    @target.tool()
     async def set_model() -> object:
         """Return a set of hashable models."""
         return {_FrozenItem(item_id=1)}
 
-    @registry.tool()
+    @target.tool()
     async def frozenset_model() -> object:
         """Return a frozenset of hashable models."""
         return frozenset({_FrozenItem(item_id=1)})
 
-    @registry.tool()
+    @target.tool()
     async def dataclass_model() -> object:
         """Return a dataclass holding a model, without an output schema."""
         return _Box(item=_make_item())
 
-    @registry.tool(output_schema=_AnyValue)
+    @target.tool(output_schema=_AnyValue)
     async def schema_dataclass_model() -> object:
         """Return a dataclass holding a model, with an output schema."""
         return _Box(item=_make_item())
 
-    @registry.tool()
+    @target.tool()
     async def plain_stdlib_values() -> object:
         """Return datetime, UUID and set values outside any model."""
         return {"when": datetime(2026, 1, 1), "id": UUID(int=1), "tags": {"a"}}
 
+
+def _build_serialization_registry() -> MCPToolRegistry:
+    registry = MCPToolRegistry()
+    _register_serialization_tools(registry)
     return registry
+
+
+def _session_router(register: Callable[[MCPRouter], None]) -> MCPRouter:
+    """Build a stateful router backed by an in-memory store and populate it with register."""
+    mcp = MCPRouter(auth=AuthConfig(validator=accept_test_key), sessions=SessionConfig(store=InMemorySessionStore()))
+    register(mcp)
+    return mcp
 
 
 @pytest_asyncio.fixture(name="serialization_client")
 async def serialization_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
     """Client for a stateless-capable app with serialization-sensitive tools."""
     app = FastAPI()
-    app.include_router(
-        create_mcp_router(
-            _build_serialization_registry(), stateless=StatelessConfig(request_state_secret=_REQUEST_STATE_SECRET)
-        ),
-        prefix="/mcp",
-    )
+    mcp = MCPRouter(stateless=StatelessConfig(request_state_secret=_REQUEST_STATE_SECRET))
+    _register_serialization_tools(mcp)
+    app.include_router(mcp, prefix="/mcp")
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         yield client
 
@@ -765,7 +771,7 @@ async def test_generator_yield_model_without_output_schema_is_converted(
 @pytest.mark.asyncio
 async def test_session_generator_yield_model_without_output_schema_is_converted() -> None:
     """A stateful session POST collecting a model-yielding plain generator converts the model."""
-    app = _stream_app(_build_serialization_registry(), InMemorySessionStore())
+    app = mount_mcp(_session_router(_register_serialization_tools))
     session_id = await _initialize(app)
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.post(
@@ -803,17 +809,9 @@ async def test_generator_without_output_schema_keeps_plain_content(serialization
 async def test_stateful_generator_with_output_schema(tool_name: str) -> None:
     """In a stateful session POST, output_schema generators return structuredContent or isError."""
 
-    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        return api_key == "test-key"
-
-    app = FastAPI()
-    router = create_mcp_router(
-        _build_serialization_registry(),
-        session_store=InMemorySessionStore(),
-        auth_validator=auth_validator,
-    )
-    app.include_router(router, prefix="/mcp")
-    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+    mcp = MCPRouter(auth=AuthConfig(validator=accept_test_key), sessions=SessionConfig(store=InMemorySessionStore()))
+    _register_serialization_tools(mcp)
+    async with asgi_client(mount_mcp(mcp)) as client:
         init = await client.post(
             "/mcp", json={"jsonrpc": "2.0", "method": "initialize", "id": 1, "params": {}}, headers=_HEADERS
         )
@@ -838,7 +836,7 @@ async def test_stateful_generator_with_output_schema(tool_name: str) -> None:
 @pytest.mark.asyncio
 async def test_stateful_plain_generator_non_serializable_is_tool_error() -> None:
     """A stateful session POST collecting an unencodable plain generator returns isError."""
-    app = _stream_app(_build_serialization_registry(), InMemorySessionStore())
+    app = mount_mcp(_session_router(_register_serialization_tools))
     session_id = await _initialize(app)
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.post(
@@ -862,7 +860,7 @@ async def test_stateful_plain_generator_non_serializable_is_tool_error() -> None
 @pytest.mark.asyncio
 async def test_session_sse_non_serializable_plain_result_ends_with_tool_error() -> None:
     """A session SSE tools/call for an unencodable plain result ends with an isError frame."""
-    app = _stream_app(_build_serialization_registry(), InMemorySessionStore())
+    app = mount_mcp(_session_router(_register_serialization_tools))
     session_id = await _initialize(app)
 
     call = _start_call(app, session_id, _call_body("plain_opaque"))
@@ -905,18 +903,18 @@ async def test_dropped_structured_content_keeps_non_list_content_unchanged(
 @pytest.mark.parametrize("mode", ["legacy", "stateless"])
 async def test_passthrough_non_object_structured_content_without_content(mode: str, content_shape: str) -> None:
     """A wire dict with a list structuredContent and no or empty content keeps its value only on 2026-07-28."""
-    registry = MCPToolRegistry()
+    mcp = MCPRouter()
     wire: dict[str, object] = {"structuredContent": [1, 2]}
     if content_shape == "empty":
         wire["content"] = []
 
-    @registry.tool()
+    @mcp.tool()
     async def raw_list() -> dict[str, object]:
         """Return wire format with a non-object structuredContent and no usable content."""
         return wire
 
     app = FastAPI()
-    app.include_router(create_mcp_router(registry), prefix="/mcp")
+    app.include_router(mcp, prefix="/mcp")
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         if mode == "legacy":
             payload = {
@@ -955,24 +953,27 @@ def _rpc(method: str, params: dict[str, object] | None = None) -> dict[str, obje
     return {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
 
 
-def _build_pre_structured_registry() -> MCPToolRegistry:
-    registry = MCPToolRegistry()
+def _register_pre_structured_tools(target: MCPRouter | MCPToolRegistry) -> None:
 
-    @registry.tool(output_schema=_Score)
+    @target.tool(output_schema=_Score)
     async def analyze(text: str = "") -> dict:
         """Analyze text and return a score."""
         return {"score": 0.95}
 
-    @registry.tool(output_schema=_CountList)
+    @target.tool(output_schema=_CountList)
     async def gen_schema() -> AsyncGenerator[dict, None]:
         """Yield items with an output schema."""
         yield {"n": 1}
 
-    @registry.tool()
+    @target.tool()
     async def raw_wire() -> dict[str, object]:
         """Return wire format with structuredContent and no content."""
         return {"structuredContent": {"k": "v"}}
 
+
+def _build_pre_structured_registry() -> MCPToolRegistry:
+    registry = MCPToolRegistry()
+    _register_pre_structured_tools(registry)
     return registry
 
 
@@ -982,7 +983,9 @@ def _build_pre_structured_registry() -> MCPToolRegistry:
 async def test_pre_structured_version_gets_text_only_over_stateless_http(header: str | None) -> None:
     """tools/list omits outputSchema and tools/call omits structuredContent before 2025-06-18."""
     app = FastAPI()
-    app.include_router(create_mcp_router(_build_pre_structured_registry()), prefix="/mcp")
+    mcp = MCPRouter()
+    _register_pre_structured_tools(mcp)
+    app.include_router(mcp, prefix="/mcp")
     headers = _old_headers(header)
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         listed = await client.post("/mcp", json=_rpc("tools/list"), headers=headers)
@@ -1008,7 +1011,9 @@ async def test_pre_structured_version_gets_text_only_over_stateless_http(header:
 async def test_pre_structured_version_generator_returns_text_only_without_session(header: str | None) -> None:
     """A generator tool with output_schema returns text only without a session before 2025-06-18."""
     app = FastAPI()
-    app.include_router(create_mcp_router(_build_pre_structured_registry()), prefix="/mcp")
+    mcp = MCPRouter()
+    _register_pre_structured_tools(mcp)
+    app.include_router(mcp, prefix="/mcp")
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post(
             "/mcp",
@@ -1025,7 +1030,7 @@ async def test_pre_structured_version_generator_returns_text_only_without_sessio
 @pytest.mark.asyncio
 async def test_pre_structured_version_generator_returns_text_only_with_session() -> None:
     """A stateful generator tool with output_schema returns text only on a session initialized at 2025-03-26."""
-    app = _stream_app(_build_pre_structured_registry(), InMemorySessionStore())
+    app = mount_mcp(_session_router(_register_pre_structured_tools))
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         init = await client.post(
             "/mcp",
@@ -1246,14 +1251,14 @@ def test_output_schema_is_serialization_mode_schema() -> None:
 @pytest.mark.asyncio
 async def test_session_generator_violating_output_model_returns_internal_error() -> None:
     """A stateful generator whose collected yields violate the model gets a -32603 error and no result."""
-    registry = MCPToolRegistry()
+    mcp = MCPRouter(sessions=SessionConfig(store=InMemorySessionStore()))
 
-    @registry.tool(output_schema=_CountList)
+    @mcp.tool(output_schema=_CountList)
     async def bad_gen() -> AsyncGenerator[dict]:
         """Yield a value the model rejects."""
         yield {"n": "not-an-int"}
 
-    app = _stream_app(registry, InMemorySessionStore())
+    app = mount_mcp(mcp)
     session_id = await _initialize(app)
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.post(

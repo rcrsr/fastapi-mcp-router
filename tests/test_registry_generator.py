@@ -11,7 +11,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from fastapi_mcp_router import MCPToolRegistry, ToolError, create_mcp_router
+from fastapi_mcp_router import MCPRouter, ToolError
+from fastapi_mcp_router.registry import MCPToolRegistry
 
 # AsyncGenerator[dict] accepted as tool return type
 
@@ -179,17 +180,17 @@ async def test_call_generator_immediate_exception_raises_tool_error(caplog):
 @pytest.mark.integration
 def test_tools_call_generator_exception_hides_secret_from_response():
     """A generator exception message never reaches the tools/call response."""
-    registry = MCPToolRegistry()
+    mcp = MCPRouter()
     secret = "s3cr3t-db-password"
 
-    @registry.tool()
+    @mcp.tool()
     async def leaky_gen() -> AsyncGenerator[dict]:
         """Raises with a secret in the message."""
         yield {"first": True}
         raise RuntimeError(secret)
 
     app = FastAPI()
-    app.include_router(create_mcp_router(registry), prefix="/mcp")
+    app.include_router(mcp, prefix="/mcp")
     client = TestClient(app)
 
     resp = client.post(

@@ -12,7 +12,8 @@ import httpx2
 import pytest
 from fastapi import FastAPI
 
-from fastapi_mcp_router import MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router import MCPRouter
+from tests.conftest import mount_mcp
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -36,11 +37,7 @@ def _make_app(completion_handler=None) -> FastAPI:
     Returns:
         FastAPI app with MCP router mounted at /mcp.
     """
-    registry = MCPToolRegistry()
-    app = FastAPI()
-    mcp_router = create_mcp_router(registry, completion_handler=completion_handler)
-    app.include_router(mcp_router, prefix="/mcp")
-    return app
+    return mount_mcp(MCPRouter(completion_handler=completion_handler))
 
 
 def _completion_request(
@@ -258,11 +255,11 @@ async def test_completion_complete_no_handler_returns_32601() -> None:
 
 
 @pytest.mark.unit
-def test_create_router_with_sync_completion_handler_raises() -> None:
+def test_construct_router_with_sync_completion_handler_raises() -> None:
     """A sync completion_handler is rejected at construction, not on the first completion request."""
 
     def sync_handler(ref: dict, argument: dict) -> dict:
         return {}
 
     with pytest.raises(ValueError, match=r"completion_handler must be an `async def` callable, got .*sync_handler"):
-        create_mcp_router(MCPToolRegistry(), completion_handler=sync_handler)  # ty: ignore[invalid-argument-type]
+        MCPRouter(completion_handler=sync_handler)  # ty: ignore[invalid-argument-type]

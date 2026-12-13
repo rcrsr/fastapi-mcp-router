@@ -8,39 +8,31 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from fastapi_mcp_router import MCPToolRegistry, ToolAnnotations, create_mcp_router
+from fastapi_mcp_router import MCPRouter, ToolAnnotations
+from tests.conftest import mount_mcp
 
 
-@pytest.fixture(name="registry")
-def registry_fixture() -> MCPToolRegistry:
-    """Create tool registry with annotated and non-annotated tools."""
-    registry = MCPToolRegistry()
+@pytest.fixture(name="mcp")
+def mcp_fixture() -> MCPRouter:
+    """Create a router with annotated and non-annotated tools."""
+    mcp = MCPRouter()
 
-    @registry.tool()
+    @mcp.tool()
     async def simple_tool(value: str) -> str:
         """Simple tool without annotations."""
         return value.upper()
 
-    @registry.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     async def readonly_tool(id: str) -> dict[str, str]:
         """Tool with readOnlyHint annotation."""
         return {"id": id, "name": "Example"}
 
-    @registry.tool(annotations=ToolAnnotations(readOnlyHint=False, title="Writer"))
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, title="Writer"))
     async def write_tool(data: dict[str, str]) -> dict[str, str]:
         """Tool with multiple annotations."""
         return data
 
-    return registry
-
-
-@pytest.fixture(name="app")
-def app_fixture(registry: MCPToolRegistry) -> FastAPI:
-    """Create test FastAPI app with MCP router."""
-    app = FastAPI()
-    mcp_router = create_mcp_router(registry)
-    app.include_router(mcp_router, prefix="/mcp")
-    return app
+    return mcp
 
 
 @pytest.fixture(name="client")
@@ -106,18 +98,16 @@ def test_annotations_do_not_affect_tool_execution(client: TestClient):
 @pytest.mark.integration
 def test_emit_typed_annotations_model_in_tools_list():
     """A ToolAnnotations passed to tool(annotations=) appears in tools/list as its by-alias dump without nulls."""
-    registry = MCPToolRegistry()
+    mcp = MCPRouter()
 
     hints = ToolAnnotations(readOnlyHint=True, title="Typed Tool")
 
-    @registry.tool(annotations=hints)
+    @mcp.tool(annotations=hints)
     async def typed_annotations_tool(value: str) -> str:
         """Tool annotated via the typed ToolAnnotations model."""
         return value
 
-    app = FastAPI()
-    app.include_router(create_mcp_router(registry), prefix="/mcp")
-    client = TestClient(app)
+    client = TestClient(mount_mcp(mcp))
 
     request = {"jsonrpc": "2.0", "method": "tools/list", "id": 1}
     response = client.post(
@@ -134,7 +124,7 @@ def test_emit_typed_annotations_model_in_tools_list():
 
 @pytest.mark.unit
 def test_reject_invalid_hint_type_at_model_construction():
-    """Validation happens when ToolAnnotations is built; the registry accepts only instances."""
+    """Validation happens when ToolAnnotations is built; tool() accepts only instances."""
     from pydantic import ValidationError
 
     with pytest.raises(ValidationError):
@@ -144,16 +134,14 @@ def test_reject_invalid_hint_type_at_model_construction():
 @pytest.mark.integration
 def test_tools_list_emits_annotations_dump_without_nulls():
     """tools/list emits the annotations model dump with unset hints omitted, not null."""
-    registry = MCPToolRegistry()
+    mcp = MCPRouter()
 
-    @registry.tool(annotations=ToolAnnotations(destructiveHint=False, title="Dump"))
+    @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, title="Dump"))
     async def dump_tool(value: str) -> str:
         """Tool with partial annotations."""
         return value
 
-    app = FastAPI()
-    app.include_router(create_mcp_router(registry), prefix="/mcp")
-    response = TestClient(app).post(
+    response = TestClient(mount_mcp(mcp)).post(
         "/mcp",
         json={"jsonrpc": "2.0", "method": "tools/list", "id": 1},
         headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"},

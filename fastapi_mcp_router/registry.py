@@ -581,13 +581,11 @@ class MCPToolRegistry:
                 a stateless request when the router was built with ``tasks=``. It does not force
                 the handler to call start_task(): a handler that never does
                 returns a plain result, and on a legacy protocol version the tool
-                runs synchronously. A router built from this registry by
-                create_mcp_router raises ValueError at construction when the tasks
-                extension is not enabled and the tool is already registered; a tool
-                registered later logs one warning on its first tools/call.
+                runs synchronously. MCPRouter.tool raises ValueError when the
+                tasks extension is not enabled.
             scopes: Scope tokens a caller must hold to call the tool. Duplicates
                 are removed, keeping first-seen order. Only a router built with
-                granted_scopes enforces scopes. They are not advertised in
+                auth=AuthConfig(validator=..., granted_scopes=...) enforces scopes. They are not advertised in
                 tools/list. None means the tool needs no scope.
 
         Returns:
