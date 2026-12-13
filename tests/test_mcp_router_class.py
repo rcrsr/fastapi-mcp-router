@@ -468,9 +468,14 @@ async def test_mcp_router_telemetry_disabled_creates_no_spans() -> None:
 
 @pytest.mark.unit
 def test_task_config_cap_alone_enables_tasks() -> None:
-    """A TaskConfig enables tasks without any extensions entry."""
-    assert MCPRouter(tasks=TaskConfig(max_per_caller=1))._tasks_enabled is True
-    assert MCPRouter()._tasks_enabled is False
+    """A TaskConfig enables tasks without any extensions entry; without it a task tool is rejected."""
+
+    async def work(ctx: ToolContext) -> str:
+        return "ok"
+
+    MCPRouter(tasks=TaskConfig(max_per_caller=1)).tool(task_support="optional")(work)
+    with pytest.raises(ValueError, match="tasks"):
+        MCPRouter().tool(task_support="optional")(work)
 
 
 @pytest.mark.unit

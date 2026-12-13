@@ -912,11 +912,11 @@ class MCPRouter(APIRouter):
             task_support: Whether the tool may run as a task: "forbidden"
                 (default), "optional", or "required". Advertised as
                 execution.taskSupport in tools/list only on stateless versions
-                with ``tasks=`` set. Anything but "forbidden"
+                when the router was built with ``tasks=``. Anything but "forbidden"
                 needs a ToolContext parameter. "required" is enforced only by
                 the client-declaration check (-32021 when the client has not
-                declared the tasks extension) on a stateless request with the
-                ``tasks=`` set. It does not force the handler to call
+                declared the tasks extension) on a stateless request when the
+                router was built with ``tasks=``. It does not force the handler to call
                 start_task(): a handler that never does returns a plain
                 result, and on a legacy protocol version the tool runs
                 synchronously. "required" does not escalate a plain call to a

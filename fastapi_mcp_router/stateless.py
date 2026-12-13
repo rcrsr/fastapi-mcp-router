@@ -168,7 +168,7 @@ def _stateless_rejection(
     Checks, first failure wins: protocol version header present; params._meta
     well formed; header matches _meta version; version supported; Mcp-Method
     matches the body; Mcp-Name matches the body (task methods only when the
-    tasks extension is enabled); Mcp-Param-* match the
+    router was built with ``tasks=``); Mcp-Param-* match the
     arguments; _meta log level valid. Header names are case-insensitive and
     values are trimmed.
 
@@ -180,7 +180,7 @@ def _stateless_rejection(
         excluded_tools: Tool names ``tool_filter`` hid for this request. An excluded
             tool is treated like an unregistered one, so its Mcp-Param-*
             headers are not checked.
-        tasks_enabled: Whether the tasks extension is enabled. When False,
+        tasks_enabled: Whether the router was built with ``tasks=``. When False,
             task methods skip the Mcp-Name check and fall through to the
             routing rejection.
 

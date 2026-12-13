@@ -1007,7 +1007,7 @@ from fastapi_mcp_router import TaskExistsError
 from fastapi_mcp_router import ResourceProvider
 ```
 
-ABC for resource providers. Implement async `list_resources` and `read_resource`, plus `subscribe` and `unsubscribe`; `watch` is optional. Register one with [`register_provider()`](#register_provider).
+ABC for resource providers. Implement async `list_resources` and `read_resource`, plus `subscribe` and `unsubscribe`; `watch` is optional. Register one with [`MCPRouter.register_provider()`](#register_provider) or [`ResourceRegistry.register_provider()`](#register_provider-1).
 
 ## FileResourceProvider
 
