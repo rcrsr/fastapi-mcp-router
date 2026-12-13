@@ -1,6 +1,7 @@
 """Unit tests for the task supervisor and integration tests for the tasks extension."""
 
 import asyncio
+import contextlib
 import gc
 import json
 import logging
@@ -1513,7 +1514,9 @@ async def test_start_task_after_shutdown_is_refused():
 
 
 @pytest.mark.integration
-def test_shutdown_cancels_tasks_across_event_loops_without_leaking_pollers(monkeypatch):
+@pytest.mark.parametrize("trigger", ["shutdown_call", "event_set_on_other_loop"])
+def test_shutdown_cancels_tasks_across_event_loops_without_leaking_pollers(monkeypatch, trigger):
+    """Shutdown cancels a task via cancel_all, or via the watcher polling an event bound to another loop."""
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
     mcp = _escalating_router(asyncio.Event(), tasks=TaskConfig())
     handler_cancelled = threading.Event()
@@ -1538,6 +1541,9 @@ def test_shutdown_cancels_tasks_across_event_loops_without_leaking_pollers(monke
             task_id = (await _call(client, "cancellable")).json()["result"]["taskId"]
             gate.set()
             await _wait_for_status(client, task_id, "completed")
+            # Bind the shutdown event to this loop, as a server whose lifespan ran here would.
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(mcp._shutdown_event.wait(), 0.01)
         await asyncio.sleep(0.05)
         return [t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()]
 
@@ -1545,7 +1551,10 @@ def test_shutdown_cancels_tasks_across_event_loops_without_leaking_pollers(monke
         gate_holder[:] = [asyncio.Event()]
         async with asgi_client(app) as client:
             task_id = (await _call(client, "cancellable")).json()["result"]["taskId"]
-            await mcp.shutdown()
+            if trigger == "shutdown_call":
+                await mcp.shutdown()
+            else:
+                mcp._shutdown_event.set()  # no cancel_all: only the watcher can observe it
             await asyncio.wait_for(asyncio.to_thread(handler_cancelled.wait, 2), 3)
             return await _wait_for_status(client, task_id, "cancelled")
 

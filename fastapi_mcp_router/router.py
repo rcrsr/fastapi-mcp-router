@@ -458,7 +458,7 @@ class MCPRouter(APIRouter):
                 await mcp.shutdown()
         """
         self._shutdown_event.set()
-        supervisor = self._runtime._task_supervisor
+        supervisor = self._runtime.task_supervisor
         if supervisor is not None:
             await supervisor.cancel_all()
 
@@ -717,7 +717,7 @@ class MCPRouter(APIRouter):
 
         def decorator(func: Callable) -> Callable:
             problem = _task_support_extension_problem(
-                name or getattr(func, "__name__", ""), task_support, self._runtime._task_supervisor is not None
+                name or getattr(func, "__name__", ""), task_support, self._runtime.task_supervisor is not None
             )
             if problem is not None:
                 raise ValueError(problem)

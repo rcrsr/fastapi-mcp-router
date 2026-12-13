@@ -1353,7 +1353,7 @@ def test_post_without_credentials_and_no_validator_hints_at_auth_validator(clien
     assert response.status_code == 401
     description = response.json()["error_description"]
     assert "X-API-Key" in description
-    assert "auth_validator" in description
+    assert "auth validator" in description
 
 
 @pytest.mark.integration
@@ -1448,7 +1448,7 @@ def test_hint_response_keeps_error_resource_metadata_and_challenge():
     hinted = post_without_credentials()
     generic = post_without_credentials(validator=reject)
 
-    assert "auth_validator" in hinted.json()["error_description"]
+    assert "auth validator" in hinted.json()["error_description"]
     assert generic.json()["error_description"] == _GENERIC_401_DESCRIPTION
     assert {k: v for k, v in hinted.json().items() if k != "error_description"} == {
         k: v for k, v in generic.json().items() if k != "error_description"

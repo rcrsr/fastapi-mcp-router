@@ -4,7 +4,8 @@
 - prompts/list returns name, description, arguments
 - prompts/get calls handler with validated args and returns messages
 - initialize includes prompts capability when prompts registered
-- No prompts -> no prompts capability; prompt methods return -32601
+- No prompts -> no prompts capability
+- No prompts registered -> MCPError -32601 from prompts/list and prompts/get
 - Missing required argument -> MCPError -32602
 - Prompt not found -> MCPError -32602
 - Handler raises -> MCPError -32603

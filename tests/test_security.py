@@ -35,6 +35,13 @@ from fastapi_mcp_router.telemetry import log_tag
 from fastapi_mcp_router.types import McpSessionData, _format_owner
 from tests.conftest import bearer_identity
 
+_OAUTH = OAuthConfig(
+    base_url="https://api.example.com",
+    resource="https://api.example.com/mcp",
+    authorization_servers=["https://auth.example.com"],
+)
+_PRM_URL = "https://api.example.com/.well-known/oauth-protected-resource/mcp"
+
 # Helper functions
 
 
@@ -282,14 +289,6 @@ def test_oauth_config_base_url_is_used_in_www_authenticate_header():
     # Should use configured base_url, not request host
     assert www_auth == f'Bearer resource_metadata="{_PRM_URL}"'
     assert "testserver" not in www_auth  # TestClient uses testserver as host
-
-
-_OAUTH = OAuthConfig(
-    base_url="https://api.example.com",
-    resource="https://api.example.com/mcp",
-    authorization_servers=["https://auth.example.com"],
-)
-_PRM_URL = "https://api.example.com/.well-known/oauth-protected-resource/mcp"
 
 
 @pytest.mark.unit
@@ -831,7 +830,7 @@ def _no_auth_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecor
         for record in caplog.records
         if record.levelno == logging.WARNING
         and record.name == "fastapi_mcp_router.router"
-        and "auth_validator" in record.getMessage()
+        and "auth validator" in record.getMessage()
     ]
 
 

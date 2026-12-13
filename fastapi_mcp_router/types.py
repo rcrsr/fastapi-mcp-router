@@ -937,12 +937,11 @@ def _is_valid_base_url(value: str) -> bool:
         return False
 
 
-def _resource_metadata_path(resource: object, *, end: str = "") -> str:
+def _resource_metadata_path(resource: object) -> str:
     """Return the well-known PRM path for ``resource``, with the resource path inserted.
 
     Args:
         resource: The protected resource URL.
-        end: Text appended to the error message.
 
     Returns:
         ``/.well-known/oauth-protected-resource`` followed by the resource URL path, or the
@@ -956,7 +955,7 @@ def _resource_metadata_path(resource: object, *, end: str = "") -> str:
     message = (
         "OAuthConfig.resource must be an absolute http(s) URL with a host, no userinfo, query, "
         "fragment, dot or empty path segments, whitespace, quotes, backslash, braces, percent-encoding "
-        f"or non-ASCII characters, got {resource!r}{end}"
+        f"or non-ASCII characters, got {resource!r}."
     )
     if not isinstance(resource, str):
         raise ValueError(message)
@@ -984,7 +983,7 @@ def _resource_metadata_path(resource: object, *, end: str = "") -> str:
     return _PRM_WELL_KNOWN if path in ("", "/") else _PRM_WELL_KNOWN + path
 
 
-def _check_validator_shape(validator: object, *, label: str, end: str = "") -> None:
+def _check_validator_shape(validator: object, *, label: str) -> None:
     """Raise ValueError unless ``validator`` can be awaited with ``(request, api_key, bearer_token)``.
 
     Nested ``functools.partial`` wrappers are unwrapped first. A callable object passes when its
@@ -994,17 +993,16 @@ def _check_validator_shape(validator: object, *, label: str, end: str = "") -> N
     Args:
         validator: The candidate validator.
         label: Name of the validated setting, used in error messages.
-        end: Text appended to the not-async-callable and not-async-def messages.
 
     Raises:
         ValueError: When the value is not callable, is not an ``async def``, or cannot be called
             positionally with three arguments.
     """
     if not callable(validator):
-        raise ValueError(f"{label} must be an async callable, got {type(validator).__name__}{end}")
+        raise ValueError(f"{label} must be an async callable, got {type(validator).__name__}.")
     name = _callable_label(validator)
     if not _is_async_callable(validator):
-        raise ValueError(f"{label} must be an `async def` (request, api_key, bearer_token) callable, got {name}{end}")
+        raise ValueError(f"{label} must be an `async def` (request, api_key, bearer_token) callable, got {name}.")
     try:
         signature = inspect.signature(validator)
     except (TypeError, ValueError):
@@ -1037,7 +1035,7 @@ class AuthConfig:
 
     def __post_init__(self) -> None:
         """Validate fields, raising ValueError on bad configuration."""
-        _check_validator_shape(self.validator, label="AuthConfig.validator", end=".")
+        _check_validator_shape(self.validator, label="AuthConfig.validator")
         reader = self.granted_scopes
         if reader is not None:
             if not callable(reader):
@@ -1077,7 +1075,7 @@ class OAuthConfig:
                 "OAuthConfig.base_url must be an absolute http(s) URL with a host and no whitespace, quotes, "
                 f"control characters, userinfo, query or fragment, got {base_url!r}."
             )
-        _resource_metadata_path(self.resource, end=".")
+        _resource_metadata_path(self.resource)
         servers = self.authorization_servers
         if (
             isinstance(servers, str | bytes)

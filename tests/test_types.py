@@ -6,6 +6,7 @@ Covers Icon validation, server_info handling, and the config classes.
 
 import base64
 import dataclasses
+import functools
 import json
 import re
 from importlib.metadata import PackageNotFoundError
@@ -438,6 +439,12 @@ def test_config_positional_construction_raises_type_error() -> None:
         StatelessConfig("x" * 32)  # ty: ignore[too-many-positional-arguments]
     with pytest.raises(TypeError):
         TelemetryConfig(True)  # ty: ignore[too-many-positional-arguments]
+    with pytest.raises(TypeError):
+        AuthConfig(_validator)  # ty: ignore[missing-argument, too-many-positional-arguments]
+    with pytest.raises(TypeError):
+        OAuthConfig("https://x.com", "https://x.com/a", ["https://auth.x.com"])  # ty: ignore[missing-argument, too-many-positional-arguments]
+    with pytest.raises(TypeError):
+        SessionConfig(None)  # ty: ignore[too-many-positional-arguments]
 
 
 async def _validator(request: object, api_key: str | None, bearer_token: str | None) -> bool:
@@ -477,6 +484,36 @@ def test_accept_auth_config_with_validator_only() -> None:
 @pytest.mark.unit
 def test_accept_auth_config_with_granted_scopes() -> None:
     assert AuthConfig(validator=_validator, granted_scopes=_scopes).granted_scopes is _scopes
+
+
+@pytest.mark.unit
+def test_accept_auth_config_with_partial_of_async_validator() -> None:
+    async def keyed_validator(key: str, request: object, api_key: str | None, bearer_token: str | None) -> bool:
+        return True
+
+    validator = functools.partial(keyed_validator, "k")
+
+    assert AuthConfig(validator=validator).validator is validator
+
+
+@pytest.mark.unit
+def test_accept_auth_config_with_async_call_object() -> None:
+    class CallableValidator:
+        async def __call__(self, request: object, api_key: str | None, bearer_token: str | None) -> bool:
+            return True
+
+    validator = CallableValidator()
+
+    assert AuthConfig(validator=validator).validator is validator
+
+
+@pytest.mark.unit
+def test_reject_auth_config_validator_partial_of_sync_function() -> None:
+    def sync_keyed(key: str, request: object, api_key: object, bearer_token: object) -> bool:
+        return True
+
+    with pytest.raises(ValueError, match=r"AuthConfig\.validator must be an `async def` .* got partial"):
+        AuthConfig(validator=functools.partial(sync_keyed, "k"))  # ty: ignore[invalid-argument-type]
 
 
 @pytest.mark.unit
@@ -571,6 +608,10 @@ def test_reject_oauth_config_base_url_invalid(base_url: object) -> None:
         "https://x.com/a?q",
         "ftp://x.com/a",
         "https://x.com//a/b",
+        "https://x.com/a\\b",
+        "https://x.com/{a}",
+        "https://x.com/é",
+        "https://x.com:abc/a",
         "not a url",
         "",
         5,
@@ -584,6 +625,14 @@ def test_reject_oauth_config_resource_invalid(resource: object) -> None:
     )
     with pytest.raises(ValueError, match=re.escape(expected)):
         _oauth(resource=resource)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "resource", ["https://x.com/a/b", "https://x.com:8443/a", "https://x.com/a/", "https://x.com/"]
+)
+def test_accept_oauth_config_resource_with_path_port_or_trailing_slash(resource: str) -> None:
+    assert _oauth(resource=resource).resource == resource
 
 
 @pytest.mark.unit
@@ -615,6 +664,21 @@ def test_accept_session_config_with_store() -> None:
     assert config.legacy_sse is False
     assert config.sampling_enabled is False
     assert config.max_listen_streams_per_caller == 10
+
+
+@pytest.mark.unit
+def test_accept_session_config_with_optional_settings() -> None:
+    def subscriber(*args: object) -> None:
+        return None
+
+    store = InMemorySessionStore()
+    legacy = SessionConfig(store=store, legacy_sse=True, event_subscriber=subscriber)  # ty: ignore[invalid-argument-type]
+    sampling = SessionConfig(store=store, sampling_enabled=True)
+    capped = SessionConfig(store=store, max_listen_streams_per_caller=5)
+
+    assert legacy.event_subscriber is subscriber
+    assert sampling.sampling_enabled is True
+    assert capped.max_listen_streams_per_caller == 5
 
 
 @pytest.mark.unit

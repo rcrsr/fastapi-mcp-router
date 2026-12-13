@@ -293,6 +293,11 @@ class _RuntimeBase:
     _elicitation_manager: ElicitationManager | None
     _method_handlers: dict[str, _MethodHandler]
 
+    @property
+    def task_supervisor(self) -> _TaskSupervisor | None:
+        """The task supervisor, or None when the tasks extension is not enabled."""
+        return self._task_supervisor
+
     def _reserve_listen_slot(self, caller: str | None) -> bool:
         """Reserve an open-stream slot for a caller, unless it is at its cap.
 

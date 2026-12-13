@@ -105,7 +105,7 @@ def _warn_if_no_auth_validator(auth_validator: AuthValidator | None) -> None:
     if auth_validator is None and not _no_auth_validator_warned:
         _no_auth_validator_warned = True
         logger.warning(
-            "No auth_validator configured: only direct loopback clients that send a non-empty "
+            "No auth validator configured: only direct loopback clients that send a non-empty "
             "X-API-Key or Authorization: Bearer header are accepted, without validation; all other "
             "requests get 401. Pass auth=AuthConfig(validator=...) to verify credentials and serve remote clients"
         )
@@ -177,7 +177,7 @@ def _missing_validator_hint(request: Request, auth_validator: AuthValidator | No
     if auth_validator is not None or not _is_direct_loopback(request):
         return None
     return (
-        "No auth_validator is configured: local clients must send an X-API-Key or "
+        "No auth validator is configured: local clients must send an X-API-Key or "
         "Authorization: Bearer header (any value). Remote and proxied clients are "
         "rejected until auth=AuthConfig(validator=...) is set."
     )
@@ -201,7 +201,7 @@ def _accepts_header_presence_auth(request: Request) -> bool:
     if not _non_loopback_rejection_warned:
         _non_loopback_rejection_warned = True
         logger.warning(
-            "Rejected a non-loopback or proxied request: no auth_validator is configured, so only "
+            "Rejected a non-loopback or proxied request: no auth validator is configured, so only "
             "direct loopback clients are accepted. Pass auth=AuthConfig(validator=...) to serve remote clients"
         )
     return False

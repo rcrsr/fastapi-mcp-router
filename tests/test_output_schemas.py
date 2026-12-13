@@ -636,7 +636,7 @@ def _build_serialization_registry() -> MCPToolRegistry:
 
 def _session_router(register: Callable[[MCPRouter], None]) -> MCPRouter:
     """Build a stateful router backed by an in-memory store and populate it with register."""
-    mcp = MCPRouter(sessions=SessionConfig(store=InMemorySessionStore()))
+    mcp = MCPRouter(auth=AuthConfig(validator=accept_test_key), sessions=SessionConfig(store=InMemorySessionStore()))
     register(mcp)
     return mcp
 

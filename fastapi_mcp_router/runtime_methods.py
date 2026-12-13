@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 import inspect
 import logging
-from collections.abc import Awaitable, Callable, Collection, Generator, Iterable
+from collections.abc import Awaitable, Callable, Collection, Generator
 from typing import cast
 
 from fastapi import BackgroundTasks, Request
@@ -351,7 +351,8 @@ class _MethodsRuntime(_TasksRuntime):
         if tool is None or not tool.scopes or tool.name in (excluded or ()):
             return None
         # Registration rejects a scoped tool when no reader is configured, so one exists here.
-        reader = cast("Callable[[object], Iterable[str]]", self.granted_scopes)
+        assert self.granted_scopes is not None, "scoped tool registered without a granted_scopes reader"
+        reader = self.granted_scopes
         values = reader(request.state.auth_context)
         if isinstance(values, str | bytes):
             raise TypeError("granted_scopes must return an iterable of scope strings")

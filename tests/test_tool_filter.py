@@ -77,7 +77,7 @@ def _store_sessions(enabled: bool) -> SessionConfig | None:
 
 
 async def _accept_all(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-    """Accept every request."""
+    """Accept every request, including one with no credential (unlike the conftest validator)."""
     return True
 
 

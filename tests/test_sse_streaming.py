@@ -20,9 +20,8 @@ import json
 import logging
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, MutableMapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Literal
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
@@ -485,21 +484,14 @@ async def test_sse_getter_returns_none_after_create_returns_500() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _with_listen_cap(config: SessionConfig, max_listen: int | Literal["default"] | None) -> SessionConfig:
-    """Override the listen cap on a SessionConfig, or leave the library default when "default"."""
-    if max_listen == "default":
-        return config
-    return replace(config, max_listen_streams_per_caller=max_listen)
-
-
 def _build_store_app(
-    event_subscriber: EventSubscriber | None = None, max_listen: int | Literal["default"] | None = "default"
+    event_subscriber: EventSubscriber | None = None, session_overrides: dict[str, object] | None = None
 ) -> tuple[FastAPI, InMemorySessionStore]:
     """Build a FastAPI app using InMemorySessionStore for the SessionConfig store code path.
 
     Args:
         event_subscriber: Optional subscriber passed through to the router.
-        max_listen: Per-caller listen stream cap; None disables it; "default" omits the setting.
+        session_overrides: Extra SessionConfig fields, e.g. ``{"max_listen_streams_per_caller": 1}``.
 
     Returns:
         Tuple of (FastAPI app, InMemorySessionStore instance).
@@ -511,8 +503,11 @@ def _build_store_app(
 
     router = MCPRouter(
         auth=AuthConfig(validator=auth_validator),
-        sessions=_with_listen_cap(
-            SessionConfig(store=store, event_subscriber=event_subscriber, legacy_sse=True), max_listen
+        sessions=SessionConfig(
+            store=store,
+            event_subscriber=event_subscriber,
+            legacy_sse=True,
+            **(session_overrides or {}),  # ty: ignore[invalid-argument-type]
         ),
     )
 
@@ -844,7 +839,7 @@ async def _new_store_session(app: FastAPI) -> str:
 @pytest.mark.integration
 async def test_store_stream_over_the_per_caller_cap_returns_429() -> None:
     """A second GET from the same caller at cap 1 is refused with the legacy error body."""
-    app, _store = _build_store_app(max_listen=1)
+    app, _store = _build_store_app(session_overrides={"max_listen_streams_per_caller": 1})
     session_id = await _new_store_session(app)
     first = _open_get(app, session_id)
     await first.wait_started()
@@ -866,7 +861,7 @@ async def test_store_stream_over_the_per_caller_cap_returns_429() -> None:
 @pytest.mark.integration
 async def test_store_stream_slot_is_freed_after_disconnect() -> None:
     """Once the first stream ends, the same caller can open another."""
-    app, _store = _build_store_app(max_listen=1)
+    app, _store = _build_store_app(session_overrides={"max_listen_streams_per_caller": 1})
     session_id = await _new_store_session(app)
     first = _open_get(app, session_id)
     await first.wait_started()
@@ -883,7 +878,7 @@ async def test_store_stream_slot_is_freed_after_disconnect() -> None:
 @pytest.mark.integration
 async def test_store_stream_unknown_session_uses_no_slot() -> None:
     """An unknown session fails peek and reserves no slot, so a later valid GET at cap 1 succeeds."""
-    app, _store = _build_store_app(max_listen=1)
+    app, _store = _build_store_app(session_overrides={"max_listen_streams_per_caller": 1})
     session_id = await _new_store_session(app)
     missing = _open_get(app, "no-such-session")
     await missing.wait_started()
@@ -901,7 +896,7 @@ async def test_store_stream_unknown_session_uses_no_slot() -> None:
 @pytest.mark.integration
 async def test_store_stream_releases_slot_when_get_returns_none() -> None:
     """A session that vanishes between peek and get returns 404 and frees its slot."""
-    app, store = _build_store_app(max_listen=1)
+    app, store = _build_store_app(session_overrides={"max_listen_streams_per_caller": 1})
     session_id = await _new_store_session(app)
     with patch.object(store, "get", return_value=None):
         vanished = _open_get(app, session_id)
@@ -920,7 +915,7 @@ async def test_store_stream_releases_slot_when_get_returns_none() -> None:
 @pytest.mark.integration
 async def test_store_stream_releases_slot_when_get_raises() -> None:
     """A store.get failure frees the reserved slot, so a later GET at cap 1 succeeds."""
-    app, store = _build_store_app(max_listen=1)
+    app, store = _build_store_app(session_overrides={"max_listen_streams_per_caller": 1})
     session_id = await _new_store_session(app)
     with patch.object(store, "get", side_effect=RuntimeError("store down")):
         failing = _open_get(app, session_id)
@@ -938,7 +933,7 @@ async def test_store_stream_releases_slot_when_get_raises() -> None:
 @pytest.mark.integration
 async def test_store_stream_has_no_limit_when_cap_is_none() -> None:
     """With the cap set to None, concurrent GET streams are not refused."""
-    app, _store = _build_store_app(max_listen=None)
+    app, _store = _build_store_app(session_overrides={"max_listen_streams_per_caller": None})
     session_id = await _new_store_session(app)
     streams = [_open_get(app, session_id) for _ in range(3)]
     for stream in streams:
@@ -953,7 +948,7 @@ async def test_store_stream_has_no_limit_when_cap_is_none() -> None:
 @pytest.mark.integration
 async def test_store_stream_counts_against_open_listen_streams() -> None:
     """An open listen stream and a legacy GET from one caller share the cap."""
-    app, _store = _build_store_app(max_listen=1)
+    app, _store = _build_store_app(session_overrides={"max_listen_streams_per_caller": 1})
     session_id = await _new_store_session(app)
     listen_headers = {
         "Authorization": "Bearer test-token",
@@ -1031,7 +1026,7 @@ async def test_cleanup_response_runs_on_close_once_after_send_error() -> None:
 
 
 def _build_callback_app(
-    max_listen: int | Literal["default"] | None = "default",
+    session_overrides: dict[str, object] | None = None,
     *,
     sessions: dict[str, McpSessionData] | None = None,
     faults: list[Exception] | None = None,
@@ -1041,7 +1036,7 @@ def _build_callback_app(
     """Build a callback-mode app with legacy SSE on, accepting any Bearer token.
 
     Args:
-        max_listen: Per-caller listen stream cap; None disables it; "default" omits the setting.
+        session_overrides: Extra SessionConfig fields, e.g. ``{"max_listen_streams_per_caller": 1}``.
         sessions: Backing dict the callbacks use, so a test can inspect it.
         faults: Exceptions the creator raises, one per call, before it creates anything.
         getter_faults: Exceptions the getter raises, one per call, before it looks up anything.
@@ -1087,8 +1082,10 @@ def _build_callback_app(
     app.include_router(
         MCPRouter(
             auth=AuthConfig(validator=auth_validator),
-            sessions=_with_listen_cap(
-                SessionConfig(callbacks=SessionCallbacks(getter, creator), legacy_sse=True), max_listen
+            sessions=SessionConfig(
+                callbacks=SessionCallbacks(getter, creator),
+                legacy_sse=True,
+                **(session_overrides or {}),  # ty: ignore[invalid-argument-type]
             ),
         ),
         prefix="/mcp",
@@ -1104,7 +1101,7 @@ def _open_callback_get(app: FastAPI) -> _OpenExchange:
 @pytest.mark.integration
 async def test_callback_stream_over_the_per_caller_cap_returns_429() -> None:
     """A second callback-mode GET from the same caller at cap 1 is refused with the legacy error body."""
-    app = _build_callback_app(1)
+    app = _build_callback_app({"max_listen_streams_per_caller": 1})
     first = _open_callback_get(app)
     await first.wait_started()
 
@@ -1125,7 +1122,7 @@ async def test_callback_stream_over_the_per_caller_cap_returns_429() -> None:
 @pytest.mark.integration
 async def test_callback_stream_slot_is_freed_after_disconnect() -> None:
     """Once the first callback-mode stream ends, the same caller can open another."""
-    app = _build_callback_app(1)
+    app = _build_callback_app({"max_listen_streams_per_caller": 1})
     first = _open_callback_get(app)
     await first.wait_started()
     await first.close()
@@ -1141,7 +1138,7 @@ async def test_callback_stream_slot_is_freed_after_disconnect() -> None:
 @pytest.mark.integration
 async def test_callback_stream_unknown_session_releases_slot() -> None:
     """A GET for an unknown session returns 404 and keeps no slot, so a later valid GET at cap 1 succeeds."""
-    app = _build_callback_app(1)
+    app = _build_callback_app({"max_listen_streams_per_caller": 1})
     missing = _OpenExchange(app, "GET", {"Authorization": "Bearer test-token", "Mcp-Session-Id": "nope"}, None)
     await missing.wait_started()
     await missing.wait_done()
@@ -1176,7 +1173,7 @@ async def test_callback_stream_default_cap_is_ten() -> None:
 @pytest.mark.integration
 async def test_callback_stream_releases_slot_when_creator_raises() -> None:
     """A creator that raises on the first GET frees the slot, so a later GET at cap 1 succeeds."""
-    app = _build_callback_app(1, faults=[RuntimeError("boom")])
+    app = _build_callback_app({"max_listen_streams_per_caller": 1}, faults=[RuntimeError("boom")])
     failing = _open_callback_get(app)
     with pytest.raises(RuntimeError, match="boom"):
         await asyncio.wait_for(failing.task, timeout=5.0)
@@ -1192,7 +1189,7 @@ async def test_callback_stream_releases_slot_when_creator_raises() -> None:
 @pytest.mark.integration
 async def test_callback_stream_releases_slot_when_getter_raises() -> None:
     """A getter that raises while resuming a session frees the slot, so a later GET at cap 1 succeeds."""
-    app = _build_callback_app(1, getter_faults=[RuntimeError("boom")])
+    app = _build_callback_app({"max_listen_streams_per_caller": 1}, getter_faults=[RuntimeError("boom")])
     failing = _OpenExchange(app, "GET", {"Authorization": "Bearer test-token", "Mcp-Session-Id": "any"}, None)
     with pytest.raises(RuntimeError, match="boom"):
         await asyncio.wait_for(failing.task, timeout=5.0)
@@ -1208,7 +1205,7 @@ async def test_callback_stream_releases_slot_when_getter_raises() -> None:
 @pytest.mark.integration
 async def test_callback_stream_releases_slot_when_no_identity_returns_401() -> None:
     """A GET whose request carries no identity gets 401 and keeps no slot, so a later GET at cap 1 succeeds."""
-    app = _build_callback_app(1)
+    app = _build_callback_app({"max_listen_streams_per_caller": 1})
     anonymous = _OpenExchange(app, "GET", {"Authorization": "Bearer test-token", "X-No-Identity": "1"}, None)
     await anonymous.wait_started()
     await anonymous.wait_done()
@@ -1227,7 +1224,7 @@ async def test_callback_stream_over_the_cap_creates_no_session() -> None:
     """A GET refused at the cap neither looks up nor creates a session."""
     sessions: dict[str, McpSessionData] = {}
     getter_calls: list[str] = []
-    app = _build_callback_app(1, sessions=sessions, getter_calls=getter_calls)
+    app = _build_callback_app({"max_listen_streams_per_caller": 1}, sessions=sessions, getter_calls=getter_calls)
     first = _open_callback_get(app)
     await first.wait_started()
     sessions_after_first = dict(sessions)

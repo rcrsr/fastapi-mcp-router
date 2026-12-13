@@ -417,7 +417,22 @@ def test_mcp_router_signature_lists_exact_parameters() -> None:
         "max_body_bytes",
     ]
     assert all(p.kind is inspect.Parameter.KEYWORD_ONLY for name, p in parameters.items() if name != "self")
-    assert _public_params(MCPRouter.__init__)["max_body_bytes"][0] == 4_194_304
+    defaults = {name: default for name, (default, _) in _public_params(MCPRouter.__init__).items()}
+    assert defaults == {
+        "auth": None,
+        "oauth": None,
+        "sessions": None,
+        "tool_filter": None,
+        "server_info": None,
+        "extensions": None,
+        "rate_limit_dependency": None,
+        "completion_handler": None,
+        "stateless": None,
+        "tasks": None,
+        "telemetry": None,
+        "allowed_origins": None,
+        "max_body_bytes": 4_194_304,
+    }
 
 
 # ---------------------------------------------------------------------------

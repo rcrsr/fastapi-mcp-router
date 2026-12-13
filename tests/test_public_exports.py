@@ -83,11 +83,10 @@ def test_removed_names_absent_from_module(module: ModuleType, name: str) -> None
     ],
 )
 def test_spec_compliance_export_present_in_dunder_all(name: str) -> None:
-    """Test each 0.4.0 spec-compliance symbol is present in __all__.
+    """Test each spec-compliance symbol is present in __all__.
 
-    Uses a containment assertion (not an equality/length assertion on
-    __all__) because a sibling initiative on a different branch appends
-    its own exports to this same list.
+    Uses a containment assertion rather than an equality or length assertion
+    on __all__, so adding other exports does not break it.
     """
     assert name in fastapi_mcp_router.__all__
 
@@ -275,8 +274,8 @@ async def test_session_client_fixture_pattern_tool_call_succeeds(
 ) -> None:
     """Test a stateful config-object app handles a Bearer tools/call.
 
-    Tests that inject session_client and POST
-    tools/call with Bearer auth still receive a successful JSON-RPC response.
+    A POST of tools/call with Bearer auth through the session_client fixture
+    returns a successful JSON-RPC response.
     The stateful flow requires initialize first to obtain a session ID, then
     subsequent requests include the Mcp-Session-Id header.
     """
