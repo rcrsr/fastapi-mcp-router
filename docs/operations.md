@@ -21,12 +21,11 @@ import os
 
 import redis.asyncio as aioredis
 
-from fastapi_mcp_router import MCPRouter, RedisTaskStore, StatelessConfig, TaskConfig, TASKS_EXTENSION
+from fastapi_mcp_router import MCPRouter, RedisTaskStore, StatelessConfig, TaskConfig
 
 client = aioredis.Redis.from_url(os.environ["REDIS_URL"])  # e.g. rediss://user:password@my-redis:6379
 
 router = MCPRouter(
-    extensions={TASKS_EXTENSION: {}},
     tasks=TaskConfig(store=RedisTaskStore(client)),
     # Every container must read the same secret.
     stateless=StatelessConfig(request_state_secret=os.environ["MCP_REQUEST_STATE_SECRET"]),

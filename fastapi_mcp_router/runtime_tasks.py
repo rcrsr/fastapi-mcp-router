@@ -373,23 +373,22 @@ class _TasksRuntime(_RuntimeBase):
     """Task supervision and stateless escalation of tools/call into a task."""
 
     def _init_tasks(self, tasks: TaskConfig | None) -> None:
-        """Create the task supervisor when the tasks extension is enabled.
+        """Create the task supervisor when ``tasks`` is given.
 
         Args:
-            tasks: Tasks settings; None uses the defaults.
+            tasks: Tasks settings; None leaves tasks disabled.
         """
-        tasks_config = tasks if tasks is not None else TaskConfig()
         # Per-stream task notification feeds, keyed by task id. In-process only: each stream feeds on this
         # router's own writes and on remote cancels and answers its task watcher observes.
         self.task_feeds = {}
         self._task_supervisor = (
             _TaskSupervisor(
-                tasks_config.store if tasks_config.store is not None else InMemoryTaskStore(),
-                max_per_caller=tasks_config.max_per_caller,
+                tasks.store if tasks.store is not None else InMemoryTaskStore(),
+                max_per_caller=tasks.max_per_caller,
                 shutdown_event=self.shutdown_event,
                 on_change=self._on_task_change,
             )
-            if TASKS_EXTENSION in self.extensions_snapshot
+            if tasks is not None
             else None
         )
 

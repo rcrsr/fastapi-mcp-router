@@ -3991,3 +3991,12 @@ def test_list_tools_output_unchanged_for_scoped_tool():
 def test_registry_exposes_no_plumbing_methods() -> None:
     for name in ("call_tool", "get_tool", "get_raw_tools", "shape_tool"):
         assert not hasattr(MCPToolRegistry, name)
+
+
+@pytest.mark.unit
+def test_tool_rejects_positional_description() -> None:
+    """A positional description after name raises TypeError."""
+    registry = MCPToolRegistry()
+
+    with pytest.raises(TypeError):
+        registry.tool("n", "desc")  # ty: ignore[too-many-positional-arguments]

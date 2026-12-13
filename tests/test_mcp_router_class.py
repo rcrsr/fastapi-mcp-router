@@ -22,9 +22,11 @@ from fastapi_mcp_router import (
     InMemorySessionStore,
     MCPRouter,
     MCPToolRegistry,
+    PromptRegistry,
     Resource,
     ResourceContents,
     ResourceProvider,
+    ResourceRegistry,
     SessionCallbacks,
     SessionStore,
     StatelessConfig,
@@ -321,7 +323,7 @@ async def test_mcp_prompt_decorator_callable_via_http() -> None:
 
 
 # ---------------------------------------------------------------------------
-# mcp.add_resource_provider() registers providers
+# mcp.register_provider() registers providers
 # ---------------------------------------------------------------------------
 
 
@@ -352,11 +354,11 @@ class _StubProvider(ResourceProvider):
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_add_resource_provider_included_in_resources_list() -> None:
-    """add_resource_provider() registers a provider; resources/list includes its resources."""
+async def test_register_provider_included_in_resources_list() -> None:
+    """register_provider() registers a provider; resources/list includes its resources."""
     mcp = MCPRouter()
     provider = _StubProvider()
-    mcp.add_resource_provider("stub://", provider)
+    mcp.register_provider("stub://", provider=provider)
 
     app = FastAPI()
     app.include_router(mcp, prefix="/mcp")
@@ -465,10 +467,10 @@ async def test_mcp_router_telemetry_disabled_creates_no_spans() -> None:
 
 
 @pytest.mark.unit
-def test_task_config_cap_without_the_tasks_extension_raises_value_error() -> None:
-    """A TaskConfig is rejected when the tasks extension is not enabled."""
-    with pytest.raises(ValueError, match="tasks requires"):
-        MCPRouter(tasks=TaskConfig(max_per_caller=1))
+def test_task_config_cap_alone_enables_tasks() -> None:
+    """A TaskConfig enables tasks without any extensions entry."""
+    assert MCPRouter(tasks=TaskConfig(max_per_caller=1))._tasks_enabled is True
+    assert MCPRouter()._tasks_enabled is False
 
 
 @pytest.mark.unit
@@ -546,7 +548,7 @@ async def test_routers_built_from_one_task_config_do_not_share_the_cap() -> None
     }
 
     def build_client() -> httpx2.AsyncClient:
-        mcp = MCPRouter(extensions={TASKS_EXTENSION: {}}, tasks=config)
+        mcp = MCPRouter(tasks=config)
 
         @mcp.tool(task_support="optional")
         async def work(ctx: ToolContext) -> str:
@@ -626,6 +628,68 @@ def test_mcp_router_prompt_rejects_arguments_keyword() -> None:
     with pytest.raises(TypeError, match="arguments"):
         mcp.prompt(arguments=[])  # ty: ignore[unknown-argument]
     assert "arguments" not in inspect.signature(MCPRouter.prompt).parameters
+
+
+_REGISTRATION_METHODS = [
+    MCPRouter.tool,
+    MCPRouter.prompt,
+    MCPRouter.resource,
+    MCPRouter.register_provider,
+    MCPToolRegistry.tool,
+    PromptRegistry.prompt,
+    ResourceRegistry.resource,
+    ResourceRegistry.register_provider,
+]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("method", _REGISTRATION_METHODS, ids=lambda m: m.__qualname__)
+def test_registration_method_only_first_parameter_is_positional(method: Callable) -> None:
+    """Only the first registration parameter may be passed positionally."""
+    params = list(inspect.signature(method).parameters.values())[1:]  # skip self
+
+    assert params[0].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+    assert all(p.kind is inspect.Parameter.KEYWORD_ONLY for p in params[1:])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("router_method", "registry_method"),
+    [
+        (MCPRouter.tool, MCPToolRegistry.tool),
+        (MCPRouter.prompt, PromptRegistry.prompt),
+        (MCPRouter.resource, ResourceRegistry.resource),
+        (MCPRouter.register_provider, ResourceRegistry.register_provider),
+    ],
+    ids=["tool", "prompt", "resource", "register_provider"],
+)
+def test_router_registration_parameters_match_registry(router_method: Callable, registry_method: Callable) -> None:
+    """Each MCPRouter registration method exposes the same parameter names as its registry."""
+    assert list(inspect.signature(router_method).parameters) == list(inspect.signature(registry_method).parameters)
+
+
+@pytest.mark.unit
+def test_router_has_no_add_resource_provider() -> None:
+    """add_resource_provider was removed in favour of register_provider."""
+    assert not hasattr(MCPRouter, "add_resource_provider")
+
+
+@pytest.mark.unit
+def test_router_resource_rejects_uri_keyword() -> None:
+    """MCPRouter.resource takes uri_template; the old uri keyword is rejected."""
+    mcp = MCPRouter()
+
+    with pytest.raises(TypeError, match="uri"):
+        mcp.resource(uri="x://y")  # ty: ignore[unknown-argument, missing-argument]
+
+
+@pytest.mark.unit
+def test_router_register_provider_rejects_positional_provider() -> None:
+    """MCPRouter.register_provider takes provider by keyword only."""
+    mcp = MCPRouter()
+
+    with pytest.raises(TypeError):
+        mcp.register_provider("p://", _StubProvider())  # ty: ignore[too-many-positional-arguments]
 
 
 async def _stub_session_getter(session_id: str) -> None:

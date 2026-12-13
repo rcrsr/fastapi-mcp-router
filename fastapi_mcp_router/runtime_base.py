@@ -502,8 +502,8 @@ class _RuntimeBase:
 
         Raises:
             ValueError: On missing metadata keys, oauth_resource_metadata without base_url, an invalid icon,
-                bad extensions, tasks without its extension, or a registered tool whose
-                task_support needs the absent tasks extension.
+                bad extensions, the tasks extension key in extensions, or a registered tool
+                whose task_support needs the absent ``tasks=``.
         """
         self._check_oauth_resource_metadata()
         server_info_icons = (self.server_info or {}).get("icons")
@@ -513,21 +513,28 @@ class _RuntimeBase:
             except ValidationError as e:
                 raise ValueError(f"Invalid server_info icon: {e}") from e
         self.extensions_snapshot = _snapshot_extensions(extensions)
-        if tasks is not None and TASKS_EXTENSION not in self.extensions_snapshot:
-            raise ValueError(f"tasks requires the {TASKS_EXTENSION} extension.")
-        self._check_registered_task_support()
+        if TASKS_EXTENSION in self.extensions_snapshot:
+            raise ValueError(
+                f"extensions must not contain {TASKS_EXTENSION!r}: tasks= is the only way to enable tasks. "
+                "Pass tasks=TaskConfig() instead."
+            )
+        if tasks is not None:
+            self.extensions_snapshot[TASKS_EXTENSION] = {}
+        self._check_registered_task_support(tasks is not None)
 
-    def _check_registered_task_support(self) -> None:
-        """Reject a registered tool whose task_support needs the tasks extension when it is absent.
+    def _check_registered_task_support(self, tasks_enabled: bool) -> None:
+        """Reject a registered tool whose task_support needs ``tasks=`` when tasks are not enabled.
 
         tool_filter depends on the request, so it is not applied: every registered tool is checked.
         Tools registered later are warned about on their first tools/call.
+
+        Args:
+            tasks_enabled: Whether ``tasks=`` was given.
 
         Raises:
             ValueError: When a registered tool has task_support other than "forbidden" and the
                 tasks extension is not enabled.
         """
-        tasks_enabled = TASKS_EXTENSION in self.extensions_snapshot
         for tool in self.registry._get_raw_tools():
             problem = _task_support_extension_problem(tool.name, tool.task_support, tasks_enabled)
             if problem is not None:

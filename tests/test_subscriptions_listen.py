@@ -173,8 +173,7 @@ def _build(
         stateless=StatelessConfig(max_listen_streams_per_caller=max_streams)
         if session_store is not None
         else StatelessConfig(),
-        extensions={TASKS_KEY: {}} if tasks else None,
-        tasks=TaskConfig(store=task_store) if task_store is not None else None,
+        tasks=TaskConfig(store=task_store) if tasks else None,
     )
 
     @mcp.tool()

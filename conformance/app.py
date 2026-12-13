@@ -20,7 +20,6 @@ from pydantic_core import to_jsonable_python
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from fastapi_mcp_router import (
-    TASKS_EXTENSION,
     AudioContent,
     EmbeddedResource,
     ImageContent,
@@ -30,6 +29,7 @@ from fastapi_mcp_router import (
     ProgressCallback,
     ServerInfo,
     StatelessConfig,
+    TaskConfig,
     TextContent,
     ToolContext,
     ToolError,
@@ -126,7 +126,7 @@ mcp = MCPRouter(
     sampling_enabled=True,
     completion_handler=_complete,
     stateless=StatelessConfig(request_state_secret=_REQUEST_STATE_SECRET),
-    extensions={TASKS_EXTENSION: {}},
+    tasks=TaskConfig(),
 )
 
 

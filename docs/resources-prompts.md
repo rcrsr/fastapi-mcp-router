@@ -43,9 +43,9 @@ For dynamic resource collections (filesystems, databases), implement `ResourcePr
 ```python
 from fastapi_mcp_router import FileResourceProvider
 
-mcp.add_resource_provider(
+mcp.register_provider(
     "file:///",
-    FileResourceProvider(
+    provider=FileResourceProvider(
         root_path="/var/data/docs",
         allowed_extensions={".txt", ".md", ".json"},
     ),

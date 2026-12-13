@@ -519,7 +519,7 @@ async def test_read_resource_permission_error_propagates_unmapped(tmp_path, monk
     (tmp_path / "a.md").write_text("hello")
     provider = FileResourceProvider(root_path=tmp_path)
     registry = ResourceRegistry()
-    registry.register_provider("file:///", provider)
+    registry.register_provider("file:///", provider=provider)
 
     def raise_permission_error(self: Path) -> bool:
         raise PermissionError(errno.EACCES, "Permission denied")
@@ -1008,7 +1008,7 @@ async def test_list_resources_round_trips_through_registry(tmp_path) -> None:
     (tmp_path / "sub" / "nested.md").write_text("nested")
     provider = FileResourceProvider(root_path=tmp_path)
     registry = ResourceRegistry()
-    registry.register_provider("file:///", provider)
+    registry.register_provider("file:///", provider=provider)
 
     resources = await registry.list_resources()
 
@@ -1027,7 +1027,7 @@ async def test_list_resources_round_trips_over_http(tmp_path) -> None:
     (tmp_path / "sub").mkdir()
     (tmp_path / "sub" / "nested.md").write_text("nested")
     registry = ResourceRegistry()
-    registry.register_provider("file:///", FileResourceProvider(root_path=tmp_path))
+    registry.register_provider("file:///", provider=FileResourceProvider(root_path=tmp_path))
     app = _make_app_with_resource_registry(registry)
 
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
@@ -1945,7 +1945,7 @@ async def test_list_resources_and_templates_split_static_templated_and_provider(
         def unsubscribe(self, uri: str) -> bool:
             return False
 
-    registry.register_provider("p://", _StubProvider())
+    registry.register_provider("p://", provider=_StubProvider())
 
     uris = [r.uri for r in await registry.list_resources()]
     template_uris = [t.uri_template for t in registry.list_templates()]
@@ -2185,7 +2185,7 @@ def _handler_failing_registry() -> ResourceRegistry:
 
 def _provider_failing_registry() -> ResourceRegistry:
     registry = ResourceRegistry()
-    registry.register_provider("prov://", _FailingProvider())
+    registry.register_provider("prov://", provider=_FailingProvider())
     return registry
 
 
@@ -2520,9 +2520,9 @@ def test_register_provider_rejects_sync_list_resources() -> None:
             return False
 
     with pytest.raises(TypeError, match="must be async"):
-        ResourceRegistry().register_provider("sync://", _SyncProvider())
+        ResourceRegistry().register_provider("sync://", provider=_SyncProvider())
     with pytest.raises(TypeError, match="must be async"):
-        MCPRouter().add_resource_provider("sync://", _SyncProvider())
+        MCPRouter().register_provider("sync://", provider=_SyncProvider())
 
 
 @pytest.mark.unit
@@ -2532,7 +2532,7 @@ def test_register_provider_rejects_file_provider_under_other_prefix(tmp_path, pr
     registry = ResourceRegistry()
 
     with pytest.raises(ValueError, match="FileResourceProvider must be registered under"):
-        registry.register_provider(prefix, FileResourceProvider(root_path=tmp_path))
+        registry.register_provider(prefix, provider=FileResourceProvider(root_path=tmp_path))
 
 
 @pytest.mark.unit
@@ -2541,7 +2541,7 @@ def test_register_provider_accepts_file_provider_under_file_prefix(tmp_path, pre
     """A FileResourceProvider registers under file:// and file:///."""
     registry = ResourceRegistry()
 
-    registry.register_provider(prefix, FileResourceProvider(root_path=tmp_path))
+    registry.register_provider(prefix, provider=FileResourceProvider(root_path=tmp_path))
 
     assert registry._has_resources()
 
@@ -2743,9 +2743,27 @@ def test_register_provider_duplicate_uri_prefix_raises() -> None:
     """A second provider under an already-registered uri_prefix raises and leaves the first stored."""
     registry = ResourceRegistry()
     first = FileResourceProvider("/tmp")
-    registry.register_provider("file:///", first)
+    registry.register_provider("file:///", provider=first)
 
     with pytest.raises(ValueError, match="file:///"):
-        registry.register_provider("file:///", FileResourceProvider("/var"))
+        registry.register_provider("file:///", provider=FileResourceProvider("/var"))
 
     assert [provider for _, provider in registry._providers] == [first]
+
+
+@pytest.mark.unit
+def test_resource_rejects_positional_name() -> None:
+    """A positional name after uri_template raises TypeError."""
+    registry = ResourceRegistry()
+
+    with pytest.raises(TypeError):
+        registry.resource("a://x", "Name")  # ty: ignore[too-many-positional-arguments]
+
+
+@pytest.mark.unit
+def test_register_provider_rejects_positional_provider() -> None:
+    """A positional provider after uri_prefix raises TypeError."""
+    registry = ResourceRegistry()
+
+    with pytest.raises(TypeError):
+        registry.register_provider("p://", FileResourceProvider("/tmp"))  # ty: ignore[missing-argument, too-many-positional-arguments]

@@ -518,6 +518,7 @@ class MCPToolRegistry:
     def tool(
         self,
         name: str | None = None,
+        *,
         description: str | None = None,
         input_schema: type[BaseModel] | None = None,
         annotations: ToolAnnotations | None = None,

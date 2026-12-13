@@ -1329,3 +1329,12 @@ def test_prompt_decorator_without_parentheses_raises_type_error() -> None:
 def test_registry_exposes_no_plumbing_methods() -> None:
     for name in ("get_prompt", "get_raw_prompts", "shape_prompt", "has_prompts"):
         assert not hasattr(PromptRegistry, name)
+
+
+@pytest.mark.unit
+def test_prompt_rejects_positional_description() -> None:
+    """A positional description after name raises TypeError."""
+    registry = PromptRegistry()
+
+    with pytest.raises(TypeError):
+        registry.prompt("n", "d")  # ty: ignore[too-many-positional-arguments]
