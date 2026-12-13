@@ -262,7 +262,8 @@ def test_build_request_wraps_sentinel_shaped_name_in_base64_header() -> None:
 def test_public_exports_include_tool_call_request() -> None:
     assert "tool_call_request" in fastapi_mcp_router.__all__
     assert hasattr(fastapi_mcp_router, "tool_call_request")
-    assert "ToolCallRequest" not in fastapi_mcp_router.__all__
+    assert "ToolCallRequest" in fastapi_mcp_router.__all__
+    assert hasattr(fastapi_mcp_router, "ToolCallRequest")
 
 
 @pytest.mark.unit

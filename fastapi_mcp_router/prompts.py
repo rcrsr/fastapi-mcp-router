@@ -32,7 +32,7 @@ from fastapi_mcp_router.injection import (
     _solve_handler_dependencies,
 )
 from fastapi_mcp_router.session import ToolContext
-from fastapi_mcp_router.types import Icon, icons_supported
+from fastapi_mcp_router.types import Icon, icons_supported, require_icon_models
 
 logger = logging.getLogger(__name__)
 
@@ -134,7 +134,6 @@ class PromptRegistry:
     - Prompt registration via @prompts.prompt() decorator
     - Automatic argument generation from function signatures
     - Prompt discovery via list_prompts()
-    - Prompt execution via get_prompt()
 
     Example:
         >>> prompts = PromptRegistry()
@@ -148,12 +147,6 @@ class PromptRegistry:
         >>> prompt_list = prompts.list_prompts()
         >>> print(prompt_list[0]["name"])
         validate_model
-        >>>
-        >>> # Execute prompt
-        >>> import asyncio
-        >>> result = asyncio.run(prompts.get_prompt("validate_model", {"project_id": "abc"}))
-        >>> print(result[0]["role"])
-        user
     """
 
     _prompts: dict[str, PromptDefinition]
@@ -166,7 +159,7 @@ class PromptRegistry:
         self,
         name: str | None = None,
         description: str | None = None,
-        icons: list[dict[str, object]] | None = None,
+        icons: list[Icon] | None = None,
     ) -> Callable:
         """Register function as MCP prompt.
 
@@ -181,8 +174,8 @@ class PromptRegistry:
         Args:
             name: Prompt name (defaults to function name)
             description: Prompt description (defaults to function docstring)
-            icons: Optional list of icon descriptor dicts. Each entry is
-                validated via Icon.model_validate() at registration time.
+            icons: Optional list of Icon models. A dict entry raises ValueError
+                at registration.
                 Only emitted in prompts/list for clients negotiating a
                 protocol version that supports icons.
 
@@ -192,8 +185,7 @@ class PromptRegistry:
         Raises:
             TypeError: If name is callable (the decorator was used without parentheses)
             ValueError: If a prompt with the same name is already registered
-            pydantic.ValidationError: If an icon dict fails Icon validation
-                (e.g. src uses a disallowed scheme)
+            ValueError: If icons holds a non-Icon entry (for example a dict)
 
         Example:
             >>> @prompts.prompt()
@@ -219,7 +211,7 @@ class PromptRegistry:
 
             arguments = _extract_arguments(func)
 
-            validated_icons = [Icon.model_validate(icon) for icon in icons] if icons is not None else None
+            validated_icons = require_icon_models(f"Prompt {prompt_name!r}", icons) if icons is not None else None
 
             self._prompts[prompt_name] = PromptDefinition(
                 name=prompt_name,
@@ -265,9 +257,9 @@ class PromptRegistry:
             >>> print(prompt_list[0]["arguments"][0]["name"])
             username
         """
-        return [self.shape_prompt(defn, protocol_version) for defn in self._prompts.values()]
+        return [self._shape_prompt(defn, protocol_version) for defn in self._prompts.values()]
 
-    def shape_prompt(self, defn: PromptDefinition, protocol_version: str | None = None) -> dict[str, object]:
+    def _shape_prompt(self, defn: PromptDefinition, protocol_version: str | None = None) -> dict[str, object]:
         """Format a single prompt definition for the MCP wire protocol.
 
         Extracted from list_prompts so callers that paginate (e.g.
@@ -291,8 +283,8 @@ class PromptRegistry:
             ...     '''Greet a user.'''
             ...     return [{"role": "user", "content": f"Hello, {username}"}]
             >>>
-            >>> defn = prompts.get_raw_prompts()[0]
-            >>> prompts.shape_prompt(defn)["name"]
+            >>> defn = prompts._get_raw_prompts()[0]
+            >>> prompts._shape_prompt(defn)["name"]
             'greet'
         """
         prompt_dict: dict[str, object] = {
@@ -308,10 +300,12 @@ class PromptRegistry:
             ],
         }
         if defn.icons is not None and icons_supported(protocol_version):
-            prompt_dict["icons"] = [icon.model_dump(exclude_none=True) for icon in defn.icons]
+            prompt_dict["icons"] = [
+                icon.model_dump(mode="json", by_alias=True, exclude_none=True) for icon in defn.icons
+            ]
         return prompt_dict
 
-    def get_raw_prompts(self) -> list[PromptDefinition]:
+    def _get_raw_prompts(self) -> list[PromptDefinition]:
         """Return raw prompt definitions in registration order, unshaped.
 
         Enables callers to paginate the raw registry before shaping items to
@@ -329,13 +323,13 @@ class PromptRegistry:
             ...     '''Greet a user.'''
             ...     return [{"role": "user", "content": f"Hello, {username}"}]
             >>>
-            >>> raw = prompts.get_raw_prompts()
+            >>> raw = prompts._get_raw_prompts()
             >>> raw[0].name
             'greet'
         """
         return list(self._prompts.values())
 
-    async def get_prompt(
+    async def _get_prompt(
         self,
         name: str,
         arguments: dict[str, object] | None = None,
@@ -379,7 +373,7 @@ class PromptRegistry:
                 solving; a ToolError from the handler or a teardown is -32603.
 
         Example:
-            >>> result = await prompts.get_prompt(
+            >>> result = await prompts._get_prompt(
             ...     "greet",
             ...     {"username": "Alice"}
             ... )
@@ -407,7 +401,7 @@ class PromptRegistry:
 
         return await _run_handler(name, defn, call_args, request, background_tasks)
 
-    def has_prompts(self) -> bool:
+    def _has_prompts(self) -> bool:
         """Check if any prompts are registered.
 
         Returns:
@@ -415,12 +409,12 @@ class PromptRegistry:
 
         Example:
             >>> prompts = PromptRegistry()
-            >>> print(prompts.has_prompts())
+            >>> print(prompts._has_prompts())
             False
             >>> @prompts.prompt()
             >>> async def example() -> list[dict]:
             ...     return []
-            >>> print(prompts.has_prompts())
+            >>> print(prompts._has_prompts())
             True
         """
         return len(self._prompts) > 0

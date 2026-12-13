@@ -953,7 +953,7 @@ async def test_unexpected_error_does_not_echo_exception_text(tool_registry: MCPT
     from unittest.mock import patch
 
     app = _build_app(tool_registry)
-    with patch.object(tool_registry, "call_tool", side_effect=RuntimeError("db password=hunter2")):
+    with patch.object(tool_registry, "_call_tool", side_effect=RuntimeError("db password=hunter2")):
         async with _client(app) as client:
             response = await _post(client, "tools/call", _params(name="echo", arguments={"message": "x"}), name="echo")
 

@@ -44,6 +44,7 @@ from fastapi_mcp_router.types import (
     _scope_tokens,
     any_json_output_supported,
     icons_supported,
+    require_icon_models,
     structured_output_supported,
 )
 
@@ -96,11 +97,13 @@ def _json_text(value: object) -> str:
         raise ToolError("Tool result is not JSON-serializable") from e
 
 
-def _encode_result(value: object) -> tuple[object, str]:
+def _encode_result(value: object, model: type[BaseModel] | None = None) -> tuple[object, str]:
     """Convert a tool result to JSON-ready data, as FastAPI does for a route, and encode it once.
 
     Args:
         value: The tool's return value.
+        model: When set, `value` is dumped through this model's serializer, so a
+            subclass instance emits only the fields the model declares.
 
     Returns:
         The value converted by `pydantic_core.to_jsonable_python` (Pydantic models
@@ -114,7 +117,10 @@ def _encode_result(value: object) -> tuple[object, str]:
             self-referential, or holds NaN/Infinity.
     """
     try:
-        converted = to_jsonable_python(value)
+        if model is None:
+            converted = to_jsonable_python(value)
+        else:
+            converted = model.__pydantic_serializer__.to_python(value, mode="json", by_alias=True)
     except (TypeError, ValueError, RecursionError) as e:
         # Model serializer errors can quote field values, so log only the type.
         logger.error("Tool result is not JSON-serializable: %s", type(e).__name__)
@@ -122,21 +128,34 @@ def _encode_result(value: object) -> tuple[object, str]:
     return converted, _json_text(converted)
 
 
-def _structured_result(value: object) -> dict[str, object]:
-    """Wrap an output_schema tool result as structuredContent plus text content.
+_OUTPUT_MISMATCH_MESSAGE = "Tool result does not match its output schema"
+
+
+def _structured_result(value: object, model: type[BaseModel]) -> dict[str, object]:
+    """Validate an output_schema tool result and wrap it as structuredContent plus text content.
 
     Args:
         value: The tool's return value (or collected generator yields).
+        model: The tool's output model.
 
     Returns:
-        Dict with the value, Pydantic models replaced by their JSON dumps, under
-        "structuredContent" and one text block under "content" (the string itself,
-        else its JSON encoding).
+        Dict with the validated value's by-alias JSON dump through the declared
+        model (never the runtime subclass) under
+        "structuredContent" and one text block of that same value under
+        "content" (the string itself, else its JSON encoding).
 
     Raises:
-        ToolError: If the value is not JSON-serializable (including NaN/Infinity).
+        MCPError: -32603 with a fixed message when the value does not validate
+            against the model. The message and the log carry no result values.
+        ToolError: If the validated value is not JSON-serializable (including NaN/Infinity).
     """
-    converted, text = _encode_result(value)
+    try:
+        validated = model.model_validate(value)
+    except ValidationError as e:
+        # Validation errors quote the offending values, so log only the type.
+        logger.error("Tool result does not match its output schema: %s", type(e).__name__)
+        raise MCPError(code=-32603, message=_OUTPUT_MISMATCH_MESSAGE) from e
+    converted, text = _encode_result(validated, model)
     return {"structuredContent": converted, "content": [{"type": "text", "text": text}]}
 
 
@@ -238,6 +257,54 @@ def _require_model_class(tool_name: str, input_schema: object) -> type[BaseModel
     return input_schema
 
 
+def _resolve_output_model(
+    tool_name: str, output_schema: object, is_generator: bool
+) -> tuple[type[BaseModel] | None, dict[str, object] | None]:
+    """Return the output model and the outputSchema it advertises.
+
+    Args:
+        tool_name: Tool name, used in error messages.
+        output_schema: Value passed as output_schema.
+        is_generator: Whether the handler is an async generator.
+
+    Returns:
+        The model and its serialization-mode JSON schema, or (None, None) when
+        output_schema is None.
+
+    Raises:
+        ValueError: If the value is a dict, an instance or anything but a
+            BaseModel subclass (RootModel subclasses are accepted), the model
+            declares no fields or computed fields, it cannot produce a JSON
+            schema, or a generator's root schema is not an array.
+    """
+    if output_schema is None:
+        return None, None
+    where = f"Tool {tool_name!r}"
+    if isinstance(output_schema, dict):
+        raise ValueError(
+            f"{where}: output_schema takes a Pydantic model class, not a dict. Describe the result with a "
+            "BaseModel, or a RootModel subclass for a result that is not an object"
+        )
+    if not isinstance(output_schema, type) or not issubclass(output_schema, BaseModel):
+        raise ValueError(f"{where}: output_schema must be a Pydantic model class, got {output_schema!r}")
+    if output_schema in (BaseModel, RootModel) or (
+        not issubclass(output_schema, RootModel)
+        and not output_schema.model_fields
+        and not output_schema.model_computed_fields
+    ):
+        raise ValueError(f"{where}: output_schema model {output_schema.__name__!r} declares no fields to describe")
+    try:
+        schema = output_schema.model_json_schema(mode="serialization")
+    except PydanticUserError as e:
+        raise ValueError(f"{where}: output_schema model cannot produce a JSON schema: {e}") from e
+    if is_generator and schema.get("type") != "array":
+        raise ValueError(
+            f"{where}: a generator tool's output_schema must produce a schema with type 'array', "
+            "such as a RootModel[list[...]]"
+        )
+    return output_schema, schema
+
+
 def _check_model_matches_handler(tool_name: str, func: Callable, model: type[BaseModel]) -> None:
     """Reject a model that disagrees with the handler signature.
 
@@ -286,17 +353,18 @@ class ToolDefinition:
         name: Tool name identifier
         description: Human-readable tool description
         input_schema: JSON schema for tool parameters
-        annotations: Optional MCP annotations for tool capabilities
+        annotations: Optional ToolAnnotations model
         handler: Async function implementing tool logic
         is_generator: True when the handler is an async generator function
-        output_schema: Optional JSON schema describing structured tool output
+        output_schema: Serialization-mode JSON schema of output_model, computed
+            once at registration, or None
+        output_model: Pydantic model each structured result is validated against,
+            or None
         title: Optional human-readable display label, distinct from name
-        icons: Optional list of icon descriptors. Each entry is validated
-            against Icon at registration time in MCPToolRegistry.tool(),
-            then stored here verbatim (not the validated model dump) so
-            vendor-specific keys survive unmodified.
+        icons: Optional list of Icon models, validated at registration time
+            in MCPToolRegistry.tool()
         mcp_headers: Mapping of input property name to its x-mcp-header name
-        arguments_model: Pydantic model that call_tool validates arguments
+        arguments_model: Pydantic model that _call_tool validates arguments
             against: the model passed as input_schema, or one built from the
             handler signature (empty for tools without parameters).
         dependant: FastAPI dependency graph of the handler's ``Depends``
@@ -306,12 +374,13 @@ class ToolDefinition:
     name: str
     description: str
     input_schema: dict[str, object]
-    annotations: dict[str, object] | None
+    annotations: ToolAnnotations | None
     handler: Callable
     is_generator: bool
     output_schema: dict[str, object] | None
+    output_model: type[BaseModel] | None
     title: str | None
-    icons: list[dict[str, object]] | None
+    icons: list[Icon] | None
     mcp_headers: dict[str, str]
     arguments_model: type[BaseModel]
     task_support: str
@@ -325,11 +394,12 @@ class ToolDefinition:
         input_schema: dict[str, object],
         handler: Callable,
         arguments_model: type[BaseModel],
-        annotations: dict[str, object] | None = None,
+        annotations: ToolAnnotations | None = None,
         is_generator: bool = False,
         output_schema: dict[str, object] | None = None,
+        output_model: type[BaseModel] | None = None,
         title: str | None = None,
-        icons: list[dict[str, object]] | None = None,
+        icons: list[Icon] | None = None,
         mcp_headers: dict[str, str] | None = None,
         task_support: str = "forbidden",
         dependant: Dependant | None = None,
@@ -343,11 +413,12 @@ class ToolDefinition:
             input_schema: JSON schema for tool parameters
             handler: Async function implementing tool logic
             arguments_model: Params model used to validate call arguments
-            annotations: Optional MCP annotations for tool capabilities
+            annotations: Optional ToolAnnotations model
             is_generator: True when the handler is an async generator function
-            output_schema: Optional JSON schema describing structured tool output
+            output_schema: Serialization-mode JSON schema of output_model, or None
+            output_model: Pydantic model structured results are validated against, or None
             title: Optional human-readable display label, distinct from name
-            icons: Optional list of icon descriptors, verbatim dicts
+            icons: Optional list of Icon models
             mcp_headers: Mapping of input property name to x-mcp-header name
             task_support: Task augmentation support: "forbidden", "optional" or "required"
             dependant: FastAPI dependency graph of the handler's Depends parameters
@@ -360,6 +431,7 @@ class ToolDefinition:
         self.handler = handler
         self.is_generator = is_generator
         self.output_schema = output_schema
+        self.output_model = output_model
         self.title = title
         self.icons = icons
         self.mcp_headers = mcp_headers or {}
@@ -390,7 +462,6 @@ class MCPToolRegistry:
     - Automatic schema generation from type hints
     - FastAPI Depends() parameter filtering
     - Tool discovery via list_tools()
-    - Tool execution via call_tool()
 
     Example:
         >>> tools = MCPToolRegistry()
@@ -405,12 +476,6 @@ class MCPToolRegistry:
         >>> tool_list = tools.list_tools()
         >>> print(tool_list[0]["name"])
         greet
-        >>>
-        >>> # Execute tool
-        >>> import asyncio
-        >>> result = asyncio.run(tools.call_tool("greet", {"name": "Alice", "excited": True}))
-        >>> print(result["message"])
-        Hello, Alice!!!
 
     Example with complex types:
         >>> from typing import Literal
@@ -455,10 +520,10 @@ class MCPToolRegistry:
         name: str | None = None,
         description: str | None = None,
         input_schema: type[BaseModel] | None = None,
-        annotations: dict[str, object] | None = None,
-        output_schema: dict[str, object] | None = None,
+        annotations: ToolAnnotations | None = None,
+        output_schema: type[BaseModel] | None = None,
         title: str | None = None,
-        icons: list[dict[str, object]] | None = None,
+        icons: list[Icon] | None = None,
         task_support: Literal["forbidden", "optional", "required"] = "forbidden",
         scopes: Sequence[str] | None = None,
     ) -> Callable:
@@ -484,25 +549,26 @@ class MCPToolRegistry:
                 to omitted fields; a **kwargs handler gets them absent. Unknown
                 keys are rejected unless the handler takes **kwargs and the
                 model does not set extra="forbid".
-            annotations: MCP annotations for tool capabilities (e.g., {"readOnlyHint": True}).
-                Validated via ToolAnnotations.model_validate() at registration
-                time; unknown/vendor keys are preserved verbatim since
-                ToolAnnotations allows extra fields.
-            output_schema: JSON schema describing structured tool output. When set,
-                outputSchema is included in tools/list (protocol versions
-                2025-06-18 and later) and call_tool returns
-                structuredContent alongside the backward-compatible text content.
-                The schema may describe any JSON value (object, array, string,
-                number, boolean, null). structuredContent is the return value
-                with every Pydantic model, at any depth in lists, tuples and dicts,
-                replaced by `model_dump(mode="json", by_alias=True)`; the result is
-                not validated against the schema.
+            annotations: MCP annotations as a ToolAnnotations model (e.g.,
+                ToolAnnotations(readOnlyHint=True)). A dict raises ValueError at
+                registration; ToolAnnotations rejects an unknown key at
+                construction.
+            output_schema: Pydantic model class (BaseModel or RootModel subclass)
+                describing structured tool output; never inferred from the return
+                annotation. The advertised outputSchema is
+                model.model_json_schema(mode="serialization"), computed once at
+                registration, and is included in tools/list (protocol versions
+                2025-06-18 and later). Each result is validated against the model:
+                structuredContent is the by-alias JSON dump of the validated value
+                and the text content holds the JSON of that same value. A RootModel
+                describes a result that is not an object. A result that fails
+                validation raises MCPError -32603 and nothing is sent. A generator
+                tool needs a model whose root schema type is "array". A dict, an
+                instance or any non-model value raises ValueError at registration.
             title: Human-readable display label for the tool. Distinct from name;
                 never defaults to it. Omitted from tools/list when not provided.
-            icons: Optional list of icon descriptor dicts. Each entry is
-                validated via Icon.model_validate() at registration time, then
-                stored and re-emitted verbatim (preserving vendor-specific
-                keys). Only emitted in tools/list for clients negotiating a
+            icons: Optional list of Icon models. A dict entry raises ValueError
+                at registration. Only emitted in tools/list for clients negotiating a
                 protocol version that supports icons.
             task_support: Whether the tool may run as a task: "forbidden" (default),
                 "optional" or "required". Anything other than "forbidden" needs a
@@ -520,9 +586,8 @@ class MCPToolRegistry:
                 registered later logs one warning on its first tools/call.
             scopes: Scope tokens a caller must hold to call the tool. Duplicates
                 are removed, keeping first-seen order. Only a router built with
-                granted_scopes enforces them; a direct call_tool never checks
-                them. They are not advertised in tools/list. None means the
-                tool needs no scope.
+                granted_scopes enforces scopes. They are not advertised in
+                tools/list. None means the tool needs no scope.
 
         Returns:
             Decorator function that returns original function unchanged
@@ -542,9 +607,11 @@ class MCPToolRegistry:
                 handler client parameter (without **kwargs), shares a name with
                 an injected or Depends parameter, or has an alias; or a handler
                 client parameter without default that is not a required field
-            pydantic.ValidationError: If an icon dict fails Icon validation
-                (e.g. src uses a disallowed scheme), or if a known annotation
-                field (e.g. readOnlyHint) fails ToolAnnotations validation
+            ValueError: If output_schema is a dict, an instance or not a model
+                class, cannot produce a JSON schema, or is given for an async
+                generator handler whose model root schema type is not array
+            ValueError: If icons holds a non-Icon entry, or annotations is
+                not a ToolAnnotations instance
 
         Example:
             >>> @tools.tool()
@@ -561,7 +628,7 @@ class MCPToolRegistry:
             ...     return {"status": "ok"}
 
         Example with annotations (MCP 2025-06-18):
-            >>> @tools.tool(annotations={"readOnlyHint": True})
+            >>> @tools.tool(annotations=ToolAnnotations(readOnlyHint=True))
             >>> async def get_data() -> dict:
             ...     '''Retrieve data without side effects.'''
             ...     return {"data": "value"}
@@ -578,12 +645,11 @@ class MCPToolRegistry:
             ...     return {"total": count}
 
         Example with output schema (MCP 2025-06-18 structured content):
+            >>> class Score(BaseModel):
+            ...     score: float
+            >>>
             >>> @tools.tool(
-            ...     output_schema={
-            ...         "type": "object",
-            ...         "properties": {"score": {"type": "number"}},
-            ...         "required": ["score"]
-            ...     }
+            ...     output_schema=Score
             ... )
             >>> async def analyze(text: str) -> dict:
             ...     '''Analyze text and return a score.'''
@@ -620,15 +686,14 @@ class MCPToolRegistry:
             mcp_headers = _collect_mcp_headers(tool_name, schema)
 
             is_gen = isasyncgenfunction(func)
+            output_model, advertised_output_schema = _resolve_output_model(tool_name, output_schema, is_gen)
 
-            if icons is not None:
-                for icon in icons:
-                    Icon.model_validate(icon)
-
-            if annotations is not None:
-                # extra="allow" on ToolAnnotations preserves vendor/unknown keys
-                # verbatim while still type-checking the known hint fields.
-                ToolAnnotations.model_validate(annotations)
+            tool_icons = require_icon_models(f"Tool {tool_name!r}", icons) if icons is not None else None
+            if annotations is not None and not isinstance(annotations, ToolAnnotations):
+                raise ValueError(
+                    f"Tool {tool_name!r}: annotations must be a ToolAnnotations model, "
+                    f"not {type(annotations).__name__}. Use ToolAnnotations(readOnlyHint=True, ...)"
+                )
 
             # Store tool definition
             self._tools[tool_name] = ToolDefinition(
@@ -639,9 +704,10 @@ class MCPToolRegistry:
                 arguments_model=arguments_model,
                 annotations=annotations,
                 is_generator=is_gen,
-                output_schema=output_schema,
+                output_schema=advertised_output_schema,
+                output_model=output_model,
                 title=title,
-                icons=icons,
+                icons=tool_icons,
                 mcp_headers=mcp_headers,
                 task_support=task_support,
                 dependant=dependant,
@@ -890,7 +956,7 @@ class MCPToolRegistry:
             ]
 
         Example with annotations:
-            >>> @tools.tool(annotations={"readOnlyHint": True})
+            >>> @tools.tool(annotations=ToolAnnotations(readOnlyHint=True))
             >>> async def get_data() -> dict:
             ...     '''Retrieve data.'''
             ...     return {"data": "value"}
@@ -899,9 +965,9 @@ class MCPToolRegistry:
             >>> print(tool_list[0]["annotations"])
             {'readOnlyHint': True}
         """
-        return [self.shape_tool(tool, protocol_version) for tool in self._tools.values()]
+        return [self._shape_tool(tool, protocol_version) for tool in self._tools.values()]
 
-    def shape_tool(
+    def _shape_tool(
         self,
         tool: ToolDefinition,
         protocol_version: str | None = None,
@@ -931,8 +997,8 @@ class MCPToolRegistry:
 
         Example:
             >>> registry = MCPToolRegistry()
-            >>> tool = registry.get_raw_tools()[0]  # doctest: +SKIP
-            >>> registry.shape_tool(tool)["name"]  # doctest: +SKIP
+            >>> tool = registry._get_raw_tools()[0]  # doctest: +SKIP
+            >>> registry._shape_tool(tool)["name"]  # doctest: +SKIP
             'greet'
         """
         tool_dict: dict[str, object] = {
@@ -943,7 +1009,7 @@ class MCPToolRegistry:
         if tool.title is not None:
             tool_dict["title"] = tool.title
         if tool.annotations is not None:
-            tool_dict["annotations"] = tool.annotations
+            tool_dict["annotations"] = tool.annotations.model_dump(mode="json", by_alias=True, exclude_none=True)
         # A schema without a top-level "type" ($ref, allOf, oneOf) may still describe an object.
         if (
             tool.output_schema is not None
@@ -952,12 +1018,12 @@ class MCPToolRegistry:
         ):
             tool_dict["outputSchema"] = tool.output_schema
         if tool.icons is not None and icons_supported(protocol_version):
-            tool_dict["icons"] = tool.icons
+            tool_dict["icons"] = [icon.model_dump(mode="json", by_alias=True, exclude_none=True) for icon in tool.icons]
         if tasks_enabled and tool.task_support != "forbidden":
             tool_dict["execution"] = {"taskSupport": tool.task_support}
         return tool_dict
 
-    def get_raw_tools(self) -> list[ToolDefinition]:
+    def _get_raw_tools(self) -> list[ToolDefinition]:
         """Return raw tool definitions in registration order, unshaped.
 
         Enables callers to paginate the raw registry before shaping items to
@@ -975,13 +1041,13 @@ class MCPToolRegistry:
             ...     '''Greet a user.'''
             ...     return f"Hello, {name}"
             >>>
-            >>> raw = tools.get_raw_tools()
+            >>> raw = tools._get_raw_tools()
             >>> raw[0].name
             'greet'
         """
         return list(self._tools.values())
 
-    def get_tool(self, name: str) -> ToolDefinition | None:
+    def _get_tool(self, name: str) -> ToolDefinition | None:
         """Return the registered tool definition by name.
 
         Args:
@@ -992,12 +1058,12 @@ class MCPToolRegistry:
 
         Example:
             >>> tools = MCPToolRegistry()
-            >>> tools.get_tool("missing") is None
+            >>> tools._get_tool("missing") is None
             True
         """
         return self._tools.get(name)
 
-    async def call_tool(
+    async def _call_tool(
         self,
         name: str,
         arguments: dict[str, object],
@@ -1089,10 +1155,9 @@ class MCPToolRegistry:
 
         Returns:
             Tool execution result (any JSON value). When the tool has an
-            output_schema, a dict with the return value under
-            "structuredContent" (any JSON value, including None, with Pydantic
-            models at any depth replaced by their JSON-mode dump) and its text
-            form under "content".
+            output_schema, a dict with the validated return value's by-alias JSON
+            dump under "structuredContent" (any JSON value, including None) and
+            its text form under "content".
             Non-stateful generator tools return the collected list[dict]; with
             an output_schema they return a dict holding the list as
             "structuredContent" plus its JSON text as "content". With
@@ -1103,6 +1168,8 @@ class MCPToolRegistry:
         Raises:
             ToolError: If generator yields non-dict or raises an exception
             ToolError: If an output_schema tool's result is not JSON-serializable
+            MCPError: -32603 if an output_schema tool's result does not validate
+                against its output model
             ToolError: If tool raises business logic error (propagated to router)
             ToolError: Passed through from a dependency, while solving or on teardown
             MCPError: If tool not found, invalid arguments, or execution fails
@@ -1111,46 +1178,6 @@ class MCPToolRegistry:
             MCPError: -32603 "Dependency failed" for any other dependency failure
             MCPError: -32603 "Tool execution failed" when a yield dependency
                 suppresses the handler's exception
-
-        Example:
-            >>> tools = MCPToolRegistry()
-            >>>
-            >>> @tools.tool()
-            >>> async def add(a: int, b: int) -> int:
-            ...     return a + b
-            >>>
-            >>> result = await tools.call_tool("add", {"a": 5, "b": 3})
-            >>> print(result)
-            8
-
-        Example with Request injection:
-            >>> from fastapi import Request
-            >>>
-            >>> @tools.tool()
-            >>> async def authenticated_tool(request: Request, message: str) -> dict:
-            ...     api_key = request.headers.get("x-api-key")
-            ...     return {"message": message, "api_key": api_key}
-            >>>
-            >>> # Request object is automatically injected
-            >>> result = await tools.call_tool(
-            ...     "authenticated_tool",
-            ...     {"message": "Hello"},
-            ...     request=request_object
-            ... )
-
-        Example with error handling:
-            >>> try:
-            ...     result = await tools.call_tool("nonexistent", {})
-            ... except MCPError as e:
-            ...     print(f"Error {e.code}: {e.message}")
-            Error -32602: Tool not found: nonexistent
-
-        Example with invalid arguments:
-            >>> try:
-            ...     result = await tools.call_tool("add", {"a": 5})  # Missing 'b'
-            ... except MCPError as e:
-            ...     print(f"Error {e.code}: {e.message}")
-            Error -32602: Invalid arguments: ...
         """
         if name not in self._tools:
             raise _unknown_tool_error(name)
@@ -1240,16 +1267,16 @@ class MCPToolRegistry:
             if stateful:
                 return tool.handler(**call_kwargs)
             collected = await self._collect_generator(tool.handler(**call_kwargs), tool.name)
-            if tool.output_schema is not None:
-                return _structured_result(collected)
+            if tool.output_model is not None:
+                return _structured_result(collected, tool.output_model)
             return collected
 
         result = await tool.handler(**call_kwargs)
 
         # When output_schema is set, return structured content alongside
         # backward-compatible text content (MCP 2025-06-18 structuredContent field).
-        if tool.output_schema is not None:
-            return _structured_result(result)
+        if tool.output_model is not None:
+            return _structured_result(result, tool.output_model)
 
         return result
 

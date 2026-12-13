@@ -1,4 +1,6 @@
-"""Executable contracts for ``TaskStore`` and ``SessionStore`` implementations.
+"""Test utilities: the ``tool_call_request`` builder and executable store contracts.
+
+Executable contracts for ``TaskStore`` and ``SessionStore`` implementations.
 
 Provisional: ``TaskStoreHarness``, ``TASK_STORE_CHECKS``, ``SessionStoreHarness`` and
 ``SESSION_STORE_CHECKS`` may change in a minor release.
@@ -23,14 +25,25 @@ uses real time with generous slack; no check asserts that a short-lived record i
 """
 
 import asyncio
+import base64
+import copy
 import logging
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
+from typing import TypedDict
 
 from fastapi_mcp_router.exceptions import TaskExistsError
 from fastapi_mcp_router.session_store import _QUEUE_MAX, Session, SessionStore, SubscriptionResult
+from fastapi_mcp_router.stateless import (
+    _ALL_PROTOCOL_VERSIONS,
+    _BASE64_HEADER_PREFIX,
+    _BASE64_HEADER_SUFFIX,
+    _META_CLIENT_CAPABILITIES,
+    _META_PROTOCOL_VERSION,
+    _STATELESS_PROTOCOL_VERSIONS,
+)
 from fastapi_mcp_router.tasks import TaskRecord, TaskStatus, TaskStore
 from fastapi_mcp_router.telemetry import log_tag
 
@@ -928,3 +941,64 @@ SESSION_STORE_CHECKS: tuple[Callable[[SessionStoreHarness], Awaitable[None]], ..
     check_concurrent_subscription_changes_are_kept,
     check_wait_for_messages_returns_queued_and_times_out,
 )
+
+
+class ToolCallRequest(TypedDict):
+    """Keyword arguments for ``client.post(path, **request)`` built by `tool_call_request`."""
+
+    json: dict[str, object]
+    headers: dict[str, str]
+
+
+def tool_call_request(
+    name: str,
+    arguments: Mapping[str, object] | None = None,
+    *,
+    protocol_version: str = "2026-07-28",
+    client_capabilities: Mapping[str, object] | None = None,
+) -> ToolCallRequest:
+    """Build the JSON body and headers of a ``tools/call`` request for tests.
+
+    On 2026-07-28 the protocol version and client capabilities travel in
+    ``params._meta`` and the routing headers (MCP-Protocol-Version, Mcp-Method,
+    Mcp-Name) are set; the name is base64-wrapped in Mcp-Name when it has a
+    character outside printable ASCII (0x20-0x7E), has leading or trailing
+    whitespace, or starts with ``=?base64?`` and ends with ``?=``. On a legacy version only the
+    MCP-Protocol-Version header is set, giving a stateless legacy request with
+    no initialize and no session. Credentials and Mcp-Param-* headers are the
+    caller's to add to the returned ``headers``.
+
+    Args:
+        name: Tool name.
+        arguments: Tool arguments; defaults to an empty object.
+        protocol_version: One of the versions this server speaks.
+        client_capabilities: Capabilities to declare in ``_meta``; 2026-07-28 only.
+
+    Returns:
+        Fresh ``json`` and ``headers`` dicts, to pass as ``client.post(path, **request)``.
+
+    Raises:
+        ValueError: If ``protocol_version`` is not supported, or
+            ``client_capabilities`` is given with a legacy version.
+    """
+    if protocol_version not in _ALL_PROTOCOL_VERSIONS:
+        supported = ", ".join(_ALL_PROTOCOL_VERSIONS)
+        raise ValueError(f"Unsupported protocol_version {protocol_version!r}; supported: {supported}")
+    params: dict[str, object] = {"name": name, "arguments": copy.deepcopy(dict(arguments or {}))}
+    headers = {"MCP-Protocol-Version": protocol_version}
+    if protocol_version in _STATELESS_PROTOCOL_VERSIONS:
+        params["_meta"] = {
+            _META_PROTOCOL_VERSION: protocol_version,
+            _META_CLIENT_CAPABILITIES: copy.deepcopy(dict(client_capabilities or {})),
+        }
+        needs_wrap = (
+            not all(" " <= char <= "~" for char in name)
+            or name != name.strip()
+            or (name.startswith(_BASE64_HEADER_PREFIX) and name.endswith(_BASE64_HEADER_SUFFIX))
+        )
+        encoded = base64.b64encode(name.encode("utf-8")).decode("ascii")
+        headers["Mcp-Method"] = "tools/call"
+        headers["Mcp-Name"] = f"{_BASE64_HEADER_PREFIX}{encoded}{_BASE64_HEADER_SUFFIX}" if needs_wrap else name
+    elif client_capabilities is not None:
+        raise ValueError(f"client_capabilities needs a stateless protocol_version, not {protocol_version!r}")
+    return {"json": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}, "headers": headers}

@@ -90,7 +90,7 @@ async def _initialize_session(client: httpx2.AsyncClient) -> str:
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_progress_callback_injected_as_callable() -> None:
-    """registry.call_tool() injects a callable for progress: ProgressCallback param."""
+    """registry._call_tool() injects a callable for progress: ProgressCallback param."""
     registry = MCPToolRegistry()
     received: list[object] = []
 
@@ -100,7 +100,7 @@ async def test_progress_callback_injected_as_callable() -> None:
         received.append(progress)
         return {"ok": True}
 
-    await registry.call_tool("progress_tool", {})
+    await registry._call_tool("progress_tool", {})
 
     assert len(received) == 1
     cb = received[0]

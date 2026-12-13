@@ -292,6 +292,8 @@ class Icon(BaseModel):
             image-type allowlist
     """
 
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
     src: str
     mimeType: str | None = None
     sizes: list[str] | None = None
@@ -319,6 +321,30 @@ class Icon(BaseModel):
         if v is not None and v not in _ALLOWED_ICON_MIME_TYPES:
             raise ValueError(f"Icon mimeType {v!r} is not an allowed image type")
         return v
+
+
+def require_icon_models(where: str, icons: object) -> list[Icon]:
+    """Return icons when it is a list of Icon models.
+
+    Args:
+        where: Description of the registered item, used in error messages.
+        icons: Value passed as icons.
+
+    Returns:
+        A new list holding the same Icon instances.
+
+    Raises:
+        ValueError: If icons is not a list, or any entry is not an Icon
+            instance (for example a dict).
+    """
+    if not isinstance(icons, list):
+        raise ValueError(f"{where}: icons must be a list of Icon models, got {icons!r}")
+    for icon in icons:
+        if not isinstance(icon, Icon):
+            raise ValueError(
+                f"{where}: icons entries must be Icon models, not {type(icon).__name__}. Use Icon(src=...)"
+            )
+    return list(icons)
 
 
 _ICONS_MIN_PROTOCOL_VERSION = "2025-11-25"
@@ -526,8 +552,7 @@ class ToolAnnotations(BaseModel):
 
     Annotations are untrusted hints supplied by tool authors; clients may use
     them to inform UI presentation but must not treat them as security
-    guarantees. Unknown/vendor keys are preserved unchanged and pass through
-    without validation.
+    guarantees. Unknown keys are rejected.
 
     Attributes:
         title: Optional human-readable display title for the tool
@@ -538,7 +563,7 @@ class ToolAnnotations(BaseModel):
             (external) environment
     """
 
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     title: str | None = None
     readOnlyHint: bool | None = None

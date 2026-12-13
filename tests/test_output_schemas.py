@@ -1,16 +1,11 @@
-"""Tests for tool output schema support (IC-42).
-
-Covers AC-68 through AC-70:
-- AC-68: outputSchema included in tools/list response
-- AC-69: structuredContent returned when outputSchema present
-- AC-70: text content returned (no structuredContent) when no output_schema
-"""
+"""Tests for tool output schema support: tools/list schema, structuredContent, and result validation."""
 
 import json
 import logging
 from collections.abc import AsyncGenerator, Awaitable
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from typing import Any, cast
 from uuid import UUID
 
@@ -18,7 +13,7 @@ import httpx2
 import pytest
 import pytest_asyncio
 from fastapi import BackgroundTasks, FastAPI, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, RootModel, computed_field
 
 from fastapi_mcp_router import (
     InMemorySessionStore,
@@ -28,10 +23,40 @@ from fastapi_mcp_router import (
     ToolError,
     create_mcp_router,
 )
+from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.methods import handle_tools_call
 from tests.test_streamable_http import _call_body, _initialize, _start_call, _stream_app
 
 _HEADERS = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
+
+
+class _Score(BaseModel):
+    score: float
+
+
+class _ScoreTwin(BaseModel):
+    score: float
+
+
+class _AnyValue(RootModel[object]):
+    pass
+
+
+class _IntList(RootModel[list[int]]):
+    pass
+
+
+class _CountList(RootModel[list[dict[str, int]]]):
+    pass
+
+
+class _ObjectList(RootModel[list[dict[str, object]]]):
+    pass
+
+
+class _IntX(BaseModel):
+    x: int
+
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -47,7 +72,7 @@ async def output_schema_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
     """
     registry = MCPToolRegistry()
 
-    @registry.tool(output_schema={"type": "object", "properties": {"score": {"type": "number"}}})
+    @registry.tool(output_schema=_Score)
     async def analyze(text: str) -> dict:
         """Analyze text and return a score."""
         return {"score": 0.95}
@@ -67,7 +92,7 @@ async def output_schema_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
 
 
 # ---------------------------------------------------------------------------
-# AC-68: outputSchema included in tools/list response
+# outputSchema included in tools/list response
 # ---------------------------------------------------------------------------
 
 
@@ -76,7 +101,7 @@ async def output_schema_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
 async def test_tools_list_includes_output_schema_only_when_set(
     output_schema_client: httpx2.AsyncClient,
 ) -> None:
-    """AC-68: tools/list includes outputSchema for tools that set output_schema and omits it otherwise."""
+    """tools/list includes outputSchema for tools that set output_schema and omits it otherwise."""
     payload = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -92,15 +117,12 @@ async def test_tools_list_includes_output_schema_only_when_set(
 
     assert response.status_code == 200
     tools = {tool["name"]: tool for tool in response.json()["result"]["tools"]}
-    assert tools["analyze"]["outputSchema"] == {
-        "type": "object",
-        "properties": {"score": {"type": "number"}},
-    }
+    assert tools["analyze"]["outputSchema"] == _Score.model_json_schema(mode="serialization")
     assert "outputSchema" not in tools["plain"]
 
 
 # ---------------------------------------------------------------------------
-# AC-69: structuredContent returned when outputSchema present
+# structuredContent returned when outputSchema present
 # ---------------------------------------------------------------------------
 
 
@@ -109,7 +131,7 @@ async def test_tools_list_includes_output_schema_only_when_set(
 async def test_tools_call_returns_structured_content_and_text_when_output_schema_set(
     output_schema_client: httpx2.AsyncClient,
 ) -> None:
-    """AC-69: tools/call returns structuredContent plus backward-compatible text content."""
+    """tools/call returns structuredContent plus backward-compatible text content."""
     payload = {
         "jsonrpc": "2.0",
         "id": 3,
@@ -133,7 +155,7 @@ async def test_tools_call_returns_structured_content_and_text_when_output_schema
 
 
 # ---------------------------------------------------------------------------
-# AC-70: text content returned (no structuredContent) when no output_schema
+# text content returned (no structuredContent) when no output_schema
 # ---------------------------------------------------------------------------
 
 
@@ -142,7 +164,7 @@ async def test_tools_call_returns_structured_content_and_text_when_output_schema
 async def test_tools_call_returns_text_content_when_no_output_schema(
     output_schema_client: httpx2.AsyncClient,
 ) -> None:
-    """AC-70: tools/call returns text content without structuredContent when no output_schema."""
+    """tools/call returns text content without structuredContent when no output_schema."""
     payload = {
         "jsonrpc": "2.0",
         "id": 5,
@@ -177,8 +199,8 @@ _STATELESS_VERSION = "2026-07-28"
 _META_VERSION = "io.modelcontextprotocol/protocolVersion"
 _META_CAPS = "io.modelcontextprotocol/clientCapabilities"
 _REQUEST_STATE_SECRET = b"0123456789abcdef0123456789abcdef"
-_ANY_VALUE_SCHEMA: dict[str, object] = {}
-_ARRAY_SCHEMA: dict[str, object] = {"type": "array", "items": {"type": "integer"}}
+_ANY_VALUE_SCHEMA = _AnyValue
+_ARRAY_SCHEMA = _IntList
 _NAME_SCHEMA: dict[str, object] = {"type": "object", "properties": {"name": {"type": "string"}}}
 _VALUES: list[object] = [[1, 2], [], "s", 0, False, None, {}]
 _VALUE_IDS = ["list", "empty-list", "string", "zero", "false", "null", "empty-dict"]
@@ -302,7 +324,7 @@ async def test_structured_content_is_the_return_value_unchanged(
 async def test_non_object_output_schema_appears_unchanged_in_stateless_tools_list(
     value_client: httpx2.AsyncClient,
 ) -> None:
-    """A non-object output_schema is advertised verbatim on 2026-07-28."""
+    """A non-object output model's serialization schema is advertised on 2026-07-28."""
     body = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -314,7 +336,7 @@ async def test_non_object_output_schema_appears_unchanged_in_stateless_tools_lis
     response = await value_client.post("/mcp", json=body, headers=headers)
 
     tools = {tool["name"]: tool for tool in response.json()["result"]["tools"]}
-    assert tools["numbers"]["outputSchema"] == _ARRAY_SCHEMA
+    assert tools["numbers"]["outputSchema"] == _ARRAY_SCHEMA.model_json_schema(mode="serialization")
 
 
 @pytest.mark.integration
@@ -327,21 +349,25 @@ async def test_non_object_output_schema_is_omitted_from_legacy_tools_list(value_
 
     tools = {tool["name"]: tool for tool in response.json()["result"]["tools"]}
     assert "outputSchema" not in tools["numbers"]
-    assert tools["echo_value"]["outputSchema"] == {}
+    assert tools["echo_value"]["outputSchema"] == _ANY_VALUE_SCHEMA.model_json_schema(mode="serialization")
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_object_output_schema_with_defs_is_emitted_intact() -> None:
-    """A user-supplied output_schema with $defs and a $ref into them passes through deep-equal."""
-    schema: dict[str, object] = {
-        "type": "object",
-        "properties": {"item": {"$ref": "#/$defs/Item"}},
-        "$defs": {"Item": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}},
-    }
+async def test_object_output_model_with_defs_is_emitted_intact() -> None:
+    """A nested output model's schema, with $defs and a $ref into them, is advertised deep-equal."""
+
+    class Inner(BaseModel):
+        id: int
+
+    class Outer(BaseModel):
+        item: Inner
+
+    schema = Outer.model_json_schema(mode="serialization")
+    assert "$defs" in schema
     registry = MCPToolRegistry()
 
-    @registry.tool(output_schema=schema)
+    @registry.tool(output_schema=Outer)
     async def get_item() -> dict[str, object]:
         """Return an item."""
         return {"item": {"id": 1}}
@@ -400,6 +426,7 @@ async def test_input_required_round_has_no_structured_content_and_retry_returns_
 _MODES = ["legacy-json", "stateless-json", "stateless-sse"]
 _ITEMS: list[dict[str, object]] = [{"n": 1}, {"n": 2}]
 _NOT_SERIALIZABLE_PREFIX = "Tool result is not JSON-serializable"
+_OUTPUT_MISMATCH_MESSAGE = "Tool result does not match its output schema"
 
 
 class _Item(BaseModel):
@@ -408,6 +435,28 @@ class _Item(BaseModel):
 
 
 _ITEM_DUMP = {"itemId": 3, "when": "2026-01-01T00:00:00"}
+
+
+class _DictModels(BaseModel):
+    item: _Item
+    items: list[_Item]
+
+
+class _WireShaped(BaseModel):
+    structuredContent: _Item
+    content: list[object]
+
+
+class _ItemList(RootModel[list[_Item]]):
+    pass
+
+
+class _User(BaseModel):
+    name: str
+
+
+class _UserLogin(_User):
+    password: str
 
 
 class _FrozenItem(BaseModel):
@@ -432,23 +481,23 @@ def _make_item() -> _Item:
 def _build_serialization_registry() -> MCPToolRegistry:
     registry = MCPToolRegistry()
 
-    @registry.tool(output_schema={})
+    @registry.tool(output_schema=_AnyValue)
     async def returns_opaque() -> object:
         """Return a value json cannot encode."""
         return _Opaque()
 
-    @registry.tool(output_schema={})
+    @registry.tool(output_schema=RootModel[float])
     async def returns_nan() -> float:
         """Return NaN, which is not valid JSON."""
         return float("nan")
 
-    @registry.tool(output_schema={"type": "array", "items": {"type": "object"}})
+    @registry.tool(output_schema=_CountList)
     async def gen_items() -> AsyncGenerator[dict]:
         """Yield two dicts."""
         for item in _ITEMS:
             yield item
 
-    @registry.tool(output_schema={"type": "array"})
+    @registry.tool(output_schema=_ObjectList)
     async def gen_bad() -> AsyncGenerator[dict]:
         """Yield a dict holding a non-serializable value."""
         yield {"when": _Opaque()}
@@ -479,7 +528,7 @@ def _build_serialization_registry() -> MCPToolRegistry:
         for item in _ITEMS:
             yield item
 
-    @registry.tool(output_schema={"type": "object"})
+    @registry.tool(output_schema=_Item)
     async def returns_model() -> _Item:
         """Return a model with an output schema."""
         return _Item.model_validate({"itemId": 3, "when": datetime(2026, 1, 1)})
@@ -511,24 +560,29 @@ def _build_serialization_registry() -> MCPToolRegistry:
         cyclic["self"] = cyclic
         return cyclic
 
-    @registry.tool(output_schema={})
+    @registry.tool(output_schema=_AnyValue)
     async def schema_cyclic() -> object:
         """Return a self-referential dict, with an output schema."""
         cyclic: dict[str, object] = {}
         cyclic["self"] = cyclic
         return cyclic
 
-    @registry.tool(output_schema={"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]})
+    @registry.tool(output_schema=_IntX)
     async def schema_mismatch() -> object:
         """Return a value that violates its own output schema."""
         return {"x": "a"}
+
+    @registry.tool(output_schema=_User)
+    async def returns_user_subclass() -> object:
+        """Return a subclass instance holding an undeclared secret field."""
+        return _UserLogin(name="ann", password="hunter2")
 
     @registry.tool()
     async def plain_tuple_model() -> object:
         """Return a tuple holding a model, without an output schema."""
         return (_make_item(),)
 
-    @registry.tool(output_schema={"type": "array"})
+    @registry.tool(output_schema=_ItemList)
     async def schema_tuple_model() -> object:
         """Return a tuple holding a model, with an output schema."""
         return (_make_item(),)
@@ -539,13 +593,13 @@ def _build_serialization_registry() -> MCPToolRegistry:
         item = _make_item()
         return {"item": item, "items": [item]}
 
-    @registry.tool(output_schema={"type": "object"})
+    @registry.tool(output_schema=_DictModels)
     async def schema_dict_models() -> object:
         """Return a dict holding models, with an output schema."""
         item = _make_item()
         return {"item": item, "items": [item]}
 
-    @registry.tool(output_schema={"type": "object"})
+    @registry.tool(output_schema=_WireShaped)
     async def schema_wire_shaped_model() -> object:
         """Return wire format whose structuredContent is a model, with an output schema."""
         return {"structuredContent": _make_item(), "content": []}
@@ -565,7 +619,7 @@ def _build_serialization_registry() -> MCPToolRegistry:
         """Return a dataclass holding a model, without an output schema."""
         return _Box(item=_make_item())
 
-    @registry.tool(output_schema={})
+    @registry.tool(output_schema=_AnyValue)
     async def schema_dataclass_model() -> object:
         """Return a dataclass holding a model, with an output schema."""
         return _Box(item=_make_item())
@@ -904,12 +958,12 @@ def _rpc(method: str, params: dict[str, object] | None = None) -> dict[str, obje
 def _build_pre_structured_registry() -> MCPToolRegistry:
     registry = MCPToolRegistry()
 
-    @registry.tool(output_schema={"type": "object", "properties": {"score": {"type": "number"}}})
+    @registry.tool(output_schema=_Score)
     async def analyze(text: str = "") -> dict:
         """Analyze text and return a score."""
         return {"score": 0.95}
 
-    @registry.tool(output_schema={"type": "object"})
+    @registry.tool(output_schema=_CountList)
     async def gen_schema() -> AsyncGenerator[dict, None]:
         """Yield items with an output schema."""
         yield {"n": 1}
@@ -1032,7 +1086,7 @@ async def test_non_serializable_result_message_omits_exception_text_and_logs_det
         caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.registry"),
         pytest.raises(ToolError) as exc_info,
     ):
-        await registry.call_tool("returns_opaque", {})
+        await registry._call_tool("returns_opaque", {})
 
     assert exc_info.value.message == _NOT_SERIALIZABLE_PREFIX
     assert "PydanticSerializationError" in caplog.text
@@ -1055,15 +1109,31 @@ async def test_model_result_with_output_schema_is_serialized(
 @pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", _MODES)
-async def test_result_violating_output_schema_is_returned_unvalidated(
+async def test_result_violating_output_model_returns_internal_error_and_no_structured_content(
     serialization_client: httpx2.AsyncClient, mode: str
 ) -> None:
-    """A result that violates output_schema is sent as-is: results are not validated (#93)."""
-    result = await _call_in_mode(serialization_client, mode, "schema_mismatch")
+    """A result that fails its output model is a -32603 JSON-RPC error with a fixed message and no result."""
+    if mode == "legacy-json":
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": "schema_mismatch", "arguments": {}},
+        }
+        response = await serialization_client.post("/mcp", json=payload, headers=_HEADERS)
+    else:
+        accept = "text/event-stream" if mode == "stateless-sse" else "application/json"
+        response = await _stateless_call(serialization_client, "schema_mismatch", accept=accept)
 
-    assert "isError" not in result
-    assert result["structuredContent"] == {"x": "a"}
-    assert json.loads(result["content"][0]["text"]) == {"x": "a"}
+    assert response.status_code == 200
+    if response.headers["content-type"].startswith("text/event-stream"):
+        frames = [json.loads(line[len("data: ") :]) for line in response.text.splitlines() if line.startswith("data: ")]
+        body = frames[-1]
+    else:
+        body = response.json()
+    assert "result" not in body
+    assert body["error"]["code"] == -32603
+    assert body["error"]["message"] == _OUTPUT_MISMATCH_MESSAGE
 
 
 @pytest.mark.integration
@@ -1091,3 +1161,235 @@ async def test_raw_wire_model_structured_content_is_converted(
 
     assert "isError" not in result
     assert result["structuredContent"] == _ITEM_DUMP
+
+
+# ---------------------------------------------------------------------------
+# Output models are explicit, validated and advertised in serialization mode
+# ---------------------------------------------------------------------------
+
+
+class _Aliased(BaseModel):
+    user_id: int = Field(alias="userId")
+
+
+class _Priced(BaseModel):
+    amount: Decimal
+
+    @computed_field
+    @property
+    def doubled(self) -> Decimal:
+        return self.amount * 2
+
+
+async def _call_direct(registry: MCPToolRegistry, name: str, version: str = "2025-06-18") -> dict[str, object]:
+    return await handle_tools_call(
+        registry,
+        {"name": name, "arguments": {}},
+        request=cast(Request, None),
+        background_tasks=cast(BackgroundTasks, None),
+        negotiated_version=version,
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_structured_content_drops_key_the_model_ignores() -> None:
+    """A key the output model does not declare is absent from structuredContent and the text block."""
+    registry = MCPToolRegistry()
+
+    @registry.tool(output_schema=_Score)
+    async def scored() -> dict[str, object]:
+        """Return a score and an undeclared key."""
+        return {"score": 1.5, "secret": "x"}
+
+    result = await _call_direct(registry, "scored")
+
+    assert result["structuredContent"] == {"score": 1.5}
+    assert result["content"] == [{"type": "text", "text": '{"score": 1.5}'}]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_structured_content_uses_field_alias() -> None:
+    """structuredContent and the text block use the field alias, not the attribute name."""
+    registry = MCPToolRegistry()
+
+    @registry.tool(output_schema=_Aliased)
+    async def aliased() -> dict[str, object]:
+        """Return a dict keyed by alias."""
+        return {"userId": 7}
+
+    result = await _call_direct(registry, "aliased")
+
+    assert result["structuredContent"] == {"userId": 7}
+    assert result["content"] == [{"type": "text", "text": '{"userId": 7}'}]
+
+
+@pytest.mark.unit
+def test_output_schema_is_serialization_mode_schema() -> None:
+    """The advertised outputSchema is the serialization-mode schema, which includes computed fields."""
+    registry = MCPToolRegistry()
+
+    @registry.tool(output_schema=_Priced)
+    async def priced() -> dict[str, object]:
+        """Return an amount."""
+        return {"amount": "1.5"}
+
+    advertised = cast(dict[str, object], registry.list_tools("2025-06-18")[0]["outputSchema"])
+
+    assert advertised == _Priced.model_json_schema(mode="serialization")
+    assert advertised != _Priced.model_json_schema(mode="validation")
+    assert "doubled" in cast(dict[str, object], advertised["properties"])
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_session_generator_violating_output_model_returns_internal_error() -> None:
+    """A stateful generator whose collected yields violate the model gets a -32603 error and no result."""
+    registry = MCPToolRegistry()
+
+    @registry.tool(output_schema=_CountList)
+    async def bad_gen() -> AsyncGenerator[dict]:
+        """Yield a value the model rejects."""
+        yield {"n": "not-an-int"}
+
+    app = _stream_app(registry, InMemorySessionStore())
+    session_id = await _initialize(app)
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "bad_gen", "arguments": {}}},
+            headers={**_HEADERS, "Mcp-Session-Id": session_id},
+        )
+
+    body = resp.json()
+    assert resp.status_code == 200
+    assert "result" not in body
+    assert body["error"]["code"] == -32603
+    assert body["error"]["message"] == _OUTPUT_MISMATCH_MESSAGE
+
+
+@pytest.mark.unit
+def test_root_model_output_schema_omitted_on_legacy_tools_list() -> None:
+    """A RootModel with an array root has an array outputSchema, omitted before 2026-07-28."""
+    registry = MCPToolRegistry()
+
+    @registry.tool(output_schema=_IntList)
+    async def numbers() -> list[int]:
+        """Return numbers."""
+        return [1]
+
+    legacy = registry.list_tools("2025-11-25")[0]
+    stateless = registry.list_tools("2026-07-28")[0]
+
+    assert "outputSchema" not in legacy
+    assert stateless["outputSchema"] == _IntList.model_json_schema(mode="serialization")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_root_model_structured_content_text_only_on_2025_11_25() -> None:
+    """A non-object RootModel result is text only on 2025-11-25 and structured on 2026-07-28."""
+    registry = MCPToolRegistry()
+
+    @registry.tool(output_schema=_IntList)
+    async def numbers() -> list[int]:
+        """Return numbers."""
+        return [1, 2]
+
+    legacy = await _call_direct(registry, "numbers", "2025-11-25")
+    stateless = await _call_direct(registry, "numbers", "2026-07-28")
+
+    assert "structuredContent" not in legacy
+    assert legacy["content"] == [{"type": "text", "text": "[1, 2]"}]
+    assert stateless["structuredContent"] == [1, 2]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "bad", [{"type": "object"}, _Score(score=1.0), "text", 3], ids=["dict", "instance", "str", "int"]
+)
+def test_reject_non_model_output_schema(bad: object) -> None:
+    """A dict, a model instance or any non-model output_schema is rejected at registration."""
+    registry = MCPToolRegistry()
+
+    async def handler() -> dict[str, object]:
+        """Return nothing."""
+        return {}
+
+    with pytest.raises(ValueError, match="output_schema"):
+        registry.tool(output_schema=bad)(handler)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+def test_generator_tool_with_object_output_model_raises_value_error() -> None:
+    """A generator tool needs an array-rooted output model."""
+    registry = MCPToolRegistry()
+
+    async def gen() -> AsyncGenerator[dict]:
+        """Yield nothing."""
+        yield {}
+
+    with pytest.raises(ValueError, match="array"):
+        registry.tool(output_schema=_Score)(gen)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_violation_message_omits_result_values(caplog: pytest.LogCaptureFixture) -> None:
+    """Neither the error message nor the log carries values from the rejected result."""
+    registry = MCPToolRegistry()
+
+    @registry.tool(output_schema=_IntX)
+    async def leaky() -> dict[str, object]:
+        """Return a value that fails the model."""
+        return {"x": "super-secret-value"}
+
+    with caplog.at_level(logging.DEBUG, logger="fastapi_mcp_router"), pytest.raises(MCPError) as exc_info:
+        await registry._call_tool("leaky", {})
+
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == _OUTPUT_MISMATCH_MESSAGE
+    assert "super-secret-value" not in caplog.text
+    assert "super-secret-value" not in str(exc_info.value)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_reject_result_of_other_model_class_with_matching_fields() -> None:
+    """A model instance of a different class is rejected even when its fields match; its dump passes."""
+    registry = MCPToolRegistry()
+
+    @registry.tool(output_schema=_Score)
+    async def twin() -> _ScoreTwin:
+        """Return an instance of a different model class."""
+        return _ScoreTwin(score=1.5)
+
+    @registry.tool(output_schema=_Score)
+    async def control() -> dict[str, object]:
+        """Return the twin's dump."""
+        return _ScoreTwin(score=1.5).model_dump()
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry._call_tool("twin", {})
+    result = await registry._call_tool("control", {})
+
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == _OUTPUT_MISMATCH_MESSAGE
+    assert cast(dict[str, object], result)["structuredContent"] == {"score": 1.5}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", _MODES)
+async def test_drop_subclass_only_fields_from_structured_result(
+    serialization_client: httpx2.AsyncClient, mode: str
+) -> None:
+    """A subclass instance is emitted through the declared model, so undeclared fields never leave."""
+    result = await _call_in_mode(serialization_client, mode, "returns_user_subclass")
+
+    assert "isError" not in result
+    assert result["structuredContent"] == {"name": "ann"}
+    assert json.loads(result["content"][0]["text"]) == {"name": "ann"}
+    assert "password" not in result["content"][0]["text"]
+    assert "hunter2" not in result["content"][0]["text"]

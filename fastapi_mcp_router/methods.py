@@ -68,7 +68,7 @@ def _shape_resource(resource: Resource, protocol_version: str | None = None) -> 
     if resource.mime_type is not None:
         shaped["mimeType"] = resource.mime_type
     if resource.icons is not None and icons_supported(protocol_version):
-        shaped["icons"] = [icon.model_dump(exclude_none=True) for icon in resource.icons]
+        shaped["icons"] = [icon.model_dump(mode="json", by_alias=True, exclude_none=True) for icon in resource.icons]
     return shaped
 
 
@@ -98,7 +98,7 @@ def _shape_resource_template(template: ResourceTemplate, protocol_version: str |
     if template.mime_type is not None:
         shaped["mimeType"] = template.mime_type
     if template.icons is not None and icons_supported(protocol_version):
-        shaped["icons"] = [icon.model_dump(exclude_none=True) for icon in template.icons]
+        shaped["icons"] = [icon.model_dump(mode="json", by_alias=True, exclude_none=True) for icon in template.icons]
     return shaped
 
 
@@ -492,11 +492,11 @@ def handle_tools_list(
         >>> len(result["tools"])
         0
     """
-    raw_tools = registry.get_raw_tools()
+    raw_tools = registry._get_raw_tools()
     if excluded_tools:
         raw_tools = [t for t in raw_tools if t.name not in excluded_tools]
     page_raw, next_cursor = _paginate_or_raise(raw_tools, cursor, page_size=page_size)
-    result: dict[str, object] = {"tools": [registry.shape_tool(t, protocol_version, tasks_enabled) for t in page_raw]}
+    result: dict[str, object] = {"tools": [registry._shape_tool(t, protocol_version, tasks_enabled) for t in page_raw]}
     if next_cursor is not None:
         result["nextCursor"] = next_cursor
     return result
@@ -534,7 +534,7 @@ def _gate_structured_content(wire: dict[str, object], protocol_version: str) -> 
         return wire
     gated = {key: item for key, item in wire.items() if key != "structuredContent"}
     if "content" not in gated or gated["content"] == []:
-        gated["content"] = _structured_result(value)["content"]
+        gated["content"] = [{"type": "text", "text": _encode_result(value)[1]}]
     return gated
 
 
@@ -550,7 +550,7 @@ async def _tool_result_wire(
     Args:
         registry: Tool registry the tool was called through.
         tool_name: Name of the tool that ran.
-        result: Value returned by `MCPToolRegistry.call_tool`.
+        result: Value returned by `MCPToolRegistry._call_tool`.
         use_stateful_streaming: Whether a generator result is collected for the POST response.
         negotiated_version: Protocol version gating structured and rich content.
 
@@ -559,13 +559,16 @@ async def _tool_result_wire(
 
     Raises:
         ToolError: When a collected generator raises mid-iteration.
+        MCPError: -32603 when collected yields do not validate against the tool's output model.
     """
     # Stateful generator: collect all yielded items into a list for the POST response
     if use_stateful_streaming and hasattr(result, "__aiter__"):
         collected = await registry._collect_generator(cast(AsyncGenerator[dict], result), tool_name)
-        stateful_tool = registry.get_tool(tool_name)
-        if stateful_tool is not None and stateful_tool.output_schema is not None:
-            return _gate_structured_content(_structured_result(collected), negotiated_version)
+        stateful_tool = registry._get_tool(tool_name)
+        if stateful_tool is not None and stateful_tool.output_model is not None:
+            return _gate_structured_content(
+                _structured_result(collected, stateful_tool.output_model), negotiated_version
+            )
         result = collected
 
     # Pass through structured content if tool returned MCP wire format directly
@@ -574,8 +577,8 @@ async def _tool_result_wire(
         # The registry already converted its own structured wire dict; a
         # tool-supplied dict is converted here, before gating, so a value that
         # would be dropped is still rejected and only JSON-ready data is sent.
-        called_tool = registry.get_tool(tool_name)
-        if called_tool is None or called_tool.output_schema is None:
+        called_tool = registry._get_tool(tool_name)
+        if called_tool is None or called_tool.output_model is None:
             supplied = cast(dict[str, object], _encode_result(supplied)[0])
         return _gate_structured_content(supplied, negotiated_version)
 
@@ -619,7 +622,8 @@ async def handle_tools_call(
     the response contains isError: true with the error message. When the tool
     has an output_schema, the collected list is returned as structuredContent
     with its JSON text as content; a result that is not JSON-serializable
-    (including NaN) yields an isError result.
+    (including NaN) yields an isError result. A collected list that fails the
+    output model raises MCPError -32603 and is never sent.
 
     For stateless mode or non-generator tools, behaviour is unchanged.
 
@@ -699,7 +703,10 @@ async def handle_tools_call(
         MCPError: If the tool is in excluded_tools (-32602 Tool not found)
         MCPError: If tool arguments fail validation and negotiated_version is
             older than "2025-11-25" (-32602 Invalid params)
-        MCPError: Propagated from registry.call_tool for protocol errors
+        MCPError: If the tool has an output_schema and its result, or a
+            stateful generator's collected yields, fails that model
+            (-32603 Internal error); the result is never sent
+        MCPError: Propagated from registry._call_tool for protocol errors
 
     Example:
         >>> registry = MCPToolRegistry()
@@ -755,7 +762,7 @@ async def handle_tools_call(
 
     # Call tool - may raise MCPError or ToolError
     try:
-        result = await registry.call_tool(
+        result = await registry._call_tool(
             tool_name,
             tool_arguments,
             request,

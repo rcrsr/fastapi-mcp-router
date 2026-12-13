@@ -43,7 +43,7 @@ from fastapi_mcp_router.injection import (
     _resolved_signature,
     _solve_handler_dependencies,
 )
-from fastapi_mcp_router.types import Icon
+from fastapi_mcp_router.types import Icon, require_icon_models
 
 logger = logging.getLogger(__name__)
 
@@ -792,7 +792,7 @@ class ResourceRegistry:
         name: str | None = None,
         description: str | None = None,
         mime_type: str | None = None,
-        icons: list[dict[str, object]] | None = None,
+        icons: list[Icon] | None = None,
     ) -> Callable:
         """Decorator to register an async function as an MCP resource handler.
 
@@ -810,8 +810,8 @@ class ResourceRegistry:
             name: Resource name (defaults to function name)
             description: Resource description (defaults to function docstring)
             mime_type: Optional MIME type override
-            icons: Optional list of icon descriptor dicts. Each entry is
-                validated via Icon.model_validate() at registration time.
+            icons: Optional list of Icon models. A dict entry raises ValueError
+                at registration.
                 Only emitted in resources/list and resources/templates/list
                 for clients negotiating a protocol version that supports
                 icons.
@@ -831,8 +831,7 @@ class ResourceRegistry:
                 {name} placeholders (e.g. {+path} or an unbalanced brace),
                 or has two placeholders in one path segment, or if a ``Depends()``
                 parameter has no function and no callable type annotation
-            pydantic.ValidationError: If an icon dict fails Icon validation
-                (e.g. src uses a disallowed scheme)
+            ValueError: If icons holds a non-Icon entry (for example a dict)
 
         Example:
             >>> @registry.resource(uri_template="config://{key}", name="Config")
@@ -857,7 +856,7 @@ class ResourceRegistry:
 
             resource_name = name or func_name
             resource_description = description or (getattr(func, "__doc__", None) or "").strip()
-            validated_icons = [Icon.model_validate(icon) for icon in icons] if icons is not None else None
+            validated_icons = require_icon_models(f"Resource {uri_template!r}", icons) if icons is not None else None
 
             self._handlers.append(
                 _ResourceDefinition(
@@ -913,7 +912,7 @@ class ResourceRegistry:
             )
         self._providers.append((uri_prefix, provider))
 
-    def has_resources(self) -> bool:
+    def _has_resources(self) -> bool:
         """Return True if any function-based or provider-based resources are registered.
 
         Returns:
@@ -921,10 +920,10 @@ class ResourceRegistry:
 
         Example:
             >>> registry = ResourceRegistry()
-            >>> registry.has_resources()
+            >>> registry._has_resources()
             False
             >>> registry.register_provider("file://", FileResourceProvider("/tmp"))
-            >>> registry.has_resources()
+            >>> registry._has_resources()
             True
         """
         return bool(self._handlers) or bool(self._providers)
@@ -949,7 +948,7 @@ class ResourceRegistry:
             >>> for r in resources:
             ...     print(r.uri, r.name)
         """
-        if not self.has_resources():
+        if not self._has_resources():
             raise MCPError(code=-32601, message="No resources registered")
 
         result: list[Resource] = []

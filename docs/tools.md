@@ -60,7 +60,10 @@ Schema generation supports all standard Python types:
 Tool annotations give clients hints about a tool's behavior. Clients must not treat them as security guarantees. See [ToolAnnotations](reference.md#toolannotations) for the fields.
 
 ```python
-@mcp.tool(annotations={"readOnlyHint": True})
+from fastapi_mcp_router import ToolAnnotations
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def get_status() -> dict:
     """Read-only status check."""
     return {"healthy": True}
@@ -68,16 +71,17 @@ async def get_status() -> dict:
 
 ## Output Schemas
 
-Structured content enables typed tool results:
+Structured content enables typed tool results. Pass a Pydantic model class as `output_schema`; a `RootModel` subclass describes a result that is not an object:
 
 ```python
-@mcp.tool(
-    output_schema={
-        "type": "object",
-        "properties": {"score": {"type": "number"}},
-        "required": ["score"],
-    }
-)
+from pydantic import BaseModel
+
+
+class Score(BaseModel):
+    score: float
+
+
+@mcp.tool(output_schema=Score)
 async def analyze(text: str) -> dict:
     """Analyze text and return a score."""
     return {"score": 0.95}
@@ -89,9 +93,9 @@ When `output_schema` is set, `tools/call` returns both `structuredContent` and b
 - **`2025-11-25` and `2025-06-18`:** structured content must be an object. An `outputSchema` whose top-level `type` is not `object` is omitted from `tools/list`, and a non-object result is text only. A schema without `type` (`$ref`, `oneOf`) is kept. A tool-supplied raw dict whose `structuredContent` is not an object has that key dropped.
 - **`2025-03-26`:** `outputSchema` and `structuredContent` are omitted, including on requests with no session and no version header. A tool-supplied raw dict has its `structuredContent` dropped whatever the value's type.
 - **Dropped `structuredContent`:** On every version that drops a tool-supplied `structuredContent`, a dict whose `content` is missing or an empty list gets one text block holding the value (a string as-is, anything else as JSON). Any other `content` is returned unchanged.
-- **Generation:** The schema is never generated from the return annotation. A supplied `output_schema`, including `$defs` and `$ref`, is emitted unchanged.
+- **Explicit only:** The schema is never inferred from the return annotation; only `output_schema=Model` produces one. The advertised `outputSchema` is `Model.model_json_schema(mode="serialization")`, computed once at registration, so computed fields and serialized types such as `Decimal` match what the tool sends. A dict, an instance, or any non-model value raises `ValueError` at registration, as does a model that cannot produce a JSON schema, and a model that declares no fields (a bare `BaseModel`, a bare `RootModel`, or a model with neither fields nor computed fields). A generator tool needs a model whose root schema is an array, such as `RootModel[list[Item]]`.
 - **JSON conversion:** Results are converted as a FastAPI route converts its return value, with `pydantic_core.to_jsonable_python`. A Pydantic model becomes its by-alias JSON dump, and dataclasses, `datetime`, `UUID`, `Enum`, `Decimal`, sets and tuples become JSON, at any depth. This includes a wire-format dict the tool returns itself (one with a `structuredContent` key). `NaN`, `Infinity`, a self-referential value, and a type Pydantic cannot serialize give an `isError: true` result on every protocol version. The message is the fixed `Tool result is not JSON-serializable`; the exception type goes to the server log.
-- **Validation:** Results are not validated against `output_schema`. The router builds `structuredContent` and emits the supplied schema unchanged, so matching the schema is the tool author's job. To keep them in step, pass `Model.model_json_schema()`; its default alias mode matches `by_alias=True`.
+- **Validation:** Each structured result is validated against the model before it is sent. `structuredContent` is the by-alias JSON dump of the validated value, so a key the model does not declare is dropped, and the text block holds the JSON of that same value. A result that fails validation is a server fault: the call returns a JSON-RPC `-32603` error with the fixed message `Tool result does not match its output schema` and nothing else is sent. Neither the message nor the log carries result values; the log holds only the exception type. This applies to a generator tool's collected yields too.
 
 ## Dependency Injection
 
@@ -150,11 +154,9 @@ The router builds each tool's `Depends()` graph at registration and solves it wi
 |------|------------------|
 | Plain tool | When the handler returns or raises |
 | Generator tool, collected | After the router collects the items |
-| Generator tool, `call_tool(stateful=True)` | When the returned generator ends: it is exhausted, raises, or is closed. The generator exit exception reaches the dependency |
+| Generator tool in a stateful session | When the router has collected the items and closed the generator: it is exhausted, raises, or is closed. The generator exit exception reaches the dependency |
 | Task | When the detached handler ends, after the HTTP response (the stack lives in the task's runner) |
 | `2026-07-28` input rounds | Once per round; see [Rules on 2026-07-28 requests](tool-context.md#rules-on-2026-07-28-requests) |
-
-A `call_tool(stateful=True)` caller must exhaust or close the generator (`aclose()`) in the task that called `call_tool`. Closing it from another task, or never, leaves the dependency open. The stack is entered on the first `__anext__()`, so `aclose()` on a generator that was never iterated is a no-op and also leaves the dependency open: iterate it at least once.
 
 A `yield` dependency sees the handler's own exception, as in a FastAPI route. If it suppresses that exception instead of re-raising, the call still fails: `-32603` "Tool execution failed", "Resource handler failed", or "Prompt handler failed".
 
@@ -177,7 +179,7 @@ Errors from dependencies and teardown, by handler kind:
 
 - **No request data in dependencies:** A parameter in a dependency with no marker is a query parameter to FastAPI. Registration raises `ValueError` for a dependency that reads query, path, body, form, file, `Response`, or `WebSocket` data. A default does not help, because a plain parameter with a default is still a query parameter and is rejected; take the value from a nested `Depends()`, `Header()` or `Cookie()`, or use a constant or closure inside the dependency.
 - **`Header()` on the handler:** A `Header()` directly on a handler parameter is not read from the request and stays unsupported. Put it in a dependency, or read `request.headers`.
-- **Request needed:** Pass a Starlette `Request` or `None` to `call_tool`, `read_resource`, and `get_prompt`. With `None`, dependencies solve against an empty request: no headers, no app, no overrides. Any other object fails with `-32603` "Dependency failed".
+- **Request:** The router passes the incoming Starlette `Request` to dependencies for `tools/call`, `resources/read`, and `prompts/get`, so they see its headers, app, and overrides.
 - **`BackgroundTasks`:** For `tools/call`, `resources/read`, and `prompts/get`, the router passes the request's `BackgroundTasks` to dependencies, which Starlette runs after the response stream ends. A task added after the response is sent never runs. Tasks added from a `yield` teardown, which runs before the response stream ends, do run.
 
 For a database session, use a `yield` dependency:

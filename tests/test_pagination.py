@@ -26,7 +26,7 @@ import httpx2
 import pytest
 from fastapi import FastAPI, Request
 
-from fastapi_mcp_router import InMemorySessionStore, MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router import Icon, InMemorySessionStore, MCPToolRegistry, create_mcp_router
 from fastapi_mcp_router.methods import handle_tools_list
 from fastapi_mcp_router.prompts import PromptRegistry
 from fastapi_mcp_router.resources import ResourceRegistry
@@ -441,7 +441,7 @@ async def test_tools_list_includes_icons_when_negotiated_version_supports_them()
     """A tool registered with icons emits them on tools/list when the client negotiates 2025-11-25."""
     registry = MCPToolRegistry()
 
-    @registry.tool(icons=[{"src": "https://example.com/icon.png"}])
+    @registry.tool(icons=[Icon(src="https://example.com/icon.png")])
     async def icon_tool() -> str:
         """A tool with an icon."""
         return "ok"
@@ -469,7 +469,7 @@ async def test_tools_list_omits_icons_for_versions_below_2025_11_25(protocol_ver
     """A tool with icons has the key uniformly omitted on tools/list below the 2025-11-25 gate."""
     registry = MCPToolRegistry()
 
-    @registry.tool(icons=[{"src": "https://example.com/icon.png"}])
+    @registry.tool(icons=[Icon(src="https://example.com/icon.png")])
     async def icon_tool() -> str:
         """A tool with an icon."""
         return "ok"

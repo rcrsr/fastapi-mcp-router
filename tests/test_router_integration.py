@@ -15,6 +15,7 @@ import httpx2
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
+from pydantic import BaseModel
 
 from fastapi_mcp_router import (
     AuthValidator,
@@ -269,12 +270,16 @@ async def test_initialize_params_version_is_stored_on_session():
     assert session.protocol_version == "2025-11-25"
 
 
+class _Score(BaseModel):
+    score: float
+
+
 @pytest.mark.integration
 def test_tools_list_after_params_version_initialize_keeps_output_schema():
     """A header-less tools/list on a session negotiated from params keeps 2025-11-25 output, such as outputSchema."""
     registry = MCPToolRegistry()
 
-    @registry.tool(output_schema={"type": "object", "properties": {"score": {"type": "number"}}})
+    @registry.tool(output_schema=_Score)
     async def score() -> dict:
         """Return a score."""
         return {"score": 1.0}
@@ -294,7 +299,7 @@ def test_tools_list_after_params_version_initialize_keeps_output_schema():
 
     assert response.status_code == 200
     tools = response.json()["result"]["tools"]
-    assert tools[0]["outputSchema"] == {"type": "object", "properties": {"score": {"type": "number"}}}
+    assert tools[0]["outputSchema"] == _Score.model_json_schema(mode="serialization")
 
 
 @pytest.mark.integration
