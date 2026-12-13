@@ -26,7 +26,7 @@ from fastapi_mcp_router import (
     TaskStoreHarness,
 )
 from fastapi_mcp_router.exceptions import TaskExistsError
-from fastapi_mcp_router.store_contract import check_cap_counts_only_non_terminal_per_owner
+from fastapi_mcp_router.testing import check_cap_counts_only_non_terminal_per_owner
 from tests.store_doubles import (
     EarlyWaitSessionStore,
     JsonRoundTripTaskStore,

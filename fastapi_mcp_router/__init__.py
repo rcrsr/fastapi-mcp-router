@@ -31,18 +31,20 @@ from fastapi_mcp_router.session_store import (
     SessionStore,
     SubscriptionResult,
 )
-from fastapi_mcp_router.stateless import tool_call_request
-from fastapi_mcp_router.store_contract import (
+from fastapi_mcp_router.tasks import TASKS_EXTENSION, InMemoryTaskStore, TaskConfig, TaskRecord, TaskStatus, TaskStore
+from fastapi_mcp_router.testing import (
     SESSION_STORE_CHECKS,
     TASK_STORE_CHECKS,
     SessionStoreHarness,
     TaskStoreHarness,
+    ToolCallRequest,
+    tool_call_request,
 )
-from fastapi_mcp_router.tasks import TASKS_EXTENSION, InMemoryTaskStore, TaskConfig, TaskRecord, TaskStatus, TaskStore
 from fastapi_mcp_router.types import (
     AudioContent,
     AuthValidator,
     EmbeddedResource,
+    EmbeddedResourceContents,
     EventSubscriber,
     Icon,
     ImageContent,
@@ -53,6 +55,9 @@ from fastapi_mcp_router.types import (
     ServerIcon,
     ServerInfo,
     SessionCallbacks,
+    SessionCreator,
+    SessionDeleter,
+    SessionGetter,
     StatelessConfig,
     TelemetryConfig,
     TextContent,
@@ -68,6 +73,7 @@ __all__ = [
     "AudioContent",
     "AuthValidator",
     "EmbeddedResource",
+    "EmbeddedResourceContents",
     "EventSubscriber",
     "FileResourceProvider",
     "Icon",
@@ -93,6 +99,9 @@ __all__ = [
     "ServerInfo",
     "Session",
     "SessionCallbacks",
+    "SessionCreator",
+    "SessionDeleter",
+    "SessionGetter",
     "SessionStore",
     "SessionStoreHarness",
     "StatelessConfig",
@@ -106,6 +115,7 @@ __all__ = [
     "TelemetryConfig",
     "TextContent",
     "ToolAnnotations",
+    "ToolCallRequest",
     "ToolContext",
     "ToolError",
     "ToolFilter",

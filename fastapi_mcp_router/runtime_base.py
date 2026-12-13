@@ -528,7 +528,7 @@ class _RuntimeBase:
                 tasks extension is not enabled.
         """
         tasks_enabled = TASKS_EXTENSION in self.extensions_snapshot
-        for tool in self.registry.get_raw_tools():
+        for tool in self.registry._get_raw_tools():
             problem = _task_support_extension_problem(tool.name, tool.task_support, tasks_enabled)
             if problem is not None:
                 raise ValueError(problem)
@@ -658,7 +658,7 @@ class _RuntimeBase:
             raise ValueError("granted_scopes must be callable")
         if inspect.iscoroutinefunction(granted_scopes) or inspect.iscoroutinefunction(type(granted_scopes).__call__):
             raise ValueError("granted_scopes must be a synchronous callable, not an async def")
-        for tool in self.registry.get_raw_tools():
+        for tool in self.registry._get_raw_tools():
             problem = _tool_scopes_problem(tool.name, tool.scopes, granted_scopes is not None)
             if problem is not None:
                 raise ValueError(problem)
@@ -716,7 +716,7 @@ class _RuntimeBase:
             "tools": True,
             "logging": True,
             "resources": self.resource_registry is not None and self.resource_registry.has_resources(),
-            "prompts": self.prompt_registry is not None and self.prompt_registry.has_prompts(),
+            "prompts": self.prompt_registry is not None and self.prompt_registry._has_prompts(),
             "completions": self.completion_handler is not None,
         }
         return {cap: methods for cap, methods in _STATELESS_FEATURE_METHODS.items() if offered[cap]}

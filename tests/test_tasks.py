@@ -1186,13 +1186,13 @@ async def test_unexpected_exception_after_escalation_is_logged_and_fails_with_in
     gate.set()
     registry = _escalating_registry(gate)
 
-    original = registry.call_tool
+    original = registry._call_tool
 
     async def boom(*args: Any, **kwargs: Any) -> dict[str, object]:
         await original(*args, **kwargs)
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(registry, "call_tool", boom)
+    monkeypatch.setattr(registry, "_call_tool", boom)
     with caplog.at_level("ERROR", logger="fastapi_mcp_router.router"):
         async with _tool_client(registry, {_TASKS_KEY: {}}) as client:
             created = (await _call(client, "work")).json()["result"]
@@ -1919,8 +1919,8 @@ def test_mcprouter_tool_task_support_without_tasks_extension_raises_value_error(
         async def work(ctx: ToolContext) -> str:
             return "done"
 
-    assert mcp._tool_registry.get_tool("slow_work") is None
-    assert mcp._tool_registry.get_tool("work") is None
+    assert mcp._tool_registry._get_tool("slow_work") is None
+    assert mcp._tool_registry._get_tool("work") is None
 
 
 @pytest.mark.unit
@@ -1932,7 +1932,7 @@ def test_mcprouter_tool_task_support_with_tasks_extension_registers(task_support
     async def work(ctx: ToolContext) -> str:
         return "done"
 
-    assert mcp._tool_registry.get_tool("work") is not None
+    assert mcp._tool_registry._get_tool("work") is not None
 
 
 @pytest.mark.unit

@@ -1,6 +1,6 @@
 """Unit tests for AsyncGenerator[dict] support in MCPToolRegistry.
 
-Covers AC-11, AC-91, EC-9, EC-10 from the Phase 2 specification.
+Covers generator tool registration, execution, and error handling.
 """
 
 import logging
@@ -13,12 +13,12 @@ from fastapi.testclient import TestClient
 
 from fastapi_mcp_router import MCPToolRegistry, ToolError, create_mcp_router
 
-# AC-11: AsyncGenerator[dict] accepted as tool return type
+# AsyncGenerator[dict] accepted as tool return type
 
 
 @pytest.mark.unit
 def test_register_async_generator_tool_sets_is_generator_true():
-    """Registering an AsyncGenerator[dict] tool sets is_generator=True (AC-11)."""
+    """Registering an AsyncGenerator[dict] tool sets is_generator=True."""
     registry = MCPToolRegistry()
 
     @registry.tool()
@@ -45,12 +45,12 @@ def test_register_typing_async_generator_tool_sets_is_generator_true():
     assert tool_def.is_generator is True
 
 
-# AC-14: dict-returning tools are completely unaffected
+# dict-returning tools are completely unaffected
 
 
 @pytest.mark.unit
 def test_register_dict_tool_is_generator_false():
-    """dict-returning tool has is_generator=False (AC-14)."""
+    """dict-returning tool has is_generator=False."""
     registry = MCPToolRegistry()
 
     @registry.tool()
@@ -61,13 +61,13 @@ def test_register_dict_tool_is_generator_false():
     assert tool_def.is_generator is False
 
 
-# AC-91: Empty generator returns empty list
+# Empty generator returns empty list
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_call_empty_generator_returns_empty_list():
-    """Empty AsyncGenerator yields empty content list (AC-91)."""
+    """Empty AsyncGenerator yields empty content list."""
     registry = MCPToolRegistry()
 
     @registry.tool()
@@ -76,7 +76,7 @@ async def test_call_empty_generator_returns_empty_list():
         return
         yield  # pragma: no cover
 
-    result = await registry.call_tool("empty_gen", {})
+    result = await registry._call_tool("empty_gen", {})
     assert result == []
 
 
@@ -95,17 +95,17 @@ async def test_call_generator_tool_collects_all_yields():
         for i in range(count):
             yield {"index": i}
 
-    result = await registry.call_tool("multi_gen", {"count": 3})
+    result = await registry._call_tool("multi_gen", {"count": 3})
     assert result == [{"index": 0}, {"index": 1}, {"index": 2}]
 
 
-# EC-9: Generator yields non-dict -> ToolError
+# Generator yields non-dict -> ToolError
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_call_generator_non_dict_yield_raises_tool_error():
-    """Generator that yields a non-dict raises ToolError (EC-9)."""
+    """Generator that yields a non-dict raises ToolError."""
     registry = MCPToolRegistry()
 
     @registry.tool()
@@ -114,19 +114,19 @@ async def test_call_generator_non_dict_yield_raises_tool_error():
         yield "not a dict"  # type: ignore[misc]
 
     with pytest.raises(ToolError) as exc_info:
-        await registry.call_tool("bad_yield", {})
+        await registry._call_tool("bad_yield", {})
 
     assert "non-dict" in exc_info.value.message
     assert "str" in exc_info.value.message
 
 
-# EC-10: Generator raises exception -> ToolError
+# Generator raises exception -> ToolError
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_call_generator_exception_raises_tool_error(caplog):
-    """Generator that raises mid-iteration produces ToolError (EC-10)."""
+    """Generator that raises mid-iteration produces ToolError."""
     registry = MCPToolRegistry()
 
     @registry.tool()
@@ -139,7 +139,7 @@ async def test_call_generator_exception_raises_tool_error(caplog):
         caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.registry"),
         pytest.raises(ToolError) as exc_info,
     ):
-        await registry.call_tool("exploding_gen", {})
+        await registry._call_tool("exploding_gen", {})
 
     assert exc_info.value.message == "Generator raised an exception"
     assert "mid-stream failure" not in exc_info.value.message
@@ -153,7 +153,7 @@ async def test_call_generator_exception_raises_tool_error(caplog):
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_call_generator_immediate_exception_raises_tool_error(caplog):
-    """Generator that raises before any yield produces ToolError (EC-10)."""
+    """Generator that raises before any yield produces ToolError."""
     registry = MCPToolRegistry()
 
     @registry.tool()
@@ -166,7 +166,7 @@ async def test_call_generator_immediate_exception_raises_tool_error(caplog):
         caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.registry"),
         pytest.raises(ToolError) as exc_info,
     ):
-        await registry.call_tool("fail_immediately", {})
+        await registry._call_tool("fail_immediately", {})
 
     assert exc_info.value.message == "Generator raised an exception"
     assert "startup error" not in exc_info.value.message

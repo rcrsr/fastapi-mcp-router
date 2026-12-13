@@ -205,6 +205,13 @@ def test_handle_initialize_rejects_server_icon_with_disallowed_scheme() -> None:
 
 
 @pytest.mark.unit
+def test_server_info_icon_with_unknown_key_is_rejected() -> None:
+    server_info = cast("ServerInfo", {"name": "s", "icons": [{"src": "https://example.com/icon.png", "vendor:x": 1}]})
+    with pytest.raises(MCPError, match="Invalid server_info icon"):
+        handle_initialize({}, "2025-06-18", server_info)
+
+
+@pytest.mark.unit
 def test_handle_initialize_rejects_server_icon_with_javascript_uri() -> None:
     server_info: ServerInfo = {
         "name": "my-server",
@@ -237,16 +244,17 @@ def test_create_mcp_router_rejects_invalid_server_info_icon_at_construction() ->
 
 
 @pytest.mark.unit
-def test_embedded_resource_in_public_all_but_contents_is_not() -> None:
+def test_embedded_resource_and_contents_are_in_public_all() -> None:
     import fastapi_mcp_router
 
     assert "EmbeddedResource" in fastapi_mcp_router.__all__
-    assert "EmbeddedResourceContents" not in fastapi_mcp_router.__all__
+    assert "EmbeddedResourceContents" in fastapi_mcp_router.__all__
 
 
 @pytest.mark.unit
 def test_documented_session_and_template_types_are_in_public_all() -> None:
-    for name in ("RedisSessionStore", "Session", "McpSessionData", "ResourceTemplate"):
+    names = ("RedisSessionStore", "Session", "McpSessionData", "ResourceTemplate")
+    for name in (*names, "SessionGetter", "SessionCreator", "SessionDeleter"):
         assert name in fastapi_mcp_router.__all__
         assert hasattr(fastapi_mcp_router, name)
 

@@ -53,7 +53,7 @@ from typing import Annotated
 from fastapi import Depends, FastAPI
 from pydantic import Field
 
-from fastapi_mcp_router import MCPRouter, ToolError
+from fastapi_mcp_router import MCPRouter, ToolAnnotations, ToolError
 
 app = FastAPI()
 mcp = MCPRouter()
@@ -67,7 +67,7 @@ async def list_orders(customer_id: str, db=Depends(get_db)) -> list[dict]:
 
 # New tool: one task, same service layer, same dependency.
 @mcp.tool(
-    annotations={"readOnlyHint": True},
+    annotations=ToolAnnotations(readOnlyHint=True),
 )
 async def customer_summary(
     email: Annotated[str, Field(description="The customer's email address, for example ana@example.com.")],

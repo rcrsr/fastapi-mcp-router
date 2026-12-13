@@ -57,6 +57,22 @@ def test_document_every_public_export_in_reference() -> None:
     assert missing == []
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "name",
+    [
+        "ToolDefinition",
+        "PromptDefinition",
+        "PromptArgument",
+        "decode_cursor",
+    ],
+)
+def test_omit_unexported_types_from_reference(name: str) -> None:
+    reference = (ROOT / "docs" / "reference.md").read_text(encoding="utf-8")
+    assert name not in fastapi_mcp_router.__all__
+    assert name not in reference
+
+
 def _python_blocks(page: Path) -> list[str]:
     return re.findall(r"^```python\n(.*?)^```", page.read_text(encoding="utf-8"), flags=re.DOTALL | re.MULTILINE)
 

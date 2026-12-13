@@ -349,7 +349,7 @@ class _MethodsRuntime(_TasksRuntime):
             TypeError: When the scope reader returns a str, bytes, or a non-str item.
         """
         tool_name = params.get("name")
-        tool = self.registry.get_tool(tool_name) if isinstance(tool_name, str) else None
+        tool = self.registry._get_tool(tool_name) if isinstance(tool_name, str) else None
         if tool is None or not tool.scopes or tool.name in (excluded or ()):
             return None
         if self.granted_scopes is None:
@@ -432,7 +432,7 @@ class _MethodsRuntime(_TasksRuntime):
                     if call.excluded_tools is not None
                     else await self._excluded_by_filter(call.request)
                 )
-                called_tool = self.registry.get_tool(tool_name) if isinstance(tool_name, str) else None
+                called_tool = self.registry._get_tool(tool_name) if isinstance(tool_name, str) else None
                 if called_tool is not None and tool_name not in (excluded or ()):
                     self._warn_task_support_mismatch(called_tool.name, called_tool.task_support)
                 if call.protocol_version in _STATELESS_PROTOCOL_VERSIONS:
@@ -492,7 +492,7 @@ class _MethodsRuntime(_TasksRuntime):
         try:
             # Only a registered tool name reaches the span; a client-supplied name is unbounded.
             span_name = "unknown"
-            if isinstance(tool_name, str) and len(tool_name) <= 128 and self.registry.get_tool(tool_name) is not None:
+            if isinstance(tool_name, str) and len(tool_name) <= 128 and self.registry._get_tool(tool_name) is not None:
                 span_name = tool_name
             span_cm = self._tracer.start_as_current_span(f"mcp tools/call {span_name}")
             span = span_cm.__enter__()
@@ -752,7 +752,7 @@ class _MethodsRuntime(_TasksRuntime):
         Raises:
             MCPError: -32601 Method not found.
         """
-        if self.prompt_registry is None or not self.prompt_registry.has_prompts():
+        if self.prompt_registry is None or not self.prompt_registry._has_prompts():
             raise MCPError(-32601, f"Method not found: {method}")
         return self.prompt_registry
 
@@ -799,8 +799,8 @@ class _MethodsRuntime(_TasksRuntime):
         """Answer prompts/list with one page of prompts."""
         logger.info("Handling prompts/list request")
         registry = self._require_prompts(call.method)
-        page_raw, next_cursor = _paginate_or_raise(registry.get_raw_prompts(), _cursor_param(call.params))
-        result: dict[str, object] = {"prompts": [registry.shape_prompt(p, call.protocol_version) for p in page_raw]}
+        page_raw, next_cursor = _paginate_or_raise(registry._get_raw_prompts(), _cursor_param(call.params))
+        result: dict[str, object] = {"prompts": [registry._shape_prompt(p, call.protocol_version) for p in page_raw]}
         if next_cursor is not None:
             result["nextCursor"] = next_cursor
         return result
@@ -816,7 +816,7 @@ class _MethodsRuntime(_TasksRuntime):
 
             async def _get_prompt(context: ToolContext, _progress: object | None) -> dict[str, object]:
                 return {
-                    "messages": await registry.get_prompt(
+                    "messages": await registry._get_prompt(
                         str(prompt_name),
                         prompt_args,
                         context=context,
@@ -827,7 +827,7 @@ class _MethodsRuntime(_TasksRuntime):
 
             return await self._run_with_input_requests("prompts/get", call.params, call.caller, None, _get_prompt)
         return {
-            "messages": await registry.get_prompt(
+            "messages": await registry._get_prompt(
                 str(prompt_name), prompt_args, request=call.request, background_tasks=call.background_tasks
             )
         }

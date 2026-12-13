@@ -66,13 +66,13 @@ def _rpc(method: str, params: dict | None = None, rpc_id: int = 1) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# AC-22: @resource() decorator registers handler with URI template
+# @resource() decorator registers handler with URI template
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 def test_resource_decorator_registers_handler() -> None:
-    """AC-22: @resource() decorator registers handler; has_resources() returns True."""
+    """@resource() decorator registers handler; has_resources() returns True."""
     registry = ResourceRegistry()
 
     @registry.resource("file://{path}", name="MyFile", description="A file")
@@ -85,7 +85,7 @@ def test_resource_decorator_registers_handler() -> None:
 
 @pytest.mark.unit
 def test_resource_decorator_preserves_function() -> None:
-    """AC-22: @resource() decorator returns the original function unchanged."""
+    """@resource() decorator returns the original function unchanged."""
     registry = ResourceRegistry()
 
     async def get_doc(slug: str) -> str:
@@ -98,7 +98,7 @@ def test_resource_decorator_preserves_function() -> None:
 
 @pytest.mark.unit
 def test_resource_decorator_sync_handler_raises_type_error() -> None:
-    """AC-22: Registering a sync function raises TypeError."""
+    """Registering a sync function raises TypeError."""
     registry = ResourceRegistry()
 
     with pytest.raises(TypeError):
@@ -110,20 +110,20 @@ def test_resource_decorator_sync_handler_raises_type_error() -> None:
 
 @pytest.mark.unit
 def test_empty_registry_has_no_resources() -> None:
-    """AC-22/AC-26: Empty ResourceRegistry reports has_resources() == False."""
+    """Empty ResourceRegistry reports has_resources() == False."""
     registry = ResourceRegistry()
     assert not registry.has_resources()
 
 
 # ---------------------------------------------------------------------------
-# AC-23: resources/list returns correct structure via HTTP
+# resources/list returns correct structure via HTTP
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_resources_list_returns_correct_structure() -> None:
-    """AC-23: resources/list returns uri, name, description, mimeType per resource."""
+    """resources/list returns uri, name, description, mimeType per resource."""
     registry = ResourceRegistry()
 
     @registry.resource(
@@ -181,14 +181,14 @@ async def test_resources_list_omits_mime_type_when_unset() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-24: resources/read matches URI and returns contents
+# resources/read matches URI and returns contents
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_resources_read_returns_text_content() -> None:
-    """AC-24: resources/read matches URI template and returns contents[0].text."""
+    """resources/read matches URI template and returns contents[0].text."""
     registry = ResourceRegistry()
 
     @registry.resource("data://{key}", name="Data", description="Data by key")
@@ -214,14 +214,14 @@ async def test_resources_read_returns_text_content() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-25: initialize includes resources capability when resources are registered
+# initialize includes resources capability when resources are registered
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_initialize_includes_resources_capability_when_registered() -> None:
-    """AC-25: initialize response includes capabilities.resources when registry has resources."""
+    """initialize response includes capabilities.resources when registry has resources."""
     registry = ResourceRegistry()
 
     @registry.resource("cfg://{key}", name="Config", description="Config entry")
@@ -252,14 +252,14 @@ async def test_initialize_includes_resources_capability_when_registered() -> Non
 
 
 # ---------------------------------------------------------------------------
-# AC-26: No resources -> no resources capability; resource methods return -32601
+# No resources -> no resources capability; resource methods return -32601
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_initialize_omits_resources_capability_when_no_registry() -> None:
-    """AC-26: initialize response omits capabilities.resources when no resource_registry is provided."""
+    """initialize response omits capabilities.resources when no resource_registry is provided."""
     app = _make_app_without_resource_registry()
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -285,7 +285,7 @@ async def test_initialize_omits_resources_capability_when_no_registry() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_initialize_omits_resources_capability_when_empty_registry() -> None:
-    """AC-26: initialize response omits capabilities.resources when registry has no resources."""
+    """initialize response omits capabilities.resources when registry has no resources."""
     empty_registry = ResourceRegistry()
     app = _make_app_with_resource_registry(empty_registry)
     transport = httpx2.ASGITransport(app=app)
@@ -312,7 +312,7 @@ async def test_initialize_omits_resources_capability_when_empty_registry() -> No
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_resources_list_returns_32601_when_no_registry() -> None:
-    """AC-26: resources/list returns error code -32601 when no resource_registry is configured."""
+    """resources/list returns error code -32601 when no resource_registry is configured."""
     app = _make_app_without_resource_registry()
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -326,7 +326,7 @@ async def test_resources_list_returns_32601_when_no_registry() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_resources_read_returns_32601_when_no_registry() -> None:
-    """AC-26: resources/read returns error code -32601 when no resource_registry is configured."""
+    """resources/read returns error code -32601 when no resource_registry is configured."""
     app = _make_app_without_resource_registry()
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -342,13 +342,13 @@ async def test_resources_read_returns_32601_when_no_registry() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-27: ResourceProvider interface has exactly 4 abstract methods; watch is optional
+# ResourceProvider interface has exactly 4 abstract methods; watch is optional
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 def test_resource_provider_has_four_abstract_methods() -> None:
-    """AC-27: ResourceProvider ABC defines exactly 4 abstract methods; watch is optional."""
+    """ResourceProvider ABC defines exactly 4 abstract methods; watch is optional."""
     required_abstract = {"list_resources", "read_resource", "subscribe", "unsubscribe"}
     for method_name in required_abstract:
         assert hasattr(ResourceProvider, method_name), f"ResourceProvider missing method: {method_name}"
@@ -361,7 +361,7 @@ def test_resource_provider_has_four_abstract_methods() -> None:
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_resource_provider_watch_default_is_empty_async_generator() -> None:
-    """AC-27: ResourceProvider.watch() default implementation yields nothing."""
+    """ResourceProvider.watch() default implementation yields nothing."""
 
     class MinimalProvider(ResourceProvider):
         async def list_resources(self) -> list:
@@ -382,7 +382,7 @@ async def test_resource_provider_watch_default_is_empty_async_generator() -> Non
 
 
 # ---------------------------------------------------------------------------
-# AC-28: FileResourceProvider sandboxed access and extension whitelist
+# FileResourceProvider sandboxed access and extension whitelist
 # ---------------------------------------------------------------------------
 
 
@@ -1039,14 +1039,14 @@ async def test_list_resources_round_trips_over_http(tmp_path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-81: Path traversal -> MCPError -32602
+# Path traversal -> MCPError -32602
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_file_resource_provider_rejects_path_traversal(tmp_path) -> None:
-    """AC-81: FileResourceProvider rejects URIs containing path traversal sequences."""
+    """FileResourceProvider rejects URIs containing path traversal sequences."""
     provider = FileResourceProvider(root_path=tmp_path)
 
     with pytest.raises(MCPError) as exc_info:
@@ -1056,7 +1056,7 @@ async def test_file_resource_provider_rejects_path_traversal(tmp_path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-82 / AC-93 / AC-94: File size boundary tests
+# File size boundary tests
 # ---------------------------------------------------------------------------
 
 _10_MB = 10 * 1024 * 1024  # 10485760 bytes
@@ -1065,7 +1065,7 @@ _10_MB = 10 * 1024 * 1024  # 10485760 bytes
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_file_resource_provider_accepts_file_at_exactly_10mb(tmp_path) -> None:
-    """AC-93: FileResourceProvider succeeds for a file at exactly 10 MB."""
+    """FileResourceProvider succeeds for a file at exactly 10 MB."""
     exact_file = tmp_path / "exact.txt"
     exact_file.write_bytes(b"x" * _10_MB)
 
@@ -1078,7 +1078,7 @@ async def test_file_resource_provider_accepts_file_at_exactly_10mb(tmp_path) -> 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_file_resource_provider_rejects_file_at_10mb_plus_one(tmp_path) -> None:
-    """AC-94: FileResourceProvider raises MCPError -32602 for files at 10 MB + 1 byte."""
+    """FileResourceProvider raises MCPError -32602 for files at 10 MB + 1 byte."""
     over_file = tmp_path / "over.txt"
     over_file.write_bytes(b"x" * (_10_MB + 1))
 
@@ -1091,14 +1091,14 @@ async def test_file_resource_provider_rejects_file_at_10mb_plus_one(tmp_path) ->
 
 
 # ---------------------------------------------------------------------------
-# EC-1: URI matches nothing -> MCPError -32602 (unit via registry)
+# URI matches nothing -> MCPError -32602 (unit via registry)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_read_resource_unmatched_uri_raises_32602() -> None:
-    """EC-1: registry.read_resource() raises MCPError -32602 when no handler matches."""
+    """registry.read_resource() raises MCPError -32602 when no handler matches."""
     registry = ResourceRegistry()
 
     @registry.resource("known://{id}", name="Known", description="Known resource")
@@ -1113,14 +1113,14 @@ async def test_read_resource_unmatched_uri_raises_32602() -> None:
 
 
 # ---------------------------------------------------------------------------
-# EC-2: Handler raises -> MCPError -32603
+# Handler raises -> MCPError -32603
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_read_resource_handler_exception_raises_32603() -> None:
-    """EC-2: When the handler raises an unexpected exception, registry raises MCPError -32603."""
+    """When the handler raises an unexpected exception, registry raises MCPError -32603."""
     registry = ResourceRegistry()
 
     @registry.resource("fail://{id}", name="Fail", description="Always fails")
@@ -1135,14 +1135,14 @@ async def test_read_resource_handler_exception_raises_32603() -> None:
 
 
 # ---------------------------------------------------------------------------
-# EC-3: Handler returns unsupported type -> MCPError -32603
+# Handler returns unsupported type -> MCPError -32603
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_read_resource_unsupported_return_type_raises_32603() -> None:
-    """EC-3: Handler returning an unsupported type causes registry to raise MCPError -32603."""
+    """Handler returning an unsupported type causes registry to raise MCPError -32603."""
     registry = ResourceRegistry()
 
     @registry.resource("bad://{id}", name="Bad", description="Returns int")
@@ -1157,14 +1157,14 @@ async def test_read_resource_unsupported_return_type_raises_32603() -> None:
 
 
 # ---------------------------------------------------------------------------
-# EC-4: No resources registered -> MCPError -32601
+# No resources registered -> MCPError -32601
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_list_resources_raises_32601_when_empty() -> None:
-    """EC-4: Calling list_resources() on an empty ResourceRegistry raises MCPError -32601."""
+    """Calling list_resources() on an empty ResourceRegistry raises MCPError -32601."""
     registry = ResourceRegistry()
 
     with pytest.raises(MCPError) as exc_info:
@@ -1174,14 +1174,14 @@ async def test_list_resources_raises_32601_when_empty() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-5: Resource handler with Depends() -> dependency injected, schema excludes param
+# Resource handler with Depends() -> dependency injected, schema excludes param
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_resource_depends_dependency_is_injected() -> None:
-    """AC-5: Depends() param is resolved and injected into the handler at call time."""
+    """Depends() param is resolved and injected into the handler at call time."""
     registry = ResourceRegistry()
 
     def get_db() -> str:
@@ -1201,7 +1201,7 @@ async def test_resource_depends_dependency_is_injected() -> None:
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_resource_depends_async_dependency_is_injected() -> None:
-    """AC-5: Async Depends() is awaited and injected into the handler."""
+    """Async Depends() is awaited and injected into the handler."""
     registry = ResourceRegistry()
 
     async def get_service() -> str:
@@ -1221,7 +1221,7 @@ async def test_resource_depends_async_dependency_is_injected() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_resource_depends_injected_via_http_endpoint() -> None:
-    """AC-5: Depends() dependency is resolved when resource is read through the HTTP endpoint."""
+    """Depends() dependency is resolved when resource is read through the HTTP endpoint."""
     registry = ResourceRegistry()
 
     def get_tenant() -> str:
@@ -1377,13 +1377,13 @@ async def test_resource_depends_value_overwrites_uri_variable(form: str) -> None
 
 
 # ---------------------------------------------------------------------------
-# AC-6: Resource handler without Depends() -> existing behavior unchanged
+# Resource handler without Depends() -> existing behavior unchanged
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 def test_resource_without_depends_list_resources_unchanged() -> None:
-    """AC-6: list_resources() returns correct metadata for handlers without Depends()."""
+    """list_resources() returns correct metadata for handlers without Depends()."""
     registry = ResourceRegistry()
 
     @registry.resource("doc://{id}", name="Doc", description="A document", mime_type="text/markdown")
@@ -1400,7 +1400,7 @@ def test_resource_without_depends_list_resources_unchanged() -> None:
 
 
 # ---------------------------------------------------------------------------
-# EC-3: Dependency raises exception -> error propagates to JSON-RPC response
+# Dependency raises exception -> error propagates to JSON-RPC response
 # ---------------------------------------------------------------------------
 
 
@@ -1533,7 +1533,7 @@ async def test_read_resource_header_dependency_reads_request_header() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_resource_depends_exception_returns_error_via_http() -> None:
-    """EC-3: Dependency exception during resources/read returns JSON-RPC error -32603."""
+    """Dependency exception during resources/read returns JSON-RPC error -32603."""
     registry = ResourceRegistry()
 
     def broken_dep() -> str:
@@ -1679,7 +1679,7 @@ def _register_resource_with_icon(registry: ResourceRegistry) -> None:
         "icon://{id}",
         name="IconResource",
         description="A resource with an icon",
-        icons=[{"src": "https://example.com/icon.png"}],
+        icons=[Icon(src="https://example.com/icon.png")],
     )
     async def get_icon_resource(id: str) -> str:
         """Return content for an icon-bearing resource."""
@@ -1689,7 +1689,7 @@ def _register_resource_with_icon(registry: ResourceRegistry) -> None:
         "icon://static",
         name="StaticIconResource",
         description="A static resource with an icon",
-        icons=[{"src": "https://example.com/icon.png"}],
+        icons=[Icon(src="https://example.com/icon.png")],
     )
     async def get_static_icon_resource() -> str:
         """Return content for a static icon-bearing resource."""
@@ -1838,11 +1838,24 @@ def test_resource_icon_with_disallowed_scheme_rejected_at_registration() -> None
         @registry.resource(
             "bad-icon://{id}",
             name="BadIconResource",
-            icons=[{"src": "http://example.com/icon.png"}],
+            icons=[Icon(src="http://example.com/icon.png")],
         )
         async def get_bad_icon_resource(id: str) -> str:
             """Resource with a disallowed icon scheme."""
             return f"content:{id}"
+
+
+@pytest.mark.unit
+def test_resource_rejects_dict_icons() -> None:
+    """A dict icons entry raises ValueError naming Icon."""
+    registry = ResourceRegistry()
+
+    with pytest.raises(ValueError, match="Icon"):
+
+        @registry.resource("dict-icon://{id}", icons=[{"src": "https://example.com/icon.png"}])  # ty: ignore[invalid-argument-type]
+        async def get_dict_icon_resource(id: str) -> str:
+            """Resource with a dict icon."""
+            return id
 
 
 @pytest.mark.unit

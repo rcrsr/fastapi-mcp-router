@@ -8,7 +8,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from fastapi_mcp_router import MCPToolRegistry, create_mcp_router
+from fastapi_mcp_router import MCPToolRegistry, ToolAnnotations, create_mcp_router
 
 
 @pytest.fixture(name="registry")
@@ -21,12 +21,12 @@ def registry_fixture() -> MCPToolRegistry:
         """Simple tool without annotations."""
         return value.upper()
 
-    @registry.tool(annotations={"readOnlyHint": True})
+    @registry.tool(annotations=ToolAnnotations(readOnlyHint=True))
     async def readonly_tool(id: str) -> dict[str, str]:
         """Tool with readOnlyHint annotation."""
         return {"id": id, "name": "Example"}
 
-    @registry.tool(annotations={"readOnlyHint": False, "custom": "value"})
+    @registry.tool(annotations=ToolAnnotations(readOnlyHint=False, title="Writer"))
     async def write_tool(data: dict[str, str]) -> dict[str, str]:
         """Tool with multiple annotations."""
         return data
@@ -68,7 +68,7 @@ def test_tools_list_emits_annotations_only_when_set(client: TestClient):
     tools = {tool["name"]: tool for tool in response.json()["result"]["tools"]}
     assert "annotations" not in tools["simple_tool"]
     assert tools["readonly_tool"]["annotations"] == {"readOnlyHint": True}
-    assert tools["write_tool"]["annotations"] == {"readOnlyHint": False, "custom": "value"}
+    assert tools["write_tool"]["annotations"] == {"readOnlyHint": False, "title": "Writer"}
 
 
 @pytest.mark.integration
@@ -104,22 +104,13 @@ def test_annotations_do_not_affect_tool_execution(client: TestClient):
 
 
 @pytest.mark.integration
-def test_tool_annotations_model_dump_used_as_annotations_argument():
-    """Integration: a ToolAnnotations instance's model_dump feeds tool(annotations=...) over HTTP.
-
-    Exercises the intended usage path for the typed ToolAnnotations model: build one,
-    dump it to a dict, and confirm the resulting tools/list wire shape matches what raw
-    dict-based annotations already produce (see test_tools_list_emits_annotations_only_when_set).
-    registry.tool() also validates the dict against ToolAnnotations at registration
-    time (see test_tool_annotations_invalid_hint_type_rejected for the negative path).
-    """
-    from fastapi_mcp_router import ToolAnnotations
-
+def test_emit_typed_annotations_model_in_tools_list():
+    """A ToolAnnotations passed to tool(annotations=) appears in tools/list as its by-alias dump without nulls."""
     registry = MCPToolRegistry()
 
     hints = ToolAnnotations(readOnlyHint=True, title="Typed Tool")
 
-    @registry.tool(annotations=hints.model_dump(exclude_none=True))
+    @registry.tool(annotations=hints)
     async def typed_annotations_tool(value: str) -> str:
         """Tool annotated via the typed ToolAnnotations model."""
         return value
@@ -142,20 +133,31 @@ def test_tool_annotations_model_dump_used_as_annotations_argument():
 
 
 @pytest.mark.unit
-def test_tool_annotations_invalid_hint_type_rejected():
-    """A known ToolAnnotations field with the wrong type is rejected at registration.
-
-    registry.tool() validates annotations via ToolAnnotations.model_validate(),
-    so a known hint field (readOnlyHint) that isn't a bool raises a pydantic
-    ValidationError instead of silently reaching the wire.
-    """
+def test_reject_invalid_hint_type_at_model_construction():
+    """Validation happens when ToolAnnotations is built; the registry accepts only instances."""
     from pydantic import ValidationError
 
+    with pytest.raises(ValidationError):
+        ToolAnnotations.model_validate({"readOnlyHint": {"nested": "object"}})
+
+
+@pytest.mark.integration
+def test_tools_list_emits_annotations_dump_without_nulls():
+    """tools/list emits the annotations model dump with unset hints omitted, not null."""
     registry = MCPToolRegistry()
 
-    with pytest.raises(ValidationError):
+    @registry.tool(annotations=ToolAnnotations(destructiveHint=False, title="Dump"))
+    async def dump_tool(value: str) -> str:
+        """Tool with partial annotations."""
+        return value
 
-        @registry.tool(annotations={"readOnlyHint": {"nested": "object"}})
-        async def invalid_annotations_tool(value: str) -> str:
-            """Tool with an invalid annotation value."""
-            return value
+    app = FastAPI()
+    app.include_router(create_mcp_router(registry), prefix="/mcp")
+    response = TestClient(app).post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "method": "tools/list", "id": 1},
+        headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"},
+    )
+
+    tool = response.json()["result"]["tools"][0]
+    assert tool["annotations"] == {"destructiveHint": False, "title": "Dump"}

@@ -11,11 +11,11 @@ Reference for every public export of `fastapi_mcp_router`. These names are the p
 | Content blocks | [`TextContent`](#textcontent), [`ImageContent`](#imagecontent), [`AudioContent`](#audiocontent), [`ResourceLinkContent`](#resourcelinkcontent), [`EmbeddedResource`](#embeddedresource) |
 | Errors | [`MCPError`](#mcperror), [`ToolError`](#toolerror), [`TaskExistsError`](#taskexistserror) |
 | Session and task stores | [`SessionStore`](#sessionstore), [`InMemorySessionStore`](#inmemorysessionstore), [`RedisSessionStore`](#redissessionstore), [`Session`](#session), [`McpSessionData`](#mcpsessiondata), [`SubscriptionResult`](#subscriptionresult), [`TaskStore`](#taskstore), [`InMemoryTaskStore`](#inmemorytaskstore), [`RedisTaskStore`](#redistaskstore), [`TaskRecord`](#taskrecord), [`TaskStatus`](#taskstatus) |
-| Store contract checks | [`SessionStoreHarness`](#sessionstoreharness), [`SESSION_STORE_CHECKS`](#session_store_checks), [`TaskStoreHarness`](#taskstoreharness), [`TASK_STORE_CHECKS`](#task_store_checks) |
+| Store contract checks (module `fastapi_mcp_router.testing`) | [`SessionStoreHarness`](#sessionstoreharness), [`SESSION_STORE_CHECKS`](#session_store_checks), [`TaskStoreHarness`](#taskstoreharness), [`TASK_STORE_CHECKS`](#task_store_checks) |
 | Callback types | [`AuthValidator`](#authvalidator), [`ToolFilter`](#toolfilter), [`ScopeReader`](#scopereader), [`EventSubscriber`](#eventsubscriber) |
 | Session callbacks | [`SessionCallbacks`](#sessioncallbacks) |
 | Pagination helpers | [`encode_cursor()`](#encode_cursor), [`paginate()`](#paginate) |
-| Test helpers | [`tool_call_request()`](#tool_call_request) |
+| Test helpers (module `fastapi_mcp_router.testing`) | [`tool_call_request()`](#tool_call_request) |
 
 ## MCPRouter
 
@@ -103,10 +103,10 @@ MCPRouter.tool(
     name: str | None = None,
     description: str | None = None,
     input_schema: type[BaseModel] | None = None,
-    annotations: dict | None = None,
-    output_schema: dict | None = None,
+    annotations: ToolAnnotations | None = None,
+    output_schema: type[BaseModel] | None = None,
     title: str | None = None,
-    icons: list[dict] | None = None,
+    icons: list[Icon] | None = None,
     task_support: Literal["forbidden", "optional", "required"] = "forbidden",
     scopes: Sequence[str] | None = None,
 ) -> Callable
@@ -119,14 +119,14 @@ Decorator. Registers an async function as an MCP tool. Delegates to internal `MC
 | `name` | Function name | Tool identifier |
 | `description` | Docstring | Tool description |
 | `input_schema` | Auto-generated | `BaseModel` subclass describing the parameters; advertised as `model_json_schema()` and used to validate arguments. A `dict` raises `ValueError` (see [Explicit Schemas](tools.md#explicit-schemas)) |
-| `annotations` | `None` | MCP tool annotations (e.g., `{"readOnlyHint": True}`) |
-| `output_schema` | `None` | JSON Schema for the structured result; enables `structuredContent`. Neither `outputSchema` nor `structuredContent` is emitted on `2025-03-26` (including requests with no session and no version header); the tool still returns text |
+| `annotations` | `None` | A `ToolAnnotations` model (e.g., `ToolAnnotations(readOnlyHint=True)`); a `dict` raises `ValueError` at registration. See [ToolAnnotations](#toolannotations). |
+| `output_schema` | `None` | Pydantic model class (`RootModel` subclasses allowed) for the structured result; enables `structuredContent`. `outputSchema` is `model_json_schema(mode="serialization")`; each result is validated and a failure is `-32603`. A dict or non-model raises `ValueError`. Neither `outputSchema` nor `structuredContent` is emitted on `2025-03-26` (including requests with no session and no version header); the tool still returns text |
 | `title` | `None` | Human-readable tool title |
-| `icons` | `None` | List of icon dicts (`src`, `mimeType`, `sizes`, and optional `theme` of `"light"` or `"dark"`); see [Icon](#icon) |
+| `icons` | `None` | List of `Icon` models; a `dict` entry raises `ValueError` at registration. See [Icon](#icon). |
 | `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`; `"required"` only checks the client declaration and does not force `start_task()`. Provisional. See [Tasks extension](protocol.md#tasks-extension-iomodelcontextprotocoltasks) |
-| `scopes` | `None` | Sequence of scope tokens a caller must all hold to call the tool; duplicates are removed, first-seen order kept. Requires a router built with `granted_scopes`: registering a tool with scopes on a router without it raises `ValueError`. A direct `call_tool` never checks them, and they are not advertised in `tools/list`. A caller missing one gets HTTP 403 `insufficient_scope`; see [Tool Scopes](auth.md#tool-scopes) |
+| `scopes` | `None` | Sequence of scope tokens a caller must all hold to call the tool; duplicates are removed, first-seen order kept. Requires a router built with `granted_scopes`: registering a tool with scopes on a router without it raises `ValueError`. Scopes are enforced only by a router built with `granted_scopes`, and are not advertised in `tools/list`. A caller missing one gets HTTP 403 `insufficient_scope`; see [Tool Scopes](auth.md#tool-scopes) |
 
-**Raises:** `TypeError` if the function is not async, or the decorator is used without parentheses (`@mcp.tool` instead of `@mcp.tool()`). `ValueError` if the tool name is not 1-128 ASCII characters from `A-Z a-z 0-9 _ - .` (an explicit `name=""` included) or is already registered (the same function registered twice included). `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter, or `scopes` is a bare string, is empty, or holds a non-string or invalid RFC 6749 scope token. `ValueError` if `scopes` is given and the router has no `granted_scopes`. `ValueError` if `task_support` is not `"forbidden"` and `TASKS_EXTENSION` is not in the router's `extensions`.
+**Raises:** `TypeError` if the function is not async, or the decorator is used without parentheses (`@mcp.tool` instead of `@mcp.tool()`). `ValueError` if the tool name is not 1-128 ASCII characters from `A-Z a-z 0-9 _ - .` (an explicit `name=""` included) or is already registered (the same function registered twice included). `ValueError` if `input_schema` is a dict, an instance, a `RootModel` subclass or not a model class, its root schema is not an object, or the model and handler disagree. `ValueError` if `output_schema` is a dict, an instance or not a Pydantic model class, cannot produce a JSON schema, or the tool is an async generator and the model's root schema type is not array. `ValueError` if `annotations` is not a `ToolAnnotations` instance, or `icons` is not a list of `Icon` instances. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter, or `scopes` is a bare string, is empty, or holds a non-string or invalid RFC 6749 scope token. `ValueError` if `scopes` is given and the router has no `granted_scopes`. `ValueError` if `task_support` is not `"forbidden"` and `TASKS_EXTENSION` is not in the router's `extensions`.
 
 #### resource()
 
@@ -136,7 +136,7 @@ MCPRouter.resource(
     name: str | None = None,
     description: str | None = None,
     mime_type: str | None = None,
-    icons: list[dict] | None = None,
+    icons: list[Icon] | None = None,
 ) -> Callable
 ```
 
@@ -148,9 +148,9 @@ Decorator. Registers an async function as an MCP resource handler. URI supports 
 | `name` | Function name | Resource display name |
 | `description` | Docstring | Resource description |
 | `mime_type` | `None` | MIME type for the content |
-| `icons` | `None` | List of icon descriptor dicts, forwarded to `ResourceRegistry.resource()` (see [ResourceRegistry](#resourceregistry) below) |
+| `icons` | `None` | List of `Icon` models, forwarded to `ResourceRegistry.resource()` (see [ResourceRegistry](#resourceregistry) below) |
 
-**Raises:** `TypeError` if the function is not async, or the decorator is used without parentheses. `ValueError` if the URI contains anything other than simple `{name}` placeholders, has more than one placeholder in a path segment, or is already registered; if a placeholder names a parameter that is not regular or keyword-only (positional-only, `*args`, or `**kwargs` itself), even when the handler has `**kwargs`; if a placeholder names no parameter and the handler has no `**kwargs`; or if a required parameter is neither a placeholder nor a `Depends()` parameter.
+**Raises:** `TypeError` if the function is not async, or the decorator is used without parentheses. `ValueError` if the URI contains anything other than simple `{name}` placeholders, has more than one placeholder in a path segment, or is already registered; if a placeholder names a parameter that is not regular or keyword-only (positional-only, `*args`, or `**kwargs` itself), even when the handler has `**kwargs`; if a placeholder names no parameter and the handler has no `**kwargs`; or if a required parameter is neither a placeholder nor a `Depends()` parameter. `ValueError` if `icons` is not a list of `Icon` instances (a `dict` entry included).
 
 #### prompt()
 
@@ -158,7 +158,7 @@ Decorator. Registers an async function as an MCP resource handler. URI supports 
 MCPRouter.prompt(
     name: str | None = None,
     description: str | None = None,
-    icons: list[dict] | None = None,
+    icons: list[Icon] | None = None,
 ) -> Callable
 ```
 
@@ -168,9 +168,9 @@ Decorator. Registers a sync or async function as an MCP prompt. Arguments are au
 |-----------|---------|-------------|
 | `name` | Function name | Prompt identifier |
 | `description` | Docstring | Prompt description |
-| `icons` | `None` | List of icon descriptor dicts, forwarded to `PromptRegistry.prompt()` (see [PromptRegistry](#promptregistry) below) |
+| `icons` | `None` | List of `Icon` models, forwarded to `PromptRegistry.prompt()` (see [PromptRegistry](#promptregistry) below) |
 
-**Raises:** `TypeError` if the decorator is used without parentheses. `ValueError` if a prompt with the same name is already registered.
+**Raises:** `TypeError` if the decorator is used without parentheses. `ValueError` if a prompt with the same name is already registered. `ValueError` if `icons` is not a list of `Icon` instances (a `dict` entry included).
 
 #### add_resource_provider()
 
@@ -511,10 +511,10 @@ MCPToolRegistry.tool(
     name: str | None = None,
     description: str | None = None,
     input_schema: type[BaseModel] | None = None,
-    annotations: dict | None = None,
-    output_schema: dict | None = None,
+    annotations: ToolAnnotations | None = None,
+    output_schema: type[BaseModel] | None = None,
     title: str | None = None,
-    icons: list[dict] | None = None,
+    icons: list[Icon] | None = None,
     task_support: Literal["forbidden", "optional", "required"] = "forbidden",
     scopes: Sequence[str] | None = None,
 ) -> Callable
@@ -527,14 +527,14 @@ Decorator. Registers an async function as an MCP tool.
 | `name` | Function name | Tool identifier |
 | `description` | Docstring | Tool description |
 | `input_schema` | Auto-generated | `BaseModel` subclass describing the parameters; advertised as `model_json_schema()` and used to validate arguments. A `dict` raises `ValueError` (see [Explicit Schemas](tools.md#explicit-schemas)) |
-| `annotations` | `None` | MCP annotations (dict, or a `ToolAnnotations` model dump) |
-| `output_schema` | `None` | JSON Schema for structured results, passed through unchanged (never generated from return annotations). `structuredContent` may be any JSON value only on `2026-07-28` and later; `2025-03-26` omits `outputSchema` and `structuredContent` entirely (including requests with no session and no version header; the tool still returns text), and other earlier versions require an object, so an `outputSchema` whose top-level `type` is not `object` is omitted from `tools/list` (a schema without `type` is kept) and a non-object structured result is returned as text content only |
+| `annotations` | `None` | A `ToolAnnotations` model. A `dict` raises `ValueError` at registration; an unknown key fails when the `ToolAnnotations` is constructed. Emitted in `tools/list` as the model dump with unset hints omitted |
+| `output_schema` | `None` | Pydantic model class for structured results (a `RootModel` subclass for a non-object result), never inferred from return annotations. `outputSchema` is `model_json_schema(mode="serialization")`, computed once at registration; each result is validated against the model and `structuredContent` is its by-alias JSON dump. A result that fails validation raises `MCPError` `-32603` "Tool result does not match its output schema" and nothing is sent. A dict, an instance, a model that cannot produce a JSON schema, or a generator tool whose model root is not an array raises `ValueError` at registration. A model instance of another class fails validation even when its fields match. `structuredContent` may be any JSON value only on `2026-07-28` and later; `2025-03-26` omits `outputSchema` and `structuredContent` entirely (including requests with no session and no version header; the tool still returns text), and other earlier versions require an object, so an `outputSchema` whose top-level `type` is not `object` is omitted from `tools/list` (a schema without `type` is kept) and a non-object structured result is returned as text content only |
 | `title` | `None` | Human-readable display label for the tool. Distinct from `name`; never defaults to it. Omitted from `tools/list` when not provided |
-| `icons` | `None` | List of icon descriptor dicts (see `Icon`). Each entry is validated via `Icon.model_validate()` at registration time, then stored and re-emitted verbatim. Only emitted in `tools/list` for clients negotiating a protocol version of `2025-11-25` or later |
+| `icons` | `None` | List of `Icon` models. A `dict` entry raises `ValueError` at registration; an unknown key fails when the `Icon` is constructed. Only emitted in `tools/list` for clients negotiating a protocol version of `2025-11-25` or later |
 | `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`; `"required"` only checks the client declaration and does not force `start_task()`. Provisional. See [Tasks extension](protocol.md#tasks-extension-iomodelcontextprotocoltasks) |
-| `scopes` | `None` | Sequence of scope tokens a caller must all hold to call the tool; duplicates are removed, first-seen order kept. Enforced only by a router built with `granted_scopes` (a direct `call_tool` never checks them), and not advertised in `tools/list`. A caller missing one gets HTTP 403 `insufficient_scope`; see [Tool Scopes](auth.md#tool-scopes) |
+| `scopes` | `None` | Sequence of scope tokens a caller must all hold to call the tool; duplicates are removed, first-seen order kept. Enforced only by a router built with `granted_scopes`, and not advertised in `tools/list`. A caller missing one gets HTTP 403 `insufficient_scope`; see [Tool Scopes](auth.md#tool-scopes) |
 
-**Raises:** `TypeError` if the function is not async, or the decorator is used without parentheses (`@mcp.tool` instead of `@mcp.tool()`). `ValueError` if the tool name is not 1-128 ASCII characters from `A-Z a-z 0-9 _ - .` (an explicit `name=""` included) or is already registered (the same function registered twice included). `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter, or `scopes` is a bare string, is empty, or holds a non-string or invalid RFC 6749 scope token.
+**Raises:** `TypeError` if the function is not async, or the decorator is used without parentheses (`@mcp.tool` instead of `@mcp.tool()`). `ValueError` if the tool name is not 1-128 ASCII characters from `A-Z a-z 0-9 _ - .` (an explicit `name=""` included) or is already registered (the same function registered twice included). `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter, or `scopes` is a bare string, is empty, or holds a non-string or invalid RFC 6749 scope token. `ValueError` if `input_schema` is a dict, an instance, a `RootModel` subclass or not a model class, its root schema is not an object, or the model and handler disagree. `ValueError` if `output_schema` is a dict, an instance or not a Pydantic model class, cannot produce a JSON schema, or the tool is an async generator and the model's root schema type is not array. `ValueError` if `annotations` is not a `ToolAnnotations` instance, or `icons` is not a list of `Icon` instances.
 
 **Warning:** when `task_support` is not `"forbidden"` and the tasks extension is not enabled, `create_mcp_router` raises `ValueError` at construction for tools already registered; for tools registered later it logs one warning per tool per router on the first `tools/call`.
 
@@ -543,7 +543,7 @@ Decorator. Registers an async function as an MCP tool.
 ```python
 @registry.tool(
     title="Weather Lookup",
-    icons=[{"src": "https://example.com/icon.png", "mimeType": "image/png", "sizes": ["48x48"]}],
+    icons=[Icon(src="https://example.com/icon.png", mimeType="image/png", sizes=["48x48"])],
 )
 async def get_weather(location: str) -> dict:
     """Get current weather for a location."""
@@ -561,10 +561,10 @@ Every tool has its arguments validated and coerced against the generated model o
 #### list_tools()
 
 ```python
-MCPToolRegistry.list_tools() -> list[dict]
+MCPToolRegistry.list_tools(protocol_version: str | None = None) -> list[dict]
 ```
 
-Returns tool definitions in MCP format. Each dict contains:
+Returns tool definitions in MCP format. `protocol_version` is the negotiated MCP version: `None` omits icons and keeps `outputSchema`; icons need `2025-11-25` or later; `outputSchema` is omitted before `2025-06-18`, and a non-object `outputSchema` is emitted only for `2026-07-28` or later. Each dict contains:
 
 ```python
 {
@@ -575,73 +575,6 @@ Returns tool definitions in MCP format. Each dict contains:
     "outputSchema": dict | None,  # Present when set; never emitted on 2025-03-26
 }
 ```
-
-#### shape_tool()
-
-```python
-MCPToolRegistry.shape_tool(
-    tool: ToolDefinition,
-    protocol_version: str | None = None,
-    tasks_enabled: bool = False,
-) -> dict
-```
-
-Formats a single raw tool definition for the MCP wire protocol. Extracted from `list_tools()` so callers that paginate (e.g. `tools/list` in `methods.py`) can shape only the page of tools being returned instead of the entire registry.
-
-#### get_raw_tools()
-
-```python
-MCPToolRegistry.get_raw_tools() -> list[ToolDefinition]
-```
-
-Returns raw, unshaped tool definitions in registration order. Enables callers to paginate the raw registry before shaping items to the wire format.
-
-#### get_tool()
-
-```python
-MCPToolRegistry.get_tool(name: str) -> ToolDefinition | None
-```
-
-Returns the registered definition by name, or None.
-
-#### call_tool()
-
-```python
-async MCPToolRegistry.call_tool(
-    name: str,
-    arguments: dict,
-    request: object | None = None,
-    background_tasks: object | None = None,
-    stateful: bool = False,
-    progress_callback: object | None = None,
-    sampling_manager: object | None = None,
-    tool_context: object | None = None,
-) -> object
-```
-
-Executes a registered tool with dependency injection. `Depends()` parameters go through FastAPI's solver; see [Dependencies](tools.md#dependencies).
-
-| Parameter | Description |
-|-----------|-------------|
-| `name` | Tool name to execute |
-| `arguments` | Arguments matching the input schema |
-| `request` | Starlette `Request` for injection and for solving dependencies, or `None` (dependencies solve against an empty request) |
-| `background_tasks` | FastAPI BackgroundTasks for injection |
-| `stateful` | Return raw AsyncGenerator for streaming tools. With dependencies, the caller must exhaust or close it in the calling task; its `yield` dependencies tear down then |
-| `progress_callback` | ProgressCallback for progress injection |
-| `sampling_manager` | Sampling manager the router injects; tools call `ToolContext.sample()` instead |
-| `tool_context` | ToolContext for per-request context injection |
-
-**Returns:** Tool result (any JSON-serializable value, or a Pydantic `BaseModel`). With `output_schema` set, `structuredContent` holds the value converted by `pydantic_core.to_jsonable_python` (models dumped by alias; dataclasses, `datetime`, `UUID`, sets and tuples made JSON-ready), not the instance. Non-stateful generator tools return the collected `list[dict]`; with `output_schema` set they return a dict holding the list as `structuredContent` plus its JSON text as `content`. With `stateful=True`, generator tools return the raw `AsyncGenerator` whether or not `output_schema` is set, and the router collects it and applies the same wrapping.
-
-**Raises:**
-- `MCPError(-32602)` — tool not found
-- `MCPError(-32602)` — invalid arguments (the router maps this to an `isError` result on protocol versions 2025-11-25 and later)
-- `MCPError(-32602)` — dependency validation error or `HTTPException` below 500; always a JSON-RPC error
-- `MCPError(-32603)` — "Dependency failed" for any other dependency failure
-- `ToolError` — structured result is not JSON-serializable
-- `MCPError(-32603)` — execution failure
-- `ToolError` — re-raised from tool (business logic)
 
 ## ResourceRegistry
 
@@ -667,7 +600,7 @@ ResourceRegistry.resource(
     name: str | None = None,
     description: str | None = None,
     mime_type: str | None = None,
-    icons: list[dict] | None = None,
+    icons: list[Icon] | None = None,
 ) -> Callable
 ```
 
@@ -679,9 +612,9 @@ Decorator. Registers an async function as a resource handler. The `uri_template`
 | `name` | Function name | Resource name |
 | `description` | Docstring | Resource description |
 | `mime_type` | `None` | Optional MIME type override |
-| `icons` | `None` | List of icon descriptor dicts. Each entry is validated via `Icon.model_validate()` at registration time. Only emitted in `resources/list` and `resources/templates/list` for clients negotiating a protocol version of `2025-11-25` or later |
+| `icons` | `None` | List of `Icon` models; a `dict` entry raises `ValueError` at registration. Only emitted in `resources/list` and `resources/templates/list` for clients negotiating a protocol version of `2025-11-25` or later |
 
-**Raises:** `TypeError` if the function is not async, or the decorator is used without a template string. `ValueError` if the URI template contains anything other than simple `{name}` placeholders, has more than one placeholder in a path segment, or is already registered; if a placeholder names a parameter that is not regular or keyword-only (positional-only, `*args`, or `**kwargs` itself), even when the handler has `**kwargs`; if a placeholder names no parameter and the handler has no `**kwargs`; or if a required parameter is neither a placeholder nor a `Depends()` parameter.
+**Raises:** `TypeError` if the function is not async, or the decorator is used without a template string. `ValueError` if the URI template contains anything other than simple `{name}` placeholders, has more than one placeholder in a path segment, or is already registered; if a placeholder names a parameter that is not regular or keyword-only (positional-only, `*args`, or `**kwargs` itself), even when the handler has `**kwargs`; if a placeholder names no parameter and the handler has no `**kwargs`; or if a required parameter is neither a placeholder nor a `Depends()` parameter. `ValueError` if `icons` is not a list of `Icon` instances (a `dict` entry included).
 
 #### register_provider()
 
@@ -759,7 +692,7 @@ PromptRegistry()
 PromptRegistry.prompt(
     name: str | None = None,
     description: str | None = None,
-    icons: list[dict] | None = None,
+    icons: list[Icon] | None = None,
 ) -> Callable
 ```
 
@@ -769,9 +702,9 @@ Decorator. Registers a sync or async function as a prompt. Arguments are auto-ge
 |-----------|---------|-------------|
 | `name` | Function name | Prompt identifier |
 | `description` | Docstring | Prompt description |
-| `icons` | `None` | List of icon descriptor dicts. Each entry is validated via `Icon.model_validate()` at registration time. Only emitted in `prompts/list` for clients negotiating a protocol version of `2025-11-25` or later |
+| `icons` | `None` | List of `Icon` models; a `dict` entry raises `ValueError` at registration. Only emitted in `prompts/list` for clients negotiating a protocol version of `2025-11-25` or later |
 
-**Raises:** `TypeError` if the decorator is used without parentheses. `ValueError` if a prompt with the same name is already registered.
+**Raises:** `TypeError` if the decorator is used without parentheses. `ValueError` if a prompt with the same name is already registered. `ValueError` if `icons` is not a list of `Icon` instances (a `dict` entry included).
 
 #### list_prompts()
 
@@ -780,52 +713,6 @@ PromptRegistry.list_prompts(protocol_version: str | None = None) -> list[dict]
 ```
 
 Returns prompt definitions with name, description, arguments, and icons (when provided and `protocol_version` supports them).
-
-#### shape_prompt()
-
-```python
-PromptRegistry.shape_prompt(defn: PromptDefinition, protocol_version: str | None = None) -> dict
-```
-
-Formats a single raw prompt definition for the MCP wire protocol. Extracted from `list_prompts()` so callers that paginate (e.g. `prompts/list` in `runtime_methods.py`) can shape only the page of prompts being returned instead of the entire registry.
-
-#### get_raw_prompts()
-
-```python
-PromptRegistry.get_raw_prompts() -> list[PromptDefinition]
-```
-
-Returns raw, unshaped prompt definitions in registration order. Enables callers to paginate the raw registry before shaping items to the wire format.
-
-#### get_prompt()
-
-```python
-async PromptRegistry.get_prompt(
-    name: str,
-    arguments: dict | None = None,
-    *,
-    context: ToolContext | None = None,
-    request: Request | None = None,
-    background_tasks: BackgroundTasks | None = None,
-) -> list[dict]
-```
-
-Validates required arguments, calls handler, returns message list. A handler parameter annotated `ToolContext` (or `ToolContext | None`) receives `context`, or a detached `ToolContext()` when none is given; it is excluded from the prompt's arguments. `request` is injected into `Request` parameters and passed to `Depends()` dependencies, and `background_tasks` goes to dependencies that take `BackgroundTasks`. FastAPI's solver runs `Depends()` dependencies on every call (see [Dependencies](tools.md#dependencies)). `Depends` and `Request` parameters are not prompt arguments. On stateless `2026-07-28` `prompts/get`, the router binds a context whose `elicit()`, `elicit_url()`, `sample()`, and `list_roots()` return an input-required result.
-
-**Raises:**
-- `MCPError(-32602)` — prompt not found or missing required argument
-- `MCPError(-32602)` — dependency validation error or `HTTPException` below 500
-- `MCPError(-32603)` — a dependency failed ("Dependency failed"), or a required `Request` parameter got no request
-- `MCPError(-32603)` — handler or a `yield` teardown raised an exception, `ToolError` included; the message is the fixed `Prompt handler failed` and the details go to the server log
-- `ToolError` or `MCPError` raised by a dependency while it is solved is passed through; the router returns the `ToolError` as `-32603` "Internal error"
-
-#### has_prompts()
-
-```python
-PromptRegistry.has_prompts() -> bool
-```
-
-Returns `True` if any prompts are registered.
 
 ## ToolContext
 
@@ -872,7 +759,7 @@ Injected into tools when `progress: ProgressCallback` appears in the signature. 
 from fastapi_mcp_router import ToolAnnotations
 ```
 
-Pydantic model for behavioral hints describing an MCP tool for client UIs. Annotations are untrusted hints supplied by tool authors — clients may use them to inform UI presentation but must not treat them as security guarantees. Unknown/vendor keys are preserved and pass through without validation (`model_config = ConfigDict(extra="allow")`).
+Pydantic model for behavioral hints describing an MCP tool for client UIs. Annotations are untrusted hints supplied by tool authors — clients may use them to inform UI presentation but must not treat them as security guarantees. An unknown or vendor key is rejected (`model_config = ConfigDict(extra="forbid")`).
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -890,13 +777,13 @@ from fastapi_mcp_router import ToolAnnotations
 annotations = ToolAnnotations(readOnlyHint=True, title="Search Catalog")
 
 
-@registry.tool(annotations=annotations.model_dump(exclude_none=True))
+@registry.tool(annotations=annotations)
 async def search_catalog(query: str) -> dict:
     """Search the product catalog without side effects."""
     return {"results": []}
 ```
 
-The `annotations` parameter on `tool()` accepts either a plain dict or a `ToolAnnotations` model dump — the registry stores whatever dict-shaped value is passed through unchanged.
+The `annotations` parameter on `tool()` takes a `ToolAnnotations` instance only; a dict raises `ValueError`. `tools/list` emits `model_dump(mode="json", by_alias=True, exclude_none=True)`.
 
 ## Icon
 
@@ -904,7 +791,7 @@ The `annotations` parameter on `tool()` accepts either a plain dict or a `ToolAn
 from fastapi_mcp_router import Icon
 ```
 
-Pydantic model for per-item icons attached to tools, resources, resource templates, and prompts. Distinct from `ServerIcon` (a `TypedDict` for server-wide branding, above) — `Icon` is used wherever the protocol requires a list of icons on an individual item (e.g. `Tool.icons`, `ResourceLinkContent.icons`). Tool icons passed to `MCPToolRegistry.tool(icons=...)` are validated via `Icon.model_validate()` at registration time (see `MCPToolRegistry.tool()` above).
+Pydantic model for per-item icons attached to tools, resources, resource templates, and prompts. Distinct from `ServerIcon` (a `TypedDict` for server-wide branding, above) — `Icon` is used wherever the protocol requires a list of icons on an individual item (e.g. `Tool.icons`, `ResourceLinkContent.icons`). `Icon` rejects unknown keys (`extra="forbid"`). The `icons` parameter of `tool()`, `prompt()`, and `resource()` takes `Icon` instances only; a dict raises `ValueError` at registration. Icons in `server_info` are validated against `Icon`, so an unknown key there is rejected too.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -1158,6 +1045,38 @@ from fastapi_mcp_router import ResourceContents
 ```
 
 Dataclass for resource content: `uri`, optional `mime_type`, and mutually exclusive `text` and `blob` (base64) fields. A provider's `read_resource` returns one.
+
+## EmbeddedResourceContents
+
+```python
+from fastapi_mcp_router import EmbeddedResourceContents
+```
+
+Pydantic model for the `resource` field of an [`EmbeddedResource`](#embeddedresource): `uri`, optional `mimeType`, and exactly one of `text` or `blob` (base64).
+
+## SessionGetter
+
+```python
+from fastapi_mcp_router import SessionGetter
+```
+
+Type alias `Callable[[str], Awaitable[McpSessionData | None]]` for the `getter` of [`SessionCallbacks`](#sessioncallbacks).
+
+## SessionCreator
+
+```python
+from fastapi_mcp_router import SessionCreator
+```
+
+Type alias `Callable[[UUID | None, UUID | None], Awaitable[str]]` for the `creator` of [`SessionCallbacks`](#sessioncallbacks).
+
+## SessionDeleter
+
+```python
+from fastapi_mcp_router import SessionDeleter
+```
+
+Type alias `Callable[[str], Awaitable[object]]` for the `deleter` of [`SessionCallbacks`](#sessioncallbacks).
 
 ## SessionStore
 
@@ -1516,6 +1435,14 @@ paginate(items: list, cursor: str | None, page_size: int = 100) -> tuple[list, s
 
 Returns one page of `items` and the cursor for the next page, or `None` on the last page. Raises `ValueError` for a malformed cursor or a `page_size` below 1. Cursors are not stable across list mutations. See [Pagination](protocol.md#pagination).
 
+## ToolCallRequest
+
+```python
+from fastapi_mcp_router import ToolCallRequest
+```
+
+`TypedDict` returned by [`tool_call_request()`](#tool_call_request): `json` (the JSON-RPC 2.0 body) and `headers`.
+
 ## tool_call_request()
 
 ```python
@@ -1530,7 +1457,7 @@ tool_call_request(
 ) -> ToolCallRequest
 ```
 
-Builds a `tools/call` request for tests: a dict with `json` (the JSON-RPC 2.0 body, id `1`, `arguments` defaulting to `{}`) and `headers`, to pass as `client.post(path, **request)`. On `2026-07-28`, `params._meta` carries the protocol version and `client_capabilities` (default `{}`), and the headers are `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name`; a name is sent base64-wrapped when it has any character outside 0x20-0x7E, leading or trailing whitespace, or starts with `=?base64?` and ends with `?=`. On a legacy version only `MCP-Protocol-Version` is set and there is no `_meta`. Each call returns fresh dicts, with no I/O. Credentials are not added. `ToolCallRequest` is a `TypedDict` that is not exported.
+Builds a `tools/call` request for tests: a dict with `json` (the JSON-RPC 2.0 body, id `1`, `arguments` defaulting to `{}`) and `headers`, to pass as `client.post(path, **request)`. On `2026-07-28`, `params._meta` carries the protocol version and `client_capabilities` (default `{}`), and the headers are `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name`; a name is sent base64-wrapped when it has any character outside 0x20-0x7E, leading or trailing whitespace, or starts with `=?base64?` and ends with `?=`. On a legacy version only `MCP-Protocol-Version` is set and there is no `_meta`. Each call returns fresh dicts, with no I/O. Credentials are not added.
 
 Raises `ValueError` for a `protocol_version` this library does not speak (the message lists the supported ones), and for `client_capabilities` with a legacy version. See [Testing Your Tools](testing.md).
 

@@ -186,7 +186,7 @@ def read_scopes(auth_context: dict) -> set[str]:
 - **Rejection:** A caller missing a scope gets HTTP 403 with JSON-RPC error `-32000` (`"Insufficient scope"`, `data.requiredScopes` listing every scope the tool declares) and the header `WWW-Authenticate: Bearer error="insufficient_scope", scope="<the tool's scopes joined by spaces>", resource_metadata="<PRM URL>", error_description="..."`. `resource_metadata` appears only when `oauth_resource_metadata` is set. The 403 applies on every protocol version.
 - **Check order:** `tool_filter` runs first, so a hidden tool is rejected as unknown (`-32602`) and never as a scope failure. The scope check comes next. On `2026-07-28` requests, stateless request validation (HTTP 400, including `Mcp-Param` header mismatches) and method routability (HTTP 404 `-32601`) also run before the scope check, so a malformed or unroutable request never gets a 403. A caller lacking the scope can therefore see the validation errors for a scoped tool's mapped argument and header names. The scope check runs before any SSE frame is sent and before the handler runs. `granted_scopes` runs only for a registered, unfiltered tool that declares scopes.
 - **Tasks:** A task-augmented call is checked on `tools/call` only. `tasks/get`, `tasks/update`, and `tasks/cancel` do not check scopes; the task stays bound to the caller that created it.
-- **Direct calls:** `registry.call_tool(...)` never checks scopes. Only the router enforces them.
+- **Enforcement:** Scopes are enforced only by a router built with `granted_scopes`.
 
 ## OAuth Protected Resource Metadata
 

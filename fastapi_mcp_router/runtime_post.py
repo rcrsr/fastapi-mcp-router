@@ -1045,7 +1045,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             Exception: Whatever tool_filter or the scope reader raised, after the span records it.
         """
         tool_name = params.get("name")
-        tool = self.registry.get_tool(tool_name) if isinstance(tool_name, str) else None
+        tool = self.registry._get_tool(tool_name) if isinstance(tool_name, str) else None
         if tool is None or not tool.scopes:
             return None, None
         cancel_key = self._track_cancellation(active_session_id, request_id)

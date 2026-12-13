@@ -14,7 +14,7 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
-from fastapi_mcp_router import MCPToolRegistry, SessionCallbacks, create_mcp_router
+from fastapi_mcp_router import Icon, MCPToolRegistry, SessionCallbacks, create_mcp_router
 from fastapi_mcp_router.types import McpSessionData
 
 # Test fixtures
@@ -159,7 +159,7 @@ def test_oauth_session_callbacks_path_does_not_persist_negotiated_protocol_versi
     negotiated 2025-11-25. See _resolve_session's docstring in router.py."""
     registry = MCPToolRegistry()
 
-    @registry.tool(icons=[{"src": "https://example.com/icon.png"}])
+    @registry.tool(icons=[Icon(src="https://example.com/icon.png")])
     async def icon_tool() -> str:
         """Tool with icon."""
         return "ok"
@@ -273,7 +273,7 @@ def test_oauth_initialize_without_connection_id_returns_401(
     assert "error" in data
     assert data["error"] == "unauthorized"
     assert "identity" in data["error_description"].lower()
-    # WWW-Authenticate is absent when oauth_resource_metadata is not configured (AC-9)
+    # WWW-Authenticate is absent when oauth_resource_metadata is not configured
     assert "WWW-Authenticate" not in response.headers
 
 
@@ -584,5 +584,5 @@ def test_oauth_sse_without_connection_id_returns_401(
     assert "error" in data
     assert data["error"] == "unauthorized"
     assert "identity" in data["error_description"].lower()
-    # WWW-Authenticate is absent when oauth_resource_metadata is not configured (AC-9)
+    # WWW-Authenticate is absent when oauth_resource_metadata is not configured
     assert "WWW-Authenticate" not in response.headers

@@ -11,13 +11,20 @@ import httpx2
 import pytest
 from fastapi import FastAPI, Request
 
-from fastapi_mcp_router import InMemorySessionStore, MCPError, MCPToolRegistry, SessionCallbacks, create_mcp_router
+from fastapi_mcp_router import (
+    Icon,
+    InMemorySessionStore,
+    MCPError,
+    MCPToolRegistry,
+    SessionCallbacks,
+    create_mcp_router,
+)
 from fastapi_mcp_router.session_store import Session, _check_client_params_size
 from fastapi_mcp_router.types import McpSessionData, _format_owner
 from tests.conftest import SseCapture
 
 # ---------------------------------------------------------------------------
-# Negotiated protocol version persistence; DELETE on unknown sessions (AC-19)
+# Negotiated protocol version persistence; DELETE on unknown sessions
 # ---------------------------------------------------------------------------
 
 
@@ -67,7 +74,7 @@ async def test_stateful_session_does_not_downgrade_on_missing_header() -> None:
     to 2025-03-26 and gate icons off)."""
     registry = MCPToolRegistry()
 
-    @registry.tool(icons=[{"src": "https://example.com/icon.png"}])
+    @registry.tool(icons=[Icon(src="https://example.com/icon.png")])
     async def icon_tool() -> str:
         """Tool with icon."""
         return "ok"
@@ -106,7 +113,7 @@ async def test_stateful_session_does_not_downgrade_on_missing_header() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_delete_unknown_session_returns_404() -> None:
-    """AC-19: DELETE /mcp with a non-existent session ID returns 404."""
+    """DELETE /mcp with a non-existent session ID returns 404."""
     registry = MCPToolRegistry()
     store = InMemorySessionStore()
 
@@ -125,7 +132,7 @@ async def test_delete_unknown_session_returns_404() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_delete_without_session_store_returns_404() -> None:
-    """AC-19: DELETE /mcp without session_store configured returns 404."""
+    """DELETE /mcp without session_store configured returns 404."""
     registry = MCPToolRegistry()
 
     router = create_mcp_router(registry)

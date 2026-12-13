@@ -73,11 +73,13 @@ from fastapi_mcp_router.telemetry import get_meter, get_tracer, log_tag
 from fastapi_mcp_router.types import (
     AuthValidator,
     EventSubscriber,
+    Icon,
     ScopeReader,
     ServerInfo,
     SessionCallbacks,
     StatelessConfig,
     TelemetryConfig,
+    ToolAnnotations,
     ToolFilter,
     _callable_label,
     _is_async_callable,
@@ -868,10 +870,10 @@ class MCPRouter(APIRouter):
         name: str | None = None,
         description: str | None = None,
         input_schema: type[BaseModel] | None = None,
-        annotations: dict[str, object] | None = None,
-        output_schema: dict[str, object] | None = None,
+        annotations: ToolAnnotations | None = None,
+        output_schema: type[BaseModel] | None = None,
         title: str | None = None,
-        icons: list[dict[str, object]] | None = None,
+        icons: list[Icon] | None = None,
         task_support: Literal["forbidden", "optional", "required"] = "forbidden",
         scopes: Sequence[str] | None = None,
     ) -> Callable:
@@ -888,26 +890,23 @@ class MCPRouter(APIRouter):
                 model.model_json_schema(), and call arguments are validated
                 against the model. A dict raises ValueError; see
                 MCPToolRegistry.tool for the handler rules.
-            annotations: MCP annotations for tool capabilities (e.g., {"readOnlyHint": True}).
-                Validated via ToolAnnotations.model_validate() at registration
-                time; unknown/vendor keys are preserved verbatim since
-                ToolAnnotations allows extra fields.
-            output_schema: JSON schema describing structured tool output. When set,
-                outputSchema is included in tools/list and call_tool returns
-                structuredContent alongside the backward-compatible text content,
-                for protocol versions 2025-06-18 and later; earlier versions get
-                text content only.
-                The schema may describe any JSON value (object, array, string,
-                number, boolean, null). structuredContent is the return value
-                converted by `pydantic_core.to_jsonable_python`, as FastAPI
-                converts a route's return value; the result is not validated
-                against the schema.
+            annotations: MCP annotations as a ToolAnnotations model (e.g.,
+                ToolAnnotations(readOnlyHint=True)). A dict raises ValueError at
+                registration; ToolAnnotations rejects an unknown key at
+                construction.
+            output_schema: Pydantic model class (BaseModel or RootModel subclass)
+                describing structured tool output; never inferred from the return
+                annotation. When set, outputSchema (the model's serialization-mode
+                JSON schema) is included in tools/list and tools/call validates
+                each result against the model, returning structuredContent
+                alongside the text content, for protocol versions 2025-06-18 and
+                later; earlier versions get text content only. A result that
+                fails validation is a -32603 error. A dict raises ValueError; see
+                MCPToolRegistry.tool for the rules.
             title: Human-readable display label for the tool. Distinct from name;
                 never defaults to it. Omitted from tools/list when not provided.
-            icons: Optional list of icon descriptor dicts. Each entry is
-                validated via Icon.model_validate() at registration time, then
-                stored and re-emitted verbatim (preserving vendor-specific
-                keys). Only emitted in tools/list for clients negotiating a
+            icons: Optional list of Icon models. A dict entry raises ValueError
+                at registration. Only emitted in tools/list for clients negotiating a
                 protocol version that supports icons.
             task_support: Whether the tool may run as a task: "forbidden"
                 (default), "optional", or "required". Advertised as
@@ -941,9 +940,11 @@ class MCPRouter(APIRouter):
                 no granted_scopes, or scopes is invalid; or if input_schema is not a
                 Pydantic model class, cannot produce a JSON schema, or
                 disagrees with the handler; nothing is registered
-            pydantic.ValidationError: If an icon dict fails Icon validation
-                (e.g. src uses a disallowed scheme), or if a known annotation
-                field (e.g. readOnlyHint) fails ToolAnnotations validation
+            ValueError: If output_schema is a dict, an instance or not a model
+                class, cannot produce a JSON schema, or is given for an async
+                generator handler whose model root schema type is not array
+            ValueError: If icons holds a non-Icon entry, or annotations is
+                not a ToolAnnotations instance
 
         Example:
             >>> @mcp.tool()
@@ -986,7 +987,7 @@ class MCPRouter(APIRouter):
         name: str | None = None,
         description: str | None = None,
         mime_type: str | None = None,
-        icons: list[dict[str, object]] | None = None,
+        icons: list[Icon] | None = None,
     ) -> Callable:
         """Decorator to register an async function as an MCP resource handler.
 
@@ -997,8 +998,8 @@ class MCPRouter(APIRouter):
             name: Resource name (defaults to function name)
             description: Resource description (defaults to function docstring)
             mime_type: Optional MIME type override
-            icons: Optional list of icon descriptor dicts. Each entry is
-                validated via Icon.model_validate() at registration time.
+            icons: Optional list of Icon models. A dict entry raises ValueError
+                at registration.
                 Only emitted in resources/list and resources/templates/list
                 for clients negotiating a protocol version that supports
                 icons.
@@ -1013,6 +1014,8 @@ class MCPRouter(APIRouter):
                 placeholders (e.g. {+path} or an unbalanced brace), has two
                 placeholders in one path segment, is already registered, or
                 disagrees with the handler's parameters
+            ValueError: If icons is not a list of Icon instances (for example
+                a dict entry)
 
         Example:
             >>> @mcp.resource(uri="docs://{slug}", name="Document")
@@ -1032,7 +1035,7 @@ class MCPRouter(APIRouter):
         self,
         name: str | None = None,
         description: str | None = None,
-        icons: list[dict[str, object]] | None = None,
+        icons: list[Icon] | None = None,
     ) -> Callable:
         """Decorator to register a function as an MCP prompt.
 
@@ -1042,13 +1045,18 @@ class MCPRouter(APIRouter):
         Args:
             name: Prompt name (defaults to function name)
             description: Prompt description (defaults to function docstring)
-            icons: Optional list of icon descriptor dicts. Each entry is
-                validated via Icon.model_validate() at registration time.
+            icons: Optional list of Icon models. A dict entry raises ValueError
+                at registration.
                 Only emitted in prompts/list for clients negotiating a
                 protocol version that supports icons.
 
         Returns:
             Decorator that returns the original function unchanged
+
+        Raises:
+            TypeError: If name is callable (the decorator was used without parentheses)
+            ValueError: If a prompt with the same name is already registered
+            ValueError: If icons holds a non-Icon entry (for example a dict)
 
         Example:
             >>> @mcp.prompt()

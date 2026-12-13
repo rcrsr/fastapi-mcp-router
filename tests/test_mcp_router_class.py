@@ -13,10 +13,12 @@ import httpx2
 import pydantic
 import pytest
 from fastapi import FastAPI
+from pydantic import BaseModel
 
 from fastapi_mcp_router import (
     TASKS_EXTENSION,
     EventSubscriber,
+    Icon,
     InMemorySessionStore,
     MCPRouter,
     MCPToolRegistry,
@@ -57,14 +59,14 @@ def _rpc(method: str, params: dict | None = None, rpc_id: int = 1) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# AC-36: @mcp.tool() decorator registers tools callable via HTTP
+# @mcp.tool() decorator registers tools callable via HTTP
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_mcp_tool_decorator_callable_via_http() -> None:
-    """AC-36: @mcp.tool() registers a tool; POST /mcp tools/call returns the result."""
+    """@mcp.tool() registers a tool; POST /mcp tools/call returns the result."""
     mcp = MCPRouter()
 
     @mcp.tool()
@@ -129,12 +131,14 @@ async def test_mcp_tool_duplicate_name_raises_and_first_tool_stays_callable() ->
 
 
 _LIST_HEADERS = {"MCP-Protocol-Version": "2025-11-25", "X-API-Key": "test-key"}
-_OUTPUT_SCHEMA: dict = {
-    "type": "object",
-    "properties": {"echoed": {"type": "string"}},
-    "required": ["echoed"],
-}
-_ICON: dict = {"src": "https://example.com/icon.png", "mimeType": "image/png"}
+
+
+class _Echoed(BaseModel):
+    echoed: str
+
+
+_OUTPUT_SCHEMA = _Echoed.model_json_schema(mode="serialization")
+_ICON = Icon(src="https://example.com/icon.png", mimeType="image/png")
 
 
 @pytest.mark.integration
@@ -143,7 +147,7 @@ async def test_mcp_tool_decorator_forwards_output_schema_title_and_icons() -> No
     """@mcp.tool() forwards output_schema, title and icons to tools/list and call."""
     mcp = MCPRouter()
 
-    @mcp.tool(output_schema=_OUTPUT_SCHEMA, title="Echo Tool", icons=[_ICON])
+    @mcp.tool(output_schema=_Echoed, title="Echo Tool", icons=[_ICON])
     async def echo(message: str) -> dict:
         """Echo the message back."""
         return {"echoed": message}
@@ -163,7 +167,7 @@ async def test_mcp_tool_decorator_forwards_output_schema_title_and_icons() -> No
     tool = listed.json()["result"]["tools"][0]
     assert tool["outputSchema"] == _OUTPUT_SCHEMA
     assert tool["title"] == "Echo Tool"
-    assert tool["icons"] == [_ICON]
+    assert tool["icons"] == [{"src": "https://example.com/icon.png", "mimeType": "image/png"}]
     assert called.json()["result"]["structuredContent"] == {"echoed": "hi"}
 
 
@@ -174,9 +178,51 @@ def test_mcp_tool_decorator_rejects_disallowed_icon_scheme() -> None:
 
     with pytest.raises(pydantic.ValidationError):
 
-        @mcp.tool(icons=[{"src": "javascript:alert(1)"}])
+        @mcp.tool(icons=[Icon(src="javascript:alert(1)")])
         async def bad_icon() -> str:
             """Tool with a disallowed icon scheme."""
+            return "ok"
+
+
+def _router_tool(mcp: MCPRouter, icons: list) -> None:
+    @mcp.tool(icons=icons)
+    async def tool_fn() -> str:
+        """Tool."""
+        return "ok"
+
+
+def _router_prompt(mcp: MCPRouter, icons: list) -> None:
+    @mcp.prompt(icons=icons)
+    async def prompt_fn() -> list[dict]:
+        """Prompt."""
+        return []
+
+
+def _router_resource(mcp: MCPRouter, icons: list) -> None:
+    @mcp.resource("res://{id}", icons=icons)
+    async def resource_fn(id: str) -> str:
+        """Resource."""
+        return id
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("register", [_router_tool, _router_prompt, _router_resource])
+def test_router_decorators_reject_dict_icons(register) -> None:
+    """MCPRouter tool, prompt and resource raise ValueError naming Icon for a dict icon."""
+    with pytest.raises(ValueError, match="Icon"):
+        register(MCPRouter(), [{"src": "https://example.com/icon.png"}])
+
+
+@pytest.mark.unit
+def test_router_tool_rejects_dict_annotations() -> None:
+    """MCPRouter.tool raises ValueError naming ToolAnnotations for a dict."""
+    mcp = MCPRouter()
+
+    with pytest.raises(ValueError, match="ToolAnnotations"):
+
+        @mcp.tool(annotations={"readOnlyHint": True})  # ty: ignore[invalid-argument-type]
+        async def annotated() -> str:
+            """Tool."""
             return "ok"
 
 
@@ -205,14 +251,14 @@ async def test_mcp_tool_decorator_bare_omits_optional_metadata() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-36: @mcp.resource() decorator registers resources callable via HTTP
+# @mcp.resource() decorator registers resources callable via HTTP
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_mcp_resource_decorator_callable_via_http() -> None:
-    """AC-36: @mcp.resource() registers a resource handler; POST /mcp resources/read returns content."""
+    """@mcp.resource() registers a resource handler; POST /mcp resources/read returns content."""
     mcp = MCPRouter()
 
     @mcp.resource("docs://{slug}", name="Doc", description="A document")
@@ -240,14 +286,14 @@ async def test_mcp_resource_decorator_callable_via_http() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-36: @mcp.prompt() decorator registers prompts callable via HTTP
+# @mcp.prompt() decorator registers prompts callable via HTTP
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_mcp_prompt_decorator_callable_via_http() -> None:
-    """AC-36: @mcp.prompt() registers a prompt; POST /mcp prompts/get returns messages."""
+    """@mcp.prompt() registers a prompt; POST /mcp prompts/get returns messages."""
     mcp = MCPRouter()
 
     @mcp.prompt()
@@ -275,7 +321,7 @@ async def test_mcp_prompt_decorator_callable_via_http() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-37: mcp.add_resource_provider() registers providers
+# mcp.add_resource_provider() registers providers
 # ---------------------------------------------------------------------------
 
 
@@ -307,7 +353,7 @@ class _StubProvider(ResourceProvider):
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_add_resource_provider_included_in_resources_list() -> None:
-    """AC-37: add_resource_provider() registers a provider; resources/list includes its resources."""
+    """add_resource_provider() registers a provider; resources/list includes its resources."""
     mcp = MCPRouter()
     provider = _StubProvider()
     mcp.add_resource_provider("stub://", provider)

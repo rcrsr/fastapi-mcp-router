@@ -172,7 +172,7 @@ URL-mode elicitation (`ctx.elicit_url()`) exists only on `2026-07-28` requests; 
 
 ## Asking the Client for Input (2026-07-28)
 
-On a `2026-07-28` request, `ctx.sample()`, `ctx.elicit()`, `ctx.elicit_url()`, and `ctx.list_roots()` (also available to prompts, see `PromptRegistry.get_prompt`) work through a retry loop. A runnable server is in [`examples/stateless_input.py`](../examples/stateless_input.py). When the client has not answered yet, the router returns `{"resultType": "input_required", "inputRequests": {...}, "requestState": "..."}`. The client collects the answers and repeats the same `tools/call` (or `prompts/get`) with `inputResponses` and the echoed `requestState` beside `name` and `arguments`.
+On a `2026-07-28` request, `ctx.sample()`, `ctx.elicit()`, `ctx.elicit_url()`, and `ctx.list_roots()` (also available to prompt handlers) work through a retry loop. A runnable server is in [`examples/stateless_input.py`](../examples/stateless_input.py). When the client has not answered yet, the router returns `{"resultType": "input_required", "inputRequests": {...}, "requestState": "..."}`. The client collects the answers and repeats the same `tools/call` (or `prompts/get`) with `inputResponses` and the echoed `requestState` beside `name` and `arguments`.
 
 ```python
 @mcp.tool()

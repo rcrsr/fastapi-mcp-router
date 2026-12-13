@@ -18,7 +18,15 @@ import httpx2
 import pytest
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
 
-from fastapi_mcp_router import MCPToolRegistry, PromptRegistry, ToolContext, ToolError, create_mcp_router, injection
+from fastapi_mcp_router import (
+    Icon,
+    MCPToolRegistry,
+    PromptRegistry,
+    ToolContext,
+    ToolError,
+    create_mcp_router,
+    injection,
+)
 from fastapi_mcp_router.exceptions import MCPError, _InputRequired
 
 # ---------------------------------------------------------------------------
@@ -80,13 +88,13 @@ MCP_HEADERS = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
 
 
 # ---------------------------------------------------------------------------
-# AC-29: @prompt() decorator registers handler with auto-generated arguments
+# @prompt() decorator registers handler with auto-generated arguments
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 def test_prompt_decorator_registers_handler_with_auto_arguments() -> None:
-    """AC-29: @prompt() registers handler; arguments derived from signature."""
+    """@prompt() registers handler; arguments derived from signature."""
     registry = PromptRegistry()
 
     @registry.prompt()
@@ -94,7 +102,7 @@ def test_prompt_decorator_registers_handler_with_auto_arguments() -> None:
         """Greet a user."""
         return [{"role": "user", "content": f"Hello {username}"}]
 
-    assert registry.has_prompts()
+    assert registry._has_prompts()
     prompts = registry.list_prompts()
     assert len(prompts) == 1
     assert prompts[0]["name"] == "greet_user"
@@ -111,7 +119,7 @@ def test_prompt_decorator_registers_handler_with_auto_arguments() -> None:
 
 @pytest.mark.unit
 def test_prompt_decorator_with_custom_name_and_description() -> None:
-    """AC-29: name and description override decorator params."""
+    """name and description override decorator params."""
     registry = PromptRegistry()
 
     @registry.prompt(name="custom_name", description="Custom description")
@@ -127,7 +135,7 @@ def test_prompt_decorator_with_custom_name_and_description() -> None:
 
 @pytest.mark.unit
 def test_prompt_decorator_uses_docstring_as_default_description() -> None:
-    """AC-29: When no description provided, docstring is used."""
+    """When no description provided, docstring is used."""
     registry = PromptRegistry()
 
     @registry.prompt()
@@ -140,14 +148,14 @@ def test_prompt_decorator_uses_docstring_as_default_description() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-30: prompts/list returns name, description, arguments
+# prompts/list returns name, description, arguments
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_prompts_list_returns_name_description_arguments() -> None:
-    """AC-30: prompts/list response includes name, description, arguments fields."""
+    """prompts/list response includes name, description, arguments fields."""
     prompt_registry = PromptRegistry()
 
     @prompt_registry.prompt()
@@ -176,14 +184,14 @@ async def test_prompts_list_returns_name_description_arguments() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-31: prompts/get calls handler with validated args, returns messages
+# prompts/get calls handler with validated args, returns messages
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_prompts_get_calls_handler_and_returns_messages() -> None:
-    """AC-31: prompts/get returns messages list with role and content."""
+    """prompts/get returns messages list with role and content."""
     prompt_registry = PromptRegistry()
 
     @prompt_registry.prompt()
@@ -215,7 +223,7 @@ async def test_prompts_get_calls_handler_and_returns_messages() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_prompts_get_sync_handler_works() -> None:
-    """AC-31: Sync handler works the same as async handler."""
+    """Sync handler works the same as async handler."""
     prompt_registry = PromptRegistry()
 
     @prompt_registry.prompt()
@@ -279,7 +287,7 @@ async def test_get_prompt_non_iterable_result_wraps_as_mcp_error_32603() -> None
         return 42
 
     with pytest.raises(MCPError) as exc_info:
-        await registry.get_prompt("bad_prompt", {})
+        await registry._get_prompt("bad_prompt", {})
 
     assert exc_info.value.code == -32603
     assert "Prompt handler failed" in exc_info.value.message
@@ -312,14 +320,14 @@ async def test_prompts_get_message_not_dict_returns_32603() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-32: initialize includes prompts capability when prompts registered
+# initialize includes prompts capability when prompts registered
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_initialize_includes_prompts_capability_when_registry_has_prompts() -> None:
-    """AC-32: initialize result.capabilities.prompts exists when prompts registered."""
+    """initialize result.capabilities.prompts exists when prompts registered."""
     prompt_registry = PromptRegistry()
 
     @prompt_registry.prompt()
@@ -346,14 +354,14 @@ async def test_initialize_includes_prompts_capability_when_registry_has_prompts(
 
 
 # ---------------------------------------------------------------------------
-# AC-33: No prompts -> no prompts capability in initialize
+# No prompts -> no prompts capability in initialize
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_initialize_no_prompts_capability_when_no_registry() -> None:
-    """AC-33: initialize result.capabilities has no prompts key when no registry."""
+    """initialize result.capabilities has no prompts key when no registry."""
     app = build_app_no_prompts()
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -375,7 +383,7 @@ async def test_initialize_no_prompts_capability_when_no_registry() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_initialize_no_prompts_capability_when_empty_registry() -> None:
-    """AC-33: initialize result.capabilities has no prompts key when registry is empty."""
+    """initialize result.capabilities has no prompts key when registry is empty."""
     empty_registry = PromptRegistry()
     app = build_app_with_prompts(empty_registry)
     transport = httpx2.ASGITransport(app=app)
@@ -396,14 +404,14 @@ async def test_initialize_no_prompts_capability_when_empty_registry() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-33 continued: prompts methods return -32601 when no registry
+# Prompts methods return -32601 when no registry
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_prompts_list_returns_32601_when_no_registry() -> None:
-    """AC-33 / EC-8: prompts/list returns -32601 when no prompt registry provided."""
+    """prompts/list returns -32601 when no prompt registry provided."""
     app = build_app_no_prompts()
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -421,7 +429,7 @@ async def test_prompts_list_returns_32601_when_no_registry() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_prompts_get_returns_32601_when_no_registry() -> None:
-    """AC-33 / EC-8: prompts/get returns -32601 when no prompt registry provided."""
+    """prompts/get returns -32601 when no prompt registry provided."""
     app = build_app_no_prompts()
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -440,14 +448,14 @@ async def test_prompts_get_returns_32601_when_no_registry() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC-34 / AC-83: Missing required argument -> -32602
+# Missing required argument -> -32602
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_get_prompt_missing_required_arg_raises_mcp_error_32602() -> None:
-    """AC-34 / AC-83 / EC-6: Missing required argument raises MCPError -32602."""
+    """Missing required argument raises MCPError -32602."""
     registry = PromptRegistry()
 
     @registry.prompt()
@@ -456,7 +464,7 @@ async def test_get_prompt_missing_required_arg_raises_mcp_error_32602() -> None:
         return [{"role": "user", "content": f"Hello {username}"}]
 
     with pytest.raises(MCPError) as exc_info:
-        await registry.get_prompt("greet_user", {})
+        await registry._get_prompt("greet_user", {})
 
     assert exc_info.value.code == -32602
     assert "username" in exc_info.value.message
@@ -465,7 +473,7 @@ async def test_get_prompt_missing_required_arg_raises_mcp_error_32602() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_prompts_get_missing_required_arg_returns_32602() -> None:
-    """AC-34 / AC-83 / EC-6: prompts/get returns -32602 when required arg is absent."""
+    """prompts/get returns -32602 when required arg is absent."""
     prompt_registry = PromptRegistry()
 
     @prompt_registry.prompt()
@@ -491,18 +499,18 @@ async def test_prompts_get_missing_required_arg_returns_32602() -> None:
 
 
 # ---------------------------------------------------------------------------
-# EC-5: Prompt not found -> -32602
+# Prompt not found -> -32602
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_get_prompt_not_found_raises_mcp_error_32602() -> None:
-    """EC-5: get_prompt with unknown name raises MCPError -32602."""
+    """_get_prompt with unknown name raises MCPError -32602."""
     registry = PromptRegistry()
 
     with pytest.raises(MCPError) as exc_info:
-        await registry.get_prompt("nonexistent", {})
+        await registry._get_prompt("nonexistent", {})
 
     assert exc_info.value.code == -32602
     assert "nonexistent" in exc_info.value.message
@@ -511,7 +519,7 @@ async def test_get_prompt_not_found_raises_mcp_error_32602() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_prompts_get_unknown_prompt_returns_32602() -> None:
-    """EC-5: prompts/get with unknown name returns -32602."""
+    """prompts/get with unknown name returns -32602."""
     prompt_registry = PromptRegistry()
 
     @prompt_registry.prompt()
@@ -537,14 +545,14 @@ async def test_prompts_get_unknown_prompt_returns_32602() -> None:
 
 
 # ---------------------------------------------------------------------------
-# EC-7: Handler raises -> -32603
+# Handler raises -> -32603
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_get_prompt_handler_raises_wraps_as_mcp_error_32603() -> None:
-    """EC-7: When handler raises a non-MCPError exception, MCPError -32603 is raised."""
+    """When handler raises a non-MCPError exception, MCPError -32603 is raised."""
     registry = PromptRegistry()
 
     @registry.prompt()
@@ -553,7 +561,7 @@ async def test_get_prompt_handler_raises_wraps_as_mcp_error_32603() -> None:
         raise ValueError("internal failure")
 
     with pytest.raises(MCPError) as exc_info:
-        await registry.get_prompt("error_prompt", {"arg": "val"})
+        await registry._get_prompt("error_prompt", {"arg": "val"})
 
     assert exc_info.value.code == -32603
     assert isinstance(exc_info.value.__cause__, ValueError)
@@ -594,21 +602,21 @@ async def test_prompts_get_handler_exception_returns_32603(caplog: pytest.LogCap
 
 
 # ---------------------------------------------------------------------------
-# EC-8: No prompts registered, prompts/list called -> -32601
+# No prompts registered, prompts/list called -> -32601
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 def test_has_prompts_returns_false_for_empty_registry() -> None:
-    """EC-8: PromptRegistry.has_prompts() returns False when no prompts registered."""
+    """PromptRegistry._has_prompts() returns False when no prompts registered."""
     registry = PromptRegistry()
-    assert registry.has_prompts() is False
+    assert registry._has_prompts() is False
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_prompts_list_returns_32601_when_registry_is_empty() -> None:
-    """EC-8: prompts/list returns -32601 when the prompt registry has no prompts."""
+    """prompts/list returns -32601 when the prompt registry has no prompts."""
     empty_registry = PromptRegistry()
     app = build_app_with_prompts(empty_registry)
     transport = httpx2.ASGITransport(app=app)
@@ -630,7 +638,7 @@ async def test_prompts_list_returns_32601_when_registry_is_empty() -> None:
 
 
 def _register_prompt_with_icon(registry: PromptRegistry) -> None:
-    @registry.prompt(icons=[{"src": "https://example.com/icon.png"}])
+    @registry.prompt(icons=[Icon(src="https://example.com/icon.png")])
     async def icon_prompt(topic: str) -> list[dict]:
         """Prompt with an icon."""
         return [{"role": "user", "content": topic}]
@@ -726,9 +734,22 @@ def test_prompt_icon_with_disallowed_scheme_rejected_at_registration() -> None:
 
     with pytest.raises(Exception, match="not allowed"):
 
-        @registry.prompt(icons=[{"src": "http://example.com/icon.png"}])
+        @registry.prompt(icons=[Icon(src="http://example.com/icon.png")])
         async def bad_icon_prompt(topic: str) -> list[dict]:
             """Prompt with a disallowed icon scheme."""
+            return [{"role": "user", "content": topic}]
+
+
+@pytest.mark.unit
+def test_prompt_rejects_dict_icons() -> None:
+    """A dict icons entry raises ValueError naming Icon."""
+    registry = PromptRegistry()
+
+    with pytest.raises(ValueError, match="Icon"):
+
+        @registry.prompt(icons=[{"src": "https://example.com/icon.png"}])  # ty: ignore[invalid-argument-type]
+        async def dict_icon_prompt(topic: str) -> list[dict]:
+            """Prompt with a dict icon."""
             return [{"role": "user", "content": topic}]
 
 
@@ -747,7 +768,7 @@ def test_context_param_is_not_listed_or_required_in_prompt_arguments() -> None:
         return []
 
     # Act
-    arguments = registry.get_raw_prompts()[0].arguments
+    arguments = registry._get_raw_prompts()[0].arguments
 
     # Assert
     assert [a.name for a in arguments] == ["topic"]
@@ -767,7 +788,7 @@ async def test_get_prompt_injects_detached_context_when_none_passed() -> None:
         return [{"role": "user", "content": topic}]
 
     # Act
-    await registry.get_prompt("ask", {"topic": "x"})
+    await registry._get_prompt("ask", {"topic": "x"})
 
     # Assert
     assert isinstance(seen[0], ToolContext)
@@ -787,7 +808,7 @@ async def test_get_prompt_injects_provided_context() -> None:
         return []
 
     # Act
-    await registry.get_prompt("ask", context=provided)
+    await registry._get_prompt("ask", context=provided)
 
     # Assert
     assert seen[0] is provided
@@ -805,7 +826,7 @@ async def test_get_prompt_input_required_signal_passes_through_unwrapped() -> No
 
     # Act / Assert
     with pytest.raises(_InputRequired):
-        await registry.get_prompt("ask")
+        await registry._get_prompt("ask")
 
 
 # ---------------------------------------------------------------------------
@@ -847,7 +868,7 @@ async def test_get_prompt_runs_yield_dependency_teardown_after_handler() -> None
         return [{"role": "user", "content": f"{topic}:{db}"}]
 
     # Act
-    result = await registry.get_prompt("ask", {"topic": "x"})
+    result = await registry._get_prompt("ask", {"topic": "x"})
 
     # Assert
     assert result[0]["content"] == {"type": "text", "text": "x:db"}
@@ -873,7 +894,7 @@ async def test_get_prompt_runs_teardown_when_handler_raises() -> None:
 
     # Act / Assert
     with pytest.raises(MCPError) as exc_info:
-        await registry.get_prompt("ask")
+        await registry._get_prompt("ask")
     assert exc_info.value.code == -32603
     assert events == ["teardown"]
 
@@ -895,7 +916,7 @@ async def test_get_prompt_solves_nested_dependencies() -> None:
         return [{"role": "user", "content": dep}]
 
     # Act
-    result = await registry.get_prompt("ask")
+    result = await registry._get_prompt("ask")
 
     # Assert
     assert cast(dict, result[0]["content"])["text"] == "outer-inner"
@@ -976,7 +997,7 @@ async def test_get_prompt_raises_internal_error_when_request_required_but_none()
 
     # Act
     with pytest.raises(MCPError) as exc_info:
-        await registry.get_prompt("ask")
+        await registry._get_prompt("ask")
 
     # Assert
     assert exc_info.value.code == -32603
@@ -1021,7 +1042,7 @@ async def test_solved_dependency_overrides_client_argument_of_same_name() -> Non
         return [{"role": "user", "content": a}]
 
     # Act
-    result = await registry.get_prompt("ask", {"a": "client"})
+    result = await registry._get_prompt("ask", {"a": "client"})
 
     # Assert
     assert cast(dict, result[0]["content"])["text"] == "solved"
@@ -1054,7 +1075,7 @@ async def test_get_prompt_maps_dependency_errors_to_mcp_error(
 
     # Act
     with pytest.raises(MCPError) as exc_info:
-        await registry.get_prompt("ask")
+        await registry._get_prompt("ask")
 
     # Assert
     assert exc_info.value.code == code
@@ -1077,7 +1098,7 @@ async def test_get_prompt_maps_dependency_validation_error_to_invalid_params() -
 
     # Act
     with pytest.raises(MCPError) as exc_info:
-        await registry.get_prompt("ask")
+        await registry._get_prompt("ask")
 
     # Assert
     assert exc_info.value.code == -32602
@@ -1109,7 +1130,7 @@ async def test_get_prompt_tool_error_by_phase(phase: str) -> None:
 
     # Act
     with pytest.raises((ToolError, MCPError)) as exc_info:
-        await registry.get_prompt("ask")
+        await registry._get_prompt("ask")
 
     # Assert
     if phase == "dependency":
@@ -1133,7 +1154,7 @@ async def test_get_prompt_drops_client_value_for_optional_request_param_without_
         return []
 
     # Act
-    await registry.get_prompt("ask", {"request": "client"})
+    await registry._get_prompt("ask", {"request": "client"})
 
     # Assert
     assert seen == [None]
@@ -1156,7 +1177,7 @@ async def test_get_prompt_passes_background_tasks_to_dependencies() -> None:
         return []
 
     # Act
-    await registry.get_prompt("ask", background_tasks=tasks)
+    await registry._get_prompt("ask", background_tasks=tasks)
 
     # Assert
     assert len(seen) == 1
@@ -1240,7 +1261,7 @@ async def test_get_prompt_non_request_object_returns_dependency_failed() -> None
 
     # Act
     with pytest.raises(MCPError) as exc_info:
-        await registry.get_prompt("ask", request=cast(Request, object()))
+        await registry._get_prompt("ask", request=cast(Request, object()))
 
     # Assert
     assert exc_info.value.code == -32603
@@ -1266,7 +1287,7 @@ async def test_get_prompt_handler_error_swallowed_by_yield_dependency_is_interna
 
     # Act / Assert
     with pytest.raises(MCPError) as exc_info:
-        await registry.get_prompt("ask")
+        await registry._get_prompt("ask")
     assert exc_info.value.code == -32603
     assert exc_info.value.message == "Prompt handler failed"
     assert swallowed == ["boom"]
@@ -1305,3 +1326,9 @@ def test_prompt_decorator_without_parentheses_raises_type_error() -> None:
         registry.prompt(handler)  # ty: ignore[invalid-argument-type]
 
     assert registry._prompts == {}
+
+
+@pytest.mark.unit
+def test_registry_exposes_no_plumbing_methods() -> None:
+    for name in ("get_prompt", "get_raw_prompts", "shape_prompt", "has_prompts"):
+        assert not hasattr(PromptRegistry, name)
