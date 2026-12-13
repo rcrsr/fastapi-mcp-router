@@ -739,7 +739,7 @@ class _MethodsRuntime(_TasksRuntime):
         Raises:
             MCPError: -32601 Method not found.
         """
-        if self.resource_registry is None or not self.resource_registry.has_resources():
+        if self.resource_registry is None or not self.resource_registry._has_resources():
             raise MCPError(-32601, f"Method not found: {method}")
         return self.resource_registry
 

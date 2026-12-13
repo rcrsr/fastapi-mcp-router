@@ -17,6 +17,7 @@ from typing import Annotated, cast
 import httpx2
 import pytest
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
+from pydantic import ValidationError
 
 from fastapi_mcp_router import (
     Icon,
@@ -724,15 +725,11 @@ async def test_prompts_list_endpoint_omits_icons_when_no_protocol_version_header
 
 
 @pytest.mark.unit
-def test_prompt_icon_with_disallowed_scheme_rejected_at_registration() -> None:
-    """@registry.prompt(icons=...) rejects a non-HTTPS/data: icon src fail-fast.
-
-    Proves Icon.model_validate() actually runs on the prompt-icon surface,
-    not just on tool icons.
-    """
+def test_prompt_icon_with_disallowed_scheme_rejected_at_icon_construction() -> None:
+    """Icon(src=...) rejects a non-HTTPS/data: src before it reaches the prompt decorator."""
     registry = PromptRegistry()
 
-    with pytest.raises(Exception, match="not allowed"):
+    with pytest.raises(ValidationError, match="not allowed"):
 
         @registry.prompt(icons=[Icon(src="http://example.com/icon.png")])
         async def bad_icon_prompt(topic: str) -> list[dict]:

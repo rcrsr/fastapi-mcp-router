@@ -172,8 +172,8 @@ async def test_mcp_tool_decorator_forwards_output_schema_title_and_icons() -> No
 
 
 @pytest.mark.unit
-def test_mcp_tool_decorator_rejects_disallowed_icon_scheme() -> None:
-    """@mcp.tool() raises ValidationError at decoration for a disallowed icon src."""
+def test_mcp_tool_icon_with_disallowed_scheme_rejected_at_icon_construction() -> None:
+    """Icon(src=...) raises ValidationError at construction for a disallowed src."""
     mcp = MCPRouter()
 
     with pytest.raises(pydantic.ValidationError):

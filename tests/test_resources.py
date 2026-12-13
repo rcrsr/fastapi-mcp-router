@@ -15,6 +15,7 @@ from typing import Annotated, BinaryIO, cast
 import httpx2
 import pytest
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, Request
+from pydantic import ValidationError
 
 from fastapi_mcp_router import (
     FileResourceProvider,
@@ -72,7 +73,7 @@ def _rpc(method: str, params: dict | None = None, rpc_id: int = 1) -> dict:
 
 @pytest.mark.unit
 def test_resource_decorator_registers_handler() -> None:
-    """@resource() decorator registers handler; has_resources() returns True."""
+    """@resource() decorator registers handler; _has_resources() returns True."""
     registry = ResourceRegistry()
 
     @registry.resource("file://{path}", name="MyFile", description="A file")
@@ -80,7 +81,7 @@ def test_resource_decorator_registers_handler() -> None:
         """Return file content."""
         return "content"
 
-    assert registry.has_resources()
+    assert registry._has_resources()
 
 
 @pytest.mark.unit
@@ -110,9 +111,9 @@ def test_resource_decorator_sync_handler_raises_type_error() -> None:
 
 @pytest.mark.unit
 def test_empty_registry_has_no_resources() -> None:
-    """Empty ResourceRegistry reports has_resources() == False."""
+    """Empty ResourceRegistry reports _has_resources() == False."""
     registry = ResourceRegistry()
-    assert not registry.has_resources()
+    assert not registry._has_resources()
 
 
 # ---------------------------------------------------------------------------
@@ -1825,15 +1826,11 @@ async def test_resources_list_omits_icons_when_no_protocol_version_header_sent()
 
 
 @pytest.mark.unit
-def test_resource_icon_with_disallowed_scheme_rejected_at_registration() -> None:
-    """@registry.resource(icons=...) rejects a non-HTTPS/data: icon src fail-fast.
-
-    Proves Icon.model_validate() actually runs on the resource-icon surface,
-    not just on tool icons.
-    """
+def test_resource_icon_with_disallowed_scheme_rejected_at_icon_construction() -> None:
+    """Icon(src=...) rejects a non-HTTPS/data: src before it reaches the resource decorator."""
     registry = ResourceRegistry()
 
-    with pytest.raises(Exception, match="not allowed"):
+    with pytest.raises(ValidationError, match="not allowed"):
 
         @registry.resource(
             "bad-icon://{id}",
@@ -1885,7 +1882,7 @@ def test_resource_unsupported_uri_template_rejected_at_registration(uri_template
             return "content"
 
     assert uri_template in str(exc_info.value)
-    assert registry.has_resources() is False
+    assert registry._has_resources() is False
 
 
 @pytest.mark.unit
@@ -2040,7 +2037,7 @@ def test_register_resource_accepts_one_placeholder_per_segment(template: str) ->
 
     registry.resource(template)(handler)
 
-    assert registry.has_resources()
+    assert registry._has_resources()
 
 
 @pytest.mark.unit
@@ -2546,7 +2543,7 @@ def test_register_provider_accepts_file_provider_under_file_prefix(tmp_path, pre
 
     registry.register_provider(prefix, FileResourceProvider(root_path=tmp_path))
 
-    assert registry.has_resources()
+    assert registry._has_resources()
 
 
 @pytest.mark.unit
@@ -2591,7 +2588,7 @@ def test_resource_decorator_without_parentheses_raises_type_error() -> None:
     with pytest.raises(TypeError, match=r"@resource\('scheme://\{param\}'\)"):
         registry.resource(handler)  # ty: ignore[invalid-argument-type]
 
-    assert registry.has_resources() is False
+    assert registry._has_resources() is False
 
 
 @pytest.mark.unit
@@ -2607,7 +2604,7 @@ def test_register_resource_placeholder_without_parameter_raises() -> None:
             return name
 
     assert "'name'" in str(exc_info.value)
-    assert registry.has_resources() is False
+    assert registry._has_resources() is False
 
 
 @pytest.mark.unit
@@ -2622,7 +2619,7 @@ def test_register_resource_required_parameter_not_in_template_raises() -> None:
             """Handler."""
             return key
 
-    assert registry.has_resources() is False
+    assert registry._has_resources() is False
 
 
 @pytest.mark.unit
@@ -2638,7 +2635,7 @@ def test_register_resource_required_request_parameter_raises() -> None:
             return key
 
     assert "'request'" in str(exc_info.value)
-    assert registry.has_resources() is False
+    assert registry._has_resources() is False
 
 
 @pytest.mark.unit
@@ -2653,7 +2650,7 @@ def test_register_resource_positional_only_placeholder_raises() -> None:
             """Handler."""
             return key
 
-    assert registry.has_resources() is False
+    assert registry._has_resources() is False
 
 
 async def _pos_only_with_kwargs(id: str, /, **kw: str) -> str:
@@ -2688,7 +2685,7 @@ def test_register_resource_positional_only_placeholder_with_kwargs_raises(handle
     with pytest.raises(ValueError, match="'id'"):
         registry.resource("a://{id}", name="A")(handler)
 
-    assert registry.has_resources() is False
+    assert registry._has_resources() is False
 
 
 @pytest.mark.unit

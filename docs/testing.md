@@ -1,6 +1,6 @@
 # Testing Your Tools
 
-Call a tool through the router in a test with `tool_call_request()`, which builds the JSON body and headers of a `tools/call` request for any protocol version this library speaks. It does no I/O and imports no HTTP client; it returns the keyword arguments for `client.post()`. Its signature and errors are in the [API Reference](reference.md#tool_call_request). The test utilities (`tool_call_request` and the store contract checks) live in one module, `fastapi_mcp_router.testing`; import them from the package root.
+Call a tool through the router in a test with `tool_call_request()`, which builds the JSON body and headers of a `tools/call` request for any protocol version this library speaks. It does no I/O and imports no HTTP client; it returns the keyword arguments for `client.post()`. Its signature and errors are in the [API Reference](reference.md#tool_call_request). The test utilities (`tool_call_request` and the store contract checks) are implemented in `fastapi_mcp_router.testing`; import them from `fastapi_mcp_router`.
 
 `TestClient` needs an HTTP client package: see [FastAPI's testing docs](https://fastapi.tiangolo.com/tutorial/testing/) for the install requirement.
 

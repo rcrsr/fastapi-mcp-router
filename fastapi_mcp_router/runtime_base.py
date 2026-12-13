@@ -715,7 +715,7 @@ class _RuntimeBase:
         offered = {
             "tools": True,
             "logging": True,
-            "resources": self.resource_registry is not None and self.resource_registry.has_resources(),
+            "resources": self.resource_registry is not None and self.resource_registry._has_resources(),
             "prompts": self.prompt_registry is not None and self.prompt_registry._has_prompts(),
             "completions": self.completion_handler is not None,
         }

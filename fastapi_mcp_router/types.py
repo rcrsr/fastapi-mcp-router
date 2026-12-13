@@ -292,7 +292,7 @@ class Icon(BaseModel):
             image-type allowlist
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     src: str
     mimeType: str | None = None
@@ -563,7 +563,7 @@ class ToolAnnotations(BaseModel):
             (external) environment
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     title: str | None = None
     readOnlyHint: bool | None = None

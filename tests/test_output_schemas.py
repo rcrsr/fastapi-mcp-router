@@ -1309,7 +1309,7 @@ async def test_root_model_structured_content_text_only_on_2025_11_25() -> None:
 @pytest.mark.parametrize(
     "bad", [{"type": "object"}, _Score(score=1.0), "text", 3], ids=["dict", "instance", "str", "int"]
 )
-def test_output_schema_dict_raises_value_error(bad: object) -> None:
+def test_reject_non_model_output_schema(bad: object) -> None:
     """A dict, a model instance or any non-model output_schema is rejected at registration."""
     registry = MCPToolRegistry()
 

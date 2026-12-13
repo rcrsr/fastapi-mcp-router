@@ -30,11 +30,75 @@ from fastapi import (
     Security,
     WebSocket,
 )
-from pydantic import BaseModel, Field, RootModel
+from pydantic import BaseModel, Field, RootModel, ValidationError, computed_field
 
 from fastapi_mcp_router import Icon, MCPError, MCPToolRegistry, ToolAnnotations, ToolContext, ToolError
 
+
+class _AnalysisOutput(BaseModel):
+    summary: str | None = None
+
+
+class _Numbers(RootModel[list[int]]):
+    pass
+
+
+class _RefOutput(BaseModel):
+    id: int
+
+
+class _EitherOutput(RootModel[_RefOutput | list[_RefOutput]]):
+    pass
+
+
 # MCPToolRegistry.tool() decorator tests
+
+
+@pytest.mark.unit
+def test_icon_assignment_after_construction_rejected():
+    """A frozen Icon cannot be mutated to an unsafe src after validation."""
+    icon = Icon(src="https://example.com/icon.png")
+
+    with pytest.raises(ValidationError, match="frozen"):
+        icon.src = "javascript:alert(1)"  # ty: ignore[invalid-assignment]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "bad", [BaseModel, RootModel, type("NoFields", (BaseModel,), {})], ids=["base", "root", "empty"]
+)
+def test_reject_fieldless_output_schema(bad: type[BaseModel]):
+    """A model that declares no fields cannot be an output_schema."""
+    registry = MCPToolRegistry()
+
+    async def handler() -> dict[str, object]:
+        """Return nothing."""
+        return {}
+
+    with pytest.raises(ValueError, match="no fields"):
+        registry.tool(output_schema=bad)(handler)
+
+
+@pytest.mark.unit
+def test_accept_computed_field_only_output_schema():
+    """A model whose only fields are computed fields is a valid output_schema."""
+
+    class Computed(BaseModel):
+        @computed_field
+        @property
+        def total(self) -> int:
+            return 1
+
+    registry = MCPToolRegistry()
+
+    @registry.tool(output_schema=Computed)
+    async def handler() -> dict[str, object]:
+        """Return a total."""
+        return {"total": 1}
+
+    output_schema = registry.list_tools()[0]["outputSchema"]
+    assert isinstance(output_schema, dict)
+    assert "total" in output_schema["properties"]
 
 
 @pytest.mark.unit
@@ -944,23 +1008,6 @@ def test_list_tools_omits_title_when_not_set():
 
 
 @pytest.mark.unit
-class _EmptyOutput(BaseModel):
-    pass
-
-
-class _Numbers(RootModel[list[int]]):
-    pass
-
-
-class _RefOutput(BaseModel):
-    id: int
-
-
-class _EitherOutput(RootModel[_RefOutput | list[_RefOutput]]):
-    pass
-
-
-@pytest.mark.unit
 def test_list_tools_format_includes_optional_fields_when_set():
     """Test emitted dict carries name/description/title/inputSchema/annotations/outputSchema."""
     registry = MCPToolRegistry()
@@ -968,7 +1015,7 @@ def test_list_tools_format_includes_optional_fields_when_set():
     @registry.tool(
         title="Analyzer",
         annotations=ToolAnnotations(readOnlyHint=True, title="Analyze"),
-        output_schema=_EmptyOutput,
+        output_schema=_AnalysisOutput,
     )
     async def analyze_tool(text: str) -> dict:
         """Analyze text."""
@@ -1030,10 +1077,8 @@ def test_list_tools_omits_icons_below_negotiated_version(protocol_version):
 
 
 @pytest.mark.unit
-def test_tool_rejects_unknown_annotation_keys():
-    """An unknown/vendor annotation key fails ToolAnnotations validation at registration."""
-    from pydantic import ValidationError
-
+def test_tool_annotations_model_forbids_unknown_keys():
+    """ToolAnnotations rejects an unknown/vendor key at model validation."""
     with pytest.raises(ValidationError, match="vendor:acme:priority"):
         ToolAnnotations.model_validate({"readOnlyHint": True, "vendor:acme:priority": "high"})
 
@@ -1072,15 +1117,11 @@ def test_tool_rejects_dict_icons():
         pytest.param("file:///etc/passwd", "file", id="file-scheme"),
     ],
 )
-def test_tool_icon_with_disallowed_scheme_rejected_at_registration(src: str, expected_scheme: str):
-    """Test @registry.tool(icons=...) rejects a non-HTTPS/data: icon src fail-fast.
+def test_tool_icon_with_disallowed_scheme_rejected_at_icon_construction(src: str, expected_scheme: str):
+    """Icon(src=...) rejects a non-HTTPS/data: src before it reaches the tool decorator.
 
-    Proves Icon.model_validate() is actually invoked on the tool-icon
-    registration path: a disallowed-scheme src must raise before the
-    decorator returns, naming the disallowed scheme in the error.
+    The error names the disallowed scheme.
     """
-    from pydantic import ValidationError
-
     registry = MCPToolRegistry()
 
     with pytest.raises(ValidationError, match=expected_scheme):
@@ -1107,14 +1148,11 @@ def test_tool_icon_with_disallowed_scheme_rejected_at_registration(src: str, exp
         ),
     ],
 )
-def test_tool_icon_with_unsafe_svg_payload_rejected_at_registration(src: str):
-    """Test @registry.tool(icons=...) rejects an executable-content icon src fail-fast.
+def test_tool_icon_with_unsafe_svg_payload_rejected_at_icon_construction(src: str):
+    """Icon(src=...) rejects an executable-content src before it reaches the tool decorator.
 
-    Proves the unconditional executable-content scan runs on the tool-icon
-    registration path regardless of the declared (or absent) media type.
+    The scan runs regardless of the declared (or absent) media type.
     """
-    from pydantic import ValidationError
-
     registry = MCPToolRegistry()
 
     with pytest.raises(ValidationError, match="executable content"):
@@ -1126,10 +1164,8 @@ def test_tool_icon_with_unsafe_svg_payload_rejected_at_registration(src: str):
 
 
 @pytest.mark.unit
-def test_tool_icon_rejects_unknown_keys():
-    """An Icon with a vendor key fails validation, so it never reaches registration."""
-    from pydantic import ValidationError
-
+def test_icon_model_forbids_unknown_keys():
+    """Icon rejects an unknown/vendor key at model validation."""
     with pytest.raises(ValidationError, match="vendor:acme:tier"):
         Icon.model_validate({"src": "https://example.com/icon.png", "vendor:acme:tier": "gold"})
 
@@ -1893,8 +1929,6 @@ async def test_call_tool_still_injects_tool_context_and_depends():
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_call_tool_handler_body_validation_error_stays_internal_error():
-    from pydantic import ValidationError
-
     registry = MCPToolRegistry()
 
     @registry.tool()

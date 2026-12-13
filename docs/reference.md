@@ -8,14 +8,14 @@ Reference for every public export of `fastapi_mcp_router`. These names are the p
 | Configuration | [`StatelessConfig`](#statelessconfig), [`TaskConfig`](#taskconfig), [`TelemetryConfig`](#telemetryconfig), [`ServerInfo`](#serverinfo), [`ServerIcon`](#servericon), [`TASKS_EXTENSION`](#tasks_extension) |
 | Registries | [`MCPToolRegistry`](#mcptoolregistry), [`ResourceRegistry`](#resourceregistry), [`PromptRegistry`](#promptregistry) |
 | Tool handler types | [`ToolContext`](#toolcontext), [`ProgressCallback`](#progresscallback), [`ToolAnnotations`](#toolannotations), [`Icon`](#icon), [`ToolResponse`](#toolresponse), [`ResourceTemplate`](#resourcetemplate) |
-| Content blocks | [`TextContent`](#textcontent), [`ImageContent`](#imagecontent), [`AudioContent`](#audiocontent), [`ResourceLinkContent`](#resourcelinkcontent), [`EmbeddedResource`](#embeddedresource) |
+| Content blocks | [`TextContent`](#textcontent), [`ImageContent`](#imagecontent), [`AudioContent`](#audiocontent), [`ResourceLinkContent`](#resourcelinkcontent), [`EmbeddedResource`](#embeddedresource), [`EmbeddedResourceContents`](#embeddedresourcecontents) |
 | Errors | [`MCPError`](#mcperror), [`ToolError`](#toolerror), [`TaskExistsError`](#taskexistserror) |
 | Session and task stores | [`SessionStore`](#sessionstore), [`InMemorySessionStore`](#inmemorysessionstore), [`RedisSessionStore`](#redissessionstore), [`Session`](#session), [`McpSessionData`](#mcpsessiondata), [`SubscriptionResult`](#subscriptionresult), [`TaskStore`](#taskstore), [`InMemoryTaskStore`](#inmemorytaskstore), [`RedisTaskStore`](#redistaskstore), [`TaskRecord`](#taskrecord), [`TaskStatus`](#taskstatus) |
-| Store contract checks (module `fastapi_mcp_router.testing`) | [`SessionStoreHarness`](#sessionstoreharness), [`SESSION_STORE_CHECKS`](#session_store_checks), [`TaskStoreHarness`](#taskstoreharness), [`TASK_STORE_CHECKS`](#task_store_checks) |
+| Store contract checks (implemented in `fastapi_mcp_router.testing`) | [`SessionStoreHarness`](#sessionstoreharness), [`SESSION_STORE_CHECKS`](#session_store_checks), [`TaskStoreHarness`](#taskstoreharness), [`TASK_STORE_CHECKS`](#task_store_checks) |
 | Callback types | [`AuthValidator`](#authvalidator), [`ToolFilter`](#toolfilter), [`ScopeReader`](#scopereader), [`EventSubscriber`](#eventsubscriber) |
-| Session callbacks | [`SessionCallbacks`](#sessioncallbacks) |
+| Session callbacks | [`SessionCallbacks`](#sessioncallbacks), [`SessionGetter`](#sessiongetter), [`SessionCreator`](#sessioncreator), [`SessionDeleter`](#sessiondeleter) |
 | Pagination helpers | [`encode_cursor()`](#encode_cursor), [`paginate()`](#paginate) |
-| Test helpers (module `fastapi_mcp_router.testing`) | [`tool_call_request()`](#tool_call_request) |
+| Test helpers (implemented in `fastapi_mcp_router.testing`) | [`tool_call_request()`](#tool_call_request), [`ToolCallRequest`](#toolcallrequest) |
 
 ## MCPRouter
 
@@ -783,7 +783,7 @@ async def search_catalog(query: str) -> dict:
     return {"results": []}
 ```
 
-The `annotations` parameter on `tool()` takes a `ToolAnnotations` instance only; a dict raises `ValueError`. `tools/list` emits `model_dump(mode="json", by_alias=True, exclude_none=True)`.
+The `annotations` parameter on `tool()` takes a `ToolAnnotations` instance only; a dict raises `ValueError`. `tools/list` emits `model_dump(mode="json", by_alias=True, exclude_none=True)`. `ToolAnnotations` is frozen (immutable after construction); build a new instance instead of assigning an attribute.
 
 ## Icon
 
@@ -791,7 +791,7 @@ The `annotations` parameter on `tool()` takes a `ToolAnnotations` instance only;
 from fastapi_mcp_router import Icon
 ```
 
-Pydantic model for per-item icons attached to tools, resources, resource templates, and prompts. Distinct from `ServerIcon` (a `TypedDict` for server-wide branding, above) — `Icon` is used wherever the protocol requires a list of icons on an individual item (e.g. `Tool.icons`, `ResourceLinkContent.icons`). `Icon` rejects unknown keys (`extra="forbid"`). The `icons` parameter of `tool()`, `prompt()`, and `resource()` takes `Icon` instances only; a dict raises `ValueError` at registration. Icons in `server_info` are validated against `Icon`, so an unknown key there is rejected too.
+Pydantic model for per-item icons attached to tools, resources, resource templates, and prompts. Distinct from `ServerIcon` (a `TypedDict` for server-wide branding, above) — `Icon` is used wherever the protocol requires a list of icons on an individual item (e.g. `Tool.icons`, `ResourceLinkContent.icons`). `Icon` rejects unknown keys (`extra="forbid"`) and is frozen (immutable after construction). The `icons` parameter of `tool()`, `prompt()`, and `resource()` takes `Icon` instances only; a dict raises `ValueError` at registration. Icons in `server_info` are validated against `Icon`, so an unknown key there is rejected too.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|

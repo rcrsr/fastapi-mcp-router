@@ -912,7 +912,7 @@ class ResourceRegistry:
             )
         self._providers.append((uri_prefix, provider))
 
-    def has_resources(self) -> bool:
+    def _has_resources(self) -> bool:
         """Return True if any function-based or provider-based resources are registered.
 
         Returns:
@@ -920,10 +920,10 @@ class ResourceRegistry:
 
         Example:
             >>> registry = ResourceRegistry()
-            >>> registry.has_resources()
+            >>> registry._has_resources()
             False
             >>> registry.register_provider("file://", FileResourceProvider("/tmp"))
-            >>> registry.has_resources()
+            >>> registry._has_resources()
             True
         """
         return bool(self._handlers) or bool(self._providers)
@@ -948,7 +948,7 @@ class ResourceRegistry:
             >>> for r in resources:
             ...     print(r.uri, r.name)
         """
-        if not self.has_resources():
+        if not self._has_resources():
             raise MCPError(code=-32601, message="No resources registered")
 
         result: list[Resource] = []

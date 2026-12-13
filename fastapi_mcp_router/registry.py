@@ -273,8 +273,9 @@ def _resolve_output_model(
 
     Raises:
         ValueError: If the value is a dict, an instance or anything but a
-            BaseModel subclass (RootModel subclasses are accepted), it cannot
-            produce a JSON schema, or a generator's root schema is not an array.
+            BaseModel subclass (RootModel subclasses are accepted), the model
+            declares no fields or computed fields, it cannot produce a JSON
+            schema, or a generator's root schema is not an array.
     """
     if output_schema is None:
         return None, None
@@ -286,6 +287,12 @@ def _resolve_output_model(
         )
     if not isinstance(output_schema, type) or not issubclass(output_schema, BaseModel):
         raise ValueError(f"{where}: output_schema must be a Pydantic model class, got {output_schema!r}")
+    if output_schema in (BaseModel, RootModel) or (
+        not issubclass(output_schema, RootModel)
+        and not output_schema.model_fields
+        and not output_schema.model_computed_fields
+    ):
+        raise ValueError(f"{where}: output_schema model {output_schema.__name__!r} declares no fields to describe")
     try:
         schema = output_schema.model_json_schema(mode="serialization")
     except PydanticUserError as e:
