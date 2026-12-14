@@ -210,27 +210,27 @@ def _build_legacy_sse_app() -> FastAPI:
     from datetime import UTC, datetime
     from uuid import uuid4
 
-    from fastapi_mcp_router.types import McpSessionData
+    from fastapi_mcp_router.types import MCPSessionData
 
-    session_store_dict: dict[str, McpSessionData] = {}
+    session_store_dict: dict[str, MCPSessionData] = {}
 
     async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept all Bearer token requests."""
         return bearer_token is not None
 
-    async def getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> MCPSessionData | None:
         """Return session data from in-memory store.
 
         Args:
             session_id: Session identifier to look up.
 
         Returns:
-            McpSessionData if found, None otherwise.
+            MCPSessionData if found, None otherwise.
         """
         return session_store_dict.get(session_id)
 
     async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
-        """Generate a session ID and store McpSessionData.
+        """Generate a session ID and store MCPSessionData.
 
         Args:
             oauth_client_id: UUID of the OAuth client, or None.
@@ -240,7 +240,7 @@ def _build_legacy_sse_app() -> FastAPI:
             The new session ID string.
         """
         session_id = str(uuid4())
-        session_store_dict[session_id] = McpSessionData(
+        session_store_dict[session_id] = MCPSessionData(
             session_id=session_id,
             oauth_client_id=oauth_client_id,
             connection_id=connection_id,

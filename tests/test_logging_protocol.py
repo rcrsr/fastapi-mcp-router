@@ -369,10 +369,9 @@ async def _discard(_message: object) -> None:
 
 @pytest.mark.unit
 def test_handler_bounds_levels_at_default_without_store_cap() -> None:
-    """A store without max_sessions, or with None, bounds levels at 10,000."""
+    """A store whose max_sessions is None, bounds levels at 10,000."""
     store = InMemorySessionStore(max_sessions=None)
-    bare_store = MagicMock(spec=SessionStore)
-    assert not hasattr(bare_store, "max_sessions")
+    bare_store = MagicMock(spec=SessionStore, max_sessions=None)
     bare = MCPLoggingHandler(bare_store)
 
     for handler in (MCPLoggingHandler(store), bare):

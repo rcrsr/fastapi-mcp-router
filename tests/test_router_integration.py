@@ -32,7 +32,7 @@ from fastapi_mcp_router import (
 )
 from fastapi_mcp_router.session import SamplingManager
 from fastapi_mcp_router.stateless import _negotiate_protocol_version
-from fastapi_mcp_router.types import McpSessionData, ServerInfo
+from fastapi_mcp_router.types import MCPSessionData, ServerInfo
 from tests.conftest import accept_test_key, api_key_router, bearer_identity
 
 # Test fixtures
@@ -1187,7 +1187,7 @@ async def test_session_creation_failure_returns_500() -> None:
     async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         return bearer_token is not None
 
-    async def getter(session_id: str | None) -> McpSessionData | None:
+    async def getter(session_id: str | None) -> MCPSessionData | None:
         return None
 
     async def broken_creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str | None:

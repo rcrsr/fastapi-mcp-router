@@ -1,16 +1,30 @@
-"""Shared test doubles and helpers for the store tests; a helper module, not collected by pytest."""
+"""Shared test doubles and helpers for the store tests; a helper module, not collected by pytest.
+
+Typing of Redis doubles against ``RedisClient``: a real ``redis.asyncio.Redis`` and
+``fakeredis.FakeAsyncRedis`` satisfy the protocol with no ty error. Doubles that forward every
+command through ``__getattr__`` (``RecordingRedis``, ``_HoldingRedis``, ``_YieldingPipeline``,
+``_RecordingPipeline``) and the ``MagicMock`` clients in tests/test_redis_session.py are waived:
+they answer any attribute dynamically, so ty cannot match their signatures to the protocol.
+"""
 
 import asyncio
 import contextlib
 import json
-from dataclasses import asdict, replace
+from dataclasses import fields, replace
+from datetime import datetime
 from typing import cast
 
 import fakeredis
 
-from fastapi_mcp_router import InMemorySessionStore, RedisSessionStore, SessionStore, TaskRecord, TaskStore
+from fastapi_mcp_router import (
+    InMemorySessionStore,
+    RedisSessionStore,
+    SessionStore,
+    TaskRecord,
+    TaskStore,
+)
 from fastapi_mcp_router import tasks as tasks_module
-from fastapi_mcp_router.exceptions import TaskExistsError
+from fastapi_mcp_router.exceptions import TaskExistsError, TaskLimitError
 
 
 class JsonRoundTripTaskStore(TaskStore):
@@ -21,23 +35,31 @@ class JsonRoundTripTaskStore(TaskStore):
         self._finished: list[str] = []
 
     @staticmethod
+    def _dump(record: TaskRecord) -> str:
+        """Serialize a record with its datetimes as ISO-8601 strings."""
+        data = {f.name: getattr(record, f.name) for f in fields(TaskRecord)}
+        return json.dumps({k: v.isoformat() if isinstance(v, datetime) else v for k, v in data.items()})
+
+    @staticmethod
     def _load(raw: str) -> TaskRecord:
-        return TaskRecord(**json.loads(raw))
+        data = json.loads(raw)
+        for name in ("created_at", "last_updated_at", "expires_at"):
+            data[name] = datetime.fromisoformat(data[name])
+        return TaskRecord(**data)
 
     def _live(self) -> list[TaskRecord]:
-        return [r for r in map(self._load, self._data.values()) if tasks_module.time.time() < r.expires_at]
+        return [r for r in map(self._load, self._data.values()) if tasks_module._utc_now() < r.expires_at]
 
-    async def create(self, record: TaskRecord, max_active: int | None) -> bool:
+    async def create(self, record: TaskRecord, max_active: int | None) -> None:
         live = {r.task_id for r in self._live()}
         self._data = {k: v for k, v in self._data.items() if k in live}
         if record.task_id in self._data:
             raise TaskExistsError("duplicate")
         active = [r for r in self._live() if r.owner == record.owner and not r.is_terminal]
         if max_active is not None and len(active) >= max_active:
-            return False
-        self._data[record.task_id] = json.dumps(asdict(replace(record, revision=0)))
+            raise TaskLimitError("cap")
+        self._data[record.task_id] = self._dump(replace(record, revision=0))
         self._evict(record.owner, max_active)
-        return True
 
     def _evict(self, owner: str | None, max_active: int | None) -> None:
         if max_active is None:
@@ -55,7 +77,7 @@ class JsonRoundTripTaskStore(TaskStore):
         if raw is None:
             return None
         record = self._load(raw)
-        return record if tasks_module.time.time() < record.expires_at else None
+        return record if tasks_module._utc_now() < record.expires_at else None
 
     async def update(self, record: TaskRecord) -> TaskRecord | None:
         stored = await self.get(record.task_id)
@@ -71,7 +93,7 @@ class JsonRoundTripTaskStore(TaskStore):
             error=record.error,
             revision=stored.revision + 1,
         )
-        self._data[new.task_id] = json.dumps(asdict(new))
+        self._data[new.task_id] = self._dump(new)
         if new.is_terminal:
             self._finished.append(new.task_id)
         return self._load(self._data[new.task_id])

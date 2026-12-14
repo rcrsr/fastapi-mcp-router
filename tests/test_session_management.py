@@ -15,7 +15,7 @@ from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from fastapi_mcp_router import AuthConfig, Icon, MCPRouter, SessionCallbacks, SessionConfig
-from fastapi_mcp_router.types import McpSessionData
+from fastapi_mcp_router.types import MCPSessionData
 
 # Test fixtures
 
@@ -30,7 +30,7 @@ def _register_tools(mcp: MCPRouter) -> None:
 
 
 @pytest.fixture(name="session_store")
-def session_store_fixture() -> dict[str, McpSessionData]:
+def session_store_fixture() -> dict[str, MCPSessionData]:
     """Create in-memory session store for testing."""
     return {}
 
@@ -66,19 +66,19 @@ def make_jsonrpc_request(
 
 @pytest.mark.integration
 def test_oauth_initialize_creates_session_and_returns_header(
-    session_store: dict[str, McpSessionData],
+    session_store: dict[str, MCPSessionData],
     connection_id: UUID,
 ):
     """Test OAuth initialize request creates session and returns Mcp-Session-Id header."""
 
-    async def getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> MCPSessionData | None:
         """Get session from store."""
         return session_store.get(session_id)
 
     async def creator(oauth_client_id: UUID | None, conn_id: UUID | None) -> str:
         """Create new session."""
         session_id = f"session_{uuid4()}"
-        session_store[session_id] = McpSessionData(
+        session_store[session_id] = MCPSessionData(
             session_id=session_id,
             oauth_client_id=oauth_client_id,
             connection_id=conn_id,
@@ -147,19 +147,19 @@ def test_oauth_session_callbacks_path_does_not_persist_negotiated_protocol_versi
 ):
     """Documents a known limitation: unlike SessionConfig(store=...), the callback-based
     SessionConfig(callbacks=...) path has no way to persist the protocol
-    version negotiated at initialize (McpSessionData has no protocol_version
+    version negotiated at initialize (MCPSessionData has no protocol_version
     field, and SessionCallbacks.creator is not passed one). A later request that omits
     the header re-negotiates from scratch and defaults to 2025-03-26, so
     icons gated on 2025-11-25 are omitted even though the session originally
     negotiated 2025-11-25. See _resolve_session's docstring in router.py."""
-    session_store: dict[str, McpSessionData] = {}
+    session_store: dict[str, MCPSessionData] = {}
 
-    async def getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> MCPSessionData | None:
         return session_store.get(session_id)
 
     async def creator(oauth_client_id: UUID | None, conn_id: UUID | None) -> str:
         session_id = f"session_{uuid4()}"
-        session_store[session_id] = McpSessionData(
+        session_store[session_id] = MCPSessionData(
             session_id=session_id,
             oauth_client_id=oauth_client_id,
             connection_id=conn_id,
@@ -213,18 +213,18 @@ def test_oauth_session_callbacks_path_does_not_persist_negotiated_protocol_versi
 
 @pytest.mark.integration
 def test_oauth_initialize_without_connection_id_returns_401(
-    session_store: dict[str, McpSessionData],
+    session_store: dict[str, MCPSessionData],
 ):
     """Test OAuth initialize returns 401 when auth_validator doesn't set connection_id."""
 
-    async def getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> MCPSessionData | None:
         """Get session from store."""
         return session_store.get(session_id)
 
     async def creator(oauth_client_id: UUID | None, conn_id: UUID | None) -> str:
         """Create new session."""
         session_id = f"session_{uuid4()}"
-        session_store[session_id] = McpSessionData(
+        session_store[session_id] = MCPSessionData(
             session_id=session_id,
             oauth_client_id=oauth_client_id,
             connection_id=conn_id,
@@ -275,20 +275,20 @@ def test_oauth_initialize_without_connection_id_returns_401(
     [("tools/call", {"name": "ping", "arguments": {}}), ("ping", None), ("tools/list", None)],
 )
 def test_oauth_request_without_session_id_returns_400(
-    session_store: dict[str, McpSessionData],
+    session_store: dict[str, MCPSessionData],
     method: str,
     params: dict[str, object] | None,
 ):
     """Test OAuth non-initialize requests require the Mcp-Session-Id header."""
 
-    async def getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> MCPSessionData | None:
         """Get session from store."""
         return session_store.get(session_id)
 
     async def creator(oauth_client_id: UUID | None, conn_id: UUID | None) -> str:
         """Create new session."""
         session_id = f"session_{uuid4()}"
-        session_store[session_id] = McpSessionData(
+        session_store[session_id] = MCPSessionData(
             session_id=session_id,
             oauth_client_id=oauth_client_id,
             connection_id=conn_id,
@@ -337,7 +337,7 @@ def test_oauth_request_without_session_id_returns_400(
     ids=["tools-call", "ping", "tools-list"],
 )
 def test_oauth_request_with_valid_session_succeeds(
-    session_store: dict[str, McpSessionData],
+    session_store: dict[str, MCPSessionData],
     connection_id: UUID,
     method: str,
     params: dict[str, object] | None,
@@ -346,7 +346,7 @@ def test_oauth_request_with_valid_session_succeeds(
     """Test OAuth tools/call, ping, and tools/list succeed with a valid session ID."""
     # Pre-create session
     session_id = f"session_{uuid4()}"
-    session_store[session_id] = McpSessionData(
+    session_store[session_id] = MCPSessionData(
         session_id=session_id,
         oauth_client_id=None,
         connection_id=connection_id,
@@ -354,14 +354,14 @@ def test_oauth_request_with_valid_session_succeeds(
         created_at=datetime.now(),
     )
 
-    async def getter(sid: str) -> McpSessionData | None:
+    async def getter(sid: str) -> MCPSessionData | None:
         """Get session from store."""
         return session_store.get(sid)
 
     async def creator(oauth_client_id: UUID | None, conn_id: UUID | None) -> str:
         """Create new session."""
         new_sid = f"session_{uuid4()}"
-        session_store[new_sid] = McpSessionData(
+        session_store[new_sid] = MCPSessionData(
             session_id=new_sid,
             oauth_client_id=oauth_client_id,
             connection_id=conn_id,
@@ -406,18 +406,18 @@ def test_oauth_request_with_valid_session_succeeds(
 
 @pytest.mark.integration
 def test_oauth_tools_call_with_expired_session_returns_404(
-    session_store: dict[str, McpSessionData],
+    session_store: dict[str, MCPSessionData],
 ):
     """Test OAuth tools/call with expired/nonexistent session returns 404."""
 
-    async def getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> MCPSessionData | None:
         """Get session from store - simulate expired session."""
         return None  # Session not found/expired
 
     async def creator(oauth_client_id: UUID | None, conn_id: UUID | None) -> str:
         """Create new session."""
         session_id = f"session_{uuid4()}"
-        session_store[session_id] = McpSessionData(
+        session_store[session_id] = MCPSessionData(
             session_id=session_id,
             oauth_client_id=oauth_client_id,
             connection_id=conn_id,
@@ -463,18 +463,18 @@ def test_oauth_tools_call_with_expired_session_returns_404(
 
 @pytest.mark.integration
 def test_api_key_connections_bypass_session_validation(
-    session_store: dict[str, McpSessionData],
+    session_store: dict[str, MCPSessionData],
 ):
     """Test API key connections remain stateless and don't require sessions."""
 
-    async def getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> MCPSessionData | None:
         """Get session from store."""
         return session_store.get(session_id)
 
     async def creator(oauth_client_id: UUID | None, conn_id: UUID | None) -> str:
         """Create new session."""
         session_id = f"session_{uuid4()}"
-        session_store[session_id] = McpSessionData(
+        session_store[session_id] = MCPSessionData(
             session_id=session_id,
             oauth_client_id=oauth_client_id,
             connection_id=conn_id,
@@ -524,18 +524,18 @@ def test_api_key_connections_bypass_session_validation(
 
 @pytest.mark.integration
 def test_oauth_sse_without_connection_id_returns_401(
-    session_store: dict[str, McpSessionData],
+    session_store: dict[str, MCPSessionData],
 ):
     """Test OAuth SSE (GET) returns 401 when auth_validator doesn't set connection_id."""
 
-    async def getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> MCPSessionData | None:
         """Get session from store."""
         return session_store.get(session_id)
 
     async def creator(oauth_client_id: UUID | None, conn_id: UUID | None) -> str:
         """Create new session."""
         session_id = f"session_{uuid4()}"
-        session_store[session_id] = McpSessionData(
+        session_store[session_id] = MCPSessionData(
             session_id=session_id,
             oauth_client_id=oauth_client_id,
             connection_id=conn_id,

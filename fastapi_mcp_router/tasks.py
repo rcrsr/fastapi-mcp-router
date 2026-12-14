@@ -17,17 +17,23 @@ import heapq
 import logging
 import math
 import re
-import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Final, Literal
 from urllib.parse import urlsplit
 
-from fastapi_mcp_router.exceptions import INTERNAL_ERROR, INVALID_PARAMS, SERVER_ERROR, MCPError, TaskExistsError
+from fastapi_mcp_router.exceptions import (
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    SERVER_ERROR,
+    MCPError,
+    TaskExistsError,
+    TaskLimitError,
+)
 from fastapi_mcp_router.telemetry import log_tag
 
 logger = logging.getLogger(__name__)
@@ -49,21 +55,53 @@ _TERMINAL_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelle
 _UNKNOWN_TASK_MESSAGE = "Unknown task"
 
 
-def _now_iso() -> str:
-    """Return the current UTC time as ISO-8601 with millisecond precision and a Z suffix."""
-    return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+def _utc_now() -> datetime:
+    """Return the current UTC time truncated to milliseconds; the single clock for tasks and their stores."""
+    now = datetime.now(UTC)
+    return now.replace(microsecond=now.microsecond // 1000 * 1000)
+
+
+def _format_timestamp(value: datetime) -> str:
+    """Return ``value`` as ISO-8601 in UTC with millisecond precision and a Z suffix.
+
+    Raises:
+        ValueError: If ``value`` is a naive datetime.
+    """
+    if value.tzinfo is None:
+        raise ValueError("TaskRecord timestamps must be timezone-aware")
+    return value.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _require_aware_timestamps(record: "TaskRecord", *fields: str) -> None:
+    """Raise ``ValueError`` naming the first of ``fields`` that is a naive datetime on ``record``."""
+    for name in fields:
+        if getattr(record, name).tzinfo is None:
+            raise ValueError(f"TaskRecord.{name} must be timezone-aware")
+
+
+_RECORD_TIMESTAMPS = ("created_at", "last_updated_at", "expires_at")
+
+
+def _parse_timestamp(value: str) -> datetime:
+    """Parse an ISO-8601 timestamp with a Z or numeric offset into a timezone-aware UTC datetime."""
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        raise ValueError(f"timestamp {value!r} has no UTC offset")
+    return parsed.astimezone(UTC)
 
 
 @dataclass(frozen=True)
 class TaskRecord:
-    """JSON-serializable snapshot of one task, as persisted by a ``TaskStore``.
+    """Frozen snapshot of one task, as persisted by a ``TaskStore``.
+
+    The timestamps are ``datetime`` values, so a store serializes them itself.
 
     Attributes:
         task_id: Unique task identifier.
         owner: Caller that created the task; None for anonymous callers.
-        created_at: Creation time, ISO-8601 with milliseconds and a Z suffix.
-        last_updated_at: Time of the last status change, same format.
-        expires_at: Unix epoch seconds after which the task no longer exists.
+        created_at: Creation time, timezone-aware UTC, millisecond precision.
+        last_updated_at: Time of the last status change, same type and precision.
+        expires_at: Timezone-aware UTC instant after which the task no longer exists.
         status: Current task status.
         input_requests: Outstanding input requests keyed by request key.
         input_responses: Validated answers to input requests, keyed the same way. Kept after
@@ -76,9 +114,9 @@ class TaskRecord:
 
     task_id: str
     owner: str | None
-    created_at: str
-    last_updated_at: str
-    expires_at: float
+    created_at: datetime
+    last_updated_at: datetime
+    expires_at: datetime
     status: TaskStatus = "working"
     input_requests: dict[str, dict[str, object]] = field(default_factory=dict)
     input_responses: dict[str, object] = field(default_factory=dict)
@@ -104,13 +142,14 @@ class TaskStore(ABC):
         check per bullet, named in it. Run them against a custom store (see ``TaskStoreHarness``).
 
         - ``check_create_round_trips_every_field``: create stores the record at revision 0, and
-          get returns an equal record, every field round-tripping. A get right after create sees
+          get returns an equal record, every field round-tripping with its timestamps at millisecond
+          precision. A get right after create sees
           the write (read-your-writes).
         - ``check_live_duplicate_id_raises``: creating a live duplicate id raises
           ``TaskExistsError`` and leaves the stored record unchanged.
         - ``check_cap_counts_only_non_terminal_per_owner``: with ``max_active`` set, create
-          returns False and stores nothing when the owner holds that many non-terminal records;
-          terminal records do not count, anonymous callers share one count, and owners are
+          raises ``TaskLimitError`` and stores nothing when the owner holds that many non-terminal
+          records; terminal records do not count, anonymous callers share one count, and owners are
           independent.
         - ``check_concurrent_creates_stop_at_cap``: concurrent creates at the cap store exactly up
           to the cap.
@@ -139,15 +178,17 @@ class TaskStore(ABC):
     """
 
     @abstractmethod
-    async def create(self, record: TaskRecord, max_active: int | None) -> bool:
+    async def create(self, record: TaskRecord, max_active: int | None) -> None:
         """Store a new record, enforcing the per-owner active-task cap.
 
-        Expired records are absent and do not count. When ``max_active`` is set and the owner
-        already holds that many non-terminal records, nothing is stored. Anonymous callers
-        share one count. Otherwise the record is stored at revision 0 and the retention
-        bound applies: at most ``2 * max_active`` records per owner are kept, evicting that
-        owner's terminal records in finish order, never a non-terminal one. With
-        ``max_active=None`` nothing bounds retention except the TTL.
+        Expired records are absent and do not count. Return None: any other return value is a
+        contract violation and the router raises ``TypeError`` after cancelling the record.
+        When ``max_active`` is set and the owner already holds that many non-terminal records,
+        nothing is stored and ``TaskLimitError`` is raised. Anonymous callers share one count.
+        Otherwise the record is stored at revision 0 and the retention bound applies:
+        at most ``2 * max_active`` records per owner are kept, evicting that owner's terminal
+        records in finish order, never a non-terminal one. With ``max_active=None`` nothing bounds
+        retention except the TTL.
 
         If cancelled, the record must be either visible to a subsequent `get` or never stored.
 
@@ -155,12 +196,13 @@ class TaskStore(ABC):
             record: Record to store.
             max_active: Most non-terminal records one owner may hold; None is unlimited.
 
-        Returns:
-            True when stored, False when the owner is at the cap.
-
         Raises:
-            TaskExistsError: If a record with the same task_id already exists. Any other
-                exception is treated as a possibly partial write and the record is cancelled.
+            ValueError: If a timestamp of ``record`` is naive (the bundled stores store nothing).
+            TaskLimitError: If the owner already holds ``max_active`` non-terminal records;
+                nothing is stored and the router does not clean up.
+            TaskExistsError: If a record with the same task_id already exists. Any exception
+                other than ``TaskExistsError`` and ``TaskLimitError`` is treated as a possibly
+                partial write and the record is cancelled.
         """
 
     @abstractmethod
@@ -195,24 +237,24 @@ class TaskConfig:
     Attributes:
         store: Where task records live. Defaults to an in-process store, which
             makes tasks per-process.
-        max_per_caller: Maximum non-terminal tasks one caller may hold
+        max_tasks_per_caller: Maximum non-terminal tasks one caller may hold
             (default 100); None means unlimited. Anonymous callers share one
             count. Over the limit ``ctx.start_task()`` raises MCPError -32000,
             which fails the call. The cap is enforced by the task store, so it
             is shared by every router that uses the same store.
 
     Raises:
-        ValueError: If max_per_caller is not a positive int or None, or store is not a TaskStore instance.
+        ValueError: If max_tasks_per_caller is not a positive int or None, or store is not a TaskStore instance.
     """
 
     store: TaskStore | None = None
-    max_per_caller: int | None = _DEFAULT_MAX_TASKS_PER_CALLER
+    max_tasks_per_caller: int | None = _DEFAULT_MAX_TASKS_PER_CALLER
 
     def __post_init__(self) -> None:
         """Validate fields, raising ValueError on bad configuration."""
-        cap = self.max_per_caller
+        cap = self.max_tasks_per_caller
         if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0):
-            raise ValueError("TaskConfig.max_per_caller must be a positive int or None.")
+            raise ValueError("TaskConfig.max_tasks_per_caller must be a positive int or None.")
         store = self.store
         if store is not None and not isinstance(store, TaskStore):
             if isinstance(store, type):
@@ -234,7 +276,7 @@ class InMemoryTaskStore(TaskStore):
         self._records: dict[str, TaskRecord] = {}
         self._by_owner: dict[str | None, set[str]] = {}
         self._finished: dict[str | None, list[str]] = {}
-        self._expiries: list[tuple[float, str]] = []
+        self._expiries: list[tuple[datetime, str]] = []
 
     def _drop(self, task_id: str) -> None:
         record = self._records.pop(task_id)
@@ -252,21 +294,22 @@ class InMemoryTaskStore(TaskStore):
     def _mark_finished(self, record: TaskRecord) -> None:
         self._finished.setdefault(record.owner, []).append(record.task_id)
 
-    def _purge_expired(self, now: float) -> None:
+    def _purge_expired(self, now: datetime) -> None:
         while self._expiries and now >= self._expiries[0][0]:
             _, task_id = heapq.heappop(self._expiries)
             record = self._records.get(task_id)
             if record is not None and now >= record.expires_at:
                 self._drop(task_id)
 
-    async def create(self, record: TaskRecord, max_active: int | None) -> bool:
+    async def create(self, record: TaskRecord, max_active: int | None) -> None:
         """Store a copy of the record at revision 0; see ``TaskStore.create``."""
-        self._purge_expired(time.time())
+        _require_aware_timestamps(record, *_RECORD_TIMESTAMPS)
+        self._purge_expired(_utc_now())
         if record.task_id in self._records:
             raise TaskExistsError("A task with this id already exists.")
         owned = [self._records[task_id] for task_id in self._by_owner.get(record.owner, ())]
         if max_active is not None and sum(1 for r in owned if not r.is_terminal) >= max_active:
-            return False
+            raise TaskLimitError("The owner already holds the maximum number of active tasks.")
         stored = replace(copy.deepcopy(record), revision=0)
         self._records[stored.task_id] = stored
         self._by_owner.setdefault(stored.owner, set()).add(stored.task_id)
@@ -278,19 +321,19 @@ class InMemoryTaskStore(TaskStore):
             while held > 2 * max_active and self._finished.get(stored.owner):
                 self._drop(self._finished[stored.owner][0])
                 held -= 1
-        return True
 
     async def get(self, task_id: str) -> TaskRecord | None:
         """Return a copy of the record; see ``TaskStore.get``."""
         record = self._records.get(task_id)
-        if record is None or time.time() >= record.expires_at:
+        if record is None or _utc_now() >= record.expires_at:
             return None
         return copy.deepcopy(record)
 
     async def update(self, record: TaskRecord) -> TaskRecord | None:
         """Compare-and-set on revision; see ``TaskStore.update``."""
+        _require_aware_timestamps(record, "last_updated_at")
         stored = self._records.get(record.task_id)
-        if stored is None or time.time() >= stored.expires_at:
+        if stored is None or _utc_now() >= stored.expires_at:
             return None
         if stored.is_terminal or stored.revision != record.revision:
             return None
@@ -779,8 +822,8 @@ def _create_task_result(record: TaskRecord) -> dict[str, object]:
         "resultType": "task",
         "taskId": record.task_id,
         "status": record.status,
-        "createdAt": record.created_at,
-        "lastUpdatedAt": record.last_updated_at,
+        "createdAt": _format_timestamp(record.created_at),
+        "lastUpdatedAt": _format_timestamp(record.last_updated_at),
         "ttlMs": _TASK_TTL_MS,
     }
 
@@ -798,8 +841,8 @@ def _task_detail(record: TaskRecord) -> dict[str, object]:
         "resultType": "complete",
         "taskId": record.task_id,
         "status": record.status,
-        "createdAt": record.created_at,
-        "lastUpdatedAt": record.last_updated_at,
+        "createdAt": _format_timestamp(record.created_at),
+        "lastUpdatedAt": _format_timestamp(record.last_updated_at),
         "ttlMs": _TASK_TTL_MS,
     }
     if record.status == "input_required":
@@ -847,7 +890,7 @@ class _Runtime:
     """
 
     runner: asyncio.Task[dict[str, object]]
-    expires_at: float
+    expires_at: datetime
     pending: dict[str, asyncio.Future[None]] = field(default_factory=dict)
     request_revisions: dict[str, int] = field(default_factory=dict)
     watcher: asyncio.Task[None] | None = None
@@ -866,7 +909,7 @@ class _TaskSupervisor:
         self,
         store: TaskStore,
         *,
-        max_per_caller: int | None,
+        max_tasks_per_caller: int | None,
         shutdown_event: asyncio.Event | None,
         on_change: Callable[[TaskRecord], None],
     ) -> None:
@@ -874,7 +917,7 @@ class _TaskSupervisor:
 
         Args:
             store: Where every task record lives.
-            max_per_caller: Most non-terminal tasks one owner may hold; None is unlimited.
+            max_tasks_per_caller: Most non-terminal tasks one owner may hold; None is unlimited.
             shutdown_event: When set, running tasks are cancelled. Only ``is_set()`` is called,
                 so the event may belong to any event loop.
             on_change: Called synchronously with the stored record after each successful write
@@ -884,7 +927,7 @@ class _TaskSupervisor:
                 not raise.
         """
         self._store = store
-        self._max_per_caller = max_per_caller
+        self._max_tasks_per_caller = max_tasks_per_caller
         self._shutdown_event = shutdown_event
         self._on_change = on_change
         self._runtimes: dict[str, _Runtime] = {}
@@ -902,35 +945,47 @@ class _TaskSupervisor:
 
         Raises:
             MCPError: -32000 when the owner already holds the maximum number of non-terminal tasks.
+            TypeError: If the store's ``create`` returns anything other than None, after the same
+                best-effort cancellation; no runtime or watcher is registered.
             Exception: Store ``create`` exceptions propagate unchanged, after a best-effort
                 cancellation of the record they may have left behind (not for ``TaskExistsError``,
-                which means the id belongs to another record).
+                which means the id belongs to another record, nor ``TaskLimitError``, which stored nothing).
         """
-        now = _now_iso()
+        now = _utc_now()
         record = TaskRecord(
             task_id=str(uuid.uuid4()),
             owner=owner,
             created_at=now,
             last_updated_at=now,
-            expires_at=time.time() + _TASK_TTL_MS / 1000,
+            expires_at=now + timedelta(milliseconds=_TASK_TTL_MS),
         )
         try:
-            created = await self._store.create(record, self._max_per_caller)
+            created = await self._store.create(record, self._max_tasks_per_caller)
         except TaskExistsError:
             raise
+        except TaskLimitError as e:
+            raise MCPError(code=SERVER_ERROR, message="Too many active tasks") from e
         except (asyncio.CancelledError, Exception):
-            cleanup = asyncio.ensure_future(self._cancel_orphan(record.task_id))
-            self._create_cleanups.add(cleanup)
-            cleanup.add_done_callback(self._create_cleanups.discard)
-            await asyncio.shield(cleanup)
+            await self._cancel_orphan_shielded(record.task_id)
             raise
-        if not created:
-            raise MCPError(code=SERVER_ERROR, message="Too many active tasks")
+        if created is not None:
+            await self._cancel_orphan_shielded(record.task_id)
+            raise TypeError(
+                f"{type(self._store).__name__}.create must return None, got {created!r}; "
+                "return None after storing the record and raise TaskLimitError at max_active"
+            )
         runtime = _Runtime(runner=runner, expires_at=record.expires_at)
         runtime.watcher = asyncio.ensure_future(self._watch(record.task_id, runtime))
         self._runtimes[record.task_id] = runtime
         runner.add_done_callback(lambda _: self._release(record.task_id))
         return record
+
+    async def _cancel_orphan_shielded(self, task_id: str) -> None:
+        """Run ``_cancel_orphan`` so that cancelling the caller does not interrupt it."""
+        cleanup = asyncio.ensure_future(self._cancel_orphan(task_id))
+        self._create_cleanups.add(cleanup)
+        cleanup.add_done_callback(self._create_cleanups.discard)
+        await asyncio.shield(cleanup)
 
     async def _cancel_orphan(self, task_id: str) -> None:
         """Best-effort ``cancelled`` write for a record whose creation was interrupted."""
@@ -988,7 +1043,7 @@ class _TaskSupervisor:
             return replace(
                 current,
                 status="input_required",
-                last_updated_at=_now_iso(),
+                last_updated_at=_utc_now(),
                 input_requests={**current.input_requests, key: request},
                 input_responses={k: v for k, v in current.input_responses.items() if k != key},
             )
@@ -1044,7 +1099,7 @@ class _TaskSupervisor:
             return replace(
                 current,
                 status="working" if not remaining and current.status == "input_required" else current.status,
-                last_updated_at=_now_iso(),
+                last_updated_at=_utc_now(),
                 input_requests=remaining,
                 input_responses={**current.input_responses, **validated},
             )
@@ -1098,7 +1153,7 @@ class _TaskSupervisor:
             return replace(
                 current,
                 status=status,
-                last_updated_at=_now_iso(),
+                last_updated_at=_utc_now(),
                 input_requests={},
                 input_responses={},
                 result=result,
@@ -1168,7 +1223,7 @@ class _TaskSupervisor:
             return replace(
                 current,
                 status="working" if not remaining and current.status == "input_required" else current.status,
-                last_updated_at=_now_iso(),
+                last_updated_at=_utc_now(),
                 input_requests=remaining,
             )
 
@@ -1195,7 +1250,7 @@ class _TaskSupervisor:
             await asyncio.sleep(_TASK_WATCH_POLL_SECONDS)
             try:
                 shutting_down = self._shutdown_event is not None and self._shutdown_event.is_set()
-                if shutting_down or time.time() >= runtime.expires_at:
+                if shutting_down or _utc_now() >= runtime.expires_at:
                     try:
                         await self.finish(task_id, "cancelled")
                     except Exception:

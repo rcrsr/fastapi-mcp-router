@@ -16,7 +16,7 @@ from fastapi_mcp_router import (
     SessionCallbacks,
     SessionConfig,
 )
-from fastapi_mcp_router.types import McpSessionData
+from fastapi_mcp_router.types import MCPSessionData
 
 _INIT_BODY = {
     "jsonrpc": "2.0",
@@ -30,7 +30,7 @@ _TOK_B = {"Authorization": "Bearer tok-b"}
 _FAILED_CREATE_BODY = {"error": "internal_error", "error_description": "Failed to create session"}
 
 
-async def _stub_getter(session_id: str) -> McpSessionData | None:
+async def _stub_getter(session_id: str) -> MCPSessionData | None:
     """Find nothing."""
     return None
 
@@ -45,7 +45,7 @@ async def _stub_deleter(session_id: str) -> None:
 
 
 def _build_app(
-    sessions: dict[str, McpSessionData],
+    sessions: dict[str, MCPSessionData],
     *,
     deleter: Callable[[str], Awaitable[object]] | None = None,
     store_none_ids: bool = False,
@@ -53,14 +53,14 @@ def _build_app(
 ) -> FastAPI:
     """Build a callback-session app whose creator stores the caller's ids, or None ids when asked."""
 
-    async def getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> MCPSessionData | None:
         """Look up a session."""
         return sessions.get(session_id)
 
     async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
         """Create a session bound to the caller's ids, or to no ids."""
         sid = f"s-{uuid4()}"
-        sessions[sid] = McpSessionData(
+        sessions[sid] = MCPSessionData(
             session_id=sid,
             oauth_client_id=None if store_none_ids else oauth_client_id,
             connection_id=None if store_none_ids else connection_id,
@@ -164,7 +164,7 @@ def test_mcp_router_with_removed_session_kwargs_raises_type_error(old_kwarg: str
 @pytest.mark.asyncio
 async def test_delete_callback_session_without_deleter_returns_405() -> None:
     """Without a deleter, DELETE returns 405 advertising GET and POST and keeps the session."""
-    sessions: dict[str, McpSessionData] = {}
+    sessions: dict[str, MCPSessionData] = {}
     async with _client(_build_app(sessions)) as client:
         sid = await _init(client)
         resp = await client.delete("/mcp", headers={**_TOK_A, "Mcp-Session-Id": sid})
@@ -178,7 +178,7 @@ async def test_delete_callback_session_without_deleter_returns_405() -> None:
 @pytest.mark.asyncio
 async def test_delete_callback_session_without_deleter_legacy_sse_off_allows_post() -> None:
     """With legacy SSE off, the 405 Allow header lists only POST."""
-    sessions: dict[str, McpSessionData] = {}
+    sessions: dict[str, MCPSessionData] = {}
     async with _client(_build_app(sessions, legacy_sse=False)) as client:
         sid = await _init(client)
         resp = await client.delete("/mcp", headers={**_TOK_A, "Mcp-Session-Id": sid})
@@ -191,7 +191,7 @@ async def test_delete_callback_session_without_deleter_legacy_sse_off_allows_pos
 @pytest.mark.asyncio
 async def test_delete_callback_session_without_deleter_api_key_caller_allows_post() -> None:
     """An API-key caller cannot open the legacy GET stream, so the 405 Allow header lists only POST."""
-    sessions: dict[str, McpSessionData] = {}
+    sessions: dict[str, MCPSessionData] = {}
     async with _client(_build_app(sessions)) as client:
         sid = await _init(client)
         resp = await client.delete("/mcp", headers={"X-API-Key": "key-a", "Mcp-Session-Id": sid})
@@ -206,7 +206,7 @@ async def test_delete_callback_session_without_deleter_api_key_caller_allows_pos
 @pytest.mark.parametrize("method", ["post", "get"])
 async def test_create_callback_session_refused_calls_deleter(method: str) -> None:
     """A creator that stores no ids makes creation fail, and the created session is deleted once."""
-    sessions: dict[str, McpSessionData] = {}
+    sessions: dict[str, MCPSessionData] = {}
     deleted: list[str] = []
     created_ids_at_delete: list[bool] = []
 
@@ -233,7 +233,7 @@ async def test_create_callback_session_refused_calls_deleter(method: str) -> Non
 @pytest.mark.asyncio
 async def test_create_callback_session_refused_swallows_deleter_error(caplog: pytest.LogCaptureFixture) -> None:
     """A failing deleter during rollback is logged and the caller still gets the 500."""
-    sessions: dict[str, McpSessionData] = {}
+    sessions: dict[str, MCPSessionData] = {}
     deleter = AsyncMock(side_effect=RuntimeError("boom"))
 
     with caplog.at_level("ERROR", logger="fastapi_mcp_router.router"):
@@ -253,7 +253,7 @@ async def test_create_callback_session_refused_swallows_deleter_error(caplog: py
 
 
 def _build_custom_app(
-    getter: Callable[[str], Awaitable[McpSessionData | None]],
+    getter: Callable[[str], Awaitable[MCPSessionData | None]],
     creator: Callable[[UUID | None, UUID | None], Awaitable[str]],
     deleter: Callable[[str], Awaitable[object]],
 ) -> FastAPI:
@@ -291,7 +291,7 @@ async def test_create_callback_session_getter_error_rolls_back_created_session()
         """Create a session id."""
         return "s-new"
 
-    async def getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> MCPSessionData | None:
         """Fail on read-back."""
         raise RuntimeError("getter down")
 
@@ -313,9 +313,9 @@ async def test_create_callback_session_refused_skips_deleter_for_non_str_id() ->
         """Return no id."""
         return None  # ty: ignore[invalid-explicit-return]
 
-    async def getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> MCPSessionData | None:
         """Return a session bound to another caller."""
-        return McpSessionData(
+        return MCPSessionData(
             session_id="other",
             oauth_client_id=UUID(int=2),
             connection_id=None,
@@ -336,7 +336,7 @@ async def test_create_callback_session_refused_skips_deleter_for_non_str_id() ->
 @pytest.mark.asyncio
 async def test_delete_callback_session_with_deleter_returns_204() -> None:
     """The owner's DELETE calls the deleter with the session id, returns 204, and ends the session."""
-    sessions: dict[str, McpSessionData] = {}
+    sessions: dict[str, MCPSessionData] = {}
     deleter = AsyncMock(side_effect=lambda sid: sessions.pop(sid, None))
 
     async with _client(_build_app(sessions, deleter=deleter)) as client:

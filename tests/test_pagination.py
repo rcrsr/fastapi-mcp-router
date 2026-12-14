@@ -28,7 +28,7 @@ from fastapi import FastAPI
 
 from fastapi_mcp_router import AuthConfig, Icon, InMemorySessionStore, MCPRouter, SessionConfig
 from fastapi_mcp_router.methods import handle_tools_list
-from fastapi_mcp_router.registry import MCPToolRegistry
+from fastapi_mcp_router.registry import ToolRegistry
 from tests.conftest import SseCapture, accept_any_credential, mount_mcp
 
 _ENTRY_COUNT = 105
@@ -283,7 +283,7 @@ async def test_malformed_cursor_returns_invalid_params_on_every_list_method(meth
 @pytest.mark.unit
 def test_handle_tools_list_page_size_is_configurable() -> None:
     """handle_tools_list honors a caller-supplied page_size override."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     for i in range(_ENTRY_COUNT):
         registry.tool(name=f"tool_{i:03d}")(_make_tool(i))
 

@@ -54,8 +54,8 @@ A handler becomes a task only by calling `await ctx.start_task()`. A handler tha
 - **Lifetime:** A task lives one hour (`ttlMs` is `3600000`; there is no setting). A finished task keeps its result for that hour unless the retention bound evicts it.
 - **Expiry:** An expired task is cancelled if still running and dropped; its id becomes unknown. No `cancelled` notification is sent.
 - **Deployment:** The default store is per process. Multi-worker and Lambda deployments need sticky routing or a shared store such as `RedisTaskStore`; see [Task stores](#task-stores). A shared store does not keep a handler running after its Lambda container is frozen or reclaimed; see [AWS Lambda](operations.md#aws-lambda).
-- **Task cap:** Each caller may hold `TaskConfig.max_per_caller` non-terminal tasks (default 100; `None` is unlimited). Past the cap `ctx.start_task()` raises `MCPError` `-32000` "Too many active tasks".
-- **Retention bound:** One caller keeps at most twice `max_per_caller` records. A new task past that evicts the caller's oldest finished records first.
+- **Task cap:** Each caller may hold `TaskConfig.max_tasks_per_caller` non-terminal tasks (default 100; `None` is unlimited). Past the cap `ctx.start_task()` raises `MCPError` `-32000` "Too many active tasks".
+- **Retention bound:** One caller keeps at most twice `max_tasks_per_caller` records. A new task past that evicts the caller's oldest finished records first.
 - **Caller binding:** An unknown, expired, or other caller's `taskId` returns `-32602` "Unknown task". See the ownership rules under [Task stores](#task-stores).
 - **Shutdown:** `MCPRouter.shutdown()` cancels running task handlers. It does so on any event loop.
 - **Unsupported methods:** `tasks/result` and `tasks/list` return `-32601`.
@@ -65,22 +65,22 @@ A handler becomes a task only by calling `await ctx.start_task()`. A handler tha
 
 Task records live in a `TaskStore`. Each router creates an `InMemoryTaskStore` by default. Pass `tasks=TaskConfig(store=...)` to keep records elsewhere; `tasks=` alone enables the extension; do not also list `TASKS_EXTENSION` in `extensions` (`ValueError`).
 
-A store implements `create`, `get`, and `update` (compare-and-set on `TaskRecord.revision`); see the [reference](reference.md#taskstore). `create` raises `TaskExistsError` for a live duplicate `task_id` and leaves the stored record unchanged. `TaskStatus` is exported for typing records.
+A store implements `create`, `get`, and `update` (compare-and-set on `TaskRecord.revision`); see the [reference](reference.md#taskstore). `create` returns `None`; the router raises `TypeError` if it returns a value, after cancelling any record it stored. It raises `TaskExistsError` for a live duplicate `task_id` and leaves the stored record unchanged, and `TaskLimitError` (nothing stored) when the owner already holds `max_active` non-terminal records; the router turns the latter into `-32000` "Too many active tasks". `TaskStatus` is exported for typing records.
 
 **Default in-memory store:**
 
 - Tasks live in process memory. A restart loses every task.
 - With several workers or Lambda containers, route every `tasks/*` call to the process that created the task (sticky routing). Otherwise it returns `-32602` "Unknown task".
-- `TaskConfig.max_per_caller` is counted per process.
+- `TaskConfig.max_tasks_per_caller` is counted per process.
 
 **Shared custom store:**
 
 - Any worker can serve `tasks/get`, `tasks/update`, and `tasks/cancel`.
 - The worker running the handler polls the store and picks up remote cancels and answers within about 1 s. The handler and its pending input stay on that worker.
 - `notifications/tasks` frames reach only streams on the worker that wrote or observed the change. The handler's worker also pushes the remote cancels and answers it picks up.
-- `TaskConfig.max_per_caller` is enforced across workers.
+- `TaskConfig.max_tasks_per_caller` is enforced across workers.
 
-**Redis store:** `RedisTaskStore(client)` takes a `redis.asyncio.Redis` and is the shared store the library provides. Install it with the `redis` extra. It needs standalone Redis 4.0 or later; Cluster is not supported. It keeps the cap and retention bound across workers, and Redis errors propagate unchanged. Pass `key_prefix` (default `mcp:`) to give each app or environment that shares a Redis database its own keys. Key patterns and ACL commands are under [Redis ACL](operations.md#redis-acl).
+**Redis store:** `RedisTaskStore(redis_client=client)` takes a `redis.asyncio.Redis` and is the shared store the library provides. Install it with the `redis` extra. It needs standalone Redis 4.0 or later; Cluster is not supported. It keeps the cap and retention bound across workers, and Redis errors propagate unchanged. Pass `key_prefix` (default `mcp:`) to give each app or environment that shares a Redis database its own keys. Key patterns and ACL commands are under [Redis ACL](operations.md#redis-acl).
 
 ```python
 import redis.asyncio as aioredis
@@ -88,10 +88,10 @@ import redis.asyncio as aioredis
 from fastapi_mcp_router import MCPRouter, RedisTaskStore, TaskConfig
 
 client = aioredis.Redis.from_url("rediss://user:password@my-redis:6379")  # placeholder credentials
-router = MCPRouter(tasks=TaskConfig(store=RedisTaskStore(client)))
+router = MCPRouter(tasks=TaskConfig(store=RedisTaskStore(redis_client=client)))
 ```
 
-The store holds owner identity, task inputs, and tool results in plaintext until `expires_at` plus 60 s, so Redis needs TLS (`rediss://`) and authentication or ACLs. The keyspace is shared per `key_prefix`, so give each app or environment its own `key_prefix` (or Redis database); see [Redis ACL](operations.md#redis-acl). Task `result` and `error` values must be JSON-strict (`NaN` and infinity raise `ValueError` from `update`, unlike `InMemoryTaskStore`). With `max_per_caller=None`, `create` purges all of an owner's expired records in one uncapped script run.
+The store holds owner identity, task inputs, and tool results in plaintext until `expires_at` plus 60 s, so Redis needs TLS (`rediss://`) and authentication or ACLs. The keyspace is shared per `key_prefix`, so give each app or environment its own `key_prefix` (or Redis database); see [Redis ACL](operations.md#redis-acl). Task `result` and `error` values must be JSON-strict (`NaN` and infinity raise `ValueError` from `update`, unlike `InMemoryTaskStore`). With `max_tasks_per_caller=None`, `create` purges all of an owner's expired records in one uncapped script run.
 
 **Ownership:** A task is bound to its caller, using the [Session Ownership](sessions.md#session-ownership) identity rules. Custom stores persist the owner, which may be a token digest, so treat it as sensitive. Anonymous callers share one owner and can read and cancel each other's tasks; the router logs a warning once when it creates such a task. Set `request.state.connection_id` or `request.state.oauth_client_id` in the `AuthConfig.validator` to isolate them (see [Session Ownership](sessions.md#session-ownership)).
 

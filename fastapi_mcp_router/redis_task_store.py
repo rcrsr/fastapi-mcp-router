@@ -3,14 +3,14 @@
 import hashlib
 import json
 import math
-import time
-from collections.abc import Awaitable
 from dataclasses import replace
-from typing import Final, Protocol, cast, get_args
+from datetime import UTC, datetime
+from typing import Final, cast, get_args
 
-from fastapi_mcp_router.exceptions import TaskExistsError
-from fastapi_mcp_router.redis_keys import _text, _validate_key_prefix
-from fastapi_mcp_router.tasks import TaskRecord, TaskStatus, TaskStore
+from fastapi_mcp_router import tasks as tasks_module
+from fastapi_mcp_router.exceptions import TaskExistsError, TaskLimitError
+from fastapi_mcp_router.redis_keys import RedisClient, _text, _validate_key_prefix
+from fastapi_mcp_router.tasks import TaskRecord, TaskStatus, TaskStore, _format_timestamp, _parse_timestamp
 
 try:
     import redis.asyncio as _aioredis_runtime  # type: ignore[import-untyped]
@@ -116,13 +116,6 @@ return redis.call('HGETALL', KEYS[1])
 )
 
 
-class _AsyncRedisClient(Protocol):
-    """Structural protocol for the redis.asyncio.Redis methods used by RedisTaskStore."""
-
-    def eval(self, script: str, numkeys: int, *keys_and_args: str | int) -> Awaitable[object]: ...
-    def hgetall(self, name: str) -> Awaitable[dict[str | bytes, str | bytes]]: ...
-
-
 def _owner_digest(owner: str | None) -> str:
     if owner is None:
         return "anonymous"
@@ -147,9 +140,9 @@ def _to_record(raw: dict[str | bytes, str | bytes]) -> TaskRecord:
         return TaskRecord(
             task_id=data["task_id"],
             owner=json.loads(data["owner"]),
-            created_at=data["created_at"],
-            last_updated_at=data["last_updated_at"],
-            expires_at=expires_at,
+            created_at=_parse_timestamp(data["created_at"]),
+            last_updated_at=_parse_timestamp(data["last_updated_at"]),
+            expires_at=datetime.fromtimestamp(expires_at, UTC),
             status=cast("TaskStatus", status),
             input_requests=json.loads(data["input_requests"]),
             input_responses=json.loads(data["input_responses"]),
@@ -157,7 +150,7 @@ def _to_record(raw: dict[str | bytes, str | bytes]) -> TaskRecord:
             error=json.loads(data["error"]),
             revision=int(data["revision"]),
         )
-    except (KeyError, ValueError, TypeError) as e:
+    except (KeyError, ValueError, TypeError, OverflowError, OSError) as e:
         raise ValueError(f"Stored task record {task_id!r} is corrupt.") from e
 
 
@@ -167,7 +160,7 @@ def _mutable_fields(record: TaskRecord) -> list[str]:
         "status",
         record.status,
         "last_updated_at",
-        record.last_updated_at,
+        _format_timestamp(record.last_updated_at),
         "input_requests",
         _dumps(record.input_requests),
         "input_responses",
@@ -234,10 +227,10 @@ class RedisTaskStore(TaskStore):
         from fastapi_mcp_router import RedisTaskStore, TaskConfig
 
         client = aioredis.Redis.from_url("redis://localhost")
-        config = TaskConfig(store=RedisTaskStore(client))
+        config = TaskConfig(store=RedisTaskStore(redis_client=client))
     """
 
-    def __init__(self, redis_client: object, *, key_prefix: str = "mcp:") -> None:
+    def __init__(self, *, redis_client: RedisClient, key_prefix: str = "mcp:") -> None:
         """Initialize with an existing async Redis connection.
 
         Args:
@@ -257,7 +250,7 @@ class RedisTaskStore(TaskStore):
                 "redis-py is required for RedisTaskStore. Install it with: pip install 'fastapi-mcp-router[redis]'"
             )
         validated = _validate_key_prefix("RedisTaskStore", key_prefix)
-        self._redis: _AsyncRedisClient = cast("_AsyncRedisClient", redis_client)
+        self._redis = redis_client
         self._task_prefix = f"{validated}task:"
         self._owner_prefix = f"{validated}task-owner:"
         self._finished_prefix = f"{validated}task-finished:"
@@ -266,8 +259,9 @@ class RedisTaskStore(TaskStore):
         digest = _owner_digest(owner)
         return f"{self._task_prefix}{task_id}", f"{self._owner_prefix}{digest}", f"{self._finished_prefix}{digest}"
 
-    async def create(self, record: TaskRecord, max_active: int | None) -> bool:
+    async def create(self, record: TaskRecord, max_active: int | None) -> None:
         """Store the record at revision 0 in one script; see ``TaskStore.create``."""
+        tasks_module._require_aware_timestamps(record, *tasks_module._RECORD_TIMESTAMPS)
         stored = replace(record, revision=0)
         fields = [
             "task_id",
@@ -277,9 +271,9 @@ class RedisTaskStore(TaskStore):
             "owner_digest",
             _owner_digest(stored.owner),
             "created_at",
-            stored.created_at,
+            _format_timestamp(stored.created_at),
             "expires_at",
-            repr(float(stored.expires_at)),
+            repr(stored.expires_at.timestamp()),
             "revision",
             "0",
             *_mutable_fields(stored),
@@ -288,17 +282,18 @@ class RedisTaskStore(TaskStore):
             _CREATE_SCRIPT,
             3,
             *self._keys(stored.task_id, stored.owner),
-            repr(time.time()),
+            repr(tasks_module._utc_now().timestamp()),
             "" if max_active is None else max_active,
             _KEY_GRACE_SECONDS * 1000,
             stored.task_id,
-            repr(float(stored.expires_at)),
+            repr(stored.expires_at.timestamp()),
             self._task_prefix,
             *fields,
         )
         if outcome == -1:
             raise TaskExistsError("A task with this id already exists.")
-        return outcome == 1
+        if outcome == 0:
+            raise TaskLimitError("The owner already holds the maximum number of active tasks.")
 
     async def get(self, task_id: str) -> TaskRecord | None:
         """Return the record with one read; see ``TaskStore.get``."""
@@ -306,7 +301,7 @@ class RedisTaskStore(TaskStore):
         if not raw:
             return None
         record = _to_record(raw)
-        return None if time.time() >= record.expires_at else record
+        return None if tasks_module._utc_now() >= record.expires_at else record
 
     async def update(self, record: TaskRecord) -> TaskRecord | None:
         """Compare-and-set on revision in one script; see ``TaskStore.update``."""
@@ -314,7 +309,7 @@ class RedisTaskStore(TaskStore):
             _UPDATE_SCRIPT,
             1,
             f"{self._task_prefix}{record.task_id}",
-            repr(time.time()),
+            repr(tasks_module._utc_now().timestamp()),
             _KEY_GRACE_SECONDS * 1000,
             record.revision,
             record.task_id,

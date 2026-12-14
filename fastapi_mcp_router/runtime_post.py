@@ -306,7 +306,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         on a later request where the header is absent or older.
 
         Path 2 (callback-based `session_callbacks`) does NOT
-        get this protection today: `McpSessionData` (the type returned by
+        get this protection today: `MCPSessionData` (the type returned by
         the getter) has no `protocol_version` field, and
         `SessionCallbacks.creator` has no way to receive the negotiated
         version to store it, so Path 2
@@ -334,7 +334,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             caller: Caller identity from ``_caller_identity``. Recorded as the
                 session owner on initialize (session_store path) and checked
                 on later requests. On the callback-based path the owner is derived
-                from the ids in ``McpSessionData``, which the callbacks must persist.
+                from the ids in ``MCPSessionData``, which the callbacks must persist.
 
         Returns:
             Tuple (active_session_id, session_id_to_return,
@@ -488,7 +488,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
     ) -> tuple[str | None, str | None, str] | JSONResponse:
         """Create a callback-managed session on initialize, otherwise validate the Mcp-Session-Id header.
 
-        McpSessionData has no protocol_version field (unlike SessionStore's
+        MCPSessionData has no protocol_version field (unlike SessionStore's
         Session), so callback-based sessions cannot persist the negotiated
         version; the version negotiated for the current request is always used. The active session id
         is intentionally not tracked here.

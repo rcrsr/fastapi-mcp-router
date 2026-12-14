@@ -44,7 +44,7 @@ from fastapi_mcp_router.injection import (
     _solve_handler_dependencies,
     _tool_error_as_mcp_error,
 )
-from fastapi_mcp_router.types import Icon, require_icon_models
+from fastapi_mcp_router.types import F, Icon, require_icon_models
 
 logger = logging.getLogger(__name__)
 
@@ -153,10 +153,10 @@ class ResourceProvider(ABC):
         ...     async def read_resource(self, uri: str) -> ResourceContents:
         ...         return ResourceContents(uri=uri, text="content")
         ...
-        ...     def subscribe(self, uri: str) -> bool:
+        ...     async def subscribe(self, uri: str) -> bool:
         ...         return False
         ...
-        ...     def unsubscribe(self, uri: str) -> bool:
+        ...     async def unsubscribe(self, uri: str) -> bool:
         ...         return False
         ...
         ...     # watch() is optional; omit it to inherit the default no-op iterator
@@ -192,7 +192,7 @@ class ResourceProvider(ABC):
         """
 
     @abstractmethod
-    def subscribe(self, uri: str) -> bool:
+    async def subscribe(self, uri: str) -> bool:
         """Subscribe to change notifications for a resource.
 
         Args:
@@ -203,7 +203,7 @@ class ResourceProvider(ABC):
         """
 
     @abstractmethod
-    def unsubscribe(self, uri: str) -> bool:
+    async def unsubscribe(self, uri: str) -> bool:
         """Unsubscribe from change notifications for a resource.
 
         Args:
@@ -418,7 +418,7 @@ class FileResourceProvider(ResourceProvider):
 
     By default every list_resources call walks the tree, except that concurrent calls on
     one event loop share one in-flight walk and the Resource objects are shared across
-    those calls. Pass ``list_cache_ttl`` to reuse
+    those calls. Pass ``list_cache_ttl_seconds`` to reuse
     one walk for that many seconds; files added or removed meanwhile show up only after
     the TTL expires, so staleness is bounded by the TTL. With a TTL set, the provider's lock binds
     to the first event loop that contends on it, so do not share one instance across event loops.
@@ -426,7 +426,7 @@ class FileResourceProvider(ResourceProvider):
     Attributes:
         root_path: Resolved absolute root directory for all file access
         allowed_extensions: Set of permitted file extensions (with leading dot)
-        list_cache_ttl: Seconds a listing is reused, or None when listings are never cached
+        list_cache_ttl_seconds: Seconds a listing is reused, or None when listings are never cached
 
     Example:
         >>> provider = FileResourceProvider(root_path="/data/docs")
@@ -439,34 +439,35 @@ class FileResourceProvider(ResourceProvider):
         self,
         root_path: str | Path,
         allowed_extensions: set[str] | None = None,
-        list_cache_ttl: float | None = None,
+        list_cache_ttl_seconds: float | None = None,
     ) -> None:
         """Initialize FileResourceProvider.
 
         Args:
             root_path: Root directory for sandboxed file access
             allowed_extensions: Permitted file extensions (default: {".txt", ".md", ".json", ".yaml"})
-            list_cache_ttl: Seconds to reuse a directory listing. None (default) walks the tree on
+            list_cache_ttl_seconds: Seconds to reuse a directory listing. None (default) walks the tree on
                 every call, except that concurrent calls on one event loop share one in-flight walk.
                 Listing staleness is bounded by this TTL.
 
         Raises:
-            ValueError: If list_cache_ttl is not a positive, finite number
+            ValueError: If list_cache_ttl_seconds is not a positive, finite number
         """
-        if list_cache_ttl is not None and not (
-            isinstance(list_cache_ttl, int | float)
-            and not isinstance(list_cache_ttl, bool)
-            and math.isfinite(list_cache_ttl)
-            and list_cache_ttl > 0
+        if list_cache_ttl_seconds is not None and not (
+            isinstance(list_cache_ttl_seconds, int | float)
+            and not isinstance(list_cache_ttl_seconds, bool)
+            and math.isfinite(list_cache_ttl_seconds)
+            and list_cache_ttl_seconds > 0
         ):
             raise ValueError(
-                f"list_cache_ttl must be a positive, finite number of seconds or None, got {list_cache_ttl!r}"
+                "list_cache_ttl_seconds must be a positive, finite number of seconds or None, "
+                f"got {list_cache_ttl_seconds!r}"
             )
         self.root_path = Path(root_path).resolve()
         self.allowed_extensions: set[str] = (
             allowed_extensions if allowed_extensions is not None else set(_DEFAULT_ALLOWED_EXTENSIONS)
         )
-        self.list_cache_ttl = list_cache_ttl
+        self.list_cache_ttl_seconds = list_cache_ttl_seconds
         self._list_cache: list[Resource] | None = None
         self._list_cached_at = 0.0
         self._list_lock = asyncio.Lock()
@@ -476,7 +477,7 @@ class FileResourceProvider(ResourceProvider):
         """List every file under root_path that read_resource accepts.
 
         The whole directory walk runs in one worker thread so it never blocks the event loop.
-        With ``list_cache_ttl`` set, the listing is reused until the TTL expires and concurrent
+        With ``list_cache_ttl_seconds`` set, the listing is reused until the TTL expires and concurrent
         callers share one walk. Without a TTL, concurrent callers on the same event loop
         also share one in-flight walk, while a call starting after it finishes walks again. A call
         that joins a running walk can get a listing that predates the call by up to one walk.
@@ -487,7 +488,7 @@ class FileResourceProvider(ResourceProvider):
 
         Returns:
             List of Resource objects for each accessible file, each with a
-            "file:///" URI relative to root_path. With ``list_cache_ttl`` set, the list is a
+            "file:///" URI relative to root_path. With ``list_cache_ttl_seconds`` set, the list is a
             fresh copy but its Resource objects are shared across cached and concurrent calls, so treat them
             as read-only
 
@@ -495,7 +496,7 @@ class FileResourceProvider(ResourceProvider):
             >>> provider = FileResourceProvider("/docs")
             >>> resources = await provider.list_resources()
         """
-        if self.list_cache_ttl is None:
+        if self.list_cache_ttl_seconds is None:
             return list(await asyncio.shield(self._shared_walk()))
         cached = self._fresh_list_cache()
         if cached is None:
@@ -538,10 +539,10 @@ class FileResourceProvider(ResourceProvider):
             done.exception()
 
     def _fresh_list_cache(self) -> list[Resource] | None:
-        """Return the cached listing while it is younger than list_cache_ttl, else None."""
-        if self._list_cache is None or self.list_cache_ttl is None:
+        """Return the cached listing while it is younger than list_cache_ttl_seconds, else None."""
+        if self._list_cache is None or self.list_cache_ttl_seconds is None:
             return None
-        if monotonic() - self._list_cached_at < self.list_cache_ttl:
+        if monotonic() - self._list_cached_at < self.list_cache_ttl_seconds:
             return self._list_cache
         return None
 
@@ -621,7 +622,7 @@ class FileResourceProvider(ResourceProvider):
             blob=base64.b64encode(raw_bytes).decode("ascii"),
         )
 
-    def subscribe(self, uri: str) -> bool:
+    async def subscribe(self, uri: str) -> bool:
         """Return False; FileResourceProvider does not support subscriptions.
 
         Args:
@@ -632,7 +633,7 @@ class FileResourceProvider(ResourceProvider):
         """
         return False
 
-    def unsubscribe(self, uri: str) -> bool:
+    async def unsubscribe(self, uri: str) -> bool:
         """Return False; FileResourceProvider does not support subscriptions.
 
         Args:
@@ -812,7 +813,7 @@ class ResourceRegistry:
         description: str | None = None,
         mime_type: str | None = None,
         icons: list[Icon] | None = None,
-    ) -> Callable:
+    ) -> Callable[[F], F]:
         """Decorator to register an async function as an MCP resource handler.
 
         The decorated function is called when a URI matching the template is
@@ -860,7 +861,7 @@ class ResourceRegistry:
         """
         _reject_bare_decorator(uri_template, "@resource('scheme://{param}')")
 
-        def decorator(func: Callable) -> Callable:
+        def decorator(func: F) -> F:
             func_name = getattr(func, "__name__", repr(func))
             if not iscoroutinefunction(func):
                 raise TypeError(f"Resource handler {func_name} must be async. Add 'async def' to function definition.")
@@ -906,8 +907,8 @@ class ResourceRegistry:
             provider: ResourceProvider instance to handle matching URIs
 
         Raises:
-            TypeError: If the provider's list_resources is not async
-            ValueError: If a FileResourceProvider is registered under a prefix other than
+            ValueError: If list_resources, subscribe or unsubscribe is not async; if a FileResourceProvider
+                is registered under a prefix other than
                 "file://" or "file:///"; it lists root-relative "file:///" URIs that another
                 prefix would never route to it, or if a provider is already registered under
                 uri_prefix.
@@ -917,10 +918,16 @@ class ResourceRegistry:
             >>> registry.register_provider("file:///", provider=provider)
         """
         if not iscoroutinefunction(provider.list_resources):
-            raise TypeError(
+            raise ValueError(
                 f"Resource provider {type(provider).__name__}.list_resources must be async. "
                 "Add 'async def' to function definition."
             )
+        for hook in ("subscribe", "unsubscribe"):
+            if not iscoroutinefunction(getattr(provider, hook)):
+                raise ValueError(
+                    f"Resource provider {type(provider).__name__}.{hook} must be async. "
+                    "Add 'async def' to function definition."
+                )
         if isinstance(provider, FileResourceProvider) and uri_prefix not in ("file://", "file:///"):
             raise ValueError(
                 f'FileResourceProvider must be registered under "file://" or "file:///", got {uri_prefix!r}'

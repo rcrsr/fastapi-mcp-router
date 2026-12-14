@@ -23,7 +23,7 @@ from pydantic import ValidationError
 from fastapi_mcp_router import MCPRouter
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.methods import build_content_block, handle_tools_call
-from fastapi_mcp_router.registry import MCPToolRegistry
+from fastapi_mcp_router.registry import ToolRegistry
 from fastapi_mcp_router.types import (
     AudioContent,
     EmbeddedResource,
@@ -49,7 +49,7 @@ def test_build_content_block_text_flat_shape():
 @pytest.mark.unit
 def test_build_content_block_image_flat_shape():
     # Arrange
-    block = ImageContent(data="aGVsbG8=", mimeType="image/png")
+    block = ImageContent(data="aGVsbG8=", mime_type="image/png")
 
     # Act
     result = build_content_block(block)
@@ -61,7 +61,7 @@ def test_build_content_block_image_flat_shape():
 @pytest.mark.unit
 def test_build_content_block_audio_flat_shape():
     # Arrange
-    block = AudioContent(data="ZmFrZQ==", mimeType="audio/wav")
+    block = AudioContent(data="ZmFrZQ==", mime_type="audio/wav")
 
     # Act
     result = build_content_block(block)
@@ -90,7 +90,7 @@ def test_build_content_block_resource_link_full_shape_with_all_optional_fields_s
         name="report.csv",
         title="Quarterly Report",
         description="A CSV export of quarterly figures",
-        mimeType="text/csv",
+        mime_type="text/csv",
         icons=[Icon(src="https://example.com/icon.png")],
         size=2048,
     )
@@ -114,7 +114,7 @@ def test_build_content_block_resource_link_full_shape_with_all_optional_fields_s
 @pytest.mark.unit
 def test_build_content_block_image_invalid_data_scheme_raises_mcp_error_naming_scheme():
     # Arrange
-    block = ImageContent(data="https://example.com/evil.png", mimeType="image/png")
+    block = ImageContent(data="https://example.com/evil.png", mime_type="image/png")
 
     # Act / Assert
     with pytest.raises(MCPError) as exc_info:
@@ -127,7 +127,7 @@ def test_build_content_block_image_invalid_data_scheme_raises_mcp_error_naming_s
 @pytest.mark.unit
 def test_build_content_block_audio_invalid_data_scheme_raises_mcp_error_naming_scheme():
     # Arrange
-    block = AudioContent(data="ftp://example.com/evil.wav", mimeType="audio/wav")
+    block = AudioContent(data="ftp://example.com/evil.wav", mime_type="audio/wav")
 
     # Act / Assert
     with pytest.raises(MCPError) as exc_info:
@@ -140,7 +140,7 @@ def test_build_content_block_audio_invalid_data_scheme_raises_mcp_error_naming_s
 @pytest.mark.unit
 def test_build_content_block_audio_data_uri_scheme_raises_mcp_error():
     # Arrange
-    block = AudioContent(data="data:audio/wav;base64,ZmFrZQ==", mimeType="audio/wav")
+    block = AudioContent(data="data:audio/wav;base64,ZmFrZQ==", mime_type="audio/wav")
 
     # Act / Assert
     with pytest.raises(MCPError) as exc_info:
@@ -155,14 +155,14 @@ def test_build_content_block_audio_data_uri_scheme_raises_mcp_error():
 async def test_handle_tools_call_emits_all_content_types_in_order(negotiated_version):
     """Text, image, audio, and resource_link blocks are all emitted in order on every version, no omission."""
     # Arrange
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def all_types_tool() -> list[TextContent | ImageContent | AudioContent | ResourceLinkContent]:
         return [
             TextContent(text="caption"),
-            ImageContent(data="aGVsbG8=", mimeType="image/png"),
-            AudioContent(data="ZmFrZQ==", mimeType="audio/wav"),
+            ImageContent(data="aGVsbG8=", mime_type="image/png"),
+            AudioContent(data="ZmFrZQ==", mime_type="audio/wav"),
             ResourceLinkContent(uri="file:///tmp/report.csv", name="report.csv"),
         ]
 
@@ -272,8 +272,8 @@ async def test_tools_call_all_content_blocks_emitted_over_http(protocol_version:
     async def all_types_tool() -> list[TextContent | ImageContent | AudioContent | ResourceLinkContent]:
         return [
             TextContent(text="caption"),
-            ImageContent(data="aGVsbG8=", mimeType="image/png"),
-            AudioContent(data="ZmFrZQ==", mimeType="audio/wav"),
+            ImageContent(data="aGVsbG8=", mime_type="image/png"),
+            AudioContent(data="ZmFrZQ==", mime_type="audio/wav"),
             ResourceLinkContent(uri="file:///tmp/report.csv", name="report.csv"),
         ]
 
@@ -301,7 +301,7 @@ async def test_tools_call_all_content_blocks_emitted_over_http(protocol_version:
     assert body["result"].get("isError", False) is False
 
 
-async def _call_tool(registry: MCPToolRegistry, name: str) -> dict[str, object]:
+async def _call_tool(registry: ToolRegistry, name: str) -> dict[str, object]:
     return await handle_tools_call(
         registry,
         {"name": name, "arguments": {}},
@@ -374,7 +374,7 @@ _CONTENT_SHAPED_DICTS = [
 @pytest.mark.parametrize("content", _CONTENT_SHAPED_DICTS, ids=lambda c: str(c["type"]))
 async def test_handle_tools_call_content_shaped_dict_yields_block_of_that_type(content: dict[str, object]):
     # Arrange
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def dict_tool() -> dict[str, object]:
@@ -391,7 +391,7 @@ async def test_handle_tools_call_content_shaped_dict_yields_block_of_that_type(c
 @pytest.mark.asyncio
 async def test_handle_tools_call_plain_data_dict_stays_json_text():
     # Arrange
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def data_tool() -> dict[str, int]:
@@ -408,13 +408,13 @@ async def test_handle_tools_call_plain_data_dict_stays_json_text():
 @pytest.mark.asyncio
 async def test_handle_tools_call_mixed_models_and_embedded_resource_keep_order():
     # Arrange
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def mixed_tool() -> list[object]:
         return [
             TextContent(text="t"),
-            ImageContent(data="aGVsbG8=", mimeType="image/png"),
+            ImageContent(data="aGVsbG8=", mime_type="image/png"),
             EmbeddedResource(resource={"uri": "file:///a", "text": "x"}),  # type: ignore[arg-type]
         ]
 
@@ -439,7 +439,7 @@ _NON_BLOCK_DICTS = [
 @pytest.mark.parametrize("data", _NON_BLOCK_DICTS)
 async def test_handle_tools_call_non_block_dict_with_content_type_falls_back_to_json_text(data: dict[str, object]):
     # Arrange
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def data_tool() -> dict[str, object]:
@@ -456,7 +456,7 @@ async def test_handle_tools_call_non_block_dict_with_content_type_falls_back_to_
 @pytest.mark.asyncio
 async def test_handle_tools_call_list_with_non_block_dict_falls_back_to_json_text():
     # Arrange
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     items: list[object] = [{"type": "text", "text": "ok"}, {"type": "image", "url": "u"}]
 
     @registry.tool()
@@ -497,7 +497,7 @@ _BLOCKS_WITH_OPTIONAL_KEYS = [
 @pytest.mark.parametrize("content", _BLOCKS_WITH_OPTIONAL_KEYS)
 async def test_handle_tools_call_block_with_annotations_or_meta_keeps_keys_on_wire(content: dict[str, object]):
     # Arrange
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def dict_tool() -> dict[str, object]:

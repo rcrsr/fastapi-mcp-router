@@ -73,6 +73,7 @@ Provisional at 1.0 is the tasks extension:
 - `InMemoryTaskStore`
 - `RedisTaskStore`
 - `TaskExistsError`
+- `TaskLimitError`
 - `TaskStoreHarness`
 - `TASK_STORE_CHECKS`
 - `ToolContext.start_task()`

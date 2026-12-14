@@ -11,13 +11,13 @@ Tests the tool filtering logic in handle_tools_list to verify:
 import pytest
 
 from fastapi_mcp_router.methods import handle_tools_list
-from fastapi_mcp_router.registry import MCPToolRegistry
+from fastapi_mcp_router.registry import ToolRegistry
 
 
 @pytest.fixture(name="registry")
-def registry_fixture() -> MCPToolRegistry:
+def registry_fixture() -> ToolRegistry:
     """Create tool registry with test tools for exclusion testing."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def tool_a() -> str:
@@ -58,7 +58,7 @@ def _get_tool_names(result: dict[str, object]) -> list[str]:
     ids=["none", "empty", "one", "multiple", "nonexistent", "mixed"],
 )
 def test_handle_tools_list_filters_excluded_tools(
-    registry: MCPToolRegistry, excluded_tools: list[str] | None, expected: list[str]
+    registry: ToolRegistry, excluded_tools: list[str] | None, expected: list[str]
 ) -> None:
     """Verify handle_tools_list drops excluded tools and ignores names that are not registered."""
     result = handle_tools_list(registry, excluded_tools=excluded_tools)

@@ -5,8 +5,8 @@ This module defines Pydantic models for structuring MCP tool responses.
 MCP responses consist of content items (typically text) wrapped in a response
 container that indicates success or error status.
 
-The isError field distinguishes between successful tool execution (isError=False)
-and tool errors (isError=True). When isError=True, the error message is included
+The is_error field distinguishes between successful tool execution (is_error=False)
+and tool errors (is_error=True). When is_error=True, the error message is included
 in the content field so LLMs can see and handle the error appropriately.
 
 Example:
@@ -14,14 +14,14 @@ Example:
 
         response = ToolResponse(
             content=[TextContent(text="Operation completed successfully")],
-            isError=False,
+            is_error=False,
         )
 
     Error response::
 
         response = ToolResponse(
             content=[TextContent(text="Invalid parameter: id must be numeric")],
-            isError=True,
+            is_error=True,
         )
 """
 
@@ -29,10 +29,11 @@ import base64
 import functools
 import inspect
 import re
+import types
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TypedDict
+from typing import Annotated, TypedDict, TypeVar
 from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
@@ -275,7 +276,7 @@ class Icon(BaseModel):
 
     Attributes:
         src: Icon source; must use the "https://" or "data:" scheme
-        mimeType: Advisory MIME type of the icon, e.g. "image/svg+xml"
+        mime_type: Advisory (wire key ``mimeType``) MIME type of the icon, e.g. "image/svg+xml"
         sizes: Optional list of available sizes, e.g. ["32x32", "16x16"]
         theme: Optional color theme the icon is designed for; "light" or "dark"
 
@@ -288,14 +289,14 @@ class Icon(BaseModel):
             declaration, or other executable content — including such
             content hidden inside a base64-encoded "data:" payload,
             regardless of the declared media type
-        ValueError: If mimeType is set to a value outside the strict
+        ValueError: If mime_type is set to a value outside the strict
             image-type allowlist
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
 
     src: str
-    mimeType: str | None = None
+    mime_type: Annotated[str | None, Field(alias="mimeType")] = None
     sizes: list[str] | None = None
     theme: str | None = None
 
@@ -315,11 +316,11 @@ class Icon(BaseModel):
                 raise ValueError(_SVG_UNSAFE_MESSAGE)
         return v
 
-    @field_validator("mimeType")
+    @field_validator("mime_type")
     @classmethod
     def _validate_mime_type(cls, v: str | None) -> str | None:
         if v is not None and v not in _ALLOWED_ICON_MIME_TYPES:
-            raise ValueError(f"Icon mimeType {v!r} is not an allowed image type")
+            raise ValueError(f"Icon mime_type {v!r} is not an allowed image type")
         return v
 
 
@@ -450,12 +451,12 @@ class ImageContent(_ContentBlockBase):
     Attributes:
         type: Content type identifier, always "image"
         data: Base64-encoded image data
-        mimeType: MIME type of the image, e.g. "image/png"
+        mime_type: MIME type of the image, e.g. "image/png"
     """
 
     type: str = "image"
     data: str
-    mimeType: str
+    mime_type: Annotated[str, Field(alias="mimeType")]
 
 
 class AudioContent(_ContentBlockBase):
@@ -468,12 +469,12 @@ class AudioContent(_ContentBlockBase):
     Attributes:
         type: Content type identifier, always "audio"
         data: Base64-encoded audio data
-        mimeType: MIME type of the audio, e.g. "audio/mpeg"
+        mime_type: MIME type of the audio, e.g. "audio/mpeg"
     """
 
     type: str = "audio"
     data: str
-    mimeType: str
+    mime_type: Annotated[str, Field(alias="mimeType")]
 
 
 class ResourceLinkContent(_ContentBlockBase):
@@ -489,7 +490,7 @@ class ResourceLinkContent(_ContentBlockBase):
         name: Resource identifier/name
         title: Optional human-readable display title
         description: Optional resource description
-        mimeType: Optional MIME type of the linked resource
+        mime_type: Optional MIME type of the linked resource
         icons: Optional list of Icon objects for the resource
         size: Optional size of the resource in bytes
     """
@@ -499,7 +500,7 @@ class ResourceLinkContent(_ContentBlockBase):
     name: str
     title: str | None = None
     description: str | None = None
-    mimeType: str | None = None
+    mime_type: Annotated[str | None, Field(alias="mimeType")] = None
     icons: list[Icon] | None = None
     size: int | None = None
 
@@ -510,7 +511,7 @@ class EmbeddedResourceContents(BaseModel):
 
     Attributes:
         uri: URI identifying the resource
-        mimeType: Optional MIME type of the resource
+        mime_type: Optional MIME type of the resource
         text: Text contents (mutually exclusive with ``blob``)
         blob: Base64-encoded binary contents (mutually exclusive with ``text``)
     """
@@ -518,7 +519,7 @@ class EmbeddedResourceContents(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     uri: str
-    mimeType: str | None = None
+    mime_type: Annotated[str | None, Field(alias="mimeType")] = None
     text: str | None = None
     blob: str | None = None
     meta: dict[str, object] | None = Field(default=None, alias="_meta")
@@ -572,6 +573,9 @@ class ToolAnnotations(BaseModel):
     openWorldHint: bool | None = None
 
 
+ContentBlock = TextContent | ImageContent | AudioContent | ResourceLinkContent | EmbeddedResource
+
+
 class ToolResponse(BaseModel):
     """
     MCP tool response format.
@@ -580,13 +584,13 @@ class ToolResponse(BaseModel):
     (typically TextContent) and an error flag to distinguish between successful
     executions and tool errors.
 
-    When isError=True, the content field contains error messages that are visible
+    When is_error=True, the content field contains error messages that are visible
     to the LLM, allowing it to understand what went wrong and potentially retry
     or adjust its approach.
 
     Attributes:
-        content: List of content items, typically TextContent instances
-        isError: Whether this response represents an error (default: False)
+        content: List of content blocks (text, image, audio, resource link, or embedded resource)
+        is_error: Whether this response represents an error (default: False)
 
     Example:
         Success with single content item::
@@ -612,12 +616,14 @@ class ToolResponse(BaseModel):
                 content=[
                     TextContent(text="Failed to create user: email already exists")
                 ],
-                isError=True,
+                is_error=True,
             )
     """
 
-    content: list[TextContent]
-    isError: bool = False
+    model_config = ConfigDict(populate_by_name=True)
+
+    content: list[ContentBlock]
+    is_error: Annotated[bool, Field(alias="isError")] = False
 
 
 EventSubscriber = Callable[
@@ -654,6 +660,20 @@ Returns:
     Awaitable that resolves once the progress notification is sent.
 """
 
+CompletionHandler = Callable[[dict, dict], Awaitable[dict]]
+"""Type alias for the ``completion/complete`` handler passed to ``MCPRouter``.
+
+Args:
+    ref: The ``ref`` object from the request, naming the prompt or resource template.
+    argument: The ``argument`` object from the request, with ``name`` and ``value``.
+
+Returns:
+    Awaitable resolving to the completion result dict.
+"""
+
+F = TypeVar("F", bound=types.FunctionType)
+"""Function type variable that lets registration decorators return their input type unchanged."""
+
 
 def _format_owner(oauth_client_id: object, connection_id: object) -> str | None:
     """Build the owner string from the identity ids.
@@ -683,7 +703,7 @@ def _format_owner(oauth_client_id: object, connection_id: object) -> str | None:
 
 
 @dataclass
-class McpSessionData:
+class MCPSessionData:
     """
     MCP session data for tracking active streaming connections.
 
@@ -827,7 +847,7 @@ def _callable_label(value: object) -> str:
 # Type alias for authentication validator callback
 AuthValidator = Callable[[Request, str | None, str | None], Awaitable[object]]
 # Type aliases for session management callbacks
-SessionGetter = Callable[[str], Awaitable[McpSessionData | None]]
+SessionGetter = Callable[[str], Awaitable[MCPSessionData | None]]
 SessionCreator = Callable[[UUID | None, UUID | None], Awaitable[str]]
 SessionDeleter = Callable[[str], Awaitable[object]]
 

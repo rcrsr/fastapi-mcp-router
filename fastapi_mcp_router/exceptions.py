@@ -1,6 +1,7 @@
 """Exception classes for MCP protocol and tool execution errors.
 
-This module defines two exception types for different error scenarios:
+This module defines the base MCPRouterError and two exception types for different
+error scenarios:
 
 1. MCPError - JSON-RPC protocol-level errors (unrecoverable)
    - Use for: Protocol violations, invalid requests, method not found
@@ -44,7 +45,15 @@ MISSING_REQUIRED_CLIENT_CAPABILITY: Final[int] = -32021
 UNSUPPORTED_PROTOCOL_VERSION: Final[int] = -32022
 
 
-class MCPError(Exception):
+class MCPRouterError(Exception):
+    """Base of every exception class this library defines.
+
+    Catch it to handle any library-defined error. Never raised directly. It is not
+    the base of the ``ValueError`` and ``TypeError`` raised for misconfiguration.
+    """
+
+
+class MCPError(MCPRouterError):
     """MCP protocol error for JSON-RPC level failures.
 
     This exception represents unrecoverable protocol-level errors that violate
@@ -123,7 +132,7 @@ class _InvalidToolArguments(MCPError):
         super().__init__(code=INVALID_PARAMS, message=message)
 
 
-class ToolError(Exception):
+class ToolError(MCPRouterError):
     r"""Tool execution error for business logic failures.
 
     This exception represents recoverable business logic errors during tool
@@ -227,9 +236,17 @@ class _InputRequired(BaseException):
     """
 
 
-class TaskExistsError(ValueError):
+class TaskExistsError(MCPRouterError):
     """A ``TaskStore.create`` call found a record with the same task id.
 
     Raised by task stores so the router can tell a duplicate id, which leaves nothing
     to clean up, from any other failure, which may have left a partial record.
+    """
+
+
+class TaskLimitError(MCPRouterError):
+    """A ``TaskStore.create`` call found the owner at the active-task cap.
+
+    Raised by task stores instead of returning a flag, so a store that refuses silently
+    is distinguishable from one that stored the record. Nothing is stored.
     """

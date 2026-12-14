@@ -19,7 +19,7 @@ from fastapi_mcp_router._version import __version__
 from fastapi_mcp_router.exceptions import INVALID_PARAMS, MCPError, ToolError, _InvalidToolArguments, _jsonable_details
 from fastapi_mcp_router.protocol import paginate
 from fastapi_mcp_router.registry import (
-    MCPToolRegistry,
+    ToolRegistry,
     _encode_result,
     _json_text,
     _structured_result,
@@ -30,6 +30,7 @@ from fastapi_mcp_router.session_store import SessionStore
 from fastapi_mcp_router.stateless import _ALL_PROTOCOL_VERSIONS, _META_SERVER_INFO, _SUPPORTED_PROTOCOL_VERSIONS
 from fastapi_mcp_router.types import (
     AudioContent,
+    ContentBlock,
     EmbeddedResource,
     Icon,
     ImageContent,
@@ -138,11 +139,8 @@ _CONTENT_MODEL_BY_TYPE: dict[str, type[BaseModel]] = {
 }
 
 
-_ContentBlock = TextContent | ImageContent | AudioContent | ResourceLinkContent | EmbeddedResource
-
-
 def _content_block_type(
-    block: _ContentBlock | dict[str, object],
+    block: ContentBlock | dict[str, object],
 ) -> str | None:
     """Read the ``type`` discriminator off a content block instance or dict."""
     if isinstance(block, dict):
@@ -183,7 +181,7 @@ def _validate_content_data_scheme(data: str, content_type: str, field_name: str 
 
 
 def build_content_block(
-    block: _ContentBlock | dict[str, object],
+    block: ContentBlock | dict[str, object],
 ) -> dict[str, object]:
     """Build a single MCP content block for the wire.
 
@@ -211,7 +209,7 @@ def build_content_block(
         >>> build_content_block(TextContent(text="hi"))
         {'type': 'text', 'text': 'hi'}
         >>> build_content_block(
-        ...     ImageContent(data="aGVsbG8=", mimeType="image/png")
+        ...     ImageContent(data="aGVsbG8=", mime_type="image/png")
         ... )
         {'type': 'image', 'data': 'aGVsbG8=', 'mimeType': 'image/png'}
     """
@@ -263,7 +261,7 @@ def _is_content_item(item: object) -> bool:
 
 def _as_content_blocks(
     result: object,
-) -> list[_ContentBlock | dict[str, object]] | None:
+) -> list[ContentBlock | dict[str, object]] | None:
     """Recognize a tool result as one or more content blocks.
 
     A tool may return a single content block (a model instance such as
@@ -281,9 +279,9 @@ def _as_content_blocks(
         shapes, otherwise None so the caller falls back to JSON/text wrapping.
     """
     if _is_content_item(result):
-        return [cast("_ContentBlock | dict[str, object]", result)]
+        return [cast("ContentBlock | dict[str, object]", result)]
     if isinstance(result, list) and result and all(_is_content_item(item) for item in result):
-        return cast("list[_ContentBlock | dict[str, object]]", result)
+        return cast("list[ContentBlock | dict[str, object]]", result)
     return None
 
 
@@ -424,7 +422,7 @@ def handle_server_discover(
 
 
 def handle_tools_list(
-    registry: MCPToolRegistry,
+    registry: ToolRegistry,
     excluded_tools: Collection[str] | None = None,
     cursor: str | None = None,
     page_size: int = _DEFAULT_PAGE_SIZE,
@@ -468,7 +466,7 @@ def handle_tools_list(
         MCPError: If cursor is malformed or cannot be decoded.
 
     Example:
-        >>> registry = MCPToolRegistry()
+        >>> registry = ToolRegistry()
         >>> @registry.tool()
         >>> async def hello(name: str) -> str:
         ...     '''Say hello.'''
@@ -534,7 +532,7 @@ def _gate_structured_content(wire: dict[str, object], protocol_version: str) -> 
 
 
 async def _tool_result_wire(
-    registry: MCPToolRegistry,
+    registry: ToolRegistry,
     tool_name: str,
     result: object,
     use_stateful_streaming: bool,
@@ -545,7 +543,7 @@ async def _tool_result_wire(
     Args:
         registry: Tool registry the tool was called through.
         tool_name: Name of the tool that ran.
-        result: Value returned by `MCPToolRegistry._call_tool`.
+        result: Value returned by `ToolRegistry._call_tool`.
         use_stateful_streaming: Whether a generator result is collected for the POST response.
         negotiated_version: Protocol version that gates structuredContent; content blocks are not gated.
 
@@ -591,7 +589,7 @@ async def _tool_result_wire(
 
 
 async def handle_tools_call(
-    registry: MCPToolRegistry,
+    registry: ToolRegistry,
     params: dict[str, object],
     request: Request,
     background_tasks: BackgroundTasks,
@@ -704,7 +702,7 @@ async def handle_tools_call(
         MCPError: Propagated from registry._call_tool for protocol errors
 
     Example:
-        >>> registry = MCPToolRegistry()
+        >>> registry = ToolRegistry()
         >>> @registry.tool()
         >>> async def add(a: int, b: int) -> int:
         ...     '''Add two numbers.'''

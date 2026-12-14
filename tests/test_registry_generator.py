@@ -1,4 +1,4 @@
-"""Unit tests for AsyncGenerator[dict] support in MCPToolRegistry.
+"""Unit tests for AsyncGenerator[dict] support in ToolRegistry.
 
 Covers generator tool registration, execution, and error handling.
 """
@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from fastapi_mcp_router import MCPRouter, ToolError
-from fastapi_mcp_router.registry import MCPToolRegistry
+from fastapi_mcp_router.registry import ToolRegistry
 
 # AsyncGenerator[dict] accepted as tool return type
 
@@ -20,7 +20,7 @@ from fastapi_mcp_router.registry import MCPToolRegistry
 @pytest.mark.unit
 def test_register_async_generator_tool_sets_is_generator_true():
     """Registering an AsyncGenerator[dict] tool sets is_generator=True."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def gen_tool() -> AsyncGenerator[dict]:
@@ -35,7 +35,7 @@ def test_register_async_generator_tool_sets_is_generator_true():
 @pytest.mark.unit
 def test_register_typing_async_generator_tool_sets_is_generator_true():
     """typing.AsyncGenerator[dict] annotation also sets is_generator=True."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def gen_tool() -> typing.AsyncGenerator[dict, None]:
@@ -52,7 +52,7 @@ def test_register_typing_async_generator_tool_sets_is_generator_true():
 @pytest.mark.unit
 def test_register_dict_tool_is_generator_false():
     """dict-returning tool has is_generator=False."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def plain_tool() -> dict:
@@ -69,7 +69,7 @@ def test_register_dict_tool_is_generator_false():
 @pytest.mark.asyncio
 async def test_call_empty_generator_returns_empty_list():
     """Empty AsyncGenerator yields empty content list."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def empty_gen() -> AsyncGenerator[dict]:
@@ -88,7 +88,7 @@ async def test_call_empty_generator_returns_empty_list():
 @pytest.mark.asyncio
 async def test_call_generator_tool_collects_all_yields():
     """Generator tool collects all yielded dicts into a list."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def multi_gen(count: int) -> AsyncGenerator[dict]:
@@ -107,7 +107,7 @@ async def test_call_generator_tool_collects_all_yields():
 @pytest.mark.asyncio
 async def test_call_generator_non_dict_yield_raises_tool_error():
     """Generator that yields a non-dict raises ToolError."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def bad_yield() -> AsyncGenerator[dict]:
@@ -128,7 +128,7 @@ async def test_call_generator_non_dict_yield_raises_tool_error():
 @pytest.mark.asyncio
 async def test_call_generator_exception_raises_tool_error(caplog):
     """Generator that raises mid-iteration produces ToolError."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def exploding_gen() -> AsyncGenerator[dict]:
@@ -155,7 +155,7 @@ async def test_call_generator_exception_raises_tool_error(caplog):
 @pytest.mark.asyncio
 async def test_call_generator_immediate_exception_raises_tool_error(caplog):
     """Generator that raises before any yield produces ToolError."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def fail_immediately() -> AsyncGenerator[dict]:

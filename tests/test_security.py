@@ -32,7 +32,7 @@ from fastapi_mcp_router import (
     auth,
 )
 from fastapi_mcp_router.telemetry import log_tag
-from fastapi_mcp_router.types import McpSessionData, _format_owner
+from fastapi_mcp_router.types import MCPSessionData, _format_owner
 from tests.conftest import bearer_identity
 
 _OAUTH = OAuthConfig(
@@ -359,7 +359,7 @@ def test_no_identity_response_uses_configured_base_url():
         """Accept every bearer token without binding an identity."""
         return bearer_token is not None
 
-    async def getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> MCPSessionData | None:
         """Return no session."""
         return None
 
@@ -1091,22 +1091,22 @@ async def test_log_escapes_client_values_forged_line(
 
 def _build_callback_app(
     *, identity: Callable[[str], tuple[object, object]] = bearer_identity
-) -> tuple[FastAPI, dict[str, McpSessionData]]:
+) -> tuple[FastAPI, dict[str, MCPSessionData]]:
     """Build an OAuth bearer app backed by SessionCallbacks."""
-    sessions: dict[str, McpSessionData] = {}
+    sessions: dict[str, MCPSessionData] = {}
 
     async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept every bearer token."""
         return bearer_token is not None
 
-    async def getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> MCPSessionData | None:
         """Look up a session in the dict."""
         return sessions.get(session_id)
 
     async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
         """Create and store a session with a random id."""
         session_id = str(uuid4())
-        sessions[session_id] = McpSessionData(
+        sessions[session_id] = MCPSessionData(
             session_id=session_id,
             oauth_client_id=oauth_client_id,
             connection_id=connection_id,
@@ -1226,7 +1226,7 @@ async def test_logs_omit_raw_session_id(
 ) -> None:
     """No log record carries a raw session id, real or unknown; the hashed tag appears instead."""
     monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_POLL_SECONDS", 0.01)
-    callback_sessions: dict[str, McpSessionData] = {}
+    callback_sessions: dict[str, MCPSessionData] = {}
     store: InMemorySessionStore | None = None
     if mode == "store":
         app, store = _build_memory_store_app()

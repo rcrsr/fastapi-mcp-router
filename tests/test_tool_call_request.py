@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 import fastapi_mcp_router
 from fastapi_mcp_router import MCPRouter, tool_call_request
-from fastapi_mcp_router.registry import MCPToolRegistry
+from fastapi_mcp_router.registry import ToolRegistry
 from fastapi_mcp_router.stateless import _ALL_PROTOCOL_VERSIONS, _stateless_rejection
 
 _META_VERSION = "io.modelcontextprotocol/protocolVersion"
@@ -17,9 +17,9 @@ _META_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities"
 
 
 @pytest.fixture(name="registry")
-def registry_fixture() -> MCPToolRegistry:
+def registry_fixture() -> ToolRegistry:
     """Create a registry holding a greet tool."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def greet(name: str) -> str:
@@ -123,7 +123,7 @@ def test_build_request_rejects_client_capabilities_on_legacy_version() -> None:
 
 @pytest.mark.unit
 @pytest.mark.parametrize("name", ["greet", "grüße", " greet", "tab\tname", "=?base64?x?=", "=?base64?="])
-def test_validate_built_request_passes_stateless_rejection(registry: MCPToolRegistry, name: str) -> None:
+def test_validate_built_request_passes_stateless_rejection(registry: ToolRegistry, name: str) -> None:
     request = tool_call_request(name, {"name": "Ada"})
 
     rejection = _stateless_rejection(request["headers"], "tools/call", request["json"]["params"], registry)
@@ -212,7 +212,7 @@ def test_call_tool_with_wellformed_wrapped_name_for_other_tool_reports_mismatch(
 
 @pytest.mark.unit
 def test_stateless_rejection_decodes_sentinel_shaped_name_header_without_raw_fallback(
-    registry: MCPToolRegistry,
+    registry: ToolRegistry,
 ) -> None:
     sentinel = "=?base64?Zm9v?="
     request = tool_call_request("greet", {"name": "Ada"})
@@ -232,7 +232,7 @@ def test_stateless_rejection_decodes_sentinel_shaped_name_header_without_raw_fal
 @pytest.mark.unit
 @pytest.mark.parametrize(("method", "name_key"), [("resources/read", "uri"), ("tasks/get", "taskId")])
 def test_stateless_rejection_decodes_wrapped_name_for_every_name_key(
-    registry: MCPToolRegistry, method: str, name_key: str
+    registry: ToolRegistry, method: str, name_key: str
 ) -> None:
     value = "grüße-1"
     wrapped = f"=?base64?{base64.b64encode(value.encode()).decode()}?="

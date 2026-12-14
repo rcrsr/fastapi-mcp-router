@@ -3,7 +3,6 @@
 import asyncio
 import copy
 import re
-import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -25,8 +24,12 @@ from fastapi_mcp_router import (
     TaskStore,
     TaskStoreHarness,
 )
-from fastapi_mcp_router.exceptions import TaskExistsError
-from fastapi_mcp_router.testing import check_cap_counts_only_non_terminal_per_owner
+from fastapi_mcp_router import tasks as tasks_module
+from fastapi_mcp_router.exceptions import TaskExistsError, TaskLimitError
+from fastapi_mcp_router.testing import (
+    check_cap_counts_only_non_terminal_per_owner,
+    check_declared_limits_are_none_or_positive,
+)
 from tests.store_doubles import (
     EarlyWaitSessionStore,
     JsonRoundTripTaskStore,
@@ -36,7 +39,7 @@ from tests.store_doubles import (
 
 
 def _redis_store() -> TaskStore:
-    return RedisTaskStore(YieldingRedis(), key_prefix=f"contract-{uuid.uuid4().hex}:")
+    return RedisTaskStore(redis_client=YieldingRedis(), key_prefix=f"contract-{uuid.uuid4().hex}:")
 
 
 class _NoRetentionTaskStore(JsonRoundTripTaskStore):
@@ -45,37 +48,72 @@ class _NoRetentionTaskStore(JsonRoundTripTaskStore):
 
 
 class _LossyCreateTaskStore(InMemoryTaskStore):
-    async def create(self, record: TaskRecord, max_active: int | None) -> bool:
-        return await super().create(replace(record, result=None), max_active)
+    async def create(self, record: TaskRecord, max_active: int | None) -> None:
+        await super().create(replace(record, result=None), max_active)
+
+
+class _SubsecondDroppingTaskStore(InMemoryTaskStore):
+    async def create(self, record: TaskRecord, max_active: int | None) -> None:
+        await super().create(
+            replace(
+                record,
+                created_at=record.created_at.replace(microsecond=0),
+                last_updated_at=record.last_updated_at.replace(microsecond=0),
+            ),
+            max_active,
+        )
+
+
+class _MillisecondTruncatingTaskStore(InMemoryTaskStore):
+    @staticmethod
+    def _truncate(value: datetime) -> datetime:
+        return value.replace(microsecond=value.microsecond // 1000 * 1000)
+
+    async def create(self, record: TaskRecord, max_active: int | None) -> None:
+        await super().create(
+            replace(
+                record,
+                created_at=self._truncate(record.created_at),
+                last_updated_at=self._truncate(record.last_updated_at),
+                expires_at=self._truncate(record.expires_at),
+            ),
+            max_active,
+        )
+
+    async def update(self, record: TaskRecord) -> TaskRecord | None:
+        return await super().update(replace(record, last_updated_at=self._truncate(record.last_updated_at)))
 
 
 class _DuplicateAcceptingTaskStore(InMemoryTaskStore):
-    async def create(self, record: TaskRecord, max_active: int | None) -> bool:
+    async def create(self, record: TaskRecord, max_active: int | None) -> None:
         try:
-            return await super().create(record, max_active)
+            await super().create(record, max_active)
         except TaskExistsError:
-            return True
+            return
 
 
 class _TerminalCountsTowardCapTaskStore(InMemoryTaskStore):
-    async def create(self, record: TaskRecord, max_active: int | None) -> bool:
+    async def create(self, record: TaskRecord, max_active: int | None) -> None:
         held = len(self._by_owner.get(record.owner, ()))
         if max_active is not None and held >= max_active:
-            return False
-        return await super().create(record, max_active)
+            raise TaskLimitError("cap")
+        await super().create(record, max_active)
 
 
 class _RacyCapTaskStore(InMemoryTaskStore):
-    async def create(self, record: TaskRecord, max_active: int | None) -> bool:
-        self._purge_expired(time.time())
+    async def create(self, record: TaskRecord, max_active: int | None) -> None:
+        self._purge_expired(tasks_module._utc_now())
         owned = [self._records[t] for t in self._by_owner.get(record.owner, ())]
         active = sum(1 for r in owned if not r.is_terminal)
         await asyncio.sleep(0)
         if max_active is None:
-            return await super().create(record, None)
+            await super().create(record, None)
+            return
         # The cap is decided on the count read before the suspension; growth during it is allowed for.
         grown = sum(1 for r in self._records.values() if r.owner == record.owner and not r.is_terminal) - active
-        return await super().create(record, max_active + grown) if active < max_active else False
+        if active >= max_active:
+            raise TaskLimitError("cap")
+        await super().create(record, max_active + grown)
 
 
 class _AliasingTaskStore(InMemoryTaskStore):
@@ -121,13 +159,12 @@ class _LeakyReservationTaskStore(InMemoryTaskStore):
         super().__init__()
         self._pending: list[str | None] = []
 
-    async def create(self, record: TaskRecord, max_active: int | None) -> bool:
+    async def create(self, record: TaskRecord, max_active: int | None) -> None:
         held = self._pending.count(record.owner)
         self._pending.append(record.owner)
         await asyncio.sleep(0)  # a cancel here never releases the reservation
-        stored = await super().create(record, None if max_active is None else max_active - held)
+        await super().create(record, None if max_active is None else max_active - held)
         self._pending.remove(record.owner)
-        return stored
 
 
 # Each mutant fails the check it is keyed by; some also break other guarantees. Nothing asserts that a
@@ -185,6 +222,26 @@ async def test_run_task_store_check_fails_on_store_breaking_its_guarantee(
         await check(TaskStoreHarness(make_store=make_store))
 
 
+class _SilentRefusalTaskStore(InMemoryTaskStore):
+    """Refuses at the cap by storing nothing and raising nothing."""
+
+    async def create(self, record: TaskRecord, max_active: int | None) -> None:
+        try:
+            await super().create(record, max_active)
+        except TaskLimitError:
+            return
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_run_cap_check_fails_on_store_refusing_silently() -> None:
+    async def make_store() -> TaskStore:
+        return _SilentRefusalTaskStore()
+
+    with pytest.raises(AssertionError, match="TaskLimitError"):
+        await check_cap_counts_only_non_terminal_per_owner(TaskStoreHarness(make_store=make_store))
+
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -208,8 +265,8 @@ async def test_run_task_store_checks_pass_on_mutant_except_its_own(mutated: str)
 
 
 class _AnonymousCapIgnoredTaskStore(InMemoryTaskStore):
-    async def create(self, record: TaskRecord, max_active: int | None) -> bool:
-        return await super().create(record, None if record.owner is None else max_active)
+    async def create(self, record: TaskRecord, max_active: int | None) -> None:
+        await super().create(record, None if record.owner is None else max_active)
 
 
 class _AnonymousCreateCancelledTaskStore(_AnonymousCapIgnoredTaskStore):
@@ -217,12 +274,12 @@ class _AnonymousCreateCancelledTaskStore(_AnonymousCapIgnoredTaskStore):
         super().__init__()
         self._anonymous_creates = 0
 
-    async def create(self, record: TaskRecord, max_active: int | None) -> bool:
+    async def create(self, record: TaskRecord, max_active: int | None) -> None:
         if record.owner is None:
             self._anonymous_creates += 1
             if self._anonymous_creates == 3:
                 raise asyncio.CancelledError
-        return await super().create(record, max_active)
+        await super().create(record, max_active)
 
 
 class _AnonymousGetFailsTaskStore(_AnonymousCapIgnoredTaskStore):
@@ -234,13 +291,13 @@ class _AnonymousGetFailsTaskStore(_AnonymousCapIgnoredTaskStore):
 
 def _anonymous_record() -> TaskRecord:
     now = datetime.now(UTC)
-    stamp = now.isoformat()
+    stamp = now
     return TaskRecord(
         task_id=f"anon-{uuid.uuid4().hex}",
         owner=None,
         created_at=stamp,
         last_updated_at=stamp,
-        expires_at=(now + timedelta(hours=1)).timestamp(),
+        expires_at=now + timedelta(hours=1),
         status="working",
     )
 
@@ -255,7 +312,7 @@ async def test_cap_check_leaves_no_live_anonymous_task() -> None:
 
     await check_cap_counts_only_non_terminal_per_owner(TaskStoreHarness(make_store=make_store))
 
-    assert await shared.create(_anonymous_record(), 1) is True
+    await shared.create(_anonymous_record(), 1)
 
 
 @pytest.mark.unit
@@ -269,7 +326,7 @@ async def test_cap_check_leaves_no_live_anonymous_task_when_it_fails() -> None:
     with pytest.raises(AssertionError, match="anonymous callers share one count"):
         await check_cap_counts_only_non_terminal_per_owner(TaskStoreHarness(make_store=make_store))
 
-    assert await InMemoryTaskStore.create(shared, _anonymous_record(), 1) is True
+    await InMemoryTaskStore.create(shared, _anonymous_record(), 1)
 
 
 @pytest.mark.unit
@@ -283,7 +340,7 @@ async def test_cap_check_finishes_anonymous_tasks_when_cancelled() -> None:
     with pytest.raises(asyncio.CancelledError):
         await check_cap_counts_only_non_terminal_per_owner(TaskStoreHarness(make_store=make_store))
 
-    assert await InMemoryTaskStore.create(shared, _anonymous_record(), 1) is True
+    await InMemoryTaskStore.create(shared, _anonymous_record(), 1)
 
 
 @pytest.mark.unit
@@ -296,6 +353,28 @@ async def test_cap_check_keeps_its_assertion_when_cleanup_get_raises() -> None:
 
     with pytest.raises(AssertionError, match="anonymous callers share one count"):
         await check_cap_counts_only_non_terminal_per_owner(TaskStoreHarness(make_store=make_store))
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_run_task_store_round_trip_check_fails_on_store_dropping_subsecond_precision() -> None:
+    async def make_store() -> TaskStore:
+        return _SubsecondDroppingTaskStore()
+
+    with pytest.raises(AssertionError, match=r"\w"):
+        await TASK_STORE_CHECKS[0](TaskStoreHarness(make_store=make_store))
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("check", TASK_STORE_CHECKS, ids=lambda check: check.__name__)
+async def test_task_store_check_passes_on_a_millisecond_truncating_store(
+    check: Callable[[TaskStoreHarness], Awaitable[None]],
+) -> None:
+    async def make_store() -> TaskStore:
+        return _MillisecondTruncatingTaskStore()
+
+    await check(TaskStoreHarness(make_store=make_store))
 
 
 @pytest.mark.unit
@@ -321,11 +400,11 @@ def test_task_store_harness_is_frozen_and_keyword_only() -> None:
 
 async def _expire_in_memory(store: SessionStore, session_id: str) -> None:
     assert isinstance(store, InMemorySessionStore)
-    store._sessions[session_id].last_activity = datetime.now(UTC) - timedelta(seconds=store.ttl_seconds + 1)
+    store._sessions[session_id].last_activity = datetime.now(UTC) - timedelta(seconds=store._ttl() + 1)
 
 
 def _redis_session_store() -> SessionStore:
-    return RedisSessionStore(YieldingRedis(), key_prefix=f"contract-{uuid.uuid4().hex}:")
+    return RedisSessionStore(redis_client=YieldingRedis(), key_prefix=f"contract-{uuid.uuid4().hex}:")
 
 
 class _LossyCreateSessionStore(InMemorySessionStore):
@@ -390,6 +469,18 @@ class _PrefixSubscribersSessionStore(InMemorySessionStore):
         ]
 
 
+class _ZeroTtlSessionStore(InMemorySessionStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.ttl_seconds = 0
+
+
+class _BoolCapSessionStore(InMemorySessionStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.max_sessions = True
+
+
 class _CopyingSessionStore(InMemorySessionStore):
     """Whole-record replacement: get returns a copy and update suspends before replacing the record."""
 
@@ -424,7 +515,20 @@ _SESSION_MUTANTS: dict[str, Callable[[], SessionStore]] = {
     "check_add_subscription_outcomes_and_concurrency": _LostAddSessionStore,
     "check_concurrent_subscription_changes_are_kept": _LostRemoveSessionStore,
     "check_wait_for_messages_returns_queued_and_times_out": EarlyWaitSessionStore,
+    "check_declared_limits_are_none_or_positive": _ZeroTtlSessionStore,
 }
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_declared_limits_check_fails_on_bool_max_sessions() -> None:
+    async def make_store() -> SessionStore:
+        return _BoolCapSessionStore()
+
+    with pytest.raises(AssertionError, match="max_sessions"):
+        await check_declared_limits_are_none_or_positive(
+            SessionStoreHarness(make_store=make_store, expire=_expire_in_memory)
+        )
 
 
 @pytest.fixture(name="session_harness", params=["memory", "redis"])

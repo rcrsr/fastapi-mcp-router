@@ -54,7 +54,7 @@ Both built-in stores share the same expiry and limits. The defaults suit most se
 
 | Setting | Default | What it limits |
 |---------|---------|----------------|
-| `ttl_seconds` | 3,600 in memory, 7,200 on Redis | Seconds of inactivity before a session expires; must be a positive `int`, or the store raises `ValueError`. An open legacy GET or listen stream keeps its session alive. |
+| `ttl_seconds` | 3,600 (both stores) | Seconds of inactivity before a session expires; must be a positive `int`, or the store raises `ValueError`. An open legacy GET or listen stream keeps its session alive. |
 | `max_sessions` | 10,000 | Live sessions from all callers, checked when the store creates a session |
 | `max_sessions_per_caller` | `max(1, max_sessions // 10)`, so 1,000 | Live sessions of one caller, checked when the router binds the owner during `initialize` and `subscriptions/listen` |
 
@@ -87,7 +87,7 @@ import redis.asyncio as redis
 from fastapi_mcp_router import RedisSessionStore
 
 client = redis.Redis(host="localhost")
-store = RedisSessionStore(redis_client=client, ttl_seconds=7200)
+store = RedisSessionStore(redis_client=client)
 ```
 
 - **Keys:** `{prefix}session:{id}` (JSON) and `{prefix}queue:{id}` (list), plus the index sets described below. Every key starts with `key_prefix` (default `mcp:`); give each app or environment that shares a Redis database its own prefix, and no prefix may be a prefix of another.
@@ -114,6 +114,7 @@ You need this section only to operate or debug the Redis data.
 
 Implement the `SessionStore` ABC with its 9 abstract async methods: `create`, `get`, `peek`, `update`, `delete`, `enqueue_message`, `dequeue_messages`, `list_sessions`, `find_subscribers`. A store whose `get()` or `update()` can suspend between the read and the write must override both with an atomic step; the defaults keep the guarantee only when `get()` and `update()` never suspend between the read and the write. See [SessionStore](reference.md#optional-methods). The `SessionStore` docstring lists the guarantees, and `SESSION_STORE_CHECKS` runs one check for each; see [Testing a custom store](testing.md#testing-a-custom-store).
 
+- **`ttl_seconds` and `max_sessions`:** Optional class or instance attributes, both `None` by default (unknown or unlimited). Set them when the store knows its inactivity TTL or session cap: the router reads them directly. Each must be `None` or a positive `int`, never a `bool`; `check_declared_limits_are_none_or_positive` checks this.
 - **`peek()`:** Must return the session like `get()` (`None` when absent or expired) without refreshing its activity or TTL. The router uses it before the owner check, so a non-owner cannot keep another caller's session alive.
 - **`update()`:** Must persist `Session.owner`. A store that drops it fails `initialize` with `-32603`.
 - **Size check:** `initialize` rejects `clientInfo` plus `capabilities` over 16,384 bytes of compact JSON with `-32602` before the store is called.
@@ -164,7 +165,7 @@ Set `connection_id` only from a credential the validator has verified. An unveri
 
 ### Callback Sessions
 
-Use `SessionConfig(callbacks=...)` instead of `SessionConfig(store=...)` when your app already stores session records. Your `creator` builds `McpSessionData`, your `getter` loads it, and an optional `deleter` removes it.
+Use `SessionConfig(callbacks=...)` instead of `SessionConfig(store=...)` when your app already stores session records. Your `creator` builds `MCPSessionData`, your `getter` loads it, and an optional `deleter` removes it.
 
 ```python
 mcp = MCPRouter(
@@ -172,7 +173,7 @@ mcp = MCPRouter(
 )
 ```
 
-- **Owner:** `McpSessionData.owner` is a read-only property derived from `oauth_client_id` and `connection_id` (`oauth+conn:{n}:{oauth_client_id}:{connection_id}` when both are set, else `oauth:{oauth_client_id}`, else `conn:{connection_id}`, else `None`). There is no `owner=` argument. Persist both ids in `creator` and return them from `getter`. GET and POST with a session ID from a different caller then get 404.
+- **Owner:** `MCPSessionData.owner` is a read-only property derived from `oauth_client_id` and `connection_id` (`oauth+conn:{n}:{oauth_client_id}:{connection_id}` when both are set, else `oauth:{oauth_client_id}`, else `conn:{connection_id}`, else `None`). There is no `owner=` argument. Persist both ids in `creator` and return them from `getter`. GET and POST with a session ID from a different caller then get 404.
 - **No identity:** `creator` is not called when both ids are unset or empty; the request gets 401.
 - **Creation fails closed:** When the session that `getter` returns is not bound to the creating caller, the router logs an error, refuses the session, and the request gets HTTP 500 (`internal_error`, "Failed to create session"). With a `deleter`, the router deletes the refused session (a failing `deleter` is logged) and the client still gets the 500. Without one, the refused session stays in your store, so the creator must bind the ids it receives. A `getter` that returns `None` does not trigger the `deleter`.
 - **GET:** With `legacy_sse=True`, a legacy GET from a caller without a Bearer token, such as an API-key caller, returns 405 with `Allow: POST`.

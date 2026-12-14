@@ -23,7 +23,7 @@ from fastapi_mcp_router.session_store import SessionStore, _session_refresh_seco
 from fastapi_mcp_router.stateless import _is_stateless_request
 from fastapi_mcp_router.streams import _CleanupStreamingResponse
 from fastapi_mcp_router.telemetry import log_tag
-from fastapi_mcp_router.types import McpSessionData, SessionCallbacks, SessionGetter, _format_owner
+from fastapi_mcp_router.types import MCPSessionData, SessionCallbacks, SessionGetter, _format_owner
 
 # Keep the router logger name: caplog tests and operators filter on it.
 logger = logging.getLogger("fastapi_mcp_router.router")
@@ -675,7 +675,7 @@ class _SseRuntime(_RuntimeBase):
         getter: SessionGetter,
         session_id_header: str,
         caller: str | None,
-    ) -> McpSessionData | JSONResponse:
+    ) -> MCPSessionData | JSONResponse:
         """Look up the session a GET resumes.
 
         Args:
@@ -733,7 +733,7 @@ class _SseRuntime(_RuntimeBase):
         caller: str | None,
         *,
         via_initialize: bool,
-    ) -> tuple[str, McpSessionData] | JSONResponse:
+    ) -> tuple[str, MCPSessionData] | JSONResponse:
         """Create a session for the identity the auth validator set on request.state.
 
         The creator is not called when both ids are unset or empty. The creator

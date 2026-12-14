@@ -7,8 +7,8 @@ ElicitationManager (server-to-client elicitation requests), MCPLoggingHandler
 handed to tool handlers).
 
 The session stores (Session, SessionStore, InMemorySessionStore) are defined in session_store.py
-and RedisSessionStore in redis_session_store.py; all are re-exported here. See
-those modules for their API and usage.
+and re-exported here. RedisSessionStore lives in redis_session_store.py and is
+exported from the package root only. See those modules for their API and usage.
 """
 
 import asyncio
@@ -19,7 +19,6 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from fastapi_mcp_router.exceptions import INTERNAL_ERROR, INVALID_PARAMS, METHOD_NOT_FOUND, MCPError
-from fastapi_mcp_router.redis_session_store import RedisSessionStore as RedisSessionStore
 from fastapi_mcp_router.session_store import _DEFAULT_MAX_SESSIONS
 from fastapi_mcp_router.session_store import InMemorySessionStore as InMemorySessionStore
 from fastapi_mcp_router.session_store import Session as Session
@@ -649,8 +648,8 @@ class MCPLoggingHandler:
             )
         self._session_store = session_store
         self._levels: dict[str, str] = {}
-        store_cap = getattr(session_store, "max_sessions", None)
-        self._max_levels = store_cap if isinstance(store_cap, int) and store_cap > 0 else _DEFAULT_MAX_SESSIONS
+        store_cap = session_store.max_sessions
+        self._max_levels = _DEFAULT_MAX_SESSIONS if store_cap is None else store_cap
 
     def forget(self, session_id: str) -> None:
         """Drop the stored log level for a session; does nothing when none is stored.

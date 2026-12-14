@@ -25,7 +25,7 @@ from fastapi_mcp_router.protocol import (
     json_rpc_response,
 )
 from fastapi_mcp_router.registry import (
-    MCPToolRegistry,
+    ToolRegistry,
 )
 from fastapi_mcp_router.resources import ResourceRegistry
 from fastapi_mcp_router.session import (
@@ -49,6 +49,7 @@ from fastapi_mcp_router.types import (
     _MIN_REQUEST_STATE_SECRET_BYTES,
     AuthConfig,
     AuthValidator,
+    CompletionHandler,
     EventSubscriber,
     OAuthConfig,
     ScopeReader,
@@ -257,7 +258,7 @@ def _tool_scopes_problem(tool_name: str, scopes: Sequence[str], scopes_enabled: 
 class _RuntimeBase:
     """Instance attributes and the shared helpers every runtime layer builds on."""
 
-    registry: MCPToolRegistry
+    registry: ToolRegistry
     auth_validator: AuthValidator | None
     oauth: OAuthConfig | None
     resource_metadata_url: str
@@ -271,7 +272,7 @@ class _RuntimeBase:
     session_store: SessionStore | None
     resource_registry: ResourceRegistry
     prompt_registry: PromptRegistry
-    completion_handler: Callable[..., Awaitable[object]] | None
+    completion_handler: CompletionHandler | None
     shutdown_event: asyncio.Event
     stateless: StatelessConfig
     telemetry: TelemetryConfig
