@@ -145,13 +145,13 @@ async def test_simple_text() -> str:
 @mcp.tool()
 async def test_image_content() -> ImageContent:
     """Return a 1x1 PNG."""
-    return ImageContent(data=base64.b64encode(PNG_1X1).decode(), mimeType="image/png")
+    return ImageContent(data=base64.b64encode(PNG_1X1).decode(), mime_type="image/png")
 
 
 @mcp.tool()
 async def test_audio_content() -> AudioContent:
     """Return a minimal WAV clip."""
-    return AudioContent(data=base64.b64encode(WAV_SILENT).decode(), mimeType="audio/wav")
+    return AudioContent(data=base64.b64encode(WAV_SILENT).decode(), mime_type="audio/wav")
 
 
 @mcp.tool()
@@ -173,7 +173,7 @@ async def test_multiple_content_types() -> list[TextContent | ImageContent | Emb
     """Return text, image, and embedded resource blocks in one response."""
     return [
         TextContent(text="Multiple content types test:"),
-        ImageContent(data=base64.b64encode(PNG_1X1).decode(), mimeType="image/png"),
+        ImageContent(data=base64.b64encode(PNG_1X1).decode(), mime_type="image/png"),
         EmbeddedResource.model_validate(
             {
                 "resource": {

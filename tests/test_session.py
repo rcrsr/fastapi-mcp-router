@@ -508,10 +508,9 @@ def test_reexport_session_store_names_are_identical(name: str) -> None:
 
 
 @pytest.mark.unit
-def test_reexport_redis_session_store_is_identical_across_modules() -> None:
-    owner = redis_session_store_module.RedisSessionStore
-    assert session_module.RedisSessionStore is owner
-    assert fastapi_mcp_router.RedisSessionStore is owner
+def test_import_redis_session_store_only_from_root_and_owner() -> None:
+    assert not hasattr(session_module, "RedisSessionStore")
+    assert fastapi_mcp_router.RedisSessionStore is redis_session_store_module.RedisSessionStore
 
 
 @pytest.mark.asyncio

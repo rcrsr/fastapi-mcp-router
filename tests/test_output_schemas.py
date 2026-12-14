@@ -26,7 +26,7 @@ from fastapi_mcp_router import (
 )
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.methods import handle_tools_call
-from fastapi_mcp_router.registry import MCPToolRegistry
+from fastapi_mcp_router.registry import ToolRegistry
 from tests.conftest import accept_test_key, asgi_client, mount_mcp
 from tests.test_streamable_http import _call_body, _initialize, _start_call
 
@@ -477,7 +477,7 @@ def _make_item() -> _Item:
     return _Item.model_validate({"itemId": 3, "when": datetime(2026, 1, 1)})
 
 
-def _register_serialization_tools(target: MCPRouter | MCPToolRegistry) -> None:
+def _register_serialization_tools(target: MCPRouter | ToolRegistry) -> None:
 
     @target.tool(output_schema=_AnyValue)
     async def returns_opaque() -> object:
@@ -628,8 +628,8 @@ def _register_serialization_tools(target: MCPRouter | MCPToolRegistry) -> None:
         return {"when": datetime(2026, 1, 1), "id": UUID(int=1), "tags": {"a"}}
 
 
-def _build_serialization_registry() -> MCPToolRegistry:
-    registry = MCPToolRegistry()
+def _build_serialization_registry() -> ToolRegistry:
+    registry = ToolRegistry()
     _register_serialization_tools(registry)
     return registry
 
@@ -879,7 +879,7 @@ async def test_dropped_structured_content_keeps_non_list_content_unchanged(
     content: object, negotiated_version: str
 ) -> None:
     """A dropped structuredContent leaves a non-list content value exactly as the tool returned it."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def raw_list() -> dict[str, object]:
@@ -953,7 +953,7 @@ def _rpc(method: str, params: dict[str, object] | None = None) -> dict[str, obje
     return {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
 
 
-def _register_pre_structured_tools(target: MCPRouter | MCPToolRegistry) -> None:
+def _register_pre_structured_tools(target: MCPRouter | ToolRegistry) -> None:
 
     @target.tool(output_schema=_Score)
     async def analyze(text: str = "") -> dict:
@@ -971,8 +971,8 @@ def _register_pre_structured_tools(target: MCPRouter | MCPToolRegistry) -> None:
         return {"structuredContent": {"k": "v"}}
 
 
-def _build_pre_structured_registry() -> MCPToolRegistry:
-    registry = MCPToolRegistry()
+def _build_pre_structured_registry() -> ToolRegistry:
+    registry = ToolRegistry()
     _register_pre_structured_tools(registry)
     return registry
 
@@ -1186,7 +1186,7 @@ class _Priced(BaseModel):
         return self.amount * 2
 
 
-async def _call_direct(registry: MCPToolRegistry, name: str, version: str = "2025-06-18") -> dict[str, object]:
+async def _call_direct(registry: ToolRegistry, name: str, version: str = "2025-06-18") -> dict[str, object]:
     return await handle_tools_call(
         registry,
         {"name": name, "arguments": {}},
@@ -1200,7 +1200,7 @@ async def _call_direct(registry: MCPToolRegistry, name: str, version: str = "202
 @pytest.mark.asyncio
 async def test_structured_content_drops_key_the_model_ignores() -> None:
     """A key the output model does not declare is absent from structuredContent and the text block."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(output_schema=_Score)
     async def scored() -> dict[str, object]:
@@ -1217,7 +1217,7 @@ async def test_structured_content_drops_key_the_model_ignores() -> None:
 @pytest.mark.asyncio
 async def test_structured_content_uses_field_alias() -> None:
     """structuredContent and the text block use the field alias, not the attribute name."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(output_schema=_Aliased)
     async def aliased() -> dict[str, object]:
@@ -1233,7 +1233,7 @@ async def test_structured_content_uses_field_alias() -> None:
 @pytest.mark.unit
 def test_output_schema_is_serialization_mode_schema() -> None:
     """The advertised outputSchema is the serialization-mode schema, which includes computed fields."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(output_schema=_Priced)
     async def priced() -> dict[str, object]:
@@ -1277,7 +1277,7 @@ async def test_session_generator_violating_output_model_returns_internal_error()
 @pytest.mark.unit
 def test_root_model_output_schema_omitted_on_legacy_tools_list() -> None:
     """A RootModel with an array root has an array outputSchema, omitted before 2026-07-28."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(output_schema=_IntList)
     async def numbers() -> list[int]:
@@ -1295,7 +1295,7 @@ def test_root_model_output_schema_omitted_on_legacy_tools_list() -> None:
 @pytest.mark.asyncio
 async def test_root_model_structured_content_text_only_on_2025_11_25() -> None:
     """A non-object RootModel result is text only on 2025-11-25 and structured on 2026-07-28."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(output_schema=_IntList)
     async def numbers() -> list[int]:
@@ -1316,7 +1316,7 @@ async def test_root_model_structured_content_text_only_on_2025_11_25() -> None:
 )
 def test_reject_non_model_output_schema(bad: object) -> None:
     """A dict, a model instance or any non-model output_schema is rejected at registration."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     async def handler() -> dict[str, object]:
         """Return nothing."""
@@ -1329,7 +1329,7 @@ def test_reject_non_model_output_schema(bad: object) -> None:
 @pytest.mark.unit
 def test_generator_tool_with_object_output_model_raises_value_error() -> None:
     """A generator tool needs an array-rooted output model."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     async def gen() -> AsyncGenerator[dict]:
         """Yield nothing."""
@@ -1343,7 +1343,7 @@ def test_generator_tool_with_object_output_model_raises_value_error() -> None:
 @pytest.mark.asyncio
 async def test_violation_message_omits_result_values(caplog: pytest.LogCaptureFixture) -> None:
     """Neither the error message nor the log carries values from the rejected result."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(output_schema=_IntX)
     async def leaky() -> dict[str, object]:
@@ -1363,7 +1363,7 @@ async def test_violation_message_omits_result_values(caplog: pytest.LogCaptureFi
 @pytest.mark.asyncio
 async def test_reject_result_of_other_model_class_with_matching_fields() -> None:
     """A model instance of a different class is rejected even when its fields match; its dump passes."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(output_schema=_Score)
     async def twin() -> _ScoreTwin:

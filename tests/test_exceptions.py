@@ -5,6 +5,7 @@ two classes stay distinct.
 """
 
 import ast
+import inspect
 import json
 import logging
 from pathlib import Path
@@ -13,7 +14,7 @@ import pytest
 
 import fastapi_mcp_router
 from fastapi_mcp_router import exceptions as exceptions_module
-from fastapi_mcp_router.exceptions import MCPError, ToolError
+from fastapi_mcp_router.exceptions import MCPError, MCPRouterError, TaskExistsError, ToolError, _InputRequired
 
 # MCPError tests
 
@@ -167,3 +168,40 @@ def test_jsonable_details_one_byte_over_cap_drops_and_logs_size(caplog: pytest.L
     errors = [r for r in caplog.records if r.levelno == logging.ERROR]
     assert len(errors) == 1
     assert str(size) in errors[0].getMessage()
+
+
+# MCPRouterError tests
+
+
+@pytest.mark.unit
+def test_exception_classes_derive_from_mcprouter_error():
+    """Test every Exception subclass defined in the exceptions module derives from MCPRouterError."""
+    defined = [
+        cls
+        for _, cls in inspect.getmembers(exceptions_module, inspect.isclass)
+        if cls.__module__ == exceptions_module.__name__ and issubclass(cls, Exception)
+    ]
+
+    assert MCPError in defined
+    assert ToolError in defined
+    assert TaskExistsError in defined
+    assert [cls for cls in defined if not issubclass(cls, MCPRouterError)] == []
+
+
+@pytest.mark.unit
+def test_taskexistserror_is_not_valueerror():
+    """Test TaskExistsError no longer derives from ValueError."""
+    assert not issubclass(TaskExistsError, ValueError)
+
+
+@pytest.mark.unit
+def test_mcperror_and_toolerror_stay_distinct():
+    """Test neither MCPError nor ToolError derives from the other."""
+    assert not issubclass(MCPError, ToolError)
+    assert not issubclass(ToolError, MCPError)
+
+
+@pytest.mark.unit
+def test_inputrequired_is_not_exception():
+    """Test the internal input-required signal stays outside the Exception hierarchy."""
+    assert not issubclass(_InputRequired, Exception)

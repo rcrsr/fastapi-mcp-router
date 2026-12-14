@@ -19,7 +19,7 @@ from fastapi_mcp_router import (
     ScopeReader,
     SessionConfig,
 )
-from fastapi_mcp_router.registry import MCPToolRegistry
+from fastapi_mcp_router.registry import ToolRegistry
 from fastapi_mcp_router.router import _McpRuntime
 from tests.conftest import asgi_client, mount_mcp
 
@@ -342,7 +342,7 @@ def test_auth_config_rejects_async_granted_scopes() -> None:
 @pytest.mark.parametrize("bad", [{"a", "b"}, {"a": 1}, frozenset({"a"})])
 def test_registry_tool_rejects_unordered_scopes(bad: object) -> None:
     """A set or mapping of scopes raises ValueError because first-seen order is undefined."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     async def handler() -> str:
         """Scoped handler."""

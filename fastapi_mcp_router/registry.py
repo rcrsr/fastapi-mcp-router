@@ -6,7 +6,7 @@ using Pydantic TypeAdapter, supporting all Python type hints.
 
 Classes:
     ToolDefinition: Internal storage for tool metadata
-    MCPToolRegistry: Main registry for tool registration and execution
+    ToolRegistry: Main registry for tool registration and execution
 """
 
 import json
@@ -16,7 +16,7 @@ import types
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, aclosing
 from inspect import Parameter, Signature, isasyncgenfunction, iscoroutinefunction
-from typing import Literal, TypeVar, cast
+from typing import Literal, cast
 
 from fastapi import BackgroundTasks, Request
 from fastapi.dependencies.models import Dependant
@@ -39,6 +39,7 @@ from fastapi_mcp_router.injection import (
     _solve_handler_dependencies,
 )
 from fastapi_mcp_router.types import (
+    F,
     Icon,
     ToolAnnotations,
     _scope_tokens,
@@ -47,8 +48,6 @@ from fastapi_mcp_router.types import (
     require_icon_models,
     structured_output_supported,
 )
-
-F = TypeVar("F", bound=types.FunctionType)
 
 logger = logging.getLogger(__name__)
 
@@ -362,7 +361,7 @@ class ToolDefinition:
             or None
         title: Optional human-readable display label, distinct from name
         icons: Optional list of Icon models, validated at registration time
-            in MCPToolRegistry.tool()
+            in ToolRegistry.tool()
         mcp_headers: Mapping of input property name to its x-mcp-header name
         arguments_model: Pydantic model that _call_tool validates arguments
             against: the model passed as input_schema, or one built from the
@@ -449,7 +448,7 @@ def _reject_duplicate_tool(tools: Mapping[str, ToolDefinition], tool_name: str) 
         raise ValueError(f"Tool {tool_name!r} is already registered by handler {holder!r}; choose a different name=")
 
 
-class MCPToolRegistry:
+class ToolRegistry:
     """Registry for MCP tool registration and management.
 
     Provides decorator-based tool registration with automatic JSON schema
@@ -464,7 +463,7 @@ class MCPToolRegistry:
     - Tool discovery via list_tools()
 
     Example:
-        >>> tools = MCPToolRegistry()
+        >>> tools = ToolRegistry()
         >>>
         >>> @tools.tool()
         >>> async def greet(name: str, excited: bool = False) -> dict[str, str]:
@@ -527,7 +526,7 @@ class MCPToolRegistry:
         icons: list[Icon] | None = None,
         task_support: Literal["forbidden", "optional", "required"] = "forbidden",
         scopes: Sequence[str] | None = None,
-    ) -> Callable:
+    ) -> Callable[[F], F]:
         """Register function as MCP tool.
 
         Decorator for registering async functions as MCP tools. Automatically
@@ -931,7 +930,7 @@ class MCPToolRegistry:
             provided), and icons (if provided and protocol_version supports it)
 
         Example:
-            >>> tools = MCPToolRegistry()
+            >>> tools = ToolRegistry()
             >>>
             >>> @tools.tool()
             >>> async def greet(name: str) -> str:
@@ -995,7 +994,7 @@ class MCPToolRegistry:
             optional title/annotations/outputSchema/icons fields.
 
         Example:
-            >>> registry = MCPToolRegistry()
+            >>> registry = ToolRegistry()
             >>> tool = registry._get_raw_tools()[0]  # doctest: +SKIP
             >>> registry._shape_tool(tool)["name"]  # doctest: +SKIP
             'greet'
@@ -1033,7 +1032,7 @@ class MCPToolRegistry:
             List of ToolDefinition objects in registration order.
 
         Example:
-            >>> tools = MCPToolRegistry()
+            >>> tools = ToolRegistry()
             >>>
             >>> @tools.tool()
             >>> async def greet(name: str) -> str:
@@ -1056,7 +1055,7 @@ class MCPToolRegistry:
             The stored ToolDefinition (not a copy), or None if not registered.
 
         Example:
-            >>> tools = MCPToolRegistry()
+            >>> tools = ToolRegistry()
             >>> tools._get_tool("missing") is None
             True
         """

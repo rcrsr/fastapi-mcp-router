@@ -5,7 +5,7 @@ Unit tests cover build_content_block: wire shapes for text/image/audio/resource_
 (emitted regardless of negotiated protocol version, since none of these types
 are 2025-11-25-only additions), and invalid data-scheme rejection. Also
 cover handle_tools_call routing content-block tool results through the
-builder with the negotiated version, including mixed-content ordering.
+builder, including mixed-content ordering.
 
 Integration tests cover the same behavior through a real HTTP round trip
 (httpx2.AsyncClient against a mounted FastAPI app), per the unit/integration
@@ -22,8 +22,8 @@ from pydantic import ValidationError
 
 from fastapi_mcp_router import MCPRouter
 from fastapi_mcp_router.exceptions import MCPError
-from fastapi_mcp_router.methods import build_content_block, handle_tools_call
-from fastapi_mcp_router.registry import MCPToolRegistry
+from fastapi_mcp_router.methods import _gate_resource_links, build_content_block, handle_tools_call
+from fastapi_mcp_router.registry import ToolRegistry
 from fastapi_mcp_router.types import (
     AudioContent,
     EmbeddedResource,
@@ -40,7 +40,7 @@ def test_build_content_block_text_flat_shape():
     block = TextContent(text="hello")
 
     # Act
-    result = build_content_block(block, "2025-06-18")
+    result = build_content_block(block)
 
     # Assert
     assert result == {"type": "text", "text": "hello"}
@@ -49,10 +49,10 @@ def test_build_content_block_text_flat_shape():
 @pytest.mark.unit
 def test_build_content_block_image_flat_shape():
     # Arrange
-    block = ImageContent(data="aGVsbG8=", mimeType="image/png")
+    block = ImageContent(data="aGVsbG8=", mime_type="image/png")
 
     # Act
-    result = build_content_block(block, "2025-11-25")
+    result = build_content_block(block)
 
     # Assert
     assert result == {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"}
@@ -61,10 +61,10 @@ def test_build_content_block_image_flat_shape():
 @pytest.mark.unit
 def test_build_content_block_audio_flat_shape():
     # Arrange
-    block = AudioContent(data="ZmFrZQ==", mimeType="audio/wav")
+    block = AudioContent(data="ZmFrZQ==", mime_type="audio/wav")
 
     # Act
-    result = build_content_block(block, "2025-11-25")
+    result = build_content_block(block)
 
     # Assert
     assert result == {"type": "audio", "data": "ZmFrZQ==", "mimeType": "audio/wav"}
@@ -76,7 +76,7 @@ def test_build_content_block_resource_link_minimum_shape_omits_unset_fields():
     block = ResourceLinkContent(uri="file:///tmp/report.csv", name="report.csv")
 
     # Act
-    result = build_content_block(block, "2025-11-25")
+    result = build_content_block(block)
 
     # Assert
     assert result == {"type": "resource_link", "uri": "file:///tmp/report.csv", "name": "report.csv"}
@@ -90,13 +90,13 @@ def test_build_content_block_resource_link_full_shape_with_all_optional_fields_s
         name="report.csv",
         title="Quarterly Report",
         description="A CSV export of quarterly figures",
-        mimeType="text/csv",
+        mime_type="text/csv",
         icons=[Icon(src="https://example.com/icon.png")],
         size=2048,
     )
 
     # Act
-    result = build_content_block(block, "2025-11-25")
+    result = build_content_block(block)
 
     # Assert
     assert result == {
@@ -112,33 +112,13 @@ def test_build_content_block_resource_link_full_shape_with_all_optional_fields_s
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "block",
-    [
-        TextContent(text="hello"),
-        ImageContent(data="aGVsbG8=", mimeType="image/png"),
-        AudioContent(data="ZmFrZQ==", mimeType="audio/wav"),
-        ResourceLinkContent(uri="file:///tmp/report.csv", name="report.csv"),
-    ],
-)
-@pytest.mark.parametrize("negotiated_version", ["2025-06-18", "2025-03-26"])
-def test_build_content_block_not_gated_below_2025_11_25(block, negotiated_version):
-    # Act
-    result = build_content_block(block, negotiated_version)
-
-    # Assert
-    assert result is not None
-    assert result["type"] == block.type
-
-
-@pytest.mark.unit
 def test_build_content_block_image_invalid_data_scheme_raises_mcp_error_naming_scheme():
     # Arrange
-    block = ImageContent(data="https://example.com/evil.png", mimeType="image/png")
+    block = ImageContent(data="https://example.com/evil.png", mime_type="image/png")
 
     # Act / Assert
     with pytest.raises(MCPError) as exc_info:
-        build_content_block(block, "2025-11-25")
+        build_content_block(block)
 
     assert exc_info.value.code == -32602
     assert "https" in exc_info.value.message
@@ -147,11 +127,11 @@ def test_build_content_block_image_invalid_data_scheme_raises_mcp_error_naming_s
 @pytest.mark.unit
 def test_build_content_block_audio_invalid_data_scheme_raises_mcp_error_naming_scheme():
     # Arrange
-    block = AudioContent(data="ftp://example.com/evil.wav", mimeType="audio/wav")
+    block = AudioContent(data="ftp://example.com/evil.wav", mime_type="audio/wav")
 
     # Act / Assert
     with pytest.raises(MCPError) as exc_info:
-        build_content_block(block, "2025-11-25")
+        build_content_block(block)
 
     assert exc_info.value.code == -32602
     assert "ftp" in exc_info.value.message
@@ -160,29 +140,36 @@ def test_build_content_block_audio_invalid_data_scheme_raises_mcp_error_naming_s
 @pytest.mark.unit
 def test_build_content_block_audio_data_uri_scheme_raises_mcp_error():
     # Arrange
-    block = AudioContent(data="data:audio/wav;base64,ZmFrZQ==", mimeType="audio/wav")
+    block = AudioContent(data="data:audio/wav;base64,ZmFrZQ==", mime_type="audio/wav")
 
     # Act / Assert
     with pytest.raises(MCPError) as exc_info:
-        build_content_block(block, "2025-11-25")
+        build_content_block(block)
 
     assert exc_info.value.code == -32602
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-@pytest.mark.parametrize("negotiated_version", ["2025-11-25", "2025-06-18", "2025-03-26"])
-async def test_handle_tools_call_emits_all_content_types_in_order(negotiated_version):
-    """Text, image, audio, and resource_link blocks are all emitted in order on every version, no omission."""
+@pytest.mark.parametrize(
+    ("negotiated_version", "link_block"),
+    [
+        ("2025-11-25", {"type": "resource_link", "uri": "file:///tmp/report.csv", "name": "report.csv"}),
+        ("2025-06-18", {"type": "resource_link", "uri": "file:///tmp/report.csv", "name": "report.csv"}),
+        ("2025-03-26", {"type": "text", "text": "report.csv: file:///tmp/report.csv"}),
+    ],
+)
+async def test_handle_tools_call_emits_all_content_types_in_order(negotiated_version, link_block):
+    """Content blocks keep their order; a resource_link degrades to text below 2025-06-18."""
     # Arrange
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def all_types_tool() -> list[TextContent | ImageContent | AudioContent | ResourceLinkContent]:
         return [
             TextContent(text="caption"),
-            ImageContent(data="aGVsbG8=", mimeType="image/png"),
-            AudioContent(data="ZmFrZQ==", mimeType="audio/wav"),
+            ImageContent(data="aGVsbG8=", mime_type="image/png"),
+            AudioContent(data="ZmFrZQ==", mime_type="audio/wav"),
             ResourceLinkContent(uri="file:///tmp/report.csv", name="report.csv"),
         ]
 
@@ -200,7 +187,7 @@ async def test_handle_tools_call_emits_all_content_types_in_order(negotiated_ver
         {"type": "text", "text": "caption"},
         {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"},
         {"type": "audio", "data": "ZmFrZQ==", "mimeType": "audio/wav"},
-        {"type": "resource_link", "uri": "file:///tmp/report.csv", "name": "report.csv"},
+        link_block,
     ]
     assert "isError" not in result or result["isError"] is False
 
@@ -212,7 +199,7 @@ def test_build_content_block_unknown_type_raises_mcp_error():
 
     # Act / Assert
     with pytest.raises(MCPError) as exc_info:
-        build_content_block(block, "2025-11-25")
+        build_content_block(block)
 
     assert exc_info.value.code == -32602
 
@@ -284,7 +271,7 @@ async def test_tools_call_resource_link_content_with_icon_over_http_flat_shape()
 @pytest.mark.asyncio
 @pytest.mark.parametrize("protocol_version", ["2025-11-25", "2025-06-18", "2025-03-26"])
 async def test_tools_call_all_content_blocks_emitted_over_http(protocol_version: str):
-    """Integration: flat image/audio/resource_link blocks are emitted (not omitted) on every version."""
+    """Integration: flat image/audio/resource_link blocks are emitted; the link is text on 2025-03-26."""
     # Arrange
     mcp = MCPRouter()
 
@@ -292,8 +279,8 @@ async def test_tools_call_all_content_blocks_emitted_over_http(protocol_version:
     async def all_types_tool() -> list[TextContent | ImageContent | AudioContent | ResourceLinkContent]:
         return [
             TextContent(text="caption"),
-            ImageContent(data="aGVsbG8=", mimeType="image/png"),
-            AudioContent(data="ZmFrZQ==", mimeType="audio/wav"),
+            ImageContent(data="aGVsbG8=", mime_type="image/png"),
+            AudioContent(data="ZmFrZQ==", mime_type="audio/wav"),
             ResourceLinkContent(uri="file:///tmp/report.csv", name="report.csv"),
         ]
 
@@ -316,12 +303,14 @@ async def test_tools_call_all_content_blocks_emitted_over_http(protocol_version:
         {"type": "text", "text": "caption"},
         {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"},
         {"type": "audio", "data": "ZmFrZQ==", "mimeType": "audio/wav"},
-        {"type": "resource_link", "uri": "file:///tmp/report.csv", "name": "report.csv"},
+        {"type": "text", "text": "report.csv: file:///tmp/report.csv"}
+        if protocol_version == "2025-03-26"
+        else {"type": "resource_link", "uri": "file:///tmp/report.csv", "name": "report.csv"},
     ]
     assert body["result"].get("isError", False) is False
 
 
-async def _call_tool(registry: MCPToolRegistry, name: str) -> dict[str, object]:
+async def _call_tool(registry: ToolRegistry, name: str) -> dict[str, object]:
     return await handle_tools_call(
         registry,
         {"name": name, "arguments": {}},
@@ -337,7 +326,7 @@ def test_build_content_block_embedded_resource_text_wire_shape():
     block = EmbeddedResource(resource={"uri": "file:///a.txt", "mimeType": "text/plain", "text": "hi"})  # type: ignore[arg-type]
 
     # Act
-    result = build_content_block(block, "2025-11-25")
+    result = build_content_block(block)
 
     # Assert
     assert result == {
@@ -352,7 +341,7 @@ def test_build_content_block_embedded_resource_blob_wire_shape():
     block: dict[str, object] = {"type": "resource", "resource": {"uri": "file:///a.bin", "blob": "aGVsbG8="}}
 
     # Act
-    result = build_content_block(block, "2025-11-25")
+    result = build_content_block(block)
 
     # Assert
     assert result == {"type": "resource", "resource": {"uri": "file:///a.bin", "blob": "aGVsbG8="}}
@@ -376,7 +365,7 @@ def test_build_content_block_embedded_resource_blob_scheme_raises_invalid_params
 
     # Act / Assert
     with pytest.raises(MCPError) as exc_info:
-        build_content_block(block, "2025-11-25")
+        build_content_block(block)
     assert exc_info.value.code == -32602
 
 
@@ -394,7 +383,7 @@ _CONTENT_SHAPED_DICTS = [
 @pytest.mark.parametrize("content", _CONTENT_SHAPED_DICTS, ids=lambda c: str(c["type"]))
 async def test_handle_tools_call_content_shaped_dict_yields_block_of_that_type(content: dict[str, object]):
     # Arrange
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def dict_tool() -> dict[str, object]:
@@ -411,7 +400,7 @@ async def test_handle_tools_call_content_shaped_dict_yields_block_of_that_type(c
 @pytest.mark.asyncio
 async def test_handle_tools_call_plain_data_dict_stays_json_text():
     # Arrange
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def data_tool() -> dict[str, int]:
@@ -428,13 +417,13 @@ async def test_handle_tools_call_plain_data_dict_stays_json_text():
 @pytest.mark.asyncio
 async def test_handle_tools_call_mixed_models_and_embedded_resource_keep_order():
     # Arrange
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def mixed_tool() -> list[object]:
         return [
             TextContent(text="t"),
-            ImageContent(data="aGVsbG8=", mimeType="image/png"),
+            ImageContent(data="aGVsbG8=", mime_type="image/png"),
             EmbeddedResource(resource={"uri": "file:///a", "text": "x"}),  # type: ignore[arg-type]
         ]
 
@@ -459,7 +448,7 @@ _NON_BLOCK_DICTS = [
 @pytest.mark.parametrize("data", _NON_BLOCK_DICTS)
 async def test_handle_tools_call_non_block_dict_with_content_type_falls_back_to_json_text(data: dict[str, object]):
     # Arrange
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def data_tool() -> dict[str, object]:
@@ -476,7 +465,7 @@ async def test_handle_tools_call_non_block_dict_with_content_type_falls_back_to_
 @pytest.mark.asyncio
 async def test_handle_tools_call_list_with_non_block_dict_falls_back_to_json_text():
     # Arrange
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     items: list[object] = [{"type": "text", "text": "ok"}, {"type": "image", "url": "u"}]
 
     @registry.tool()
@@ -517,7 +506,7 @@ _BLOCKS_WITH_OPTIONAL_KEYS = [
 @pytest.mark.parametrize("content", _BLOCKS_WITH_OPTIONAL_KEYS)
 async def test_handle_tools_call_block_with_annotations_or_meta_keeps_keys_on_wire(content: dict[str, object]):
     # Arrange
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def dict_tool() -> dict[str, object]:
@@ -528,3 +517,34 @@ async def test_handle_tools_call_block_with_annotations_or_meta_keeps_keys_on_wi
 
     # Assert
     assert result["content"] == [content]
+
+
+_LINK = {"type": "resource_link", "uri": "file:///a", "name": "a"}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("wire", "version", "expected"),
+    [
+        ({"content": [{**_LINK, "name": ""}]}, "2025-03-26", [{"type": "text", "text": "file:///a"}]),
+        ({"content": [_LINK]}, "2025-03-26", [{"type": "text", "text": "a: file:///a"}]),
+        ({"content": [_LINK]}, "2025-06-18", [_LINK]),
+        ({"content": [{"type": "resource_link", "name": "a"}]}, "2025-03-26", [{"type": "resource_link", "name": "a"}]),
+        ({"content": [{"type": "resource_link", "uri": 5}]}, "2025-03-26", [{"type": "resource_link", "uri": 5}]),
+    ],
+)
+def test_gate_resource_links_rewrites_only_well_formed_links_before_2025_06_18(
+    wire: dict[str, object], version: str, expected: list[object]
+):
+    """Links with a string uri become text below 2025-06-18; malformed or newer-version wires are untouched."""
+    assert _gate_resource_links(wire, version)["content"] == expected
+
+
+@pytest.mark.unit
+def test_gate_resource_links_keeps_structured_content_for_supplied_wire():
+    """A supplied wire's structuredContent is untouched while its resource_link content degrades."""
+    wire: dict[str, object] = {"structuredContent": {"k": 1}, "content": [_LINK]}
+
+    result = _gate_resource_links(wire, "2025-03-26")
+
+    assert result == {"structuredContent": {"k": 1}, "content": [{"type": "text", "text": "a: file:///a"}]}

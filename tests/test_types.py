@@ -5,12 +5,14 @@ Covers Icon validation, server_info handling, and the config classes.
 """
 
 import base64
+import collections.abc
 import dataclasses
 import functools
+import inspect
 import json
 import re
 from importlib.metadata import PackageNotFoundError
-from typing import cast
+from typing import TypeVar, cast, get_args, get_origin, get_type_hints
 from unittest.mock import patch
 
 import pytest
@@ -18,6 +20,7 @@ import pytest
 import fastapi_mcp_router
 from fastapi_mcp_router import (
     AuthConfig,
+    CompletionHandler,
     InMemorySessionStore,
     MCPRouter,
     OAuthConfig,
@@ -29,6 +32,7 @@ from fastapi_mcp_router import (
 )
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.methods import handle_initialize, handle_server_discover
+from fastapi_mcp_router.resources import ResourceRegistry
 from fastapi_mcp_router.types import Icon
 
 
@@ -166,13 +170,13 @@ def test_icon_accepts_svg_with_legitimate_attributes_prefixed_by_on(attribute: s
 @pytest.mark.unit
 def test_icon_rejects_disallowed_mime_type() -> None:
     with pytest.raises(ValueError, match="text/html"):
-        Icon(src="https://example.com/icon.png", mimeType="text/html")
+        Icon(src="https://example.com/icon.png", mime_type="text/html")
 
 
 @pytest.mark.unit
 def test_icon_accepts_allowed_mime_types() -> None:
-    icon = Icon(src="https://example.com/icon.webp", mimeType="image/webp")
-    assert icon.mimeType == "image/webp"
+    icon = Icon(src="https://example.com/icon.webp", mime_type="image/webp")
+    assert icon.mime_type == "image/webp"
 
 
 @pytest.mark.unit
@@ -216,6 +220,26 @@ def test_server_info_icon_with_unknown_key_is_rejected() -> None:
 
 
 @pytest.mark.unit
+def test_server_info_icon_with_snake_case_mime_type_key_is_rejected() -> None:
+    server_info = cast(
+        "ServerInfo",
+        {"name": "s", "icons": [{"src": "https://example.com/icon.png", "mime_type": "image/png"}]},
+    )
+    with pytest.raises(MCPError, match="Invalid server_info icon"):
+        handle_initialize({}, "2025-06-18", server_info)
+
+
+@pytest.mark.unit
+def test_mcp_router_rejects_server_info_icon_with_snake_case_mime_type_key() -> None:
+    server_info = cast(
+        "ServerInfo",
+        {"name": "s", "icons": [{"src": "https://example.com/icon.png", "mime_type": "image/png"}]},
+    )
+    with pytest.raises(ValueError, match="Invalid server_info icon"):
+        MCPRouter(server_info=server_info)
+
+
+@pytest.mark.unit
 def test_handle_initialize_rejects_server_icon_with_javascript_uri() -> None:
     server_info: ServerInfo = {
         "name": "my-server",
@@ -256,7 +280,7 @@ def test_embedded_resource_and_contents_are_in_public_all() -> None:
 
 @pytest.mark.unit
 def test_documented_session_and_template_types_are_in_public_all() -> None:
-    names = ("RedisSessionStore", "Session", "McpSessionData", "ResourceTemplate")
+    names = ("RedisSessionStore", "Session", "MCPSessionData", "ResourceTemplate")
     for name in (*names, "SessionGetter", "SessionCreator", "SessionDeleter"):
         assert name in fastapi_mcp_router.__all__
         assert hasattr(fastapi_mcp_router, name)
@@ -765,3 +789,137 @@ def test_reject_session_config_max_listen_streams_invalid(cap: object) -> None:
         ValueError, match=re.escape("SessionConfig.max_listen_streams_per_caller must be a positive int or None.")
     ):
         SessionConfig(store=InMemorySessionStore(), max_listen_streams_per_caller=cap)  # ty: ignore[invalid-argument-type]
+
+
+def _assert_identity_decorator_hint(factory: object) -> None:
+    hints = get_type_hints(factory)["return"]
+    assert get_origin(hints) is collections.abc.Callable
+    (params, ret) = get_args(hints)
+    assert isinstance(ret, TypeVar)
+    assert params == [ret]
+
+
+@pytest.mark.unit
+def test_get_type_hints_decorator_factories_return_same_typevar_both_sides() -> None:
+    from fastapi_mcp_router.prompts import PromptRegistry
+    from fastapi_mcp_router.registry import ToolRegistry
+
+    for factory in (
+        MCPRouter.tool,
+        MCPRouter.resource,
+        MCPRouter.prompt,
+        ToolRegistry.tool,
+        ResourceRegistry.resource,
+        PromptRegistry.prompt,
+    ):
+        _assert_identity_decorator_hint(factory)
+
+
+@pytest.mark.unit
+def test_decorators_return_original_function() -> None:
+    mcp = MCPRouter()
+
+    async def tool_fn() -> str:
+        return "x"
+
+    async def resource_fn() -> str:
+        return "x"
+
+    async def prompt_fn() -> str:
+        return "x"
+
+    assert mcp.tool()(tool_fn) is tool_fn
+    assert mcp.resource("test://r")(resource_fn) is resource_fn
+    assert mcp.prompt()(prompt_fn) is prompt_fn
+
+
+@pytest.mark.unit
+def test_get_type_hints_completion_handler_uses_alias() -> None:
+    annotation = inspect.signature(MCPRouter.__init__).parameters["completion_handler"].annotation
+    assert get_args(annotation)[0] is CompletionHandler
+    assert "CompletionHandler" in fastapi_mcp_router.__all__
+
+
+@pytest.mark.unit
+def test_content_block_is_union_of_five_block_types() -> None:
+    assert set(get_args(fastapi_mcp_router.ContentBlock)) == {
+        fastapi_mcp_router.TextContent,
+        fastapi_mcp_router.ImageContent,
+        fastapi_mcp_router.AudioContent,
+        fastapi_mcp_router.ResourceLinkContent,
+        fastapi_mcp_router.EmbeddedResource,
+    }
+    assert "ContentBlock" in fastapi_mcp_router.__all__
+
+
+@pytest.mark.unit
+def test_get_type_hints_tool_response_content_uses_content_block() -> None:
+    annotation = fastapi_mcp_router.ToolResponse.__annotations__["content"]
+    assert get_args(annotation)[0] is fastapi_mcp_router.ContentBlock
+
+
+@pytest.mark.unit
+def test_tool_response_accepts_every_content_block_type() -> None:
+    blocks = [
+        fastapi_mcp_router.TextContent(text="t"),
+        fastapi_mcp_router.ImageContent(data="aGk=", mime_type="image/png"),
+        fastapi_mcp_router.AudioContent(data="aGk=", mime_type="audio/wav"),
+        fastapi_mcp_router.ResourceLinkContent(uri="file:///a", name="a"),
+        fastapi_mcp_router.EmbeddedResource(
+            resource=fastapi_mcp_router.EmbeddedResourceContents(uri="file:///a", text="x")
+        ),
+    ]
+
+    response = fastapi_mcp_router.ToolResponse(content=blocks)
+
+    assert [type(b) for b in response.content] == [type(b) for b in blocks]
+
+
+@pytest.mark.unit
+def test_models_expose_snake_case_field_names() -> None:
+    from fastapi_mcp_router.types import (
+        AudioContent,
+        EmbeddedResourceContents,
+        ImageContent,
+        ResourceLinkContent,
+        ToolResponse,
+    )
+
+    for model in (Icon, ImageContent, AudioContent, ResourceLinkContent, EmbeddedResourceContents):
+        assert "mime_type" in model.model_fields
+        assert "mimeType" not in model.model_fields
+    assert "is_error" in ToolResponse.model_fields
+    assert "isError" not in ToolResponse.model_fields
+
+
+@pytest.mark.unit
+def test_models_accept_snake_case_construction_and_camel_case_validation() -> None:
+    from fastapi_mcp_router.types import ImageContent, ToolResponse
+
+    assert ImageContent(data="aGk=", mime_type="image/png").mime_type == "image/png"
+    assert ImageContent.model_validate({"data": "aGk=", "mimeType": "image/png"}).mime_type == "image/png"
+    assert Icon(src="https://example.com/i.png", mime_type="image/png").mime_type == "image/png"
+    assert Icon.model_validate({"src": "https://example.com/i.png", "mimeType": "image/png"}).mime_type == "image/png"
+    assert ToolResponse(content=[], is_error=True).is_error is True
+    assert ToolResponse.model_validate({"content": [], "isError": True}).is_error is True
+
+
+@pytest.mark.unit
+def test_build_content_block_emits_camel_case_mime_type() -> None:
+    from fastapi_mcp_router.methods import build_content_block
+    from fastapi_mcp_router.types import ImageContent
+
+    wire = build_content_block(ImageContent(data="aGk=", mime_type="image/png"))
+
+    assert wire["mimeType"] == "image/png"
+    assert "mime_type" not in wire
+
+
+@pytest.mark.unit
+def test_icon_dump_emits_camel_case_mime_type() -> None:
+    icon = Icon(src="https://example.com/i.png", mime_type="image/png")
+
+    wire = icon.model_dump(mode="json", by_alias=True, exclude_none=True)
+
+    assert wire["mimeType"] == "image/png"
+    assert "mime_type" not in wire

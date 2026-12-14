@@ -52,7 +52,7 @@ from pydantic import BaseModel
 from fastapi_mcp_router.auth import _warn_if_no_auth_validator
 from fastapi_mcp_router.prompts import PromptRegistry
 from fastapi_mcp_router.registry import (
-    MCPToolRegistry,
+    ToolRegistry,
 )
 from fastapi_mcp_router.resources import ResourceProvider, ResourceRegistry
 from fastapi_mcp_router.runtime_base import _tool_scopes_problem
@@ -71,6 +71,8 @@ from fastapi_mcp_router.tasks import (
 from fastapi_mcp_router.telemetry import get_meter, get_tracer, log_tag
 from fastapi_mcp_router.types import (
     AuthConfig,
+    CompletionHandler,
+    F,
     Icon,
     OAuthConfig,
     ServerInfo,
@@ -164,7 +166,7 @@ class _McpRuntime(_PostRuntime):
     def __init__(
         self,
         *,
-        registry: MCPToolRegistry,
+        registry: ToolRegistry,
         resource_registry: ResourceRegistry,
         prompt_registry: PromptRegistry,
         shutdown_event: asyncio.Event,
@@ -175,7 +177,7 @@ class _McpRuntime(_PostRuntime):
         server_info: ServerInfo | None,
         extensions: dict[str, dict[str, object]] | None,
         rate_limit_dependency: Callable[..., Awaitable[None]] | None,
-        completion_handler: Callable[..., Awaitable[object]] | None,
+        completion_handler: CompletionHandler | None,
         stateless: StatelessConfig | None,
         tasks: TaskConfig | None,
         telemetry: TelemetryConfig | None,
@@ -307,7 +309,7 @@ class MCPRouter(APIRouter):
     Use ``app.include_router(mcp, prefix="/mcp")`` to mount endpoints.
 
     Attributes:
-        _tool_registry: Internal MCPToolRegistry for tool registration
+        _tool_registry: Internal ToolRegistry for tool registration
         _resource_registry: Internal ResourceRegistry for resource registration
         _prompt_registry: Internal PromptRegistry for prompt registration
 
@@ -336,7 +338,7 @@ class MCPRouter(APIRouter):
         server_info: "ServerInfo | None" = None,
         extensions: dict[str, dict[str, object]] | None = None,
         rate_limit_dependency: Callable[..., Awaitable[None]] | None = None,
-        completion_handler: Callable[..., Awaitable[object]] | None = None,
+        completion_handler: CompletionHandler | None = None,
         stateless: StatelessConfig | None = None,
         tasks: TaskConfig | None = None,
         telemetry: TelemetryConfig | None = None,
@@ -407,7 +409,7 @@ class MCPRouter(APIRouter):
         _require_config("oauth", oauth, OAuthConfig)
         _require_config("sessions", sessions, SessionConfig)
 
-        self._tool_registry = MCPToolRegistry()
+        self._tool_registry = ToolRegistry()
         self._resource_registry = ResourceRegistry()
         self._prompt_registry = PromptRegistry()
         self._shutdown_event: asyncio.Event = asyncio.Event()
@@ -627,10 +629,10 @@ class MCPRouter(APIRouter):
         icons: list[Icon] | None = None,
         task_support: Literal["forbidden", "optional", "required"] = "forbidden",
         scopes: Sequence[str] | None = None,
-    ) -> Callable:
+    ) -> Callable[[F], F]:
         """Decorator to register an async function as an MCP tool.
 
-        Delegates to the internal MCPToolRegistry.
+        Delegates to the internal ToolRegistry.
 
         Args:
             name: Tool name (defaults to function name)
@@ -640,7 +642,7 @@ class MCPRouter(APIRouter):
                 when not provided. The advertised inputSchema is
                 model.model_json_schema(), and call arguments are validated
                 against the model. A dict raises ValueError; see
-                MCPToolRegistry.tool for the handler rules.
+                ToolRegistry.tool for the handler rules.
             annotations: MCP annotations as a ToolAnnotations model (e.g.,
                 ToolAnnotations(readOnlyHint=True)). A dict raises ValueError at
                 registration; ToolAnnotations rejects an unknown key at
@@ -653,7 +655,7 @@ class MCPRouter(APIRouter):
                 alongside the text content, for protocol versions 2025-06-18 and
                 later; earlier versions get text content only. A result that
                 fails validation is a -32603 error. A dict raises ValueError; see
-                MCPToolRegistry.tool for the rules.
+                ToolRegistry.tool for the rules.
             title: Human-readable display label for the tool. Distinct from name;
                 never defaults to it. Omitted from tools/list when not provided.
             icons: Optional list of Icon models. A dict entry raises ValueError
@@ -674,7 +676,7 @@ class MCPRouter(APIRouter):
                 Anything but "forbidden" also needs ``tasks=`` on the router;
                 otherwise registration fails.
             scopes: Scope tokens a caller must hold to call the tool; see
-                MCPToolRegistry.tool. Needs ``auth=AuthConfig(validator=..., granted_scopes=...)`` on the router;
+                ToolRegistry.tool. Needs ``auth=AuthConfig(validator=..., granted_scopes=...)`` on the router;
                 otherwise registration fails.
 
         Returns:
@@ -715,7 +717,7 @@ class MCPRouter(APIRouter):
             scopes=scopes,
         )
 
-        def decorator(func: Callable) -> Callable:
+        def decorator(func: F) -> F:
             problem = _task_support_extension_problem(
                 name or getattr(func, "__name__", ""), task_support, self._runtime.task_supervisor is not None
             )
@@ -741,7 +743,7 @@ class MCPRouter(APIRouter):
         description: str | None = None,
         mime_type: str | None = None,
         icons: list[Icon] | None = None,
-    ) -> Callable:
+    ) -> Callable[[F], F]:
         """Decorator to register an async function as an MCP resource handler.
 
         Delegates to the internal ResourceRegistry.
@@ -790,7 +792,7 @@ class MCPRouter(APIRouter):
         *,
         description: str | None = None,
         icons: list[Icon] | None = None,
-    ) -> Callable:
+    ) -> Callable[[F], F]:
         """Decorator to register a function as an MCP prompt.
 
         Delegates to the internal PromptRegistry, which generates argument
@@ -835,8 +837,8 @@ class MCPRouter(APIRouter):
             provider: ResourceProvider instance to handle matching URIs
 
         Raises:
-            TypeError: If the provider's list_resources is not async
-            ValueError: If a FileResourceProvider is registered under a prefix other than
+            ValueError: If list_resources, subscribe or unsubscribe is not async, or if a
+                FileResourceProvider is registered under a prefix other than
                 "file://" or "file:///"
 
         Example:

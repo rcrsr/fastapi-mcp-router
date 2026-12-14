@@ -15,7 +15,7 @@ Add MCP to the FastAPI app you already run. The MCP endpoint is an `APIRouter`: 
 - **FastAPI dependency injection works in tools.** Reuse the `Depends()` functions that already give your routes a database session or the current user. See [Dependencies](docs/tools.md#dependencies).
 - **Nothing new to install.** The only requirements are FastAPI and Pydantic, which your app already has. Redis and OpenTelemetry are opt-in extras.
 - **Current spec, verified.** Serves `2026-07-28` (stateless) down to `2025-03-26` from one endpoint. Passes every server scenario of the [official MCP conformance suite](https://github.com/modelcontextprotocol/conformance) for `2025-06-18`, `2025-11-25`, and `2026-07-28` with zero expected failures. Each run's job summary on the [Conformance workflow](https://github.com/rcrsr/fastapi-mcp-router/actions/workflows/conformance.yml) shows the per-version scenario and check counts. Reproduce it with `bash conformance/run.sh`.
-- **Runs on AWS Lambda.** Stateless requests need no session and no sticky routing; wrap the app with Mangum. See [AWS Lambda](docs/operations.md#aws-lambda).
+- **Runs on AWS Lambda.** Stateless, so no sticky routing. Wrap the app with Mangum and pass an `AuthConfig` ([AWS Lambda](docs/operations.md#aws-lambda)).
 - **Safe defaults.** `Origin` validation is on by default, sessions and tasks are bound to the caller that created them, only loopback clients connect without an `AuthConfig`, POST bodies are capped at 4 MiB and sessions at 10,000, and unhandled exception text is logged instead of returned to clients.
 - **No lock-in.** Tools are regular async functions. Call them from tests, scripts, or other endpoints without MCP.
 
@@ -65,7 +65,7 @@ That's it. Your FastAPI app now speaks MCP over Streamable HTTP.
 - **Tasks extension** for long-running calls polled with `tasks/get`, with an in-memory or Redis task store. See [Tasks](docs/tasks.md).
 - **Pagination**: every `*/list` method, including `resources/templates/list`, takes a `cursor`.
 - **Notifications**: `notify_tools_list_changed()` and siblings push list changes to sessions and listen streams.
-- **Content blocks**: image, audio, resource link, and embedded resource results on `2025-11-25`+.
+- **Content blocks**: image, audio, and embedded resource results on every protocol version; resource links degrade to text on `2025-03-26`.
 - **Icons**: validated `Icon` on tools (`title`/`icons`) and `ServerIcon` on `ServerInfo`.
 - **Streamable HTTP**: JSON or SSE response based on the `Accept` header.
 - **Generator tools**: write the tool as an async generator (`async def` with `yield`); the router collects the yields into one result.

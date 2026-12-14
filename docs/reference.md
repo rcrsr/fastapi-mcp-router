@@ -6,10 +6,10 @@ Reference for every public export of `fastapi_mcp_router`. These names are the p
 |-------|---------|
 | Routers | [`MCPRouter`](#mcprouter), [`create_prm_router()`](#create_prm_router) |
 | Configuration | [`AuthConfig`](#authconfig), [`OAuthConfig`](#oauthconfig), [`SessionConfig`](#sessionconfig), [`StatelessConfig`](#statelessconfig), [`TaskConfig`](#taskconfig), [`TelemetryConfig`](#telemetryconfig), [`ServerInfo`](#serverinfo), [`ServerIcon`](#servericon), [`TASKS_EXTENSION`](#tasks_extension) |
-| Tool handler types | [`ToolContext`](#toolcontext), [`ProgressCallback`](#progresscallback), [`ToolAnnotations`](#toolannotations), [`Icon`](#icon), [`ToolResponse`](#toolresponse), [`ResourceTemplate`](#resourcetemplate) |
+| Tool handler types | [`ToolContext`](#toolcontext), [`ProgressCallback`](#progresscallback), [`CompletionHandler`](#completionhandler), [`ToolAnnotations`](#toolannotations), [`Icon`](#icon), [`ToolResponse`](#toolresponse), [`ResourceTemplate`](#resourcetemplate) |
 | Content blocks | [`TextContent`](#textcontent), [`ImageContent`](#imagecontent), [`AudioContent`](#audiocontent), [`ResourceLinkContent`](#resourcelinkcontent), [`EmbeddedResource`](#embeddedresource), [`EmbeddedResourceContents`](#embeddedresourcecontents) |
-| Errors | [`MCPError`](#mcperror), [`ToolError`](#toolerror), [`TaskExistsError`](#taskexistserror), [`PARSE_ERROR`](#parse_error), [`INVALID_REQUEST`](#invalid_request), [`METHOD_NOT_FOUND`](#method_not_found), [`INVALID_PARAMS`](#invalid_params), [`INTERNAL_ERROR`](#internal_error), [`SERVER_ERROR`](#server_error), [`HEADER_MISMATCH`](#header_mismatch), [`MISSING_REQUIRED_CLIENT_CAPABILITY`](#missing_required_client_capability), [`UNSUPPORTED_PROTOCOL_VERSION`](#unsupported_protocol_version) |
-| Session and task stores | [`SessionStore`](#sessionstore), [`InMemorySessionStore`](#inmemorysessionstore), [`RedisSessionStore`](#redissessionstore), [`Session`](#session), [`McpSessionData`](#mcpsessiondata), [`SubscriptionResult`](#subscriptionresult), [`TaskStore`](#taskstore), [`InMemoryTaskStore`](#inmemorytaskstore), [`RedisTaskStore`](#redistaskstore), [`TaskRecord`](#taskrecord), [`TaskStatus`](#taskstatus) |
+| Errors | [`MCPRouterError`](#mcproutererror), [`MCPError`](#mcperror), [`ToolError`](#toolerror), [`TaskExistsError`](#taskexistserror), [`TaskLimitError`](#tasklimiterror), [`PARSE_ERROR`](#parse_error), [`INVALID_REQUEST`](#invalid_request), [`METHOD_NOT_FOUND`](#method_not_found), [`INVALID_PARAMS`](#invalid_params), [`INTERNAL_ERROR`](#internal_error), [`SERVER_ERROR`](#server_error), [`HEADER_MISMATCH`](#header_mismatch), [`MISSING_REQUIRED_CLIENT_CAPABILITY`](#missing_required_client_capability), [`UNSUPPORTED_PROTOCOL_VERSION`](#unsupported_protocol_version) |
+| Session and task stores | [`SessionStore`](#sessionstore), [`InMemorySessionStore`](#inmemorysessionstore), [`RedisSessionStore`](#redissessionstore), [`RedisClient`](#redisclient), [`RedisPipeline`](#redispipeline), [`Session`](#session), [`MCPSessionData`](#mcpsessiondata), [`SubscriptionResult`](#subscriptionresult), [`TaskStore`](#taskstore), [`InMemoryTaskStore`](#inmemorytaskstore), [`RedisTaskStore`](#redistaskstore), [`TaskRecord`](#taskrecord), [`TaskStatus`](#taskstatus) |
 | Store contract checks (implemented in `fastapi_mcp_router.testing`) | [`SessionStoreHarness`](#sessionstoreharness), [`SESSION_STORE_CHECKS`](#session_store_checks), [`TaskStoreHarness`](#taskstoreharness), [`TASK_STORE_CHECKS`](#task_store_checks) |
 | Callback types | [`AuthValidator`](#authvalidator), [`ToolFilter`](#toolfilter), [`ScopeReader`](#scopereader), [`EventSubscriber`](#eventsubscriber) |
 | Session callbacks | [`SessionCallbacks`](#sessioncallbacks), [`SessionGetter`](#sessiongetter), [`SessionCreator`](#sessioncreator), [`SessionDeleter`](#sessiondeleter) |
@@ -36,7 +36,7 @@ MCPRouter(
     server_info: ServerInfo | None = None,
     extensions: dict[str, dict[str, object]] | None = None,
     rate_limit_dependency: Callable[..., Awaitable[None]] | None = None,
-    completion_handler: Callable[..., Awaitable[object]] | None = None,
+    completion_handler: CompletionHandler | None = None,
     stateless: StatelessConfig | None = None,
     tasks: TaskConfig | None = None,
     telemetry: TelemetryConfig | None = None,
@@ -56,7 +56,7 @@ All 13 parameters are keyword-only. `MCPRouter` is the only way to build the rou
 | `server_info` | `ServerInfo \| None` | `None` | Server metadata for initialize |
 | `extensions` | `dict[str, dict[str, object]] \| None` | `None` | Extension settings keyed by extension identifier, advertised as `capabilities.extensions` in `server/discover` and in `initialize`. `initialize` never lists the tasks extension. Must not contain `TASKS_EXTENSION`; use `tasks=`. Deep-copied at construction. `None` or `{}` omits `capabilities.extensions` entirely |
 | `rate_limit_dependency` | `Callable \| None` | `None` | FastAPI rate limit dependency |
-| `completion_handler` | `Callable[..., Awaitable[object]] \| None` | `None` | Async `(ref, argument)` callback serving `completion/complete`; its presence advertises the `completions` capability on `server/discover` |
+| `completion_handler` | [`CompletionHandler`](#completionhandler) \| None | `None` | Async `(ref, argument)` callback serving `completion/complete`; its presence advertises the `completions` capability on `server/discover` |
 | `stateless` | `StatelessConfig \| None` | `None` | Stateless request handling settings; see [StatelessConfig](#statelessconfig). `None` uses the defaults |
 | `tasks` | `TaskConfig \| None` | `None` | Tasks extension settings; see [TaskConfig](#taskconfig). Passing it is the only way to enable tasks, and it advertises `TASKS_EXTENSION` (value `{}`) in `server/discover` |
 | `telemetry` | `TelemetryConfig \| None` | `None` | OpenTelemetry settings; see [TelemetryConfig](#telemetryconfig). `None` uses the defaults |
@@ -90,8 +90,10 @@ MCPRouter.tool(
     icons: list[Icon] | None = None,
     task_support: Literal["forbidden", "optional", "required"] = "forbidden",
     scopes: Sequence[str] | None = None,
-) -> Callable
+) -> Callable[[F], F]
 ```
+
+The decorator returns the function unchanged, so it keeps its type. In `Callable[[F], F]` (here and in the other two decorator signatures below), `F` is the decorated function's own type, so the decorator hands back exactly what it received; `F` is not exported.
 
 Decorator. Registers an async function as an MCP tool.
 
@@ -116,7 +118,7 @@ Filtered parameters (excluded from the auto-generated schema): `self`, `cls`, `*
 ```python
 @mcp.tool(
     title="Weather Lookup",
-    icons=[Icon(src="https://example.com/icon.png", mimeType="image/png", sizes=["48x48"])],
+    icons=[Icon(src="https://example.com/icon.png", mime_type="image/png", sizes=["48x48"])],
 )
 async def get_weather(location: str) -> dict:
     """Get current weather for a location."""
@@ -133,8 +135,10 @@ MCPRouter.resource(
     description: str | None = None,
     mime_type: str | None = None,
     icons: list[Icon] | None = None,
-) -> Callable
+) -> Callable[[F], F]
 ```
+
+The decorator returns the function unchanged, so it keeps its type.
 
 Decorator. Registers an async function as an MCP resource handler. URI supports simple `{name}` placeholders only; other RFC 6570 expressions (e.g. `{+path}`, `{?q}`, `{a,b}`) raise `ValueError` at registration. So does a path segment with more than one placeholder (e.g. `{a}-{b}`): at most one placeholder per path segment.
 
@@ -156,8 +160,10 @@ MCPRouter.prompt(
     *,
     description: str | None = None,
     icons: list[Icon] | None = None,
-) -> Callable
+) -> Callable[[F], F]
 ```
+
+The decorator returns the function unchanged, so it keeps its type.
 
 Decorator. Registers a sync or async function as an MCP prompt. Arguments are auto-generated from the function signature.
 
@@ -177,7 +183,7 @@ MCPRouter.register_provider(uri_prefix: str, *, provider: ResourceProvider) -> N
 
 Registers a `ResourceProvider` for all URIs starting with `uri_prefix`.
 
-**Raises:** `TypeError` if the provider's `list_resources` is not async.
+**Raises:** `ValueError` if `list_resources` is not `async def`, if a `FileResourceProvider` is registered under a prefix other than `file://` or `file:///`, or if a provider is already registered under `uri_prefix`.
 
 #### shutdown()
 
@@ -309,10 +315,10 @@ Frozen keyword-only dataclass grouping settings for the tasks extension. Pass it
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `store` | `TaskStore \| None` | `None` | Where task records live when the tasks extension is enabled. `None` uses a new `InMemoryTaskStore`, so tasks are per process. Only task state is shared through a custom store; see [Tasks extension](protocol.md#tasks-extension-iomodelcontextprotocoltasks) |
-| `max_per_caller` | `int \| None` | `100` | Maximum non-terminal tasks one caller may hold when the tasks extension is enabled (anonymous callers share one count); `None` is unlimited. Over the limit `ctx.start_task()` raises `MCPError` `-32000`. Each caller also retains at most twice this many records (finished ones are evicted oldest first, and only active tasks cause rejection). Counted per task store (per process with the default) |
+| `max_tasks_per_caller` | `int \| None` | `100` | Maximum non-terminal tasks one caller may hold when the tasks extension is enabled (anonymous callers share one count); `None` is unlimited. Over the limit `ctx.start_task()` raises `MCPError` `-32000`. Each caller also retains at most twice this many records (finished ones are evicted oldest first, and only active tasks cause rejection). Counted per task store (per process with the default) |
 
 **Raises** at construction:
-- `ValueError` if `max_per_caller` is not a positive int or `None`
+- `ValueError` if `max_tasks_per_caller` is not a positive int or `None`
 
 ## TelemetryConfig
 
@@ -412,14 +418,16 @@ Frozen positional dataclass grouping the callbacks for callback-based session pe
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `getter` | `SessionGetter` | required | Async callback returning the `McpSessionData` for a session ID, or `None` |
+| `getter` | `SessionGetter` | required | Async callback returning the `MCPSessionData` for a session ID, or `None` |
 | `creator` | `SessionCreator` | required | Async callback that persists a new session, including `oauth_client_id` and `connection_id` |
 | `deleter` | `SessionDeleter \| None` | `None` | Async callback `(session_id) -> object` that deletes a session. Without it, clients cannot end sessions |
+
+**GET behavior** (with `legacy_sse=True`, after the Origin check, the stateless 405, and authentication): a caller without a Bearer token, such as an API-key caller, gets 405 with `Allow: POST`.
 
 **DELETE behavior** (after the Origin check, the stateless 405, and authentication):
 - With a `deleter`: the owner's DELETE calls `deleter(session_id)` and returns 204.
 - A missing `Mcp-Session-Id` header, an unknown session, or a session owned by another caller returns 404.
-- Without a `deleter`: 405 with `Allow: GET, POST` when `legacy_sse=True`, else `Allow: POST`.
+- Without a `deleter`: 405 with `Allow: GET, POST` when `legacy_sse=True` and the caller sent a Bearer token, else `Allow: POST`.
 - Exceptions from `getter` or `deleter` on DELETE propagate as HTTP 500.
 
 **Refusal cleanup:** when creation is refused because the session `getter` returns is not bound to the creating caller (HTTP 500, "Failed to create session"), the router calls `deleter` with the created ID and logs a deleter failure. `creator` must therefore return the ID of a newly created session: the router cannot tell whether the ID is new, so an existing session's ID returned by `creator` is deleted on refusal. A `getter` that raises after `creator` succeeded also triggers the deleter before the error propagates. A non-string ID from `creator` is never passed to the deleter. Without a `deleter` the refused session stays in your storage. A `getter` that returns `None` does not trigger the deleter.
@@ -513,6 +521,21 @@ ProgressCallback = Callable[[int, int, str | None], Awaitable[None]]
 
 Injected into tools when `progress: ProgressCallback` appears in the signature. Legacy stateless mode injects a no-op; see [ToolContext by mode](tool-context.md#toolcontext-by-mode).
 
+## CompletionHandler
+
+```python
+from fastapi_mcp_router import CompletionHandler
+```
+
+Type alias for the `completion_handler` argument of `MCPRouter`:
+
+```python
+CompletionHandler = Callable[[dict, dict], Awaitable[dict]]
+#                            ref,  argument
+```
+
+Receives the `ref` and `argument` objects of a `completion/complete` request and resolves to the completion result dict.
+
 ## ToolAnnotations
 
 ```python
@@ -556,14 +579,14 @@ Pydantic model for per-item icons attached to tools, resources, resource templat
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `src` | `str` | (required) | Icon source; must use the `https://` or `data:` scheme |
-| `mimeType` | `str \| None` | `None` | Advisory MIME type, e.g. `"image/svg+xml"`, restricted to a strict image-type allowlist |
+| `mime_type` | `str \| None` | `None` | Advisory MIME type, e.g. `"image/svg+xml"`, restricted to a strict image-type allowlist |
 | `sizes` | `list[str] \| None` | `None` | Available sizes, e.g. `["32x32", "16x16"]` |
 | `theme` | `str \| None` | `None` | Color theme the icon is designed for, e.g. `"light"` or `"dark"` |
 
 **Raises (on construction):**
 - `ValueError` if `src` uses a scheme other than `https://` or `data:`
 - `ValueError` if the icon is SVG and contains `<script>`, an event-handler attribute (e.g. `onload=`), a `javascript:` URI, or other executable content — including such content hidden inside a base64-encoded `data:` payload
-- `ValueError` if `mimeType` is set to a value outside the allowed image-type list
+- `ValueError` if `mime_type` is set to a value outside the allowed image-type list
 
 Executable-content filtering is a best-effort blocklist, not an exhaustive sanitizer: it screens out common script/event-handler patterns at registration time but is not a substitute for render-time defenses. Consumers rendering icon `src` values (especially inline SVG or `data:` payloads) should still enforce a restrictive CSP (`script-src 'none'`) and/or sanitize with a library such as DOMPurify before rendering.
 
@@ -572,7 +595,7 @@ Executable-content filtering is a best-effort blocklist, not an exhaustive sanit
 ```python
 from fastapi_mcp_router import Icon
 
-icon = Icon(src="https://example.com/icon.png", mimeType="image/png", sizes=["48x48"])
+icon = Icon(src="https://example.com/icon.png", mime_type="image/png", sizes=["48x48"])
 ```
 
 Icons on tools are only emitted in `tools/list` when the connection's negotiated protocol version supports them (`2025-11-25` or later); see `MCPRouter.tool()` above.
@@ -587,8 +610,16 @@ Pydantic model for MCP tool responses.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `content` | `list[TextContent]` | (required) | Content items |
-| `isError` | `bool` | `False` | Error flag |
+| `content` | `list[ContentBlock]` | (required) | Content blocks: any of the five block types |
+| `is_error` | `bool` | `False` | Error flag |
+
+## ContentBlock
+
+```python
+from fastapi_mcp_router import ContentBlock
+```
+
+Type alias `TextContent | ImageContent | AudioContent | ResourceLinkContent | EmbeddedResource`: the five MCP content block types a `ToolResponse` carries. A plain union, not discriminated.
 
 ## TextContent
 
@@ -615,9 +646,9 @@ Pydantic model for image content in MCP tool responses. Flat base64-encoded wire
 |-------|------|---------|-------------|
 | `type` | `str` | `"image"` | Content type identifier |
 | `data` | `str` | (required) | Base64-encoded image bytes |
-| `mimeType` | `str` | (required) | MIME type, e.g. `"image/png"` |
+| `mime_type` | `str` | (required) | MIME type, e.g. `"image/png"` |
 
-Only emitted on the wire when the connection's negotiated protocol version is `2025-11-25` or later; on older negotiated versions the block is silently omitted (see [Protocol version negotiation](protocol.md#protocol-version-negotiation)).
+Sent on the wire on every negotiated protocol version (see [Protocol version negotiation](protocol.md#protocol-version-negotiation)).
 
 **Example — returning an image from a tool:**
 
@@ -630,7 +661,7 @@ async def render_chart(data: list[float]) -> ImageContent:
     png_bytes = render_png(data)
     import base64
 
-    return ImageContent(data=base64.b64encode(png_bytes).decode(), mimeType="image/png")
+    return ImageContent(data=base64.b64encode(png_bytes).decode(), mime_type="image/png")
 ```
 
 ## AudioContent
@@ -645,9 +676,9 @@ Pydantic model for audio content in MCP tool responses. Same flat base64-encoded
 |-------|------|---------|-------------|
 | `type` | `str` | `"audio"` | Content type identifier |
 | `data` | `str` | (required) | Base64-encoded audio bytes |
-| `mimeType` | `str` | (required) | MIME type, e.g. `"audio/mpeg"` |
+| `mime_type` | `str` | (required) | MIME type, e.g. `"audio/mpeg"` |
 
-Gated the same way as `ImageContent`: omitted on the wire for connections negotiated below `2025-11-25`.
+Sent on every negotiated protocol version, like `ImageContent`.
 
 ## ResourceLinkContent
 
@@ -655,7 +686,7 @@ Gated the same way as `ImageContent`: omitted on the wire for connections negoti
 from fastapi_mcp_router import ResourceLinkContent
 ```
 
-Pydantic model that points a tool result at a resource without embedding its full content.
+Pydantic model that points a tool result at a resource without embedding its full content. A `2025-03-26` client, which predates resource links, receives it as a text block (`name: uri`).
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -664,11 +695,11 @@ Pydantic model that points a tool result at a resource without embedding its ful
 | `name` | `str` | (required) | Resource identifier/name |
 | `title` | `str \| None` | `None` | Human-readable display title |
 | `description` | `str \| None` | `None` | Resource description |
-| `mimeType` | `str \| None` | `None` | MIME type of the linked resource |
+| `mime_type` | `str \| None` | `None` | MIME type of the linked resource |
 | `icons` | `list[Icon] \| None` | `None` | Icons for the resource |
 | `size` | `int \| None` | `None` | Resource size in bytes |
 
-Gated the same way as `ImageContent`: omitted on the wire for connections negotiated below `2025-11-25`.
+Sent on every negotiated protocol version, like `ImageContent`.
 
 A tool may return a single content-block instance (`TextContent`, `ImageContent`, `AudioContent`, `ResourceLinkContent`, or `EmbeddedResource`) or a list mixing them to emit multiple blocks in one response — the router recognizes these types directly and skips JSON/text wrapping.
 
@@ -683,9 +714,17 @@ Content block carrying a resource inline.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `type` | `str` | `"resource"` | Always `"resource"` |
-| `resource` | `EmbeddedResourceContents` | (required) | `uri`, optional `mimeType`, and exactly one of `text` or `blob` (base64) |
+| `resource` | `EmbeddedResourceContents` | (required) | `uri`, optional `mime_type`, and exactly one of `text` or `blob` (base64) |
 
 Validation fails if both or neither of `text` and `blob` are set.
+
+## MCPRouterError
+
+```python
+from fastapi_mcp_router import MCPRouterError
+```
+
+Base of every exception class the library defines: [`MCPError`](#mcperror), [`ToolError`](#toolerror), [`TaskExistsError`](#taskexistserror), and [`TaskLimitError`](#tasklimiterror). Catch it to handle any library-defined error. The library never raises it directly. It is not the base of the `ValueError` and `TypeError` raised for misconfiguration.
 
 ## MCPError
 
@@ -754,7 +793,17 @@ ToolError(
 from fastapi_mcp_router import TaskExistsError
 ```
 
-`ValueError` subclass. Raise it from `TaskStore.create` when the `task_id` already exists. The router re-raises it untouched; it treats any other exception from `create` as a possibly partial write and cancels the record.
+[`MCPRouterError`](#mcproutererror) subclass, not a `ValueError`. Raise it from `TaskStore.create` when the `task_id` already exists. The router re-raises it untouched; it treats any other exception from `create` (not `TaskLimitError`) as a possibly partial write and cancels the record.
+
+## TaskLimitError
+
+**Provisional.** This follows non-final spec text and may change in a minor release. See [Stability](stability.md#provisional-features).
+
+```python
+from fastapi_mcp_router import TaskLimitError
+```
+
+[`MCPRouterError`](#mcproutererror) subclass. Raise it from `TaskStore.create` when the owner already holds `max_active` non-terminal records; store nothing. The router turns it into `MCPError` `-32000` "Too many active tasks" (HTTP 200) without cancelling anything. `InMemoryTaskStore` and `RedisTaskStore` raise it; `create` never returns a flag.
 
 ## PARSE_ERROR
 
@@ -834,7 +883,7 @@ from fastapi_mcp_router import UNSUPPORTED_PROTOCOL_VERSION
 from fastapi_mcp_router import ResourceProvider
 ```
 
-ABC for resource providers. Implement async `list_resources` and `read_resource`, plus `subscribe` and `unsubscribe`; `watch` is optional. Register one with [`MCPRouter.register_provider()`](#register_provider).
+ABC for resource providers. Implement async `list_resources` and `read_resource` (both `async def`; `register_provider` raises `ValueError` when `list_resources` is sync). Resource subscriptions are tracked by the session store, not the provider. Register one with [`MCPRouter.register_provider()`](#register_provider).
 
 ## FileResourceProvider
 
@@ -848,7 +897,7 @@ Sandboxed local filesystem provider.
 FileResourceProvider(
     root_path: str | Path,
     allowed_extensions: set[str] = {".txt", ".md", ".json", ".yaml"},
-    list_cache_ttl: float | None = None,
+    list_cache_ttl_seconds: float | None = None,
 )
 ```
 
@@ -856,11 +905,11 @@ FileResourceProvider(
 |----------|---------|-------------|
 | `root_path` | required | Root directory for sandboxed file access |
 | `allowed_extensions` | `{".txt", ".md", ".json", ".yaml"}` | Permitted file extensions |
-| `list_cache_ttl` | `None` | Seconds to reuse a listing; `None` walks the tree on every `list_resources` call (see below for concurrent calls) |
+| `list_cache_ttl_seconds` | `None` | Seconds to reuse a listing; `None` walks the tree on every `list_resources` call (see below for concurrent calls) |
 
-**Raises:** `ValueError` if `list_cache_ttl` is not a positive, finite number or `None` (`bool` is rejected).
+**Raises:** `ValueError` if `list_cache_ttl_seconds` is not a positive, finite number or `None` (`bool` is rejected).
 
-With `list_cache_ttl` set, files added or removed meanwhile show up only after the TTL expires, so staleness is bounded by the TTL. Concurrent `list_resources` calls share one directory walk, with or without a TTL; without one, sharing is per event loop, a call that joins a running walk can get a listing that predates it by up to one walk, and a call that starts after the walk finishes walks again. A failed walk is not cached.
+With `list_cache_ttl_seconds` set, files added or removed meanwhile show up only after the TTL expires, so staleness is bounded by the TTL. Concurrent `list_resources` calls share one directory walk, with or without a TTL; without one, sharing is per event loop, a call that joins a running walk can get a listing that predates it by up to one walk, and a call that starts after the walk finishes walks again. A failed walk is not cached.
 
 Rejects path traversal, enforces 10 MB limit, filters by extension. URIs have the shape `file:///<relative path>`. Every rejection is `-32602`: a `..` segment raises `Path traversal not allowed: <uri>`; a file over 10 MB raises `File exceeds 10 MB limit (<n> bytes): <uri>`, or `File exceeds 10 MB limit: <uri>` if it grows past 10 MB after that check; a path outside the root (including a symlink escape), a missing file, a directory or other non-regular file, or a disallowed extension raises `Resource not found: <uri>`.
 
@@ -886,7 +935,7 @@ Dataclass for resource content: `uri`, optional `mime_type`, and exactly one of 
 from fastapi_mcp_router import EmbeddedResourceContents
 ```
 
-Pydantic model for the `resource` field of an [`EmbeddedResource`](#embeddedresource): `uri`, optional `mimeType`, and exactly one of `text` or `blob` (base64).
+Pydantic model for the `resource` field of an [`EmbeddedResource`](#embeddedresource): `uri`, optional `mime_type`, and exactly one of `text` or `blob` (base64).
 
 ## SessionGetter
 
@@ -894,7 +943,7 @@ Pydantic model for the `resource` field of an [`EmbeddedResource`](#embeddedreso
 from fastapi_mcp_router import SessionGetter
 ```
 
-Type alias `Callable[[str], Awaitable[McpSessionData | None]]` for the `getter` of [`SessionCallbacks`](#sessioncallbacks).
+Type alias `Callable[[str], Awaitable[MCPSessionData | None]]` for the `getter` of [`SessionCallbacks`](#sessioncallbacks).
 
 ## SessionCreator
 
@@ -919,6 +968,15 @@ from fastapi_mcp_router import SessionStore
 ```
 
 Abstract base class for session persistence. All methods are async.
+
+### Attributes
+
+| Attribute | Default | Description |
+|-----------|---------|-------------|
+| `ttl_seconds` | `None` | Seconds of inactivity before a session expires. `None` means unknown. The router reads it to pick how often a stream refreshes its session |
+| `max_sessions` | `None` | Maximum number of live sessions. `None` means unknown or unlimited. The router reads it to bound its per-session log-level table (default 10,000 when `None`) |
+
+A custom store sets either as a class or instance attribute; neither is abstract. The contract check `check_declared_limits_are_none_or_positive` requires each to be `None` or a positive `int`, never a `bool`.
 
 ### Abstract Methods
 
@@ -985,6 +1043,7 @@ TTL-based in-memory `SessionStore` implementation.
 
 ```python
 InMemorySessionStore(
+    *,
     ttl_seconds: int = 3600,
     max_sessions: int | None = 10_000,
     max_sessions_per_caller: int | None = <derived>,
@@ -1035,14 +1094,14 @@ Abstract base class for task record persistence. All methods are async, and impl
 ### Abstract Methods
 
 ```python
-async TaskStore.create(record: TaskRecord, max_active: int | None) -> bool
+async TaskStore.create(record: TaskRecord, max_active: int | None) -> None
 async TaskStore.get(task_id: str) -> TaskRecord | None
 async TaskStore.update(record: TaskRecord) -> TaskRecord | None
 ```
 
 | Method | Description |
 |--------|-------------|
-| `create` | Stores a new record at revision 0; expired records are absent and do not count. When `max_active` is set and the record's owner already holds that many non-terminal records (anonymous callers share one count), nothing is stored and it returns `False`. Otherwise it returns `True` and enforces the retention bound: at most `2 * max_active` records per owner, evicting that owner's terminal records in finish order (the order in which the store applied the terminal updates), never a non-terminal one. With `max_active=None` nothing bounds retention except the TTL. Creating a live duplicate id raises `TaskExistsError` (a `ValueError` subclass) and leaves the stored record unchanged; the router re-raises it untouched, while any other exception is treated as a possibly partial write and the record is cancelled. If cancelled, the record must be either visible to a subsequent `get` or never stored |
+| `create` | Stores a new record at revision 0; expired records are absent and do not count. When `max_active` is set and the record's owner already holds that many non-terminal records (anonymous callers share one count), nothing is stored and it raises `TaskLimitError`; the router turns that into `-32000` "Too many active tasks" and does not clean up. Otherwise it returns `None` and enforces the retention bound: at most `2 * max_active` records per owner, evicting that owner's terminal records in finish order (the order in which the store applied the terminal updates), never a non-terminal one. With `max_active=None` nothing bounds retention except the TTL. Creating a live duplicate id raises `TaskExistsError` and leaves the stored record unchanged; the router re-raises it untouched, while any other exception (not `TaskLimitError`) is treated as a possibly partial write and the record is cancelled. The router raises `TypeError` if `create` returns a value, after cancelling any record it stored. If cancelled, the record must be either visible to a subsequent `get` or never stored |
 | `get` | Returns a copy of the record, or `None` when absent or expired (`now >= expires_at`). No owner check. The worker running a task polls it about once per second for that task, so keep it cheap. A read after a successful `create` or `update` must see that write: two consecutive `None` reads make the worker cancel its running handler |
 | `update` | Compare-and-set on `record.revision`. Replaces only `status`, `last_updated_at`, `input_requests`, `input_responses`, `result`, and `error`. Returns the stored record at `revision + 1`, or `None` when the record is absent, expired, terminal, or the revision differs. A terminal record is never changed |
 
@@ -1126,7 +1185,7 @@ from fastapi_mcp_router import InMemoryTaskStore
 
 In-process `TaskStore`, used when `TaskConfig.store` is not given. Takes no constructor arguments.
 
-It holds no asyncio primitives and its methods never suspend, so each call is atomic within one event loop. It stores and returns copies of records, judges expiry with `time.time()`, and keeps all state in process memory, so everything is lost on restart. The retention bound is enforced in `create`, which tracks each owner's finish order privately. Without `TaskConfig.max_per_caller` nothing bounds retention except the TTL.
+It holds no asyncio primitives and its methods never suspend, so each call is atomic within one event loop. It stores and returns copies of records, judges expiry with the current UTC time, and keeps all state in process memory, so everything is lost on restart. The retention bound is enforced in `create`, which tracks each owner's finish order privately. Without `TaskConfig.max_tasks_per_caller` nothing bounds retention except the TTL.
 
 ## RedisTaskStore
 
@@ -1136,11 +1195,11 @@ It holds no asyncio primitives and its methods never suspend, so each call is at
 from fastapi_mcp_router import RedisTaskStore
 ```
 
-`TaskStore` backed by Redis, shared by every worker that uses the same Redis. It is a reference implementation of the `TaskStore` guarantees. Constructor: `RedisTaskStore(redis_client: object, *, key_prefix: str = "mcp:")`. Raises `RuntimeError` when redis-py is not installed (`pip install 'fastapi-mcp-router[redis]'`).
+`TaskStore` backed by Redis, shared by every worker that uses the same Redis. It is a reference implementation of the `TaskStore` guarantees. Constructor: `RedisTaskStore(*, redis_client: RedisClient, key_prefix: str = "mcp:")`. Raises `RuntimeError` when redis-py is not installed (`pip install 'fastapi-mcp-router[redis]'`).
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `redis_client` | required | A `redis.asyncio.Redis` (either `decode_responses` setting) |
+| `redis_client` | required | A [`RedisClient`](#redisclient), normally a `redis.asyncio.Redis` (either `decode_responses` setting). Keyword-only |
 | `key_prefix` | `"mcp:"` | Start of every key name. Stores with different prefixes on one Redis share no keys, caps, or retention, provided no prefix is a prefix of another (`mcp:` and `mcp:session:` alias). Raises `ValueError` unless a non-empty `str` without whitespace, a backslash, or any of `*?[]` |
 
 
@@ -1154,15 +1213,15 @@ from fastapi_mcp_router import RedisTaskStore
 from fastapi_mcp_router import TaskRecord
 ```
 
-Frozen dataclass: the JSON-serializable snapshot of one task, as persisted by a `TaskStore`.
+Frozen dataclass: the snapshot of one task, as persisted by a `TaskStore`.
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `task_id` | `str` | Unique task identifier |
 | `owner` | `str \| None` | Caller that created the task; `None` for anonymous callers |
-| `created_at` | `str` | Creation time, ISO-8601 with milliseconds and a `Z` suffix |
-| `last_updated_at` | `str` | Time of the last status change, same format |
-| `expires_at` | `float` | Unix epoch seconds after which the task no longer exists |
+| `created_at` | `datetime` | Creation time, timezone-aware UTC with millisecond precision |
+| `last_updated_at` | `datetime` | Time of the last status change, same type and precision |
+| `expires_at` | `datetime` | Timezone-aware UTC instant after which the task no longer exists |
 | `status` | `"working" \| "input_required" \| "completed" \| "failed" \| "cancelled"` | Current status (default `"working"`) |
 | `input_requests` | `dict[str, dict[str, object]]` | Outstanding input requests keyed by request key |
 | `input_responses` | `dict[str, object]` | Validated answers keyed the same way; kept after the handler reads one, cleared when the key is asked again or the task ends |
@@ -1171,6 +1230,8 @@ Frozen dataclass: the JSON-serializable snapshot of one task, as persisted by a 
 | `revision` | `int` | Compare-and-set counter (default `0`), incremented by every successful update |
 
 `is_terminal` is `True` for `completed`, `failed`, and `cancelled`.
+
+The wire format is unchanged: `createdAt` and `lastUpdatedAt` render as ISO-8601 with milliseconds and a `Z` suffix (`2026-01-01T00:00:00.000Z`). A `TaskStore` must round-trip all three timestamps at millisecond precision. Timestamps must be timezone-aware; a naive datetime is rejected with `ValueError` when rendered, and both bundled stores raise `ValueError` from `create` for a naive timestamp and from `update` for a naive `last_updated_at`. `RedisTaskStore` treats a stored `expires_at` too far in the future to represent as a `datetime` as a corrupt record (`ValueError`) rather than clamping it.
 
 ## TaskStatus
 
@@ -1312,6 +1373,22 @@ Dataclass tracking a single MCP session.
 | `subscriptions` | `set[str]` | Resource URIs (max 100) |
 | `owner` | `str \| None` | Opaque identity of the caller that initialized the session; `None` means anonymous, and only an anonymous caller can use that session. Custom stores must persist it in `update()` |
 
+## RedisClient
+
+```python
+from fastapi_mcp_router import RedisClient
+```
+
+`Protocol` of the async Redis methods `RedisSessionStore` and `RedisTaskStore` call: `get`, `delete`, `eval`, `pipeline` (with the pipeline methods the session store batches), `hgetall`, `zadd`, `zcount`, `zrangebyscore`, `zremrangebyscore`, and `zrem`. A `redis.asyncio.Redis` instance satisfies it. A test double must implement every `RedisClient` method, and its `pipeline()` must return an object implementing every [`RedisPipeline`](#redispipeline) method. Pass it as the keyword-only `redis_client` of both stores.
+
+## RedisPipeline
+
+```python
+from fastapi_mcp_router import RedisPipeline
+```
+
+`Protocol` of the pipeline methods the session store batches: `lrange`, `get`, `exists`, `delete`, `set`, `expire`, `zadd`, `zremrangebyscore`, `zcard`, `zrem`, and the async `execute`. The object `RedisClient.pipeline()` returns must implement every one; a `redis.asyncio.Redis` pipeline does.
+
 ## RedisSessionStore
 
 ```python
@@ -1322,18 +1399,18 @@ Redis-backed session store for multi-instance deployments.
 
 ```python
 RedisSessionStore(
-    redis_client,
-    ttl_seconds: int = 7200,
+    *,
+    redis_client: RedisClient,
+    ttl_seconds: int = 3600,
     max_sessions: int | None = 10_000,
     max_sessions_per_caller: int | None = <derived>,
-    *,
     key_prefix: str = "mcp:",
 )
 ```
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `ttl_seconds` | `7200` | Seconds of inactivity before the session key expires. Raises `ValueError` unless a positive `int` (a `bool` is rejected) |
+| `ttl_seconds` | `3600` | Seconds of inactivity before the session key expires. Raises `ValueError` unless a positive `int` (a `bool` is rejected) |
 | `max_sessions` | `10000` | Maximum live sessions; `None` is unlimited. Raises `ValueError` unless a positive `int` or `None` (a `bool` is rejected) |
 | `max_sessions_per_caller` | `max(1, max_sessions // 10)` (`None` when `max_sessions` is `None`) | Maximum live sessions per caller across workers; pass `None` to opt out. Same `ValueError` rules as [`InMemorySessionStore`](#inmemorysessionstore); binding semantics are in [Session Stores](sessions.md#session-stores) |
 | `key_prefix` | `"mcp:"` | Start of every key name. Stores with different prefixes on one Redis share no keys, caps, or sessions, provided no prefix is a prefix of another (`mcp:` and `mcp:session:` alias). Changing it on a live deployment abandons the existing sessions until they expire. Raises `ValueError` unless a non-empty `str` without whitespace, a backslash, or any of `*?[]` |
@@ -1365,10 +1442,10 @@ Dataclass describing a `resource()` handler whose URI has `{name}` placeholders,
 | `mime_type` | `str \| None` | MIME type of the content |
 | `icons` | `list[Icon] \| None` | Icons, emitted only for protocol versions that support them |
 
-## McpSessionData
+## MCPSessionData
 
 ```python
-from fastapi_mcp_router import McpSessionData
+from fastapi_mcp_router import MCPSessionData
 ```
 
 Dataclass for session metadata (session_id, oauth_client_id, connection_id, last_event_id, created_at). `owner` is a read-only property derived from the ids (`oauth+conn:{n}:{oauth_client_id}:{connection_id}` when both are set, else `oauth:{id}`, else `conn:{id}`, else `None`); the `owner=` constructor argument is removed.

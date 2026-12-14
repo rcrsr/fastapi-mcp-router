@@ -9,17 +9,18 @@ HTTP, sessions, or streams.
 """
 
 import json
-from collections.abc import AsyncGenerator, Collection, Sequence
+from collections.abc import AsyncGenerator, Collection, Mapping, Sequence
 from typing import cast
 
 from fastapi import BackgroundTasks, Request
 from pydantic import BaseModel, ValidationError
+from pydantic_core import PydanticCustomError
 
 from fastapi_mcp_router._version import __version__
 from fastapi_mcp_router.exceptions import INVALID_PARAMS, MCPError, ToolError, _InvalidToolArguments, _jsonable_details
 from fastapi_mcp_router.protocol import paginate
 from fastapi_mcp_router.registry import (
-    MCPToolRegistry,
+    ToolRegistry,
     _encode_result,
     _json_text,
     _structured_result,
@@ -30,6 +31,7 @@ from fastapi_mcp_router.session_store import SessionStore
 from fastapi_mcp_router.stateless import _ALL_PROTOCOL_VERSIONS, _META_SERVER_INFO, _SUPPORTED_PROTOCOL_VERSIONS
 from fastapi_mcp_router.types import (
     AudioContent,
+    ContentBlock,
     EmbeddedResource,
     Icon,
     ImageContent,
@@ -138,11 +140,8 @@ _CONTENT_MODEL_BY_TYPE: dict[str, type[BaseModel]] = {
 }
 
 
-_ContentBlock = TextContent | ImageContent | AudioContent | ResourceLinkContent | EmbeddedResource
-
-
 def _content_block_type(
-    block: _ContentBlock | dict[str, object],
+    block: ContentBlock | dict[str, object],
 ) -> str | None:
     """Read the ``type`` discriminator off a content block instance or dict."""
     if isinstance(block, dict):
@@ -183,8 +182,7 @@ def _validate_content_data_scheme(data: str, content_type: str, field_name: str 
 
 
 def build_content_block(
-    block: _ContentBlock | dict[str, object],
-    negotiated_version: str,
+    block: ContentBlock | dict[str, object],
 ) -> dict[str, object]:
     """Build a single MCP content block for the wire.
 
@@ -193,17 +191,11 @@ def build_content_block(
     ``"resource_link"``, or ``"resource"``) and serializes it to the wire shape, omitting unset
     optional fields rather than emitting them as ``null``. ``ImageContent``,
     ``AudioContent``, ``ResourceLinkContent``, and ``EmbeddedResource`` are emitted unconditionally
-    regardless of negotiated protocol version: image content has existed
-    since the first spec revision, audio content was added in `2025-03-26`,
-    and resource links in tool results were added in `2025-06-18`. None of
-    these predate the negotiated version range this router supports, so none
-    are gated. ``negotiated_version`` is retained on the signature for
-    content types that may require version gating in the future.
+    regardless of negotiated protocol version; ``handle_tools_call`` turns resource
+    links into text blocks for clients below `2025-06-18`, which do not define them.
 
     Args:
         block: Content model instance or dict with a ``type`` discriminator.
-        negotiated_version: The protocol version negotiated for this
-            connection (e.g. "2025-11-25").
 
     Returns:
         The wire-shape dict for the block.
@@ -214,10 +206,10 @@ def build_content_block(
             carries a URI scheme instead of raw base64.
 
     Example:
-        >>> build_content_block(TextContent(text="hi"), "2025-06-18")
+        >>> build_content_block(TextContent(text="hi"))
         {'type': 'text', 'text': 'hi'}
         >>> build_content_block(
-        ...     ImageContent(data="aGVsbG8=", mimeType="image/png"), "2025-06-18"
+        ...     ImageContent(data="aGVsbG8=", mime_type="image/png")
         ... )
         {'type': 'image', 'data': 'aGVsbG8=', 'mimeType': 'image/png'}
     """
@@ -269,7 +261,7 @@ def _is_content_item(item: object) -> bool:
 
 def _as_content_blocks(
     result: object,
-) -> list[_ContentBlock | dict[str, object]] | None:
+) -> list[ContentBlock | dict[str, object]] | None:
     """Recognize a tool result as one or more content blocks.
 
     A tool may return a single content block (a model instance such as
@@ -287,14 +279,17 @@ def _as_content_blocks(
         shapes, otherwise None so the caller falls back to JSON/text wrapping.
     """
     if _is_content_item(result):
-        return [cast("_ContentBlock | dict[str, object]", result)]
+        return [cast("ContentBlock | dict[str, object]", result)]
     if isinstance(result, list) and result and all(_is_content_item(item) for item in result):
-        return cast("list[_ContentBlock | dict[str, object]]", result)
+        return cast("list[ContentBlock | dict[str, object]]", result)
     return None
 
 
 def _validate_icons(icons: Sequence[object]) -> None:
     """Validate a sequence of icon dicts against the Icon scheme/MIME allowlist.
+
+    Icons are wire-shaped dicts and must use wire (camelCase) keys such as
+    `mimeType`; the snake_case field name `mime_type` is rejected.
 
     Shared by `MCPRouter` (construction-time `server_info` check)
     and `_merged_server_info` (per-request `server_info` check); each caller
@@ -305,9 +300,21 @@ def _validate_icons(icons: Sequence[object]) -> None:
             validate.
 
     Raises:
-        ValidationError: If any icon fails `Icon`'s scheme/MIME validation.
+        ValidationError: If any icon fails `Icon`'s scheme/MIME validation or
+            carries the snake_case `mime_type` key.
     """
     for icon in icons:
+        if isinstance(icon, Mapping) and "mime_type" in icon:
+            raise ValidationError.from_exception_data(
+                "Icon",
+                [
+                    {
+                        "type": PydanticCustomError("mime_type_key", "use the wire key 'mimeType', not 'mime_type'"),
+                        "loc": ("mime_type",),
+                        "input": icon,
+                    }
+                ],
+            )
         Icon.model_validate(icon)
 
 
@@ -430,7 +437,7 @@ def handle_server_discover(
 
 
 def handle_tools_list(
-    registry: MCPToolRegistry,
+    registry: ToolRegistry,
     excluded_tools: Collection[str] | None = None,
     cursor: str | None = None,
     page_size: int = _DEFAULT_PAGE_SIZE,
@@ -474,7 +481,7 @@ def handle_tools_list(
         MCPError: If cursor is malformed or cannot be decoded.
 
     Example:
-        >>> registry = MCPToolRegistry()
+        >>> registry = ToolRegistry()
         >>> @registry.tool()
         >>> async def hello(name: str) -> str:
         ...     '''Say hello.'''
@@ -504,6 +511,7 @@ def handle_tools_list(
 
 
 _ARGUMENT_ERRORS_AS_RESULT_MIN_VERSION = "2025-11-25"
+_RESOURCE_LINK_MIN_VERSION = "2025-06-18"
 
 
 def _invalid_arguments_as_result(protocol_version: str) -> bool:
@@ -539,8 +547,29 @@ def _gate_structured_content(wire: dict[str, object], protocol_version: str) -> 
     return gated
 
 
+def _gate_resource_links(wire: dict[str, object], protocol_version: str) -> dict[str, object]:
+    """Replace resource_link content blocks with text blocks for versions that lack them.
+
+    Before "2025-06-18" the spec defines no resource_link block, so each one
+    becomes a text block whose text is the link's uri; a name, when present,
+    precedes the uri as "name: uri". A resource_link block without a string uri,
+    other blocks, and other wires are returned unchanged.
+    """
+    content = wire.get("content")
+    if protocol_version >= _RESOURCE_LINK_MIN_VERSION or not isinstance(content, list):
+        return wire
+    gated: list[object] = []
+    for block in content:
+        if isinstance(block, dict) and block.get("type") == "resource_link" and isinstance(block.get("uri"), str):
+            name = block.get("name")
+            gated.append({"type": "text", "text": f"{name}: {block['uri']}" if name else block["uri"]})
+        else:
+            gated.append(block)
+    return {**wire, "content": gated}
+
+
 async def _tool_result_wire(
-    registry: MCPToolRegistry,
+    registry: ToolRegistry,
     tool_name: str,
     result: object,
     use_stateful_streaming: bool,
@@ -551,9 +580,9 @@ async def _tool_result_wire(
     Args:
         registry: Tool registry the tool was called through.
         tool_name: Name of the tool that ran.
-        result: Value returned by `MCPToolRegistry._call_tool`.
+        result: Value returned by `ToolRegistry._call_tool`.
         use_stateful_streaming: Whether a generator result is collected for the POST response.
-        negotiated_version: Protocol version gating structured and rich content.
+        negotiated_version: Protocol version that gates structuredContent and resource_link content blocks.
 
     Returns:
         The wire-format result dict.
@@ -588,7 +617,7 @@ async def _tool_result_wire(
     # block through the shared builder for a consistent wire shape.
     content_blocks = _as_content_blocks(result)
     if content_blocks is not None:
-        blocks_result = {"content": [build_content_block(block, negotiated_version) for block in content_blocks]}
+        blocks_result = {"content": [build_content_block(block) for block in content_blocks]}
         _json_text(blocks_result)
         return blocks_result
 
@@ -597,7 +626,7 @@ async def _tool_result_wire(
 
 
 async def handle_tools_call(
-    registry: MCPToolRegistry,
+    registry: ToolRegistry,
     params: dict[str, object],
     request: Request,
     background_tasks: BackgroundTasks,
@@ -658,11 +687,11 @@ async def handle_tools_call(
             declare a ``sampling_manager: SamplingManager`` parameter. Enables
             server-to-client LLM sampling requests.
         negotiated_version: The protocol version negotiated for this
-            connection, used to gate image/audio/resource_link content
-            blocks when a tool returns content-block model instances.
-            Defaults to the oldest supported version (most restrictive
-            gating) when not explicitly provided. Versions before
-            "2025-06-18" never get structuredContent, only text.
+            connection. It decides whether structuredContent is kept (see the
+            paragraph above on the default) and whether invalid arguments
+            become an isError result (from "2025-11-25") or a -32602 error.
+            Content blocks are sent on every version. Defaults to the oldest
+            supported version, "2025-03-26", when not explicitly provided.
         tool_context: Optional ToolContext injected into tools that declare a
             ``ToolContext`` parameter. A detached context is used when None.
         excluded_tools: Optional collection of tool names hidden for this
@@ -710,7 +739,7 @@ async def handle_tools_call(
         MCPError: Propagated from registry._call_tool for protocol errors
 
     Example:
-        >>> registry = MCPToolRegistry()
+        >>> registry = ToolRegistry()
         >>> @registry.tool()
         >>> async def add(a: int, b: int) -> int:
         ...     '''Add two numbers.'''
@@ -774,7 +803,8 @@ async def handle_tools_call(
             tool_context=tool_context,
         )
 
-        return await _tool_result_wire(registry, tool_name, result, use_stateful_streaming, negotiated_version)
+        wire = await _tool_result_wire(registry, tool_name, result, use_stateful_streaming, negotiated_version)
+        return _gate_resource_links(wire, negotiated_version)
 
     except ToolError as e:
         # Business logic errors return isError: true so the LLM can see the error and recover;

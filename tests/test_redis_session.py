@@ -20,9 +20,9 @@ import httpx2
 import pytest
 from fastapi import FastAPI
 
-from fastapi_mcp_router import MCPRouter, SessionConfig
+from fastapi_mcp_router import InMemorySessionStore, MCPRouter, SessionConfig
 from fastapi_mcp_router.exceptions import MCPError
-from fastapi_mcp_router.redis_session_store import RedisSessionStore
+from fastapi_mcp_router.redis_session_store import RedisSessionStore, _stored_owner, _UnreadableOwner
 from fastapi_mcp_router.session_store import _QUEUE_MAX, _UNSET, Session, SubscriptionResult
 from tests.store_doubles import RecordingRedis, YieldingRedis, all_keys, expire_redis_session
 
@@ -150,6 +150,29 @@ async def test_create_returns_session_with_uuid4():
     assert isinstance(session, Session)
     assert len(session.session_id) == 36
     assert session.session_id.count("-") == 4
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_create_uses_ttl_assigned_after_construction():
+    """create() reads the public ttl_seconds attribute, so a post-construction assignment applies."""
+    store, redis_mock = _make_store()
+    store.ttl_seconds = 60
+    await store.create(protocol_version="2025-06-18", client_info={}, capabilities={})
+    assert _pipe(redis_mock).set.call_args.kwargs == {"ex": 60}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [0, None, True])
+async def test_create_rejects_invalid_ttl_assigned_after_construction(bad: int | None):
+    """Reassigning ttl_seconds to a bad value fails on the next read; create() wraps it in MCPError."""
+    store, _ = _make_store()
+    store.ttl_seconds = bad
+    with pytest.raises(MCPError) as exc_info:
+        await store.create(protocol_version="2025-06-18", client_info={}, capabilities={})
+    assert isinstance(exc_info.value.__cause__, ValueError)
+    assert "RedisSessionStore.ttl_seconds must be a positive int." in str(exc_info.value.__cause__)
 
 
 @pytest.mark.unit
@@ -521,7 +544,7 @@ _INDEX_GRACE = 60
 
 def _indexed_store(**kwargs: object) -> tuple[RedisSessionStore, RecordingRedis]:
     redis = RecordingRedis()
-    return RedisSessionStore(redis, ttl_seconds=_INDEX_TTL, key_prefix="t:", **kwargs), redis  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]
+    return RedisSessionStore(redis_client=redis, ttl_seconds=_INDEX_TTL, key_prefix="t:", **kwargs), redis  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]
 
 
 def _uri_key(uri: str) -> str:
@@ -592,7 +615,7 @@ async def test_read_session_with_corrupt_record_raises_internal_error(method: st
 async def test_list_sessions_ignores_unrelated_keys_and_other_prefix():
     """Only indexed sessions of this prefix are listed; a stray session key and a neighbour are not."""
     store, redis = _indexed_store()
-    other = RedisSessionStore(redis, key_prefix="other:")
+    other = RedisSessionStore(redis_client=redis, key_prefix="other:")
     mine = await store.create("2025-06-18", {}, {})
     await other.create("2025-06-18", {}, {})
     await redis.client.set("t:session:ghost", store._serialize(_make_session("ghost")))
@@ -631,7 +654,9 @@ async def test_list_sessions_command_count_ignores_unrelated_keys():
     before = await store.list_sessions()
     baseline = len(redis.commands) - start
     assert not {"scan", "scan_iter", "keys", "mget"} & set(redis.commands[start:])
-    neighbour = RedisSessionStore(redis.client, key_prefix="other:", max_sessions=None, max_sessions_per_caller=None)  # type: ignore[arg-type]
+    neighbour = RedisSessionStore(
+        redis_client=redis.client, key_prefix="other:", max_sessions=None, max_sessions_per_caller=None
+    )  # type: ignore[arg-type]
     for i in range(1000):
         await redis.client.set(f"unrelated:{i}", "x")
     for _ in range(100):
@@ -800,7 +825,7 @@ async def test_settle_of_removed_uri_for_vanished_session_leaves_no_index_entry(
 async def test_add_subscription_racing_delete_frees_max_sessions_slot():
     """A delete landing between the swap and the settle leaves no index entry holding a slot."""
     store = RedisSessionStore(
-        YieldingRedis(decode_responses=True),
+        redis_client=YieldingRedis(decode_responses=True),
         ttl_seconds=_INDEX_TTL,
         key_prefix="t:",
         max_sessions=1,
@@ -909,7 +934,7 @@ async def test_subscriber_entry_survives_add_between_remove_swap_and_unindex():
     """An add that lands after a remove's compare-and-set but before its un-index keeps the URI indexed."""
     uri = "file:///raced"
     redis = _HoldingRedis("zrem")
-    store = RedisSessionStore(redis, ttl_seconds=_INDEX_TTL, key_prefix="t:")  # type: ignore[arg-type]
+    store = RedisSessionStore(redis_client=redis, ttl_seconds=_INDEX_TTL, key_prefix="t:")  # type: ignore[arg-type]
     session = await store.create("2025-06-18", {}, {})
     await store.add_subscription(session.session_id, uri)
     redis.rearm()
@@ -932,7 +957,7 @@ async def test_subscriber_entry_survives_remove_between_add_index_and_swap():
     """A remove that lands after an add's indexing but before its compare-and-set keeps the URI indexed."""
     uri = "file:///raced"
     redis = _HoldingRedis("eval")
-    store = RedisSessionStore(redis, ttl_seconds=_INDEX_TTL, key_prefix="t:")  # type: ignore[arg-type]
+    store = RedisSessionStore(redis_client=redis, ttl_seconds=_INDEX_TTL, key_prefix="t:")  # type: ignore[arg-type]
     session = await store.create("2025-06-18", {}, {})
     session_key = f"t:session:{session.session_id}"
     original = json.loads(await redis.client.get(session_key) or b"")
@@ -1819,3 +1844,56 @@ async def test_two_key_prefixes_on_one_redis_are_isolated() -> None:
 def test_init_rejects_invalid_key_prefix(bad: object) -> None:
     with pytest.raises(ValueError, match=r"RedisSessionStore\.key_prefix must be"):
         RedisSessionStore(redis_client=fakeredis.FakeAsyncRedis(), key_prefix=bad)  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+def test_redis_session_store_rejects_positional_client() -> None:
+    with pytest.raises(TypeError):
+        RedisSessionStore(fakeredis.FakeAsyncRedis())  # type: ignore[misc]
+
+
+@pytest.mark.unit
+def test_redis_and_memory_stores_share_default_ttl() -> None:
+    """Both stores default ttl_seconds to 3600."""
+    with patch("fastapi_mcp_router.redis_session_store._aioredis_runtime", new=object()):
+        redis_store = RedisSessionStore(redis_client=_make_redis_mock())  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]
+
+    assert redis_store.ttl_seconds == InMemorySessionStore().ttl_seconds == 3600
+
+
+@pytest.mark.unit
+def test_stored_owner_returns_distinct_sentinel_for_unreadable_record() -> None:
+    """An unreadable record yields the owner sentinel, not the limit-not-passed sentinel."""
+    result = _stored_owner(b"x")
+
+    assert result is not _UNSET
+    assert result is _UnreadableOwner.UNREADABLE
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_delete_removes_session_with_unreadable_owner() -> None:
+    """Deleting a session whose record cannot be parsed still deletes the session key."""
+    store, redis_mock = _make_store()
+    redis_mock.get = AsyncMock(return_value=b"x")
+
+    await store.delete("sess-1")
+
+    assert call("mcp:session:sess-1", "mcp:queue:sess-1") in _pipe(redis_mock).delete.call_args_list
+    _pipe(redis_mock).zrem.assert_any_call(store._index_key(), "sess-1")
+    removed_keys = [c.args[0] for c in _pipe(redis_mock).zrem.call_args_list]
+    assert removed_keys == [store._index_key()]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_delete_skips_owner_entry_without_per_caller_limit() -> None:
+    """With no per-caller limit, delete removes the session and index entry but no owner entry."""
+    store, redis_mock = _make_store(max_sessions_per_caller=None)
+    redis_mock.get = AsyncMock(return_value=b'{"owner": "alice"}')
+
+    await store.delete("sess-1")
+
+    assert call("mcp:session:sess-1", "mcp:queue:sess-1") in _pipe(redis_mock).delete.call_args_list
+    removed_keys = [c.args[0] for c in _pipe(redis_mock).zrem.call_args_list]
+    assert removed_keys == [store._index_key()]

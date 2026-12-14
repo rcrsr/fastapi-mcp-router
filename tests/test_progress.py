@@ -26,7 +26,7 @@ from fastapi_mcp_router import (
     SessionConfig,
     ToolContext,
 )
-from fastapi_mcp_router.registry import MCPToolRegistry
+from fastapi_mcp_router.registry import ToolRegistry
 from fastapi_mcp_router.session import ProgressTracker
 from tests.conftest import accept_test_key, api_key_router, mount_mcp
 
@@ -38,9 +38,9 @@ _HEADERS = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
 
 
 @pytest.fixture(name="registry")
-def registry_fixture() -> MCPToolRegistry:
+def registry_fixture() -> ToolRegistry:
     """Create a bare tool registry for unit tests of registry behaviour."""
-    return MCPToolRegistry()
+    return ToolRegistry()
 
 
 def _make_stateful_router(store: InMemorySessionStore) -> MCPRouter:
@@ -75,7 +75,7 @@ async def _initialize_session(client: httpx2.AsyncClient) -> str:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_progress_callback_injected_as_callable(registry: MCPToolRegistry) -> None:
+async def test_progress_callback_injected_as_callable(registry: ToolRegistry) -> None:
     """registry._call_tool() injects a callable for progress: ProgressCallback param."""
     received: list[object] = []
 
@@ -97,7 +97,7 @@ async def test_progress_callback_injected_as_callable(registry: MCPToolRegistry)
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_progress_callback_not_in_schema(registry: MCPToolRegistry) -> None:
+async def test_progress_callback_not_in_schema(registry: ToolRegistry) -> None:
     """progress: ProgressCallback is excluded from the tool's input schema."""
 
     @registry.tool()

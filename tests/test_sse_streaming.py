@@ -49,7 +49,7 @@ from fastapi_mcp_router.runtime_sse import (
 from fastapi_mcp_router.session_store import Session
 from fastapi_mcp_router.streams import _CleanupStreamingResponse
 from fastapi_mcp_router.telemetry import log_tag
-from fastapi_mcp_router.types import EventSubscriber, McpSessionData
+from fastapi_mcp_router.types import EventSubscriber, MCPSessionData
 from tests.conftest import SseCapture, bearer_identity
 from tests.store_doubles import EarlyWaitSessionStore, PushSessionStore
 
@@ -81,25 +81,25 @@ async def session_client_fixture() -> AsyncGenerator[StatefulSession]:
     Yields:
         StatefulSession with app and AsyncClient configured.
     """
-    session_store: dict[str, McpSessionData] = {}
+    session_store: dict[str, MCPSessionData] = {}
 
     async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept all Bearer token requests."""
         return bearer_token is not None
 
-    async def getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> MCPSessionData | None:
         """Return session data or None when absent from store.
 
         Args:
             session_id: Session identifier to look up.
 
         Returns:
-            McpSessionData if found, None otherwise.
+            MCPSessionData if found, None otherwise.
         """
         return session_store.get(session_id)
 
     async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
-        """Generate a UUID v4 session ID and store McpSessionData.
+        """Generate a UUID v4 session ID and store MCPSessionData.
 
         Args:
             oauth_client_id: UUID of the OAuth client, or None.
@@ -109,7 +109,7 @@ async def session_client_fixture() -> AsyncGenerator[StatefulSession]:
             The new session ID string.
         """
         session_id = str(uuid4())
-        session_store[session_id] = McpSessionData(
+        session_store[session_id] = MCPSessionData(
             session_id=session_id,
             oauth_client_id=oauth_client_id,
             connection_id=connection_id,
@@ -244,25 +244,25 @@ async def test_sse_expired_session_returns_404(session_client: StatefulSession) 
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_sse_api_key_returns_405_in_stateful_mode() -> None:
-    """GET with X-API-Key (no Bearer token) in stateful mode returns HTTP 405.
+    """GET with X-API-Key (no Bearer token) in stateful mode returns HTTP 405 with ``Allow: POST``.
 
     The router returns 405 when session callbacks are configured but the
     connection is not an OAuth (Bearer token) connection.
     """
-    session_store: dict[str, McpSessionData] = {}
+    session_store: dict[str, MCPSessionData] = {}
 
     async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept both API key and Bearer token connections."""
         return api_key == "test-key" or bearer_token is not None
 
-    async def getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> MCPSessionData | None:
         """Return session from in-memory store."""
         return session_store.get(session_id)
 
     async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
         """Create and store a new session."""
         session_id = str(uuid4())
-        session_store[session_id] = McpSessionData(
+        session_store[session_id] = MCPSessionData(
             session_id=session_id,
             oauth_client_id=oauth_client_id,
             connection_id=connection_id,
@@ -286,6 +286,7 @@ async def test_sse_api_key_returns_405_in_stateful_mode() -> None:
         )
 
     assert response.status_code == 405
+    assert response.headers["Allow"] == "POST"
     data = response.json()
     assert data["error"] == "method_not_allowed"
 
@@ -427,7 +428,7 @@ async def test_sse_getter_returns_none_after_create_returns_500() -> None:
         """Accept all Bearer token requests."""
         return bearer_token is not None
 
-    async def broken_getter(session_id: str) -> McpSessionData | None:
+    async def broken_getter(session_id: str) -> MCPSessionData | None:
         """Always return None, simulating a retrieval failure after creation.
 
         Args:
@@ -1028,7 +1029,7 @@ async def test_cleanup_response_runs_on_close_once_after_send_error() -> None:
 def _build_callback_app(
     session_overrides: dict[str, object] | None = None,
     *,
-    sessions: dict[str, McpSessionData] | None = None,
+    sessions: dict[str, MCPSessionData] | None = None,
     faults: list[Exception] | None = None,
     getter_faults: list[Exception] | None = None,
     getter_calls: list[str] | None = None,
@@ -1050,7 +1051,7 @@ def _build_callback_app(
     async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         return bearer_token is not None
 
-    async def getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> MCPSessionData | None:
         if getter_calls is not None:
             getter_calls.append(session_id)
         if getter_faults:
@@ -1061,7 +1062,7 @@ def _build_callback_app(
         if faults:
             raise faults.pop(0)
         session_id = str(uuid4())
-        sessions[session_id] = McpSessionData(
+        sessions[session_id] = MCPSessionData(
             session_id=session_id,
             oauth_client_id=oauth_client_id,
             connection_id=connection_id,
@@ -1222,7 +1223,7 @@ async def test_callback_stream_releases_slot_when_no_identity_returns_401() -> N
 @pytest.mark.integration
 async def test_callback_stream_over_the_cap_creates_no_session() -> None:
     """A GET refused at the cap neither looks up nor creates a session."""
-    sessions: dict[str, McpSessionData] = {}
+    sessions: dict[str, MCPSessionData] = {}
     getter_calls: list[str] = []
     app = _build_callback_app({"max_listen_streams_per_caller": 1}, sessions=sessions, getter_calls=getter_calls)
     first = _open_callback_get(app)

@@ -38,9 +38,9 @@ from fastapi_mcp_router import (
     create_prm_router,
 )
 from fastapi_mcp_router.prompts import PromptRegistry
-from fastapi_mcp_router.registry import MCPToolRegistry
+from fastapi_mcp_router.registry import ToolRegistry
 from fastapi_mcp_router.resources import ResourceRegistry
-from fastapi_mcp_router.types import McpSessionData
+from fastapi_mcp_router.types import MCPSessionData
 from tests.conftest import asgi_client, mount_mcp
 
 # ---------------------------------------------------------------------------
@@ -147,7 +147,7 @@ class _Echoed(BaseModel):
 
 
 _OUTPUT_SCHEMA = _Echoed.model_json_schema(mode="serialization")
-_ICON = Icon(src="https://example.com/icon.png", mimeType="image/png")
+_ICON = Icon(src="https://example.com/icon.png", mime_type="image/png")
 
 
 @pytest.mark.integration
@@ -345,19 +345,6 @@ class _StubProvider(ResourceProvider):
         """Return stub text content."""
         return ResourceContents(uri=uri, text="stub-content")
 
-    def subscribe(self, uri: str) -> bool:
-        """Subscriptions not supported."""
-        return False
-
-    def unsubscribe(self, uri: str) -> bool:
-        """Unsubscription not supported."""
-        return False
-
-    async def watch(self):
-        """No-op watch."""
-        return
-        yield  # pragma: no cover
-
 
 @pytest.mark.integration
 @pytest.mark.asyncio
@@ -528,7 +515,7 @@ def test_task_config_cap_alone_enables_tasks() -> None:
     async def work(ctx: ToolContext) -> str:
         return "ok"
 
-    MCPRouter(tasks=TaskConfig(max_per_caller=1)).tool(task_support="optional")(work)
+    MCPRouter(tasks=TaskConfig(max_tasks_per_caller=1)).tool(task_support="optional")(work)
     with pytest.raises(ValueError, match="tasks"):
         MCPRouter().tool(task_support="optional")(work)
 
@@ -557,7 +544,7 @@ def test_listen_stream_cap_with_callbacks_and_legacy_sse_builds_get_route(cap: i
 @pytest.mark.integration
 async def test_routers_built_from_one_task_config_do_not_share_the_cap() -> None:
     """Each router gets its own default store, so one shared TaskConfig cap counts per router."""
-    config = TaskConfig(max_per_caller=1)
+    config = TaskConfig(max_tasks_per_caller=1)
     gate = asyncio.Event()
     meta = {
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
@@ -652,7 +639,7 @@ _REGISTRATION_METHODS = [
     MCPRouter.prompt,
     MCPRouter.resource,
     MCPRouter.register_provider,
-    MCPToolRegistry.tool,
+    ToolRegistry.tool,
     PromptRegistry.prompt,
     ResourceRegistry.resource,
     ResourceRegistry.register_provider,
@@ -673,7 +660,7 @@ def test_registration_method_only_first_parameter_is_positional(method: Callable
 @pytest.mark.parametrize(
     ("router_method", "registry_method"),
     [
-        (MCPRouter.tool, MCPToolRegistry.tool),
+        (MCPRouter.tool, ToolRegistry.tool),
         (MCPRouter.prompt, PromptRegistry.prompt),
         (MCPRouter.resource, ResourceRegistry.resource),
         (MCPRouter.register_provider, ResourceRegistry.register_provider),
@@ -833,14 +820,14 @@ async def test_session_config_store_receives_created_session() -> None:
 async def test_session_config_callbacks_creator_is_called_on_initialize() -> None:
     """initialize creates its session through the creator in SessionConfig.callbacks."""
     created: list[tuple[object, object]] = []
-    data: dict[str, McpSessionData] = {}
+    data: dict[str, MCPSessionData] = {}
 
-    async def getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> MCPSessionData | None:
         return data.get(session_id)
 
     async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
         created.append((oauth_client_id, connection_id))
-        data["created-session"] = McpSessionData(
+        data["created-session"] = MCPSessionData(
             session_id="created-session",
             oauth_client_id=oauth_client_id,
             connection_id=connection_id,

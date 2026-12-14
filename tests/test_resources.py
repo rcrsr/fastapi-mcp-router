@@ -11,6 +11,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
+from types import FunctionType
 from typing import Annotated, BinaryIO, cast
 
 import httpx2
@@ -204,12 +205,6 @@ class _TextOnlyProvider(ResourceProvider):
     async def read_resource(self, uri: str) -> ResourceContents:
         return ResourceContents(uri=uri, text="plain")
 
-    def subscribe(self, uri: str) -> bool:
-        return False
-
-    def unsubscribe(self, uri: str) -> bool:
-        return False
-
 
 async def _read_contents_entry(mcp: MCPRouter, version: str, uri: str) -> dict:
     """Post resources/read at the given protocol version and return contents[0]."""
@@ -383,26 +378,26 @@ async def test_resources_read_returns_32601_when_none_registered() -> None:
 
 
 # ---------------------------------------------------------------------------
-# ResourceProvider interface has exactly 4 abstract methods; watch is optional
+# ResourceProvider interface has exactly 2 abstract methods
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
-def test_resource_provider_has_four_abstract_methods() -> None:
-    """ResourceProvider ABC defines exactly 4 abstract methods; watch is optional."""
-    required_abstract = {"list_resources", "read_resource", "subscribe", "unsubscribe"}
+def test_resource_provider_has_two_abstract_methods() -> None:
+    """ResourceProvider ABC defines exactly list_resources and read_resource as abstract methods."""
+    required_abstract = {"list_resources", "read_resource"}
     for method_name in required_abstract:
         assert hasattr(ResourceProvider, method_name), f"ResourceProvider missing method: {method_name}"
         static_method = inspect.getattr_static(ResourceProvider, method_name)
         is_abstract = getattr(static_method, "__isabstractmethod__", False)
         assert is_abstract, f"ResourceProvider.{method_name} must be abstract"
+    assert ResourceProvider.__abstractmethods__ == required_abstract
     assert inspect.iscoroutinefunction(ResourceProvider.list_resources)
 
 
 @pytest.mark.unit
-@pytest.mark.asyncio
-async def test_resource_provider_watch_default_is_empty_async_generator() -> None:
-    """ResourceProvider.watch() default implementation yields nothing."""
+def test_register_provider_accepts_provider_without_subscription_hooks() -> None:
+    """A provider that defines only list_resources and read_resource registers."""
 
     class MinimalProvider(ResourceProvider):
         async def list_resources(self) -> list:
@@ -411,15 +406,8 @@ async def test_resource_provider_watch_default_is_empty_async_generator() -> Non
         async def read_resource(self, uri: str) -> ResourceContents:
             return ResourceContents(uri=uri, text="")
 
-        def subscribe(self, uri: str) -> bool:
-            return False
-
-        def unsubscribe(self, uri: str) -> bool:
-            return False
-
-    provider = MinimalProvider()
-    results = [r async for r in provider.watch()]
-    assert results == []
+    for target in (ResourceRegistry(), MCPRouter()):
+        target.register_provider("x://", provider=MinimalProvider())
 
 
 # ---------------------------------------------------------------------------
@@ -803,9 +791,9 @@ def _block_walk(provider: FileResourceProvider, monkeypatch: pytest.MonkeyPatch)
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_list_resources_serves_cache_within_ttl(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """With list_cache_ttl set, a second call inside the TTL does not re-walk and misses new files."""
+    """With list_cache_ttl_seconds set, a second call inside the TTL does not re-walk and misses new files."""
     (tmp_path / "a.md").write_text("ok")
-    provider = FileResourceProvider(root_path=tmp_path, list_cache_ttl=60.0)
+    provider = FileResourceProvider(root_path=tmp_path, list_cache_ttl_seconds=60.0)
     walks = _spy_on_walk(provider, monkeypatch)
 
     first = await provider.list_resources()
@@ -820,11 +808,11 @@ async def test_list_resources_serves_cache_within_ttl(tmp_path, monkeypatch: pyt
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_list_resources_rewalks_after_ttl_expires(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """With list_cache_ttl set, a call after the TTL has elapsed re-walks and lists new files."""
+    """With list_cache_ttl_seconds set, a call after the TTL has elapsed re-walks and lists new files."""
     (tmp_path / "a.md").write_text("ok")
     now = [100.0]
     monkeypatch.setattr("fastapi_mcp_router.resources.monotonic", lambda: now[0])
-    provider = FileResourceProvider(root_path=tmp_path, list_cache_ttl=5.0)
+    provider = FileResourceProvider(root_path=tmp_path, list_cache_ttl_seconds=5.0)
     walks = _spy_on_walk(provider, monkeypatch)
 
     await provider.list_resources()
@@ -846,7 +834,7 @@ async def test_list_resources_retries_walk_after_failure_without_poisoning_cache
 ) -> None:
     """A walk that raises leaves the cache empty, so the next call walks again and succeeds."""
     (tmp_path / "a.md").write_text("ok")
-    provider = FileResourceProvider(root_path=tmp_path, list_cache_ttl=60.0)
+    provider = FileResourceProvider(root_path=tmp_path, list_cache_ttl_seconds=60.0)
     real_walk = provider._list_resources_sync
     calls: list[int] = []
 
@@ -873,7 +861,7 @@ async def test_list_resources_shares_one_walk_across_concurrent_callers(
 ) -> None:
     """Concurrent list_resources calls on a cold cache share a single directory walk."""
     (tmp_path / "a.md").write_text("ok")
-    provider = FileResourceProvider(root_path=tmp_path, list_cache_ttl=60.0)
+    provider = FileResourceProvider(root_path=tmp_path, list_cache_ttl_seconds=60.0)
     walks = _spy_on_walk(provider, monkeypatch)
 
     results = await asyncio.gather(*(provider.list_resources() for _ in range(8)))
@@ -884,16 +872,23 @@ async def test_list_resources_shares_one_walk_across_concurrent_callers(
 
 @pytest.mark.unit
 @pytest.mark.parametrize("ttl", [0, 0.0, -1.0, float("inf"), float("nan"), True, "60"])
-def test_file_resource_provider_rejects_invalid_list_cache_ttl(tmp_path, ttl: object) -> None:
-    """FileResourceProvider raises ValueError for a list_cache_ttl that is not a positive finite number."""
-    with pytest.raises(ValueError, match="list_cache_ttl"):
-        FileResourceProvider(root_path=tmp_path, list_cache_ttl=ttl)  # ty: ignore[invalid-argument-type]
+def test_file_resource_provider_rejects_invalid_list_cache_ttl_seconds(tmp_path, ttl: object) -> None:
+    """FileResourceProvider raises ValueError for a list_cache_ttl_seconds that is not a positive finite number."""
+    with pytest.raises(ValueError, match="list_cache_ttl_seconds"):
+        FileResourceProvider(root_path=tmp_path, list_cache_ttl_seconds=ttl)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+def test_file_resource_provider_rejects_old_list_cache_ttl_name(tmp_path) -> None:
+    """The pre-rename list_cache_ttl keyword is no longer accepted."""
+    with pytest.raises(TypeError):
+        FileResourceProvider(root_path=tmp_path, list_cache_ttl=60.0)  # ty: ignore[unknown-argument]
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_list_resources_never_caches_by_default(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Without list_cache_ttl, every call walks the tree and lists files added since the last call."""
+    """Without list_cache_ttl_seconds, every call walks the tree and lists files added since the last call."""
     (tmp_path / "a.md").write_text("ok")
     provider = FileResourceProvider(root_path=tmp_path)
     walks = _spy_on_walk(provider, monkeypatch)
@@ -909,7 +904,7 @@ async def test_list_resources_never_caches_by_default(tmp_path, monkeypatch: pyt
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_list_resources_shares_one_walk_without_ttl(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Without list_cache_ttl, concurrent calls on one loop share a single directory walk."""
+    """Without list_cache_ttl_seconds, concurrent calls on one loop share a single directory walk."""
     (tmp_path / "a.md").write_text("ok")
     provider = FileResourceProvider(root_path=tmp_path)
     walks = _spy_on_walk(provider, monkeypatch)
@@ -951,7 +946,7 @@ async def test_list_resources_walk_survives_cancelled_caller_without_ttl(
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_list_resources_releases_finished_walk_without_ttl(tmp_path) -> None:
-    """Without list_cache_ttl, the provider drops its walk task once the walk finishes."""
+    """Without list_cache_ttl_seconds, the provider drops its walk task once the walk finishes."""
     (tmp_path / "a.md").write_text("ok")
     provider = FileResourceProvider(root_path=tmp_path)
 
@@ -963,7 +958,7 @@ async def test_list_resources_releases_finished_walk_without_ttl(tmp_path) -> No
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_list_resources_retries_walk_after_failure_without_ttl(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Without list_cache_ttl, a failed walk is not reused: the next call walks again and succeeds."""
+    """Without list_cache_ttl_seconds, a failed walk is not reused: the next call walks again and succeeds."""
     (tmp_path / "a.md").write_text("ok")
     provider = FileResourceProvider(root_path=tmp_path)
     real_walk = provider._list_resources_sync
@@ -1028,7 +1023,7 @@ async def test_list_resources_walks_separately_on_another_event_loop(tmp_path, m
 async def test_list_resources_returns_copy_that_cannot_mutate_cache(tmp_path) -> None:
     """Mutating the list returned from a cached call does not change later results."""
     (tmp_path / "a.md").write_text("ok")
-    provider = FileResourceProvider(root_path=tmp_path, list_cache_ttl=60.0)
+    provider = FileResourceProvider(root_path=tmp_path, list_cache_ttl_seconds=60.0)
 
     first = await provider.list_resources()
     first.clear()
@@ -1811,7 +1806,7 @@ async def test_resources_templates_list_omits_icons_below_negotiated_version(pro
 def test_shape_resource_omits_icons_when_protocol_version_is_none() -> None:
     """_shape_resource() omits icons when called with the default protocol_version=None.
 
-    Mirrors MCPToolRegistry.list_tools(protocol_version=None) unit-level
+    Mirrors ToolRegistry.list_tools(protocol_version=None) unit-level
     coverage for tools/list: exercises the gating helper directly rather
     than only through the HTTP layer.
     """
@@ -1978,12 +1973,6 @@ async def test_list_resources_and_templates_split_static_templated_and_provider(
 
         async def read_resource(self, uri: str) -> ResourceContents:
             return ResourceContents(uri=uri, text="p")
-
-        def subscribe(self, uri: str) -> bool:
-            return False
-
-        def unsubscribe(self, uri: str) -> bool:
-            return False
 
     registry.register_provider("p://", provider=_StubProvider())
 
@@ -2206,12 +2195,6 @@ class _FailingProvider(ResourceProvider):
     async def read_resource(self, uri: str) -> ResourceContents:
         raise RuntimeError(_SECRET_ERROR)
 
-    def subscribe(self, uri: str) -> bool:
-        return False
-
-    def unsubscribe(self, uri: str) -> bool:
-        return False
-
 
 def _handler_failing_router() -> MCPRouter:
     mcp = MCPRouter()
@@ -2281,12 +2264,6 @@ class _ListToolErrorProvider(ResourceProvider):
 
     async def read_resource(self, uri: str) -> ResourceContents:
         raise self.error
-
-    def subscribe(self, uri: str) -> bool:
-        return False
-
-    def unsubscribe(self, uri: str) -> bool:
-        return False
 
 
 @pytest.mark.integration
@@ -2450,12 +2427,6 @@ class _ToolErrorProvider(ResourceProvider):
 
     async def read_resource(self, uri: str) -> ResourceContents:
         raise ToolError("provider denied", details={"tenant": "acme"})
-
-    def subscribe(self, uri: str) -> bool:
-        return False
-
-    def unsubscribe(self, uri: str) -> bool:
-        return False
 
 
 @pytest.mark.unit
@@ -2727,15 +2698,9 @@ def test_register_provider_rejects_sync_list_resources() -> None:
         async def read_resource(self, uri: str) -> ResourceContents:
             return ResourceContents(uri=uri, text="")
 
-        def subscribe(self, uri: str) -> bool:
-            return False
-
-        def unsubscribe(self, uri: str) -> bool:
-            return False
-
-    with pytest.raises(TypeError, match="must be async"):
+    with pytest.raises(ValueError, match=r"\.list_resources must be async"):
         ResourceRegistry().register_provider("sync://", provider=_SyncProvider())
-    with pytest.raises(TypeError, match="must be async"):
+    with pytest.raises(ValueError, match=r"\.list_resources must be async"):
         MCPRouter().register_provider("sync://", provider=_SyncProvider())
 
 
@@ -2892,7 +2857,7 @@ async def _var_keyword_only(**id: str) -> str:
     "handler",
     [_pos_only_with_kwargs, _pos_only_default_with_kwargs, _var_positional_with_kwargs, _var_keyword_only],
 )
-def test_register_resource_positional_only_placeholder_with_kwargs_raises(handler: Callable) -> None:
+def test_register_resource_positional_only_placeholder_with_kwargs_raises(handler: FunctionType) -> None:
     """A placeholder naming a non-keyword-capable parameter raises even when the handler has **kwargs."""
     registry = ResourceRegistry()
 

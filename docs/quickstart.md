@@ -137,10 +137,27 @@ POST requests with `Accept: text/event-stream` return SSE responses. Without tha
 
 ## Deploy to AWS Lambda
 
-Wrap the app with Mangum for Lambda. Lambda needs a stateless mode, so do not pass `sessions=`:
+Wrap the app with Mangum for Lambda. Lambda needs a stateless mode, so do not pass `sessions=`. Lambda never sees a loopback client, so without an `AuthConfig` every request gets 401; see [Authentication](auth.md).
 
 ```python
+import os
+import secrets
+
+from fastapi import Request
 from mangum import Mangum
+
+from fastapi_mcp_router import AuthConfig, MCPRouter
+
+API_KEY = os.environ["MCP_API_KEY"]
+
+
+async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+    # Compare bytes: compare_digest raises TypeError on non-ASCII str.
+    return api_key is not None and secrets.compare_digest(api_key.encode(), API_KEY.encode())
+
+
+# Replaces `mcp = MCPRouter()` above.
+mcp = MCPRouter(auth=AuthConfig(validator=auth_validator))
 
 handler = Mangum(app, lifespan="off")
 ```

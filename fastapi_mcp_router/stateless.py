@@ -20,7 +20,7 @@ from typing import cast
 
 from fastapi_mcp_router.exceptions import HEADER_MISMATCH, INVALID_PARAMS, UNSUPPORTED_PROTOCOL_VERSION, MCPError
 from fastapi_mcp_router.protocol import decode_request_state
-from fastapi_mcp_router.registry import MCPToolRegistry
+from fastapi_mcp_router.registry import ToolRegistry
 from fastapi_mcp_router.session import _normalise_log_level
 
 # Longest requestState accepted or issued, checked before any decoding.
@@ -159,7 +159,7 @@ def _stateless_rejection(
     headers: Mapping[str, str],
     method: str,
     params: object,
-    registry: MCPToolRegistry,
+    registry: ToolRegistry,
     excluded_tools: Collection[str] | None = None,
     tasks_enabled: bool = False,
 ) -> _Rejection | None:
@@ -282,7 +282,7 @@ def _argument_rejection(
     headers: Mapping[str, str],
     method: str,
     params: dict,
-    registry: MCPToolRegistry,
+    registry: ToolRegistry,
     excluded_tools: Collection[str] | None,
 ) -> _Rejection | None:
     """Check the Mcp-Param-* headers and the _meta log level.
@@ -314,7 +314,7 @@ def _argument_rejection(
 def _param_header_mismatch(
     headers: Mapping[str, str],
     params: dict,
-    registry: MCPToolRegistry,
+    registry: ToolRegistry,
     excluded_tools: Collection[str] | None = None,
 ) -> str | None:
     """Compare Mcp-Param-* headers to the tool arguments they mirror.

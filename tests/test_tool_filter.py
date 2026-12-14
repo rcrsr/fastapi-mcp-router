@@ -23,7 +23,7 @@ from fastapi_mcp_router import (
     ToolFilter,
 )
 from fastapi_mcp_router.methods import handle_tools_call
-from fastapi_mcp_router.registry import MCPToolRegistry
+from fastapi_mcp_router.registry import ToolRegistry
 from tests.conftest import accept_any_credential
 
 BEARER = {"Authorization": "Bearer tok"}
@@ -56,7 +56,7 @@ class _Fixture:
     calls: list[str]
 
 
-def _register_tools(target: MCPRouter | MCPToolRegistry, calls: list[str]) -> None:
+def _register_tools(target: MCPRouter | ToolRegistry, calls: list[str]) -> None:
     """Register the visible and hidden probe tools; ``hidden`` records its region in ``calls``."""
 
     @target.tool()
@@ -298,7 +298,7 @@ async def test_handle_tools_call_rejects_excluded_tool_without_invoking_handler(
     from fastapi_mcp_router import MCPError
 
     request = Request({"type": "http", "headers": []})
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     _register_tools(registry, counter.calls)
 
     with pytest.raises(MCPError) as exc_info:

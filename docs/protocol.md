@@ -74,7 +74,7 @@ For `initialize`, the body version is applied first:
 | *(absent or empty)* | `2025-06-18` | `2025-06-18` |
 | `123` | *(any)* | *(rejected)*: `-32602` |
 
-The negotiated version is never the raw client string unless it exactly matches a supported version. Content blocks gated to `2025-11-25` (`image`, `audio`, `resource_link`) are included only when the negotiated version is `2025-11-25` or later.
+The negotiated version is never the raw client string unless it exactly matches a supported version. Content blocks (`image`, `audio`, `resource`) are sent as the tool returns them on every negotiated version; a `resource_link` block, which `2025-03-26` does not define, is sent to a `2025-03-26` client as a text block holding the link's `name: uri` (or the uri alone when `name` is empty). Icons on tool, prompt, resource, and resource-template list entries are omitted below `2025-11-25`.
 
 ### Stateless Negotiation (2026-07-28)
 
@@ -86,7 +86,7 @@ There is no `initialize` handshake and no `Mcp-Session-Id`. The version, client 
 - **Not routable:** `initialize`, `ping`, `logging/setLevel`, `resources/subscribe`, and `resources/unsubscribe`. `subscriptions/listen` replaces the subscribe methods.
 - **Origin check:** The [Origin check](auth.md#origin-validation) runs first inside the handler, before everything below, and returns 403 for a disallowed Origin. A `rate_limit_dependency` and Starlette's 405 for an unregistered method run earlier.
 - **GET and DELETE:** With a stateless `MCP-Protocol-Version` header they return HTTP 405 with `Allow: POST`, without authenticating.
-- **Legacy DELETE:** It does authenticate. Missing or invalid credentials return 401, and a session owned by a different caller returns 404. With callback sessions and no `SessionCallbacks.deleter`, DELETE returns 405 after authentication, with `Allow: GET, POST` when `SessionConfig(legacy_sse=True)`, else `Allow: POST`.
+- **Legacy DELETE:** It does authenticate. Missing or invalid credentials return 401, and a session owned by a different caller returns 404. With callback sessions and no `SessionCallbacks.deleter`, DELETE returns 405 after authentication, with `Allow: GET, POST` when `SessionConfig(legacy_sse=True)` and the caller sent a Bearer token, else `Allow: POST`.
 - **POST:** Authentication runs after the Origin check, exactly as for legacy requests.
 
 ## Pagination
@@ -251,7 +251,7 @@ Enabled only by passing `tasks=TaskConfig()`, and only on stateless versions. `s
 - **`tasks/cancel`:** Result `{resultType: "complete"}`; no-op on a finished task.
 - **Lifetime:** `ttlMs` is `3600000` (not configurable). A store treats a task as absent once `now >= expires_at`. An expired running task has its handler cancelled, and no `cancelled` notification is sent.
 - **Storage:** Task records live in a `TaskStore` (default `InMemoryTaskStore`: process memory, lost on restart) and are bound to the creating caller.
-- **Retention:** Each caller retains at most twice `TaskConfig.max_per_caller` records in total. A new task past that evicts the caller's oldest finished records first.
+- **Retention:** Each caller retains at most twice `TaskConfig.max_tasks_per_caller` records in total. A new task past that evicts the caller's oldest finished records first.
 - **Shared store:** Only task state is in the store. With a shared custom store any worker can serve `tasks/get`, `tasks/update`, and `tasks/cancel`. The worker running the handler picks up a cancellation or stored answer within about 1 s. The running handler and pending input stay in that worker.
 - **`notifications/tasks`:** A `subscriptions/listen` stream that agreed `taskIds` receives frames whose `params` equal the `tasks/get` result without `resultType`. It gets one per status change, including `input_required` and terminal states. Pushes need `SessionConfig(store=...)` and are best effort at shutdown.
 - **Push delivery:** The worker running the handler pushes the changes it writes, plus the remote cancels and answers its watcher picks up (within about 1 s). A worker that serves `tasks/update` or `tasks/cancel` also pushes its own writes to its own streams. Frame order, not `lastUpdatedAt`, is authoritative.

@@ -40,7 +40,7 @@ import pytest
         pytest.param("fastapi_mcp_router.types:ResourceLinkContent", id="ResourceLinkContent"),
         pytest.param("fastapi_mcp_router.types:Icon", id="Icon"),
         pytest.param("fastapi_mcp_router.types:ToolAnnotations", id="ToolAnnotations"),
-        pytest.param("fastapi_mcp_router.registry:MCPToolRegistry.tool", id="MCPToolRegistry.tool"),
+        pytest.param("fastapi_mcp_router.registry:ToolRegistry.tool", id="ToolRegistry.tool"),
     ],
 )
 def test_public_symbol_has_docstring(target: str) -> None:

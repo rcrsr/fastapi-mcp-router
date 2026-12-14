@@ -19,7 +19,7 @@ from fastapi import FastAPI, Request
 
 import fastapi_mcp_router
 from fastapi_mcp_router import AuthConfig, MCPRouter, SessionCallbacks, SessionConfig
-from fastapi_mcp_router.types import McpSessionData
+from fastapi_mcp_router.types import MCPSessionData
 from tests.conftest import bearer_identity
 
 # ---------------------------------------------------------------------------
@@ -36,11 +36,15 @@ def test_all_exports_present_in_dunder_all():
         "InMemorySessionStore",
         "MCPError",
         "MCPRouter",
+        "MCPRouterError",
         "OAuthConfig",
         "ServerIcon",
         "ServerInfo",
         "SessionConfig",
+        "RedisClient",
+        "RedisPipeline",
         "SessionStore",
+        "TaskLimitError",
         "TextContent",
         "ToolError",
         "ToolFilter",
@@ -57,7 +61,8 @@ def test_all_exports_present_in_dunder_all():
     ("module", "name"),
     [
         (fastapi_mcp_router, "create_mcp_router"),
-        (fastapi_mcp_router, "MCPToolRegistry"),
+        (fastapi_mcp_router, "ToolRegistry"),
+        (fastapi_mcp_router, "McpSessionData"),
         (fastapi_mcp_router, "PromptRegistry"),
         (fastapi_mcp_router, "ResourceRegistry"),
         (fastapi_mcp_router.router, "create_mcp_router"),
@@ -203,25 +208,25 @@ async def session_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
     Yields:
         httpx2.AsyncClient configured with ASGITransport and base_url http://test.
     """
-    session_store: dict[str, McpSessionData] = {}
+    session_store: dict[str, MCPSessionData] = {}
 
     async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept all Bearer token requests."""
         return bearer_token is not None
 
-    async def getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> MCPSessionData | None:
         """Return session data or None when absent.
 
         Args:
             session_id: Session identifier to look up.
 
         Returns:
-            McpSessionData if found, None otherwise.
+            MCPSessionData if found, None otherwise.
         """
         return session_store.get(session_id)
 
     async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
-        """Generate a UUID v4 session ID and store McpSessionData.
+        """Generate a UUID v4 session ID and store MCPSessionData.
 
         Args:
             oauth_client_id: UUID of the OAuth client, or None.
@@ -231,7 +236,7 @@ async def session_client_fixture() -> AsyncGenerator[httpx2.AsyncClient]:
             The new session ID string.
         """
         session_id = str(uuid4())
-        session_store[session_id] = McpSessionData(
+        session_store[session_id] = MCPSessionData(
             session_id=session_id,
             oauth_client_id=oauth_client_id,
             connection_id=connection_id,

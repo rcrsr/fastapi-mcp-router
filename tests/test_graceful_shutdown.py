@@ -15,7 +15,7 @@ import pytest
 from fastapi import FastAPI, Request
 
 from fastapi_mcp_router import AuthConfig, MCPRouter, SessionCallbacks, SessionConfig
-from fastapi_mcp_router.types import EventSubscriber, McpSessionData
+from fastapi_mcp_router.types import EventSubscriber, MCPSessionData
 from tests.conftest import SseCapture, bearer_identity
 
 # ---------------------------------------------------------------------------
@@ -34,7 +34,7 @@ def _build_app(
     Returns:
         Tuple of (FastAPI app, MCPRouter); awaiting router.shutdown() triggers graceful shutdown.
     """
-    session_store: dict[str, McpSessionData] = {}
+    session_store: dict[str, MCPSessionData] = {}
 
     async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
         """Accept all Bearer-token requests.
@@ -48,19 +48,19 @@ def _build_app(
         """
         return bearer_token is not None
 
-    async def getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> MCPSessionData | None:
         """Return session data or None when absent from store.
 
         Args:
             session_id: Session identifier to look up.
 
         Returns:
-            McpSessionData if found, None otherwise.
+            MCPSessionData if found, None otherwise.
         """
         return session_store.get(session_id)
 
     async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
-        """Generate a UUID v4 session ID and store McpSessionData.
+        """Generate a UUID v4 session ID and store MCPSessionData.
 
         Args:
             oauth_client_id: UUID of the OAuth client, or None.
@@ -70,7 +70,7 @@ def _build_app(
             The new session ID string.
         """
         session_id = str(uuid4())
-        session_store[session_id] = McpSessionData(
+        session_store[session_id] = MCPSessionData(
             session_id=session_id,
             oauth_client_id=oauth_client_id,
             connection_id=connection_id,

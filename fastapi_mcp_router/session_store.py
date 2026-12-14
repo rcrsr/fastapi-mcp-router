@@ -126,6 +126,12 @@ class SessionStore(ABC):
           by the next wait or dequeue, and is never lost unless the call is cancelled after it has
           taken messages off the queue; a timeout of zero or less checks once without
           blocking.
+        - ``check_declared_limits_are_none_or_positive``: the ttl_seconds and max_sessions attributes
+          are each None (unknown or unlimited) or a positive int, and never a bool.
+
+    Attributes:
+        ttl_seconds: Seconds of inactivity before a session expires, or None when unknown.
+        max_sessions: Maximum number of live sessions, or None when unknown or unlimited.
 
     Example::
 
@@ -137,6 +143,9 @@ class SessionStore(ABC):
                 # read-only lookup: returns the session without counting as activity
                 ...
     """
+
+    ttl_seconds: int | None = None
+    max_sessions: int | None = None
 
     @abstractmethod
     async def create(
@@ -359,10 +368,10 @@ def _session_refresh_seconds(store: SessionStore, ceiling: float) -> float:
     Returns:
         Seconds between session refreshes.
     """
-    store_ttl = getattr(store, "ttl_seconds", None)
-    if isinstance(store_ttl, int | float) and store_ttl > 0:
-        return min(ceiling, store_ttl / 2)
-    return ceiling
+    ttl = store.ttl_seconds
+    if isinstance(ttl, bool) or not isinstance(ttl, int | float) or ttl <= 0:
+        return ceiling
+    return min(ceiling, ttl / 2)
 
 
 # Shortest gap between sweeps of a full in-memory store, so a flood of creates cannot rescan it each time.
@@ -372,6 +381,7 @@ _FULL_STORE_SWEEP_SECONDS = 1.0
 # Most compact-JSON UTF-8 bytes clientInfo and capabilities may add up to at session creation.
 _MAX_CLIENT_PARAMS_BYTES = 16_384
 _DEFAULT_MAX_SESSIONS = 10_000
+_DEFAULT_SESSION_TTL_SECONDS = 3600
 
 
 def _check_client_params_size(client_info: object, capabilities: object) -> None:
@@ -567,9 +577,21 @@ class InMemorySessionStore(SessionStore):
         assert found is not None
     """
 
+    def _ttl(self) -> int:
+        """Return the public ``ttl_seconds`` attribute as a validated positive int.
+
+        Raises:
+            ValueError: If ``ttl_seconds`` was reassigned to something other than a positive int.
+        """
+        value: int | None = self.ttl_seconds
+        _validate_positive_limit("InMemorySessionStore", "ttl_seconds", value, allow_none=False)
+        assert value is not None
+        return value
+
     def __init__(
         self,
-        ttl_seconds: int = 3600,
+        *,
+        ttl_seconds: int = _DEFAULT_SESSION_TTL_SECONDS,
         max_sessions: int | None = _DEFAULT_MAX_SESSIONS,
         max_sessions_per_caller: int | _Unset | None = _UNSET,
     ) -> None:
@@ -631,7 +653,7 @@ class InMemorySessionStore(SessionStore):
         )
         async with self._lock:
             full = self.max_sessions is not None and len(self._sessions) >= self.max_sessions
-            interval = min(_FULL_STORE_SWEEP_SECONDS, self.ttl_seconds) if full else self.ttl_seconds
+            interval = min(_FULL_STORE_SWEEP_SECONDS, self._ttl()) if full else self._ttl()
             if now - self._last_sweep >= timedelta(seconds=interval):
                 self._sweep_expired(now)
             if self.max_sessions is not None and len(self._sessions) >= self.max_sessions:
@@ -647,7 +669,7 @@ class InMemorySessionStore(SessionStore):
         Args:
             now: Current time used to judge expiry and stamp the sweep.
         """
-        ttl = timedelta(seconds=self.ttl_seconds)
+        ttl = timedelta(seconds=self._ttl())
         expired = [sid for sid, s in self._sessions.items() if now - s.last_activity > ttl]
         for sid in expired:
             del self._sessions[sid]
@@ -671,7 +693,7 @@ class InMemorySessionStore(SessionStore):
             if session is None:
                 return None
             now = datetime.now(UTC)
-            if now - session.last_activity > timedelta(seconds=self.ttl_seconds):
+            if now - session.last_activity > timedelta(seconds=self._ttl()):
                 del self._sessions[session_id]
                 self._unbind(session_id)
                 logger.debug("Session expired and removed: %s", log_tag(session_id))
@@ -692,7 +714,7 @@ class InMemorySessionStore(SessionStore):
             session = self._sessions.get(session_id)
             if session is None:
                 return None
-            if datetime.now(UTC) - session.last_activity > timedelta(seconds=self.ttl_seconds):
+            if datetime.now(UTC) - session.last_activity > timedelta(seconds=self._ttl()):
                 del self._sessions[session_id]
                 self._unbind(session_id)
                 logger.debug("Session expired and removed: %s", log_tag(session_id))
@@ -736,7 +758,7 @@ class InMemorySessionStore(SessionStore):
         session = self._sessions.get(session_id)
         if session is None:
             return None
-        if datetime.now(UTC) - session.last_activity > timedelta(seconds=self.ttl_seconds):
+        if datetime.now(UTC) - session.last_activity > timedelta(seconds=self._ttl()):
             del self._sessions[session_id]
             self._unbind(session_id)
             return None
@@ -798,7 +820,7 @@ class InMemorySessionStore(SessionStore):
         Returns:
             Number of matching live sessions.
         """
-        ttl = timedelta(seconds=self.ttl_seconds)
+        ttl = timedelta(seconds=self._ttl())
         others = (
             other
             for sid in self._bound_by_owner.get(session.owner, ())
@@ -881,11 +903,8 @@ class InMemorySessionStore(SessionStore):
         """
         async with self._lock:
             now = datetime.now(UTC)
-            return [
-                session_id
-                for session_id, session in self._sessions.items()
-                if now - session.last_activity <= timedelta(seconds=self.ttl_seconds)
-            ]
+            ttl = timedelta(seconds=self._ttl())
+            return [session_id for session_id, session in self._sessions.items() if now - session.last_activity <= ttl]
 
     async def find_subscribers(self, uri: str) -> list[str]:
         """Return the ids of live sessions subscribed to the given resource URI.
@@ -898,8 +917,9 @@ class InMemorySessionStore(SessionStore):
         """
         async with self._lock:
             now = datetime.now(UTC)
+            ttl = timedelta(seconds=self._ttl())
             return [
                 session_id
                 for session_id, session in self._sessions.items()
-                if now - session.last_activity <= timedelta(seconds=self.ttl_seconds) and uri in session.subscriptions
+                if now - session.last_activity <= ttl and uri in session.subscriptions
             ]

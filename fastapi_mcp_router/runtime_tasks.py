@@ -385,7 +385,7 @@ class _TasksRuntime(_RuntimeBase):
         self._task_supervisor = (
             _TaskSupervisor(
                 tasks.store if tasks.store is not None else InMemoryTaskStore(),
-                max_per_caller=tasks.max_per_caller,
+                max_tasks_per_caller=tasks.max_tasks_per_caller,
                 shutdown_event=self.shutdown_event,
                 on_change=self._on_task_change,
             )

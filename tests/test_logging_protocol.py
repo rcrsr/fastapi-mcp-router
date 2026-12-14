@@ -24,6 +24,7 @@ from fastapi_mcp_router import (
     SessionStore,
 )
 from fastapi_mcp_router.session import MCPLoggingHandler
+from fastapi_mcp_router.session_store import _DEFAULT_MAX_SESSIONS
 from fastapi_mcp_router.telemetry import log_tag
 from tests.conftest import accept_test_key, mount_mcp
 
@@ -369,10 +370,9 @@ async def _discard(_message: object) -> None:
 
 @pytest.mark.unit
 def test_handler_bounds_levels_at_default_without_store_cap() -> None:
-    """A store without max_sessions, or with None, bounds levels at 10,000."""
+    """A store whose max_sessions is None, bounds levels at 10,000."""
     store = InMemorySessionStore(max_sessions=None)
-    bare_store = MagicMock(spec=SessionStore)
-    assert not hasattr(bare_store, "max_sessions")
+    bare_store = MagicMock(spec=SessionStore, max_sessions=None)
     bare = MCPLoggingHandler(bare_store)
 
     for handler in (MCPLoggingHandler(store), bare):
@@ -390,3 +390,16 @@ def test_forget_unknown_session_is_noop() -> None:
     handler.forget("missing")
 
     assert handler._levels == {}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("max_sessions", [0, -1, True, None])
+def test_logging_handler_falls_back_to_default_cap_for_invalid_or_missing_store_cap(
+    max_sessions: int | None,
+) -> None:
+    store = InMemorySessionStore()
+    store.max_sessions = max_sessions
+
+    handler = MCPLoggingHandler(store)
+
+    assert handler._max_levels == _DEFAULT_MAX_SESSIONS

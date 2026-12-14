@@ -8,7 +8,7 @@ import warnings
 
 import pytest
 
-from fastapi_mcp_router.registry import MCPToolRegistry
+from fastapi_mcp_router.registry import ToolRegistry
 from fastapi_mcp_router.resources import ResourceRegistry
 
 # ---------------------------------------------------------------------------
@@ -23,7 +23,7 @@ def test_register_async_tool_handler_emits_no_deprecation_warnings():
     Verifies that inspect.iscoroutinefunction does not emit DeprecationWarnings
     when detecting an async coroutine function during tool registration.
     """
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     with warnings.catch_warnings(record=True) as captured:
         warnings.simplefilter("always")
@@ -53,7 +53,7 @@ def test_register_sync_tool_handler_emits_no_deprecation_warnings():
     The test confirms inspect.iscoroutinefunction itself emits no deprecation
     warnings when evaluating a non-async function.
     """
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     with warnings.catch_warnings(record=True) as captured:
         warnings.simplefilter("always")

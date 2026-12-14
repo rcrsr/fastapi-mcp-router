@@ -856,6 +856,8 @@ class _MethodsRuntime(_TasksRuntime):
             )
         ref = call.params.get("ref", {}) if call.params else {}
         argument = call.params.get("argument", {}) if call.params else {}
+        if not isinstance(ref, dict) or not isinstance(argument, dict):
+            raise MCPError(code=INVALID_PARAMS, message="completion/complete ref and argument must be objects")
         try:
             completion_result = await self.completion_handler(ref, argument)
         except ToolError as e:

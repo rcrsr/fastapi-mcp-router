@@ -4,10 +4,28 @@ Read this page when you move from one local process to production. It covers AWS
 
 ## AWS Lambda
 
-Wrap the app with Mangum:
+Wrap the app with Mangum. Lambda never sees a loopback client, so without an `AuthConfig` every request gets 401; see [Authentication](auth.md).
 
 ```python
+import os
+import secrets
+
+from fastapi import FastAPI, Request
 from mangum import Mangum
+
+from fastapi_mcp_router import AuthConfig, MCPRouter
+
+API_KEY = os.environ["MCP_API_KEY"]
+
+
+async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+    # Compare bytes: compare_digest raises TypeError on non-ASCII str.
+    return api_key is not None and secrets.compare_digest(api_key.encode(), API_KEY.encode())
+
+
+app = FastAPI()
+mcp = MCPRouter(auth=AuthConfig(validator=auth_validator))
+app.include_router(mcp, prefix="/mcp")
 
 handler = Mangum(app, lifespan="off")
 ```
@@ -21,12 +39,14 @@ import os
 
 import redis.asyncio as aioredis
 
-from fastapi_mcp_router import MCPRouter, RedisTaskStore, StatelessConfig, TaskConfig
+from fastapi_mcp_router import AuthConfig, MCPRouter, RedisTaskStore, StatelessConfig, TaskConfig
 
 client = aioredis.Redis.from_url(os.environ["REDIS_URL"])  # e.g. rediss://user:password@my-redis:6379
 
-router = MCPRouter(
-    tasks=TaskConfig(store=RedisTaskStore(client)),
+# Replaces the `mcp = MCPRouter(...)` line in the block above.
+mcp = MCPRouter(
+    auth=AuthConfig(validator=auth_validator),  # the validator from the block above
+    tasks=TaskConfig(store=RedisTaskStore(redis_client=client)),
     # Every container must read the same secret.
     stateless=StatelessConfig(request_state_secret=os.environ["MCP_REQUEST_STATE_SECRET"]),
 )
@@ -45,7 +65,7 @@ Each feature below keeps some state in one process by default. Configure it befo
 | Multi round-trip input | Random signing secret per router | Set the same `StatelessConfig.request_state_secret` on every worker | [Asking the client for input](tool-context.md#asking-the-client-for-input-2026-07-28) |
 | Legacy sessions | `InMemorySessionStore` is per process | Use `RedisSessionStore` or a custom `SessionStore` | [Session Stores](sessions.md#session-stores) |
 | Legacy sampling and elicitation | The client's reply must reach the worker that asked | Use sticky routing per session | [Per-request streams](sessions.md#per-request-streams-and-delivery-notes) |
-| Tasks | `InMemoryTaskStore` is per process | Pass a shared `TaskConfig(store=RedisTaskStore(client))`, or use sticky routing for `tasks/*` | [Task stores](tasks.md#task-stores) |
+| Tasks | `InMemoryTaskStore` is per process | Pass a shared `TaskConfig(store=RedisTaskStore(redis_client=client))`, or use sticky routing for `tasks/*` | [Task stores](tasks.md#task-stores) |
 | `subscriptions/listen` | The stream cap counts per worker | Use a shared `SessionStore` so `notify_*` on one worker reaches streams on another | [Listening for notifications](sessions.md#listening-for-notifications-2026-07-28) |
 
 ## Browser Clients
@@ -100,7 +120,7 @@ Example: with `key_prefix="billing:mcp:"` on a Redis shared with other apps, thi
 ACL SETUSER billing-mcp on >change-me ~billing:mcp:* +get +set +expire +pexpire +del +exists +lrange +llen +lpush +lpop +lrem +rpush +zadd +zcard +zcount +zrangebyscore +zrevrange +zrem +zremrangebyscore +hget +hmget +hset +hgetall +multi +exec +eval
 ```
 
-`RedisTaskStore` stores JSON: `NaN` and infinity in a task `result` or `error` raise `ValueError` from `update`, unlike `InMemoryTaskStore`. With `max_per_caller=None` nothing bounds retention except the TTL, and each `create` purges all of the owner's expired records in one uncapped script run, so its cost grows with the number of expired records the owner still holds. The purge is not capped because the cap accounting relies on it being complete.
+`RedisTaskStore` stores JSON: `NaN` and infinity in a task `result` or `error` raise `ValueError` from `update`, unlike `InMemoryTaskStore`. With `max_tasks_per_caller=None` nothing bounds retention except the TTL, and each `create` purges all of the owner's expired records in one uncapped script run, so its cost grows with the number of expired records the owner still holds. The purge is not capped because the cap accounting relies on it being complete.
 
 ## Graceful Shutdown
 

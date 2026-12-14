@@ -11,7 +11,7 @@ import json
 import time
 from collections.abc import AsyncGenerator, Callable, MutableMapping
 from contextlib import asynccontextmanager
-from types import SimpleNamespace
+from datetime import UTC, datetime, timedelta
 from typing import cast
 
 import httpx2
@@ -1182,10 +1182,7 @@ async def test_expired_task_id_is_omitted_from_the_ack(monkeypatch: pytest.Monke
     mcp, app, _ = _build(tasks=True, gates=gates)
 
     offset = {"s": 0.0}
-    fake_time = SimpleNamespace(
-        monotonic=lambda: time.monotonic() + offset["s"], time=lambda: time.time() + offset["s"]
-    )
-    monkeypatch.setattr("fastapi_mcp_router.tasks.time", fake_time)
+    monkeypatch.setattr(tasks_module, "_utc_now", lambda: datetime.now(UTC) + timedelta(seconds=offset["s"]))
 
     async with asgi_client(app, headers=AUTH) as client:
         expired_id = await _create_task(client, "work", {"name": "a"})
@@ -1364,7 +1361,7 @@ async def test_expired_task_cancels_its_runner_without_a_notification(monkeypatc
         return "done"
 
     offset = {"s": 0.0}
-    monkeypatch.setattr(tasks_module, "time", SimpleNamespace(time=lambda: time.time() + offset["s"]))
+    monkeypatch.setattr(tasks_module, "_utc_now", lambda: datetime.now(UTC) + timedelta(seconds=offset["s"]))
 
     async with asgi_client(app, headers=AUTH) as client:
         task_id = await _create_task(client, "linger")

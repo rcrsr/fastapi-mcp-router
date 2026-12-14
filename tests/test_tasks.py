@@ -5,11 +5,11 @@ import contextlib
 import gc
 import json
 import logging
+import re
 import threading
-import time
 from collections.abc import Callable
 from dataclasses import replace
-from types import SimpleNamespace
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
 
 import fakeredis
@@ -27,6 +27,7 @@ from fastapi_mcp_router import (
     RedisTaskStore,
     TaskConfig,
     TaskExistsError,
+    TaskLimitError,
     TaskRecord,
     ToolContext,
     ToolError,
@@ -38,6 +39,7 @@ from fastapi_mcp_router.telemetry import log_tag
 from fastapi_mcp_router.types import _format_owner
 from tests.conftest import asgi_client, mount_mcp
 
+_WIRE_TIMESTAMP = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z"
 _BASE_KEYS = {"resultType", "taskId", "status", "createdAt", "lastUpdatedAt", "ttlMs"}
 _REQUEST: dict[str, object] = {"method": "roots/list", "params": {}}
 _FORM_REQUEST: dict[str, object] = {
@@ -45,7 +47,7 @@ _FORM_REQUEST: dict[str, object] = {
     "params": {"message": "m", "requestedSchema": {"type": "object"}},
 }
 _SAMPLING_REQUEST: dict[str, object] = {"method": "sampling/createMessage", "params": {"messages": []}}
-_Event = tuple[str, str, dict[str, object], object, object]
+_Event = tuple[str, datetime, dict[str, object], object, object]
 
 
 def _roots(name: str) -> dict[str, object]:
@@ -53,7 +55,7 @@ def _roots(name: str) -> dict[str, object]:
 
 
 def _new_supervisor(
-    *, max_per_caller: int | None = None, store: InMemoryTaskStore | None = None
+    *, max_tasks_per_caller: int | None = None, store: InMemoryTaskStore | None = None
 ) -> tuple[_TaskSupervisor, list[_Event]]:
     events: list[_Event] = []
 
@@ -62,7 +64,7 @@ def _new_supervisor(
 
     supervisor = _TaskSupervisor(
         store if store is not None else InMemoryTaskStore(),
-        max_per_caller=max_per_caller,
+        max_tasks_per_caller=max_tasks_per_caller,
         shutdown_event=None,
         on_change=record_event,
     )
@@ -106,7 +108,8 @@ async def test_create_task_result_has_exact_keys_and_integer_ttl(supervisor):
     assert result["resultType"] == "task"
     assert result["status"] == "working"
     assert isinstance(result["ttlMs"], int)
-    assert str(result["createdAt"]).endswith("Z")
+    assert re.fullmatch(_WIRE_TIMESTAMP, str(result["createdAt"]))
+    assert re.fullmatch(_WIRE_TIMESTAMP, str(result["lastUpdatedAt"]))
     runner.cancel()
 
 
@@ -373,7 +376,7 @@ async def test_expired_task_is_unknown_and_its_runner_is_cancelled_without_a_not
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
     supervisor, events = _new_supervisor()
     record, runner = await _start(supervisor)
-    monkeypatch.setattr(tasks_module, "time", SimpleNamespace(time=lambda: record.expires_at))
+    monkeypatch.setattr(tasks_module, "_utc_now", lambda: record.expires_at)
 
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(runner, timeout=2)
@@ -387,7 +390,7 @@ async def test_expired_task_is_unknown_and_its_runner_is_cancelled_without_a_not
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_start_rejects_past_the_per_caller_cap_and_frees_slots_when_terminal():
-    supervisor, _ = _new_supervisor(max_per_caller=2)
+    supervisor, _ = _new_supervisor(max_tasks_per_caller=2)
     first, _ = await _start(supervisor)
     await _start(supervisor)
 
@@ -404,7 +407,7 @@ async def test_start_rejects_past_the_per_caller_cap_and_frees_slots_when_termin
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_start_rejects_when_active_tasks_hit_the_cap_even_with_finished_records():
-    supervisor, _ = _new_supervisor(max_per_caller=1)
+    supervisor, _ = _new_supervisor(max_tasks_per_caller=1)
     done, _ = await _start(supervisor)
     await supervisor.finish(done.task_id, "completed", result={})
     await _start(supervisor)
@@ -609,7 +612,9 @@ async def test_on_change_fires_per_non_terminal_task_on_cancel_all_and_cancel_al
 @pytest.mark.asyncio
 async def test_on_change_sees_the_last_updated_at_the_record_holds_at_call_time(monkeypatch):
     counter = iter(range(1, 100))
-    monkeypatch.setattr(tasks_module, "_now_iso", lambda: f"stamp-{next(counter)}")
+    monkeypatch.setattr(
+        tasks_module, "_utc_now", lambda: datetime(2026, 1, 1, tzinfo=UTC) + timedelta(seconds=next(counter))
+    )
     supervisor, events = _new_supervisor()
     record, runner = await _start(supervisor)
 
@@ -621,7 +626,7 @@ async def test_on_change_sees_the_last_updated_at_the_record_holds_at_call_time(
 
     stamps = [e[1] for e in events]
     assert len({record.last_updated_at, *stamps}) == 4
-    assert stamps == sorted(stamps, key=lambda stamp: int(stamp.removeprefix("stamp-")))
+    assert stamps == sorted(stamps)
     assert stamps[-1] == (await supervisor.get(record.task_id, "a")).last_updated_at
     runner.cancel()
 
@@ -809,11 +814,9 @@ class _RecordingTaskStore(InMemoryTaskStore):
         self.updates: list[TaskRecord] = []
         self.terminal_writers: list[asyncio.Task[Any] | None] = []
 
-    async def create(self, record: TaskRecord, max_active: int | None) -> bool:
-        stored = await super().create(record, max_active)
-        if stored:
-            self.created.append(record)
-        return stored
+    async def create(self, record: TaskRecord, max_active: int | None) -> None:
+        await super().create(record, max_active)
+        self.created.append(record)
 
     async def update(self, record: TaskRecord) -> TaskRecord | None:
         stored = await super().update(record)
@@ -1427,9 +1430,9 @@ async def test_handler_that_swallows_the_input_signal_before_start_task_still_re
 
 @pytest.mark.unit
 @pytest.mark.parametrize("value", [0, -1, True, "5", 1.5])
-def test_invalid_max_per_caller_is_rejected_at_config_construction(value: object) -> None:
-    with pytest.raises(ValueError, match=r"TaskConfig\.max_per_caller"):
-        TaskConfig(max_per_caller=value)  # ty: ignore[invalid-argument-type]
+def test_invalid_max_tasks_per_caller_is_rejected_at_config_construction(value: object) -> None:
+    with pytest.raises(ValueError, match=r"TaskConfig\.max_tasks_per_caller"):
+        TaskConfig(max_tasks_per_caller=value)  # ty: ignore[invalid-argument-type]
 
 
 @pytest.mark.integration
@@ -1485,7 +1488,7 @@ async def test_store_errors_on_terminal_writes_leave_no_unretrieved_runner_excep
 @pytest.mark.asyncio
 async def test_start_task_over_the_cap_fails_the_call_with_the_cap_error():
     gate = asyncio.Event()
-    async with asgi_client(mount_mcp(_escalating_router(gate, tasks=TaskConfig(max_per_caller=1)))) as client:
+    async with asgi_client(mount_mcp(_escalating_router(gate, tasks=TaskConfig(max_tasks_per_caller=1)))) as client:
         first = await _call(client, "work")
         second = await _call(client, "work")
         gate.set()
@@ -1584,8 +1587,8 @@ class _RewritingTaskStore(InMemoryTaskStore):
 class _FullTaskStore(InMemoryTaskStore):
     """Refuses every create, as a store whose cap is already reached."""
 
-    async def create(self, record: TaskRecord, max_active: int | None) -> bool:
-        return False
+    async def create(self, record: TaskRecord, max_active: int | None) -> None:
+        raise TaskLimitError("cap")
 
 
 def _ask_one_router(*, tasks: TaskConfig | None) -> MCPRouter:
@@ -1636,14 +1639,18 @@ async def test_active_task_cap_is_counted_by_the_shared_store_not_by_the_router(
     gate = asyncio.Event()
     shared = InMemoryTaskStore()
     async with (
-        asgi_client(mount_mcp(_escalating_router(gate, tasks=TaskConfig(store=shared, max_per_caller=1)))) as first,
-        asgi_client(mount_mcp(_escalating_router(gate, tasks=TaskConfig(store=shared, max_per_caller=1)))) as second,
+        asgi_client(
+            mount_mcp(_escalating_router(gate, tasks=TaskConfig(store=shared, max_tasks_per_caller=1)))
+        ) as first,
+        asgi_client(
+            mount_mcp(_escalating_router(gate, tasks=TaskConfig(store=shared, max_tasks_per_caller=1)))
+        ) as second,
     ):
         started = await _call(first, "work")
         refused = await _call(second, "work")
         gate.set()
     async with asgi_client(
-        mount_mcp(_escalating_router(gate, tasks=TaskConfig(store=_FullTaskStore(), max_per_caller=None)))
+        mount_mcp(_escalating_router(gate, tasks=TaskConfig(store=_FullTaskStore(), max_tasks_per_caller=None)))
     ) as client:
         store_refused = await _call(client, "work")
 
@@ -1831,13 +1838,12 @@ class _SuspendingCreateTaskStore(InMemoryTaskStore):
         self.update_release = asyncio.Event()
         self.updates: list[TaskRecord] = []
 
-    async def create(self, record: TaskRecord, max_active: int | None) -> bool:
+    async def create(self, record: TaskRecord, max_active: int | None) -> None:
         self.created_id = record.task_id
         if self.store_first:
             await super().create(record, max_active)
         self.suspended.set()
         await self.release.wait()
-        return True
 
     async def update(self, record: TaskRecord) -> TaskRecord | None:
         if self.suspend_terminal_update and record.is_terminal:
@@ -1862,7 +1868,7 @@ class _RaisingCreateTaskStore(InMemoryTaskStore):
         self.failing_terminal_update = failing_terminal_update
         self.created_id: str | None = None
 
-    async def create(self, record: TaskRecord, max_active: int | None) -> bool:
+    async def create(self, record: TaskRecord, max_active: int | None) -> None:
         self.created_id = record.task_id
         if self.foreign:
             await super().create(replace(record, owner="foreign"), None)
@@ -1934,7 +1940,7 @@ async def test_cancelled_create_that_never_stored_is_tolerated_silently(caplog: 
 @pytest.mark.asyncio
 async def test_cancelled_create_frees_the_owner_slot():
     store = _SuspendingCreateTaskStore(store_first=True)
-    supervisor = _supervisor_over(store, max_per_caller=1)
+    supervisor = _supervisor_over(store, max_tasks_per_caller=1)
     runner = _idle_runner()
     start = asyncio.ensure_future(supervisor.start("a", runner))
     await asyncio.wait_for(store.suspended.wait(), timeout=2)
@@ -1986,6 +1992,47 @@ async def test_failed_cleanup_is_logged_without_task_id_and_original_error_raise
     assert store.created_id is not None
     assert store.created_id not in caplog.text
     runner.cancel()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_store_task_limit_error_yields_too_many_active_tasks_without_cleanup():
+    class _RecordingStore(_RaisingCreateTaskStore):
+        def __init__(self, exc: BaseException) -> None:
+            super().__init__(exc, store_first=True)
+            self.updates: list[TaskRecord] = []
+
+        async def update(self, record: TaskRecord) -> TaskRecord | None:
+            self.updates.append(record)
+            return await super().update(record)
+
+    store = _RecordingStore(TaskLimitError("cap"))
+    supervisor = _supervisor_over(store)
+    runner = _idle_runner()
+
+    with pytest.raises(MCPError, match="Too many active tasks") as excinfo:
+        await supervisor.start("a", runner)
+
+    assert excinfo.value.code == -32000
+    assert isinstance(excinfo.value.__cause__, TaskLimitError)
+    assert store.updates == []
+    assert store.created_id is not None
+    stored = await store.get(store.created_id)
+    assert stored is not None
+    assert stored.status == "working"
+    runner.cancel()
+
+
+@pytest.mark.unit
+def test_task_config_rejects_the_removed_max_per_caller_keyword():
+    with pytest.raises(TypeError):
+        TaskConfig(max_per_caller=1)  # type: ignore[call-arg]  # ty: ignore[unknown-argument]
+
+
+@pytest.mark.unit
+def test_redis_task_store_rejects_positional_client():
+    with pytest.raises(TypeError):
+        RedisTaskStore(fakeredis.FakeAsyncRedis())  # type: ignore[misc]
 
 
 @pytest.mark.unit
@@ -2080,7 +2127,7 @@ async def test_caller_cancellation_during_router_task_create_cancels_the_record(
 @pytest.mark.asyncio
 async def test_start_cancels_the_orphan_record_on_a_non_duplicate_value_error():
     class _FailingStore(InMemoryTaskStore):
-        async def create(self, record: TaskRecord, max_active: int | None) -> bool:
+        async def create(self, record: TaskRecord, max_active: int | None) -> None:
             await super().create(record, max_active)
             raise ValueError("backend rejected the write")
 
@@ -2100,12 +2147,96 @@ async def test_start_cancels_the_orphan_record_on_a_non_duplicate_value_error():
     runner.cancel()
 
 
+_NAIVE = datetime(2026, 1, 1)
+
+
+def _aware_record(task_id: str = "t1") -> TaskRecord:
+    stamp = datetime.now(UTC)
+    return TaskRecord(
+        task_id=task_id,
+        owner="a",
+        created_at=stamp,
+        last_updated_at=stamp,
+        expires_at=stamp + timedelta(seconds=60),
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["created_at", "last_updated_at", "expires_at"])
+async def test_in_memory_store_create_rejects_naive_timestamp(field: str):
+    store = InMemoryTaskStore()
+    record = replace(_aware_record(), **{field: _NAIVE})
+
+    with pytest.raises(ValueError, match=rf"TaskRecord\.{field} must be timezone-aware"):
+        await store.create(record, None)
+
+    assert store._records == {}
+    assert await store.get("t1") is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_in_memory_store_update_rejects_naive_last_updated_at():
+    store = InMemoryTaskStore()
+    await store.create(_aware_record(), None)
+    stored = await store.get("t1")
+    assert stored is not None
+
+    with pytest.raises(ValueError, match=r"TaskRecord\.last_updated_at must be timezone-aware"):
+        await store.update(replace(stored, status="completed", last_updated_at=_NAIVE))
+
+    unchanged = await store.get("t1")
+    assert unchanged is not None
+    assert unchanged.status == "working"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("returned", [True, False])
+async def test_start_cancels_the_orphan_record_and_raises_type_error_when_create_returns_a_value(returned: bool):
+    class _ReturningStore(InMemoryTaskStore):
+        async def create(self, record: TaskRecord, max_active: int | None) -> None:
+            if returned:
+                await super().create(record, max_active)
+            wrong: object = returned
+            return cast("None", wrong)
+
+    store = _ReturningStore()
+    supervisor, _ = _new_supervisor(store=store)
+
+    async def run() -> dict[str, object]:
+        await asyncio.sleep(60)
+        return {}
+
+    runner = asyncio.ensure_future(run())
+    with pytest.raises(TypeError, match=r"must return None") as excinfo:
+        await supervisor.start("a", runner)
+
+    message = str(excinfo.value)
+    assert "TaskLimitError" in message
+    assert "_ReturningStore" in message
+    assert str(returned) in message
+    assert supervisor._runtimes == {}
+    if returned:
+        assert next(iter(store._records.values())).status == "cancelled"
+    else:
+        assert store._records == {}
+    runner.cancel()
+
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_in_memory_store_prunes_empty_owner_buckets_and_rejects_duplicate_ids():
     store = InMemoryTaskStore()
+    stamp = datetime.now(UTC)
     record = TaskRecord(
-        task_id="t1", owner="a", created_at="x", last_updated_at="x", expires_at=time.time() + 60, status="completed"
+        task_id="t1",
+        owner="a",
+        created_at=stamp,
+        last_updated_at=stamp,
+        expires_at=stamp + timedelta(seconds=60),
+        status="completed",
     )
     await store.create(record, 1)
 
@@ -2407,7 +2538,7 @@ class _EvalDeniedRedis(fakeredis.FakeAsyncRedis):
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_tasks_call_with_failing_redis_store_hides_the_backend_host():
-    store = RedisTaskStore(_EvalDeniedRedis())
+    store = RedisTaskStore(redis_client=_EvalDeniedRedis())
     async with asgi_client(mount_mcp(_ask_one_router(tasks=TaskConfig(store=store)))) as client:
         response = await _call(client, "ask_one", caps=_FULL_CAPS)
 
@@ -2433,7 +2564,7 @@ def per_router_store_fixture(request: pytest.FixtureRequest, redis_server: faker
     if request.param == "memory":
         shared = InMemoryTaskStore()
         return lambda: shared
-    return lambda: RedisTaskStore(fakeredis.FakeAsyncRedis(server=redis_server))
+    return lambda: RedisTaskStore(redis_client=fakeredis.FakeAsyncRedis(server=redis_server))
 
 
 @pytest.mark.integration
@@ -2832,3 +2963,9 @@ async def test_initialize_omits_the_tasks_key_when_tasks_config_is_set() -> None
         )
 
     assert response.json()["result"]["capabilities"]["extensions"] == {_OTHER_EXTENSION: {}}
+
+
+@pytest.mark.unit
+def test_format_timestamp_rejects_naive_datetime() -> None:
+    with pytest.raises(ValueError, match="timezone-aware"):
+        tasks_module._format_timestamp(datetime(2026, 1, 1))

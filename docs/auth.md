@@ -19,7 +19,8 @@ VALID_KEY = "sk-production-key"
 
 async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> Any:
     if api_key:
-        if not secrets.compare_digest(api_key, VALID_KEY):
+        # Compare bytes: compare_digest raises TypeError on non-ASCII str.
+        if not secrets.compare_digest(api_key.encode(), VALID_KEY.encode()):
             return False
         return True
     if bearer_token:

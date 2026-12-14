@@ -32,9 +32,10 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from typing import TypedDict
 
-from fastapi_mcp_router.exceptions import SERVER_ERROR, TaskExistsError
+from fastapi_mcp_router.exceptions import SERVER_ERROR, TaskExistsError, TaskLimitError
 from fastapi_mcp_router.session_store import _QUEUE_MAX, Session, SessionStore, SubscriptionResult
 from fastapi_mcp_router.stateless import (
     _ALL_PROTOCOL_VERSIONS,
@@ -44,13 +45,13 @@ from fastapi_mcp_router.stateless import (
     _META_PROTOCOL_VERSION,
     _STATELESS_PROTOCOL_VERSIONS,
 )
-from fastapi_mcp_router.tasks import TaskRecord, TaskStatus, TaskStore
+from fastapi_mcp_router.tasks import TaskRecord, TaskStatus, TaskStore, _utc_now
 from fastapi_mcp_router.telemetry import log_tag
 
 logger = logging.getLogger(__name__)
 
-_TS = "2026-01-01T00:00:00.000Z"
-_LATER_TS = "2026-01-01T00:00:05.000Z"
+_TS = datetime(2026, 1, 1, 0, 0, 0, 123000, tzinfo=UTC)
+_LATER_TS = datetime(2026, 1, 1, 0, 0, 5, 456000, tzinfo=UTC)
 _LIVE_SECONDS = 3600.0
 _SHORT_LIFE_SECONDS = 0.2
 _EXPIRY_SLACK_SECONDS = 0.4
@@ -91,12 +92,13 @@ def _record(
     status: TaskStatus = "working",
     expires_in: float = _LIVE_SECONDS,
 ) -> TaskRecord:
+    expires_at = _utc_now() + timedelta(seconds=expires_in)
     return TaskRecord(
         task_id=task_id,
         owner=owner,
         created_at=_TS,
         last_updated_at=_TS,
-        expires_at=time.time() + expires_in,
+        expires_at=expires_at,
         status=status,
     )
 
@@ -128,7 +130,7 @@ async def check_create_round_trips_every_field(harness: TaskStoreHarness) -> Non
         revision=7,
     )
     stored = await store.create(record, None)
-    _require(stored is True, "create stores a new record", stored)
+    _require(stored is None, "create returns None when it stores a new record", stored)
     got = await store.get(record.task_id)
     expected = replace(record, revision=0)
     _require(
@@ -150,7 +152,7 @@ async def check_live_duplicate_id_raises(harness: TaskStoreHarness) -> None:
     store = await harness.make_store()
     original = _record(_fresh("task"), _fresh("owner"))
     first = await store.create(original, None)
-    _require(first is True, "create of a new record stores it and returns True", first)
+    _require(first is None, "create of a new record stores it and returns None", first)
     try:
         outcome = await store.create(replace(original, status="failed"), None)
     except TaskExistsError:
@@ -175,20 +177,30 @@ async def check_cap_counts_only_non_terminal_per_owner(harness: TaskStoreHarness
     alice, bob = _fresh("alice"), _fresh("bob")
     ids = [_fresh("a") for _ in range(6)]
     for task_id in ids[:2]:
-        _require(await store.create(_record(task_id, alice), 2) is True, "create under the cap stores", task_id)
-    refused = await store.create(_record(ids[2], alice), 2)
-    _require(refused is False, "create at max_active non-terminal records returns False", refused)
-    _require(await store.get(ids[2]) is None, "a refused create stores nothing", ids[2])
+        _require(await store.create(_record(task_id, alice), 2) is None, "create under the cap stores", task_id)
+    await _require_cap_refusal(store, _record(ids[2], alice), 2, "create at max_active non-terminal records")
     for task_id in (_fresh("b"), _fresh("b")):
-        _require(await store.create(_record(task_id, bob), 2) is True, "owners are counted independently", bob)
+        _require(await store.create(_record(task_id, bob), 2) is None, "owners are counted independently", bob)
     await _finish(store, ids[0])
     await _finish(store, ids[1], "failed")
     for task_id in ids[3:5]:
-        stored = await store.create(_record(task_id, alice), 2)
-        _require(stored is True, "terminal records do not count toward the cap", (task_id, stored))
-    over = await store.create(_record(ids[5], alice), 2)
-    _require(over is False, "the cap applies again once non-terminal records fill it", over)
+        try:
+            await store.create(_record(task_id, alice), 2)
+        except TaskLimitError as e:
+            _fail("terminal records do not count toward the cap", e)
+    await _require_cap_refusal(store, _record(ids[5], alice), 2, "create once non-terminal records fill the cap again")
     await _check_anonymous_callers_share_one_count(store)
+
+
+async def _require_cap_refusal(store: TaskStore, record: TaskRecord, cap: int, when: str) -> None:
+    try:
+        outcome = await store.create(record, cap)
+    except TaskLimitError:
+        pass
+    else:
+        _fail(f"{when} raises TaskLimitError and stores nothing", outcome)
+    stored = await store.get(record.task_id)
+    _require(stored is None, "a create refused at the cap stores nothing", stored)
 
 
 async def _check_anonymous_callers_share_one_count(store: TaskStore) -> None:
@@ -197,9 +209,10 @@ async def _check_anonymous_callers_share_one_count(store: TaskStore) -> None:
     try:
         for task_id in ids[:2]:
             created = await store.create(_record(task_id, None), None)
-            _require(created is True, "create of an anonymous record stores it", task_id)
-        refused = await store.create(_record(ids[2], None), 1)
-        _require(refused is False, "anonymous callers share one count, so two live records exceed a cap of 1", refused)
+            _require(created is None, "create of an anonymous record stores it", task_id)
+        await _require_cap_refusal(
+            store, _record(ids[2], None), 1, "anonymous callers share one count, so a second live record at a cap of 1"
+        )
         body_completed = True
     finally:
         # Runs on any BaseException, cancellation included. The check's own failure wins: a
@@ -229,14 +242,22 @@ async def check_concurrent_creates_stop_at_cap(harness: TaskStoreHarness) -> Non
         harness: Supplies the store under test.
 
     Raises:
-        AssertionError: If the number of accepted or stored records differs from the cap.
+        AssertionError: If the number of accepted or stored records differs from the cap, or a
+            refused create raises anything but TaskLimitError.
     """
     store = await harness.make_store()
     owner, cap = _fresh("owner"), 3
     ids = [_fresh("c") for _ in range(cap * 2)]
-    results = await asyncio.gather(*(store.create(_record(task_id, owner), cap) for task_id in ids))
-    accepted = sum(1 for result in results if result is True)
-    _require(accepted == cap, f"concurrent creates accept exactly {cap}", results)
+    results = await asyncio.gather(
+        *(store.create(_record(task_id, owner), cap) for task_id in ids), return_exceptions=True
+    )
+    accepted = sum(1 for result in results if result is None)
+    refused = sum(1 for result in results if isinstance(result, TaskLimitError))
+    _require(
+        accepted == cap and refused == len(ids) - cap,
+        f"concurrent creates accept exactly {cap} and raise TaskLimitError for the rest",
+        results,
+    )
     stored = [task_id for task_id in ids if await store.get(task_id) is not None]
     _require(len(stored) == cap, f"exactly {cap} concurrently created records are stored", stored)
 
@@ -256,16 +277,16 @@ async def check_retention_evicts_terminal_in_finish_order(harness: TaskStoreHarn
     store = await harness.make_store()
     owner, other = _fresh("owner"), _fresh("other")
     t1, t2, t3, t4, t5, o1 = (_fresh("t") for _ in range(6))
-    _require(await store.create(_record(o1, other), 1) is True, "create under the cap stores", o1)
+    _require(await store.create(_record(o1, other), 1) is None, "create under the cap stores", o1)
     await _finish(store, o1)
     for task_id in (t1, t2):
-        _require(await store.create(_record(task_id, owner), 2) is True, "create under the cap stores", task_id)
+        _require(await store.create(_record(task_id, owner), 2) is None, "create under the cap stores", task_id)
     await _finish(store, t2)  # finishes first although created second
     await _finish(store, t1)
     for task_id in (t3, t4):
-        _require(await store.create(_record(task_id, owner), 2) is True, "create under the cap stores", task_id)
+        _require(await store.create(_record(task_id, owner), 2) is None, "create under the cap stores", task_id)
     await _finish(store, t3)
-    _require(await store.create(_record(t5, owner), 2) is True, "terminal records do not count toward the cap", t5)
+    _require(await store.create(_record(t5, owner), 2) is None, "terminal records do not count toward the cap", t5)
     held = {task_id: await store.get(task_id) is not None for task_id in (t1, t2, t3, t4, t5, o1)}
     _require(not held[t2], "the owner's earliest-finished terminal record is evicted past 2 * max_active", held)
     _require(
@@ -289,16 +310,16 @@ async def check_expired_record_is_absent(harness: TaskStoreHarness) -> None:
     owner, task_id = _fresh("owner"), _fresh("task")
     short = _record(task_id, owner, expires_in=_SHORT_LIFE_SECONDS)
     created = await store.create(short, 1)
-    _require(created is True, "create of a new record stores it and returns True", created)
+    _require(created is None, "create of a new record stores it and returns None", created)
     await asyncio.sleep(_SHORT_LIFE_SECONDS + _EXPIRY_SLACK_SECONDS)
     got = await store.get(task_id)
     _require(got is None, "get returns None once expires_at has passed", got)
     updated = await store.update(short)
     _require(updated is None, "update returns None once expires_at has passed", updated)
     other = await store.create(_record(_fresh("task"), owner), 1)
-    _require(other is True, "an expired record does not count toward the cap", other)
+    _require(other is None, "an expired record does not count toward the cap", other)
     reused = await store.create(_record(task_id, owner), None)
-    _require(reused is True, "an expired record's id is reusable", reused)
+    _require(reused is None, "an expired record's id is reusable", reused)
 
 
 async def check_update_is_compare_and_set(harness: TaskStoreHarness) -> None:
@@ -313,7 +334,7 @@ async def check_update_is_compare_and_set(harness: TaskStoreHarness) -> None:
     """
     store = await harness.make_store()
     task_id, owner = _fresh("task"), _fresh("owner")
-    _require(await store.create(_record(task_id, owner), None) is True, "create of a new record stores it", task_id)
+    _require(await store.create(_record(task_id, owner), None) is None, "create of a new record stores it", task_id)
     base = await store.get(task_id)
     _require(base is not None, "a created record is readable", base)
     if base is None:
@@ -330,7 +351,12 @@ async def check_update_is_compare_and_set(harness: TaskStoreHarness) -> None:
         error={"e": 1},
     )
     # task_id is the lookup key, so it is the one field the forged record keeps.
-    forged = replace(desired, owner="mallory", expires_at=base.expires_at + 999, created_at="forged")
+    forged = replace(
+        desired,
+        owner="mallory",
+        expires_at=base.expires_at + timedelta(seconds=999),
+        created_at=datetime(2000, 1, 1, tzinfo=UTC),
+    )
     updated = await store.update(forged)
     expected = replace(desired, revision=base.revision + 1)
     _require(
@@ -354,7 +380,7 @@ async def check_terminal_record_never_changes(harness: TaskStoreHarness) -> None
     store = await harness.make_store()
     task_id = _fresh("task")
     _require(
-        await store.create(_record(task_id, _fresh("owner")), None) is True, "create of a new record stores it", task_id
+        await store.create(_record(task_id, _fresh("owner")), None) is None, "create of a new record stores it", task_id
     )
     await _finish(store, task_id, "cancelled")
     terminal = await store.get(task_id)
@@ -379,7 +405,7 @@ async def check_concurrent_updates_one_wins(harness: TaskStoreHarness) -> None:
     store = await harness.make_store()
     task_id = _fresh("task")
     _require(
-        await store.create(_record(task_id, _fresh("owner")), None) is True, "create of a new record stores it", task_id
+        await store.create(_record(task_id, _fresh("owner")), None) is None, "create of a new record stores it", task_id
     )
     base = await store.get(task_id)
     _require(base is not None, "a created record is readable", base)
@@ -409,7 +435,7 @@ async def check_records_never_alias_stored_state(harness: TaskStoreHarness) -> N
     store = await harness.make_store()
     task_id = _fresh("task")
     record = replace(_record(task_id, _fresh("owner")), input_requests={"k": {"a": 1}})
-    _require(await store.create(record, None) is True, "create of a new record stores it", task_id)
+    _require(await store.create(record, None) is None, "create of a new record stores it", task_id)
     record.input_requests["k"]["a"] = 5
     first = await store.get(task_id)
     _require(
@@ -466,11 +492,15 @@ async def check_cancelled_create_is_all_or_nothing(harness: TaskStoreHarness) ->
             "a cancelled create stores the whole record or nothing",
             (yields, seen),
         )
-        next_create = await store.create(_record(_fresh("task"), owner), 1)
+        try:
+            await store.create(_record(_fresh("task"), owner), 1)
+            slot_held = False
+        except TaskLimitError:
+            slot_held = True
         _require(
-            next_create is (seen is None),
+            slot_held is (seen is not None),
             "a cancelled create holds a cap slot exactly when its record is visible",
-            (yields, seen is not None, next_create),
+            (yields, seen is not None, slot_held),
         )
 
 
@@ -927,6 +957,24 @@ async def check_concurrent_subscription_changes_are_kept(harness: SessionStoreHa
     )
 
 
+async def check_declared_limits_are_none_or_positive(harness: SessionStoreHarness) -> None:
+    """The ttl_seconds and max_sessions attributes are each None or a positive int, never a bool.
+
+    Args:
+        harness: Supplies the store under test.
+
+    Raises:
+        AssertionError: If either attribute is anything but None or a positive int.
+    """
+    store = await harness.make_store()
+    for name, value in (("ttl_seconds", store.ttl_seconds), ("max_sessions", store.max_sessions)):
+        _require(
+            value is None or (isinstance(value, int) and not isinstance(value, bool) and value > 0),
+            f"{name} is None or a positive int and not a bool",
+            value,
+        )
+
+
 SESSION_STORE_CHECKS: tuple[Callable[[SessionStoreHarness], Awaitable[None]], ...] = (
     check_create_returns_fresh_readable_session,
     check_update_persists_every_field,
@@ -940,6 +988,7 @@ SESSION_STORE_CHECKS: tuple[Callable[[SessionStoreHarness], Awaitable[None]], ..
     check_add_subscription_outcomes_and_concurrency,
     check_concurrent_subscription_changes_are_kept,
     check_wait_for_messages_returns_queued_and_times_out,
+    check_declared_limits_are_none_or_positive,
 )
 
 

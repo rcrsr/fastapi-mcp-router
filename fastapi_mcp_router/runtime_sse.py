@@ -23,7 +23,7 @@ from fastapi_mcp_router.session_store import SessionStore, _session_refresh_seco
 from fastapi_mcp_router.stateless import _is_stateless_request
 from fastapi_mcp_router.streams import _CleanupStreamingResponse
 from fastapi_mcp_router.telemetry import log_tag
-from fastapi_mcp_router.types import McpSessionData, SessionCallbacks, SessionGetter, _format_owner
+from fastapi_mcp_router.types import MCPSessionData, SessionCallbacks, SessionGetter, _format_owner
 
 # Keep the router logger name: caplog tests and operators filter on it.
 logger = logging.getLogger("fastapi_mcp_router.router")
@@ -411,6 +411,9 @@ class _SseRuntime(_RuntimeBase):
             403 Forbidden when the Origin header is not allowed (see allowed_origins)
             401 Unauthorized when authentication fails or identity not found
             404 Not Found when the session is terminated, expired, or unknown
+            405 Method Not Allowed (Allow: POST) for a stateless protocol version
+            405 Method Not Allowed (Allow: POST) when callback sessions are configured
+                and the caller sends no Bearer token
             500 Internal Server Error when session creation fails
         """
         logger.info("Received GET request to MCP endpoint")
@@ -442,6 +445,7 @@ class _SseRuntime(_RuntimeBase):
             logger.info("API key connection - SSE not available, returning 405")
             return JSONResponse(
                 status_code=405,
+                headers={"Allow": "POST"},
                 content={
                     "error": "method_not_allowed",
                     "error_description": "SSE streaming not available for API key connections. Use POST for requests.",
@@ -671,7 +675,7 @@ class _SseRuntime(_RuntimeBase):
         getter: SessionGetter,
         session_id_header: str,
         caller: str | None,
-    ) -> McpSessionData | JSONResponse:
+    ) -> MCPSessionData | JSONResponse:
         """Look up the session a GET resumes.
 
         Args:
@@ -729,7 +733,7 @@ class _SseRuntime(_RuntimeBase):
         caller: str | None,
         *,
         via_initialize: bool,
-    ) -> tuple[str, McpSessionData] | JSONResponse:
+    ) -> tuple[str, MCPSessionData] | JSONResponse:
         """Create a session for the identity the auth validator set on request.state.
 
         The creator is not called when both ids are unset or empty. The creator
@@ -856,7 +860,7 @@ class _SseRuntime(_RuntimeBase):
             204 No Content on successful deletion.
             404 Not Found when no session mechanism is configured or the session is not found.
             405 Method Not Allowed on a stateless protocol version (Allow: POST), or when session_callbacks
-            has no deleter (Allow: GET, POST with legacy_sse, else POST).
+            has no deleter (Allow: GET, POST with legacy_sse and a Bearer token, else POST).
             403 Forbidden when the Origin header is not allowed (see allowed_origins).
             401 Unauthorized when authentication is missing or invalid.
         """
@@ -873,7 +877,7 @@ class _SseRuntime(_RuntimeBase):
         if self.session_store is not None:
             return await self._delete_store_session(self.session_store, request, caller)
         if self.session_callbacks is not None:
-            return await self._delete_callback_session(self.session_callbacks, request, caller)
+            return await self._delete_callback_session(self.session_callbacks, request, caller, bearer_token)
         return JSONResponse(status_code=404, content={"error": "session_not_found"})
 
     async def _delete_store_session(self, store: SessionStore, request: Request, caller: str | None) -> Response:
@@ -903,7 +907,7 @@ class _SseRuntime(_RuntimeBase):
         return Response(status_code=204)
 
     async def _delete_callback_session(
-        self, callbacks: SessionCallbacks, request: Request, caller: str | None
+        self, callbacks: SessionCallbacks, request: Request, caller: str | None, bearer_token: str | None
     ) -> Response:
         """Delete the caller's session through the deleter callback.
 
@@ -911,13 +915,15 @@ class _SseRuntime(_RuntimeBase):
             callbacks: Session callbacks of the router.
             request: FastAPI Request object containing the Mcp-Session-Id header.
             caller: Caller identity checked against the session owner.
+            bearer_token: Bearer token from the Authorization header, or None.
 
         Returns:
-            204 on deletion, 405 when no deleter is set, 404 when the header is missing or the session is
+            204 on deletion, 405 when no deleter is set (Allow: GET, POST with legacy_sse and a Bearer token,
+            else POST), 404 when the header is missing or the session is
             unknown or owned by another caller. Getter and deleter errors propagate.
         """
         if callbacks.deleter is None:
-            return self._method_not_allowed("GET, POST" if self.legacy_sse else "POST")
+            return self._method_not_allowed("GET, POST" if self.legacy_sse and bearer_token is not None else "POST")
         session_id_hdr = request.headers.get("Mcp-Session-Id")
         if not session_id_hdr:
             return JSONResponse(status_code=404, content={"error": "session_not_found"})

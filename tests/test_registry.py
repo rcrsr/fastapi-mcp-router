@@ -1,6 +1,6 @@
 """Unit tests for fastapi-mcp-router registry module.
 
-Tests MCPToolRegistry for tool registration,
+Tests ToolRegistry for tool registration,
 schema generation, tool listing, and tool execution across various scenarios.
 """
 
@@ -33,7 +33,7 @@ from fastapi import (
 from pydantic import BaseModel, Field, RootModel, ValidationError, computed_field
 
 from fastapi_mcp_router import Icon, MCPError, ToolAnnotations, ToolContext, ToolError
-from fastapi_mcp_router.registry import MCPToolRegistry
+from fastapi_mcp_router.registry import ToolRegistry
 
 
 class _AnalysisOutput(BaseModel):
@@ -52,7 +52,7 @@ class _EitherOutput(RootModel[_RefOutput | list[_RefOutput]]):
     pass
 
 
-# MCPToolRegistry.tool() decorator tests
+# ToolRegistry.tool() decorator tests
 
 
 @pytest.mark.unit
@@ -70,7 +70,7 @@ def test_icon_assignment_after_construction_rejected():
 )
 def test_reject_fieldless_output_schema(bad: type[BaseModel]):
     """A model that declares no fields cannot be an output_schema."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     async def handler() -> dict[str, object]:
         """Return nothing."""
@@ -90,7 +90,7 @@ def test_accept_computed_field_only_output_schema():
         def total(self) -> int:
             return 1
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(output_schema=Computed)
     async def handler() -> dict[str, object]:
@@ -105,7 +105,7 @@ def test_accept_computed_field_only_output_schema():
 @pytest.mark.unit
 def test_register_tool_default_name():
     """Test tool registration uses function name by default."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def my_tool(param: str) -> dict:
@@ -119,7 +119,7 @@ def test_register_tool_default_name():
 @pytest.mark.unit
 def test_register_tool_custom_name():
     """Test tool registration with custom name."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(name="custom_name")
     async def my_tool(param: str) -> dict:
@@ -133,7 +133,7 @@ def test_register_tool_custom_name():
 @pytest.mark.unit
 def test_register_tool_custom_description():
     """Test tool registration with custom description."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(description="Custom description")
     async def my_tool(param: str) -> dict:
@@ -148,7 +148,7 @@ def test_register_tool_custom_description():
 @pytest.mark.unit
 def test_register_tool_returns_original_function():
     """Test decorator returns original function unchanged."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def my_tool(value: str) -> str:
@@ -164,7 +164,7 @@ def test_register_tool_returns_original_function():
 @pytest.mark.unit
 def test_register_tool_raises_on_non_async_function():
     """Test decorator raises TypeError when decorating non-async function."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     with pytest.raises(TypeError, match=r"Tool function .* must be async.*Add 'async def'"):
 
@@ -176,7 +176,7 @@ def test_register_tool_raises_on_non_async_function():
 @pytest.mark.unit
 def test_register_tool_uses_docstring_as_description():
     """Test that function docstring is used as description when not provided."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def my_tool(param: str) -> dict:
@@ -191,7 +191,7 @@ def test_register_tool_uses_docstring_as_description():
 @pytest.mark.unit
 def test_register_tool_empty_docstring():
     """Test that empty docstring results in empty description."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def my_tool(param: str) -> dict:
@@ -202,13 +202,13 @@ def test_register_tool_empty_docstring():
     assert tools[0]["description"] == ""
 
 
-# MCPToolRegistry._generate_schema() tests
+# ToolRegistry._generate_schema() tests
 
 
 @pytest.mark.unit
 def test_generate_schema_basic_types():
     """Test schema generation for basic types (str, int, bool, float)."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def basic_types(name: str, age: int, active: bool, score: float) -> dict:
@@ -232,7 +232,7 @@ def test_generate_schema_basic_types():
 @pytest.mark.unit
 def test_generate_schema_optional_parameters_with_defaults():
     """Test optional parameters with defaults become optional in schema."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def with_defaults(name: str, greeting: str = "Hello") -> str:
@@ -251,7 +251,7 @@ def test_generate_schema_optional_parameters_with_defaults():
 @pytest.mark.unit
 def test_generate_schema_required_parameters_without_defaults():
     """Test required parameters without defaults are marked as required."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def all_required(param1: str, param2: int, param3: bool) -> dict:
@@ -266,7 +266,7 @@ def test_generate_schema_required_parameters_without_defaults():
 @pytest.mark.unit
 def test_generate_schema_complex_types():
     """Test schema generation for complex types (list[str], dict[str, int])."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def complex_types(tags: list[str], scores: dict[str, int]) -> dict:
@@ -288,7 +288,7 @@ def test_generate_schema_complex_types():
 @pytest.mark.unit
 def test_generate_schema_literal_types():
     """Test Literal types become enum in schema."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def with_literal(action: Literal["create", "update", "delete"]) -> dict:
@@ -311,7 +311,7 @@ def test_generate_schema_literal_types():
 @pytest.mark.unit
 def test_generate_schema_union_types_with_pipe():
     """Test union types with pipe operator (str | int)."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def with_union(value: str | int) -> dict:
@@ -330,7 +330,7 @@ def test_generate_schema_union_types_with_pipe():
 @pytest.mark.unit
 def test_generate_schema_no_parameters():
     """Test functions with no parameters return empty properties."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def no_params() -> dict:
@@ -344,13 +344,13 @@ def test_generate_schema_no_parameters():
     assert schema["required"] == []
 
 
-# MCPToolRegistry.list_tools() tests
+# ToolRegistry.list_tools() tests
 
 
 @pytest.mark.unit
 def test_list_tools_empty_registry():
     """Test listing tools from empty registry returns empty list."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     tools = registry.list_tools()
 
@@ -362,7 +362,7 @@ def test_list_tools_empty_registry():
 @pytest.mark.unit
 def test_list_tools_multiple_tools():
     """Test listing multiple registered tools."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def tool_one(param1: str) -> str:
@@ -386,14 +386,14 @@ def test_list_tools_multiple_tools():
     assert tool_names == {"tool_one", "tool_two", "tool_three"}
 
 
-# MCPToolRegistry._call_tool() tests
+# ToolRegistry._call_tool() tests
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_call_tool_not_found():
     """Test calling tool that doesn't exist raises MCPError -32602."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     with pytest.raises(MCPError) as exc_info:
         await registry._call_tool("nonexistent", {})
@@ -407,7 +407,7 @@ async def test_call_tool_not_found():
 @pytest.mark.asyncio
 async def test_call_tool_success():
     """Test calling tool with correct arguments."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def add(a: int, b: int) -> int:
@@ -422,7 +422,7 @@ async def test_call_tool_success():
 @pytest.mark.asyncio
 async def test_call_tool_missing_required_argument():
     """Test calling tool with missing required argument raises MCPError -32602."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def requires_param(required: str) -> str:
@@ -440,7 +440,7 @@ async def test_call_tool_missing_required_argument():
 @pytest.mark.parametrize("mid_stream", [False, True], ids=["before_first_yield", "mid_stream"])
 async def test_call_tool_generator_reraises_mcperror_unchanged(mid_stream: bool) -> None:
     """An MCPError raised by a generator tool propagates as the same object."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     original = MCPError(code=-32021, message="capability missing", data={"requiredCapabilities": {"x": {}}})
 
     @registry.tool()
@@ -462,7 +462,7 @@ async def test_call_tool_generator_reraises_mcperror_unchanged(mid_stream: bool)
 @pytest.mark.asyncio
 async def test_call_tool_reraises_mcperror():
     """Test calling tool that raises MCPError re-raises without wrapping."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def raises_mcp() -> dict:
@@ -485,7 +485,7 @@ async def test_call_tool_reraises_toolerror():
     The registry re-raises ToolError without wrapping so the router can
     convert it to isError: true response.
     """
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def raises_tool() -> dict:
@@ -503,7 +503,7 @@ async def test_call_tool_reraises_toolerror():
 @pytest.mark.asyncio
 async def test_call_tool_wraps_other_exceptions():
     """Test calling tool that raises other Exception wraps in MCPError -32603."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def raises_generic() -> dict:
@@ -524,7 +524,7 @@ async def test_call_tool_wraps_other_exceptions():
 @pytest.mark.asyncio
 async def test_tool_with_literal_parameter():
     """Test tool with Literal parameter type."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def create_task(action: Literal["create", "update", "delete"], priority: int = 1) -> dict[str, object]:
@@ -543,7 +543,7 @@ async def test_tool_with_literal_parameter():
 @pytest.mark.asyncio
 async def test_tool_with_list_parameter():
     """Test tool with list parameter."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def sum_values(values: list[int]) -> int:
@@ -558,7 +558,7 @@ async def test_tool_with_list_parameter():
 @pytest.mark.asyncio
 async def test_tool_with_dict_parameter():
     """Test tool with dict parameter."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def process_config(config: dict[str, object]) -> dict[str, object]:
@@ -578,8 +578,8 @@ async def test_tool_with_dict_parameter():
 @pytest.mark.unit
 def test_multiple_registries_independent():
     """Test multiple registries are independent."""
-    registry1 = MCPToolRegistry()
-    registry2 = MCPToolRegistry()
+    registry1 = ToolRegistry()
+    registry2 = ToolRegistry()
 
     @registry1.tool()
     async def tool1(param: str) -> str:
@@ -602,7 +602,7 @@ def test_multiple_registries_independent():
 @pytest.mark.asyncio
 async def test_tool_with_none_default():
     """Test tool with None as default value."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def optional_param(required: str, optional: str | None = None) -> dict:
@@ -626,7 +626,7 @@ async def test_tool_with_none_default():
 @pytest.mark.asyncio
 async def test_call_tool_preserves_return_types():
     """Test that _call_tool preserves various return types."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def return_string() -> str:
@@ -661,7 +661,7 @@ async def test_call_tool_preserves_return_types():
 @pytest.mark.unit
 def test_register_tool_with_varargs_schema_excludes_varargs():
     """Test *args and **kwargs are excluded from generated schema properties."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def my_tool(*args, **kwargs):
@@ -679,7 +679,7 @@ def test_register_tool_with_varargs_schema_excludes_varargs():
 @pytest.mark.unit
 def test_register_tool_with_unannotated_param_defaults_to_str():
     """Test that a parameter with no type annotation defaults to string in schema."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def my_tool(x) -> dict:
@@ -697,7 +697,7 @@ def test_register_tool_with_unannotated_param_defaults_to_str():
 @pytest.mark.unit
 def test_register_duplicate_tool_name_raises_and_keeps_first():
     """A second registration under an existing name raises and leaves the first intact."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(name="same_name")
     async def first_handler() -> str:
@@ -717,7 +717,7 @@ def test_register_duplicate_tool_name_raises_and_keeps_first():
 @pytest.mark.unit
 def test_register_explicit_name_colliding_with_default_name_raises():
     """An explicit name that equals another function's default name is a duplicate."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def lookup() -> str:
@@ -736,7 +736,7 @@ def test_register_explicit_name_colliding_with_default_name_raises():
 @pytest.mark.unit
 def test_tool_decorator_without_parentheses_raises_type_error():
     """Using @registry.tool without parentheses fails at once and registers nothing."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     async def handler() -> str:
         return "x"
@@ -751,7 +751,7 @@ def test_tool_decorator_without_parentheses_raises_type_error():
 @pytest.mark.parametrize("bad_name", ["", "my tool!", "a" * 129, "grüße", "scopes:x", "a/b", " x", 123])
 def test_tool_name_outside_mcp_format_raises(bad_name: object):
     """A name outside 1-128 ASCII chars of [A-Za-z0-9_.-] raises ValueError and registers nothing."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     async def handler() -> str:
         return "x"
@@ -766,7 +766,7 @@ def test_tool_name_outside_mcp_format_raises(bad_name: object):
 @pytest.mark.parametrize("good_name", ["a", "a" * 128, "getUser", "DATA_EXPORT_v2", "admin.tools.list", "123", "-"])
 def test_tool_name_in_mcp_format_is_accepted(good_name: str):
     """Names within the MCP format are registered as given."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(name=good_name)
     async def handler() -> str:
@@ -778,7 +778,7 @@ def test_tool_name_in_mcp_format_is_accepted(good_name: str):
 @pytest.mark.unit
 def test_tool_default_name_from_non_ascii_function_raises():
     """A function whose own name is not valid MCP format asks for an explicit name."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     async def grüße() -> str:
         return "x"
@@ -796,7 +796,7 @@ def test_tool_default_name_from_non_ascii_function_raises():
 @pytest.mark.unit
 def test_tool_decorator_rejects_depends_without_function_or_type():
     """Depends() with no function and no annotation to derive one from fails at decoration."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     async def my_tool(x: int, dep=Depends(None)) -> int:
         return x
@@ -843,7 +843,7 @@ def test_generate_schema_filters_self_from_unbound_method():
     Line 349 fires when sig.parameters contains 'self'; the unbound method
     path exposes self in inspect.signature unlike a wrapper async def.
     """
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     class MyService:
         async def handle(self, value: str) -> str:
@@ -866,7 +866,7 @@ def test_generate_schema_filters_depends_parameter():
     Line 355 fires when param.default.__class__.__name__ == 'Depends';
     this confirms the continue on line 355 is reached.
     """
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     async def my_func(value: str, user: str = Depends(lambda: "anon")) -> str:
         return value
@@ -890,7 +890,7 @@ async def test_call_tool_raises_mcp_error_when_request_required_but_none():
     """
     from fastapi import Request
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def needs_request(req: Request) -> str:
@@ -915,7 +915,7 @@ def test_progress_callback_filtered_from_schema():
     """
     from fastapi_mcp_router import ProgressCallback
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def tool_with_progress(value: str, progress: ProgressCallback) -> str:
@@ -940,7 +940,7 @@ async def test_call_tool_injects_progress_callback_when_provided():
     """
     from fastapi_mcp_router import ProgressCallback
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     received: list[object] = []
 
     @registry.tool()
@@ -968,7 +968,7 @@ async def test_call_tool_injects_noop_progress_callback_when_none():
     """
     from fastapi_mcp_router import ProgressCallback
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     received: list[object] = []
 
     @registry.tool()
@@ -994,7 +994,7 @@ async def test_call_tool_progress_callback_ignored_without_progress_param():
     Tools that have no ProgressCallback parameter must execute normally
     regardless of whether progress_callback is supplied.
     """
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def simple_tool(value: str) -> str:
@@ -1019,7 +1019,7 @@ async def test_call_tool_progress_callback_ignored_without_progress_param():
 @pytest.mark.unit
 def test_list_tools_omits_title_when_not_set():
     """Test tool registered without a title has no title key (never defaulted to name)."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def untitled_tool(name: str) -> str:
@@ -1034,7 +1034,7 @@ def test_list_tools_omits_title_when_not_set():
 @pytest.mark.unit
 def test_list_tools_format_includes_optional_fields_when_set():
     """Test emitted dict carries name/description/title/inputSchema/annotations/outputSchema."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(
         title="Analyzer",
@@ -1061,7 +1061,7 @@ def test_list_tools_format_includes_optional_fields_when_set():
 @pytest.mark.unit
 def test_list_tools_emits_all_typed_annotation_hints():
     """Test readOnlyHint/destructiveHint/idempotentHint/openWorldHint all appear in annotations."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(
         annotations=ToolAnnotations(
@@ -1088,7 +1088,7 @@ def test_list_tools_emits_all_typed_annotation_hints():
 @pytest.mark.parametrize("protocol_version", [None, "2025-06-18", "2025-03-26"])
 def test_list_tools_omits_icons_below_negotiated_version(protocol_version):
     """Test icons are omitted when negotiated version is below 2025-11-25."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(icons=[Icon(src="https://example.com/icon.png")])
     async def icon_tool() -> str:
@@ -1110,7 +1110,7 @@ def test_tool_annotations_model_forbids_unknown_keys():
 @pytest.mark.unit
 def test_tool_rejects_dict_annotations():
     """A dict for annotations raises ValueError naming ToolAnnotations."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     with pytest.raises(ValueError, match="ToolAnnotations"):
 
@@ -1123,7 +1123,7 @@ def test_tool_rejects_dict_annotations():
 @pytest.mark.unit
 def test_tool_rejects_dict_icons():
     """A dict icons entry raises ValueError naming Icon."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     with pytest.raises(ValueError, match="Icon"):
 
@@ -1146,7 +1146,7 @@ def test_tool_icon_with_disallowed_scheme_rejected_at_icon_construction(src: str
 
     The error names the disallowed scheme.
     """
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     with pytest.raises(ValidationError, match=expected_scheme):
 
@@ -1177,7 +1177,7 @@ def test_tool_icon_with_unsafe_svg_payload_rejected_at_icon_construction(src: st
 
     The scan runs regardless of the declared (or absent) media type.
     """
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     with pytest.raises(ValidationError, match="executable content"):
 
@@ -1197,12 +1197,12 @@ def test_icon_model_forbids_unknown_keys():
 @pytest.mark.unit
 def test_tool_icon_valid_https_and_data_uri_survive_registration_and_list_tools():
     """Positive control: valid https:// and data: icons both register and reach list_tools() output."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(
         icons=[
             Icon(src="https://example.com/icon.png"),
-            Icon(src="data:image/png;base64,aGVsbG8=", mimeType="image/png"),
+            Icon(src="data:image/png;base64,aGVsbG8=", mime_type="image/png"),
         ]
     )
     async def icon_tool() -> str:
@@ -1221,7 +1221,7 @@ def test_tool_context_param_absent_from_input_schema():
     """ToolContext parameters are injected at call time and never exposed to clients."""
     from fastapi_mcp_router import ToolContext
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def tool_with_context(value: str, ctx: ToolContext) -> str:
@@ -1242,7 +1242,7 @@ async def test_call_tool_injects_detached_tool_context_when_none_passed():
     """Without a supplied context, tools receive a detached ToolContext instance."""
     from fastapi_mcp_router import ToolContext
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     received: list[object] = []
 
     @registry.tool()
@@ -1263,7 +1263,7 @@ async def test_call_tool_injects_passed_tool_context_by_identity():
     """A supplied tool_context is injected unchanged."""
     from fastapi_mcp_router import ToolContext
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     received: list[object] = []
 
     @registry.tool()
@@ -1284,7 +1284,7 @@ def test_optional_tool_context_and_sampling_manager_absent_from_input_schema():
     from fastapi_mcp_router import ToolContext
     from fastapi_mcp_router.session import SamplingManager
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def optional_tool(
@@ -1307,7 +1307,7 @@ async def test_call_tool_injects_passed_context_for_optional_tool_context():
     """A supplied tool_context is injected into a `ToolContext | None` parameter."""
     from fastapi_mcp_router import ToolContext
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     received: list[object] = []
 
     @registry.tool()
@@ -1328,7 +1328,7 @@ async def test_call_tool_injects_default_context_for_optional_tool_context_when_
     """Without a supplied context, `ToolContext | None` receives a ToolContext instance."""
     from fastapi_mcp_router import ToolContext
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     received: list[object] = []
 
     @registry.tool()
@@ -1348,7 +1348,7 @@ async def test_call_tool_optional_sampling_manager_without_default_receives_none
     """`SamplingManager | None` with no default gets None when no manager is configured."""
     from fastapi_mcp_router.session import SamplingManager
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     received: list[object] = ["unset"]
 
     @registry.tool()
@@ -1368,7 +1368,7 @@ async def test_call_tool_required_sampling_manager_without_manager_raises():
     """A non-optional `SamplingManager` parameter still raises when no manager is configured."""
     from fastapi_mcp_router.session import SamplingManager
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def required_tool(sm: SamplingManager) -> str:
@@ -1388,7 +1388,7 @@ async def test_progress_callback_and_sampling_manager_injection_still_work():
     from fastapi_mcp_router import InMemorySessionStore, ProgressCallback
     from fastapi_mcp_router.session import SamplingManager
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     received: dict[str, object] = {}
 
     @registry.tool()
@@ -1411,7 +1411,7 @@ async def test_progress_callback_and_sampling_manager_injection_still_work():
 @pytest.mark.unit
 def test_mcp_header_map_from_annotated_field():
     """x-mcp-header in Annotated Field json_schema_extra populates the header map."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def my_tool(region: Annotated[str, Field(json_schema_extra={"x-mcp-header": "Region"})], n: int = 1) -> dict:
@@ -1428,7 +1428,7 @@ def test_mcp_header_map_from_explicit_input_model():
         count: int = Field(json_schema_extra={"x-mcp-header": "Count"})
         other: str = ""
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(input_schema=Args)
     async def my_tool(count: int, other: str = "") -> dict:
@@ -1440,7 +1440,7 @@ def test_mcp_header_map_from_explicit_input_model():
 @pytest.mark.unit
 def test_mcp_header_map_empty_without_annotations():
     """Tools without x-mcp-header get an empty header map."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def my_tool(a: str) -> dict:
@@ -1498,7 +1498,7 @@ def test_tool_decorator_rejects_invalid_x_mcp_header_on_model_field():
     class Args(BaseModel):
         a: str = Field(json_schema_extra={"x-mcp-header": "Bad:Name"})
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     with pytest.raises(ValueError, match="valid HTTP token"):
 
@@ -1510,7 +1510,7 @@ def test_tool_decorator_rejects_invalid_x_mcp_header_on_model_field():
 @pytest.mark.unit
 def test_get_tool_returns_registered_definition():
     """_get_tool returns the stored definition itself, with header map populated."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def x(region: Annotated[str, Field(json_schema_extra={"x-mcp-header": "Region"})], n: int = 1) -> dict:
@@ -1526,7 +1526,7 @@ def test_get_tool_returns_registered_definition():
 @pytest.mark.unit
 def test_get_tool_unknown_name_returns_none():
     """_get_tool returns None for an unregistered name."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     assert registry._get_tool("missing") is None
 
@@ -1572,7 +1572,7 @@ def _assert_refs_resolve(schema: dict[str, object]) -> list[str]:
 
 @pytest.mark.unit
 def test_nested_model_parameter_emits_resolvable_defs():
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def move(address: _Address) -> str:
@@ -1585,7 +1585,7 @@ def test_nested_model_parameter_emits_resolvable_defs():
 
 @pytest.mark.unit
 def test_enum_parameter_emits_resolvable_defs():
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def paint(color: _Color) -> str:
@@ -1598,7 +1598,7 @@ def test_enum_parameter_emits_resolvable_defs():
 
 @pytest.mark.unit
 def test_optional_model_parameter_is_anyof_ref_and_null():
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def move(address: _Address | None = None) -> str:
@@ -1614,7 +1614,7 @@ def test_optional_model_parameter_is_anyof_ref_and_null():
 
 @pytest.mark.unit
 def test_recursive_model_parameter_ref_resolves():
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def walk(root: _Node) -> str:
@@ -1626,7 +1626,7 @@ def test_recursive_model_parameter_ref_resolves():
 
 @pytest.mark.unit
 def test_tuple_parameter_uses_prefix_items_without_array_items():
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def pair(value: tuple[int, str]) -> str:
@@ -1640,7 +1640,7 @@ def test_tuple_parameter_uses_prefix_items_without_array_items():
 
 @pytest.mark.unit
 def test_scalar_tool_schema_has_only_root_keys():
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def greet(name: str) -> str:
@@ -1678,7 +1678,7 @@ def test_model_with_json_schema_2020_12_keywords_is_listed_with_them():
         phone: str | None = None
         email: str | None = None
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(input_schema=Contact)
     async def contact(**kwargs: object) -> str:
@@ -1700,7 +1700,7 @@ def test_model_with_json_schema_2020_12_keywords_is_listed_with_them():
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_call_tool_passes_model_instance_for_model_param():
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     received: list[object] = []
 
     @registry.tool()
@@ -1717,7 +1717,7 @@ async def test_call_tool_passes_model_instance_for_model_param():
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_call_tool_passes_enum_member_for_enum_param():
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     received: list[object] = []
 
     @registry.tool()
@@ -1733,7 +1733,7 @@ async def test_call_tool_passes_enum_member_for_enum_param():
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_call_tool_validates_recursive_model_into_nested_instances():
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     received: list[object] = []
 
     @registry.tool()
@@ -1750,7 +1750,7 @@ async def test_call_tool_validates_recursive_model_into_nested_instances():
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_call_tool_coerces_scalar_in_lax_mode():
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     received: list[object] = []
 
     @registry.tool()
@@ -1769,7 +1769,7 @@ async def test_call_tool_coerces_scalar_in_lax_mode():
 async def test_call_tool_invalid_scalar_raises_invalid_arguments_without_running_handler():
     from fastapi_mcp_router.exceptions import _InvalidToolArguments
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     called: list[bool] = []
 
     @registry.tool()
@@ -1791,7 +1791,7 @@ async def test_call_tool_invalid_scalar_raises_invalid_arguments_without_running
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_call_tool_nested_error_location_is_dot_joined():
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def move(address: _Address) -> str:
@@ -1807,7 +1807,7 @@ async def test_call_tool_nested_error_location_is_dot_joined():
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_call_tool_rejects_unknown_key_without_var_keyword():
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def echo(a: int) -> int:
@@ -1823,7 +1823,7 @@ async def test_call_tool_rejects_unknown_key_without_var_keyword():
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_call_tool_passes_unknown_key_raw_with_var_keyword():
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     received: list[dict[str, object]] = []
 
     @registry.tool()
@@ -1839,7 +1839,7 @@ async def test_call_tool_passes_unknown_key_raw_with_var_keyword():
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_call_tool_omitted_optional_param_receives_handler_default_object():
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     default = _Address(street="Default")
     received: list[object] = []
 
@@ -1858,7 +1858,7 @@ async def test_call_tool_omitted_optional_param_receives_handler_default_object(
 async def test_call_tool_does_not_mutate_arguments():
     import copy
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def move(address: _Address, n: int = 0) -> str:
@@ -1878,7 +1878,7 @@ async def test_call_tool_input_schema_model_validates_nested_model_value():
     class MoveArgs(BaseModel):
         address: _Address
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     received: list[object] = []
 
     @registry.tool(input_schema=MoveArgs)
@@ -1898,7 +1898,7 @@ async def test_call_tool_input_schema_empty_model_with_var_keyword_receives_raw_
     class NoFields(BaseModel):
         pass
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     received: list[dict[str, object]] = []
 
     @registry.tool(input_schema=NoFields)
@@ -1913,7 +1913,7 @@ async def test_call_tool_input_schema_empty_model_with_var_keyword_receives_raw_
 
 @pytest.mark.unit
 def test_generated_schema_tools_store_arguments_model_including_no_param_tools():
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def noargs() -> str:
@@ -1927,7 +1927,7 @@ def test_generated_schema_tools_store_arguments_model_including_no_param_tools()
 async def test_call_tool_still_injects_tool_context_and_depends():
     from fastapi_mcp_router.session import ToolContext
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     received: list[object] = []
 
     def get_dep() -> str:
@@ -1953,7 +1953,7 @@ async def test_call_tool_still_injects_tool_context_and_depends():
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_call_tool_handler_body_validation_error_stays_internal_error():
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def boom(a: int) -> int:
@@ -1972,7 +1972,7 @@ async def test_call_tool_handler_body_validation_error_stays_internal_error():
 async def test_call_tool_generator_validates_before_iterating():
     from collections.abc import AsyncGenerator
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     started: list[bool] = []
 
     @registry.tool()
@@ -2004,7 +2004,7 @@ class _SimpleArgs(BaseModel):
 async def test_call_tool_body_type_error_is_internal_error(message: str) -> None:
     from fastapi_mcp_router.exceptions import _InvalidToolArguments
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(input_schema=_SimpleArgs)
     async def bad_tool(x: str) -> str:
@@ -2024,7 +2024,7 @@ async def test_call_tool_body_type_error_is_internal_error(message: str) -> None
 async def test_call_tool_input_schema_argument_mismatch_skips_handler(arguments: dict[str, object]) -> None:
     from fastapi_mcp_router.exceptions import _InvalidToolArguments
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     calls: list[str] = []
 
     @registry.tool(input_schema=_SimpleArgs)
@@ -2042,7 +2042,7 @@ async def test_call_tool_input_schema_argument_mismatch_skips_handler(arguments:
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_call_tool_input_schema_kwargs_handler_accepts_extra_keys() -> None:
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(input_schema=_SimpleArgs)
     async def kwargs_tool(x: str, **extra: object) -> dict[str, object]:
@@ -2061,7 +2061,7 @@ async def test_call_tool_input_schema_generator_missing_arg_raises_before_start(
 
     from fastapi_mcp_router.exceptions import _InvalidToolArguments
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(input_schema=_SimpleArgs)
     async def gen_tool(x: str) -> AsyncGenerator[dict[str, object], None]:
@@ -2079,7 +2079,7 @@ async def test_call_tool_input_schema_with_context_missing_user_arg() -> None:
     from fastapi_mcp_router import ToolContext
     from fastapi_mcp_router.exceptions import _InvalidToolArguments
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(input_schema=_SimpleArgs)
     async def ctx_tool(x: str, ctx: ToolContext) -> str:
@@ -2094,7 +2094,7 @@ async def test_call_tool_input_schema_with_context_missing_user_arg() -> None:
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_call_tool_invalid_arguments_message_caps_entries_at_ten() -> None:
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def count(a: int) -> int:
@@ -2113,7 +2113,7 @@ async def test_call_tool_invalid_arguments_message_caps_entries_at_ten() -> None
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_call_tool_invalid_arguments_message_truncates_long_entries() -> None:
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def count(a: int) -> int:
@@ -2132,7 +2132,7 @@ async def test_call_tool_invalid_arguments_message_truncates_long_entries() -> N
 
 @pytest.mark.unit
 def test_list_tools_omits_non_object_output_schema_before_stateless_version() -> None:
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(output_schema=_Numbers)
     async def numbers() -> list[int]:
@@ -2153,7 +2153,7 @@ def test_list_tools_omits_non_object_output_schema_before_stateless_version() ->
 
 @pytest.mark.unit
 def test_list_tools_keeps_typeless_output_schema_on_legacy_version() -> None:
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     schema = _EitherOutput.model_json_schema(mode="serialization")
     assert "type" not in schema
 
@@ -2169,7 +2169,7 @@ def test_list_tools_keeps_typeless_output_schema_on_legacy_version() -> None:
 @pytest.mark.unit
 def test_tool_invalid_task_support_raises_value_error() -> None:
     # Arrange
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     # Act / Assert
     with pytest.raises(ValueError, match="task_support"):
@@ -2182,7 +2182,7 @@ def test_tool_invalid_task_support_raises_value_error() -> None:
 @pytest.mark.unit
 def test_tool_task_support_without_tool_context_raises_value_error() -> None:
     # Arrange
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     # Act / Assert
     with pytest.raises(ValueError, match="ToolContext"):
@@ -2195,7 +2195,7 @@ def test_tool_task_support_without_tool_context_raises_value_error() -> None:
 @pytest.mark.unit
 def test_shape_tool_emits_task_support_only_when_tasks_enabled_and_not_forbidden() -> None:
     # Arrange
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(task_support="required")
     async def slow(ctx: ToolContext) -> str:
@@ -2220,7 +2220,7 @@ def test_shape_tool_emits_task_support_only_when_tasks_enabled_and_not_forbidden
 
 @pytest.mark.unit
 def test_list_tools_omits_every_output_schema_before_structured_output_version() -> None:
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     models: dict[str, type[BaseModel]] = {
         "as_object": _RefOutput,
         "as_typeless": _EitherOutput,
@@ -2242,7 +2242,7 @@ def test_list_tools_omits_every_output_schema_before_structured_output_version()
 @pytest.mark.unit
 @pytest.mark.parametrize("version", [None, "2025-06-18"])
 def test_list_tools_keeps_object_output_schema_when_version_unknown_or_supported(version: str | None) -> None:
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(output_schema=_RefOutput)
     async def record() -> dict[str, int]:
@@ -2263,7 +2263,7 @@ def test_list_tools_keeps_object_output_schema_when_version_unknown_or_supported
 @pytest.mark.parametrize("variant", ["coroutine", "generator"])
 async def test_call_tool_failure_log_truncates_tool_name(variant: str, caplog: pytest.LogCaptureFixture):
     """A failing tool's long client-visible name is truncated in the error log."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     long_name = "t" * 128
 
     if variant == "coroutine":
@@ -2310,7 +2310,7 @@ def test_tool_decorator_excludes_injected_framework_types_from_generated_schema(
     """Request and BackgroundTasks params (bare, optional, Annotated) stay out of the generated schema."""
     from fastapi import BackgroundTasks, Request
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     if injected_kind == "request":
 
@@ -2352,7 +2352,7 @@ async def test_call_tool_injects_request_with_generated_schema():
     """A Request passed to _call_tool reaches a handler that uses the generated schema."""
     from fastapi import Request
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     received: list[object] = []
 
     @registry.tool()
@@ -2378,7 +2378,7 @@ async def _annotated_depends_async_dep() -> str:
 @pytest.mark.unit
 def test_generate_schema_filters_annotated_depends_parameter():
     """An ``Annotated[T, Depends(...)]`` parameter stays out of the generated schema."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     async def my_func(value: str, user: Annotated[str, Depends(lambda: "anon")]) -> str:
         return value
@@ -2395,7 +2395,7 @@ async def test_call_tool_resolves_annotated_depends():
     """Sync, async and Request-taking dependencies in Annotated metadata are resolved."""
     from fastapi import Request
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     stand_in = _make_request({})
 
     def needs_request(request: Request) -> object:
@@ -2420,7 +2420,7 @@ async def test_call_tool_resolves_annotated_depends():
 @pytest.mark.asyncio
 async def test_call_tool_rejects_client_value_for_annotated_depends():
     """A client-supplied value for an Annotated Depends parameter is invalid arguments."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def handler(value: str, user: Annotated[str, Depends(_annotated_depends_handler_dep)]) -> str:
@@ -2510,7 +2510,7 @@ def _security_dep() -> str:
 @pytest.mark.parametrize("form", ["annotated", "default"])
 async def test_call_tool_resolves_security_marker_and_hides_it_from_schema(form: str):
     """fastapi.Security counts as a Depends marker, in Annotated metadata and as a default."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     if form == "annotated":
 
@@ -2534,7 +2534,7 @@ async def test_call_tool_resolves_security_marker_and_hides_it_from_schema(form:
 @pytest.mark.asyncio
 async def test_call_tool_resolves_optional_annotated_depends():
     """``Annotated[T, Depends(fn)] | None`` is hidden from the schema and resolved."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def handler(value: str, user: Annotated[str, Depends(_annotated_depends_handler_dep)] | None = None) -> str:
@@ -2555,7 +2555,7 @@ class _ToolService:
 @pytest.mark.parametrize("form", ["annotated", "default"])
 async def test_call_tool_depends_without_function_uses_annotated_type(form: str):
     """Depends() with no function instantiates the annotated class."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     if form == "annotated":
 
@@ -2581,7 +2581,7 @@ async def test_call_tool_rejects_client_value_for_uninjected_framework_parameter
     """A client value for a router-owned parameter is rejected as invalid params."""
     from fastapi import BackgroundTasks, Request
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     if kind == "background_tasks":
 
@@ -2608,7 +2608,7 @@ async def test_call_tool_var_keyword_drops_client_value_for_uninjected_framework
     """Under **kwargs, a client value for a router-owned parameter never reaches the handler."""
     from fastapi import BackgroundTasks, Request
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     if kind == "background_tasks":
 
@@ -2659,7 +2659,7 @@ def test_tool_decorator_excludes_request_subclass_from_generated_schema():
     class MyRequest(Request):
         pass
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def handler(query: str, req: MyRequest) -> str:
@@ -2676,7 +2676,7 @@ async def test_call_tool_handles_postponed_annotations():
 
     from tests.postponed_handlers import postponed_handler
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     registry.tool()(postponed_handler)
 
     result = await registry._call_tool(
@@ -2696,7 +2696,7 @@ async def test_call_tool_resolves_depends_when_return_annotation_is_unresolvable
     """An unresolvable return annotation does not leave Annotated Depends unresolved, so a client cannot choose it."""
     from tests.postponed_handlers import handler_with_unresolvable_return
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     registry.tool()(handler_with_unresolvable_return)
 
     result = await registry._call_tool(
@@ -2719,7 +2719,7 @@ def test_tool_decorator_rejects_unresolvable_parameter_annotation():
     """A parameter annotation that cannot be evaluated fails at decoration, naming handler and parameter."""
     from tests.postponed_handlers import handler_with_unresolvable_parameter
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     with pytest.raises(
         ValueError, match=r"handler_with_unresolvable_parameter: cannot resolve annotation 'Sequence\[str\]'"
@@ -2977,7 +2977,7 @@ async def test_solve_handler_dependencies_maps_server_failures_to_internal_error
 async def test_call_tool_tears_down_yield_dependency_when_handler_returns_with_unclosed_route_stack():
     """Teardown runs in order and completes before _call_tool returns, though an outer route stack stays open."""
     events: list[str] = []
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     async def resource() -> AsyncGenerator[str]:
         events.append("enter")
@@ -3005,7 +3005,7 @@ async def test_call_tool_tears_down_yield_dependency_when_handler_returns_with_u
 @pytest.mark.asyncio
 async def test_call_tool_rejects_non_request_with_dependencies():
     """A tool with dependencies fails with -32603 when the request is not a Starlette Request."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     def dep() -> str:
         return "value"
@@ -3025,7 +3025,7 @@ async def test_call_tool_rejects_non_request_with_dependencies():
 @pytest.mark.asyncio
 async def test_call_tool_resolves_nested_depends():
     """A dependency that itself depends on another receives the nested value."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     def inner() -> str:
         return "inner"
@@ -3047,7 +3047,7 @@ async def test_call_tool_resolves_nested_depends():
 async def test_call_tool_caches_dependency_within_one_call_only():
     """With use_cache a shared dependency runs once per call and again on the next call."""
     calls: list[int] = []
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     def counted() -> int:
         calls.append(1)
@@ -3074,7 +3074,7 @@ async def test_call_tool_passes_security_scopes_to_nested_dependency():
     """Security(fn, scopes=...) exposes its scopes to a nested SecurityScopes parameter."""
     from fastapi.security import SecurityScopes
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     def guard(scopes: SecurityScopes) -> list[str]:
         return scopes.scopes
@@ -3096,7 +3096,7 @@ async def test_call_tool_passes_security_scopes_to_nested_dependency():
 async def test_call_tool_tears_down_sync_yield_dependency():
     """A sync generator dependency is torn down after the handler returns."""
     events: list[str] = []
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     def resource():
         events.append("enter")
@@ -3120,7 +3120,7 @@ async def test_call_tool_tears_down_dependency_when_collected_generator_fails(fa
     """A non-dict yield or a raising generator still runs teardown, and the dependency sees the error."""
     seen: list[BaseException] = []
     events: list[str] = []
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     async def resource() -> AsyncGenerator[str]:
         events.append("enter")
@@ -3152,7 +3152,7 @@ async def test_call_tool_tears_down_dependency_when_collected_generator_fails(fa
 async def test_call_tool_keeps_dependency_open_until_stateful_generator_is_closed():
     """A stateful generator owns the stack: teardown waits for the generator to finish."""
     events: list[str] = []
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     async def resource() -> AsyncGenerator[str]:
         events.append("enter")
@@ -3177,7 +3177,7 @@ async def test_call_tool_keeps_dependency_open_until_stateful_generator_is_close
 async def test_call_tool_stateful_generator_error_reaches_yield_dependency():
     """A stateful generator that raises passes its exception into the yield dependency."""
     seen: list[BaseException] = []
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     async def resource() -> AsyncGenerator[str]:
         try:
@@ -3204,7 +3204,7 @@ async def test_call_tool_without_depends_works_with_stand_in_request():
     """A tool with no Depends never touches the request, so a stand-in object is accepted."""
     from fastapi import Request
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def handler(query: str, req: Request) -> str:
@@ -3229,7 +3229,7 @@ async def test_call_tool_solves_only_tools_with_depends(monkeypatch: pytest.Monk
         return await original(**kwargs)
 
     monkeypatch.setattr(injection_module, "solve_dependencies", spy)
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def plain(value: str) -> str:
@@ -3260,7 +3260,7 @@ async def test_call_tool_passes_dependency_value_to_handler_identically():
     """The handler receives the very object the dependency returned, not a copy or a second call."""
     produced: list[object] = []
     received: list[object] = []
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     def dep() -> object:
         value = object()
@@ -3283,7 +3283,7 @@ async def test_call_tool_passes_dependency_value_to_handler_identically():
 @pytest.mark.asyncio
 async def test_call_tool_handler_error_swallowed_by_yield_dependency_is_execution_failure():
     """A yield dependency that swallows the handler's exception does not turn the call into a success."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     swallowed: list[str] = []
 
     async def swallowing() -> AsyncGenerator[str]:
@@ -3327,7 +3327,7 @@ async def test_solve_handler_dependencies_caps_long_http_exception_detail():
 @pytest.mark.asyncio
 async def test_call_tool_depends_value_wins_over_framework_annotation():
     """A Depends marker on a Request-annotated parameter injects the dependency's value, as in FastAPI."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     def current_user(request: Request) -> str:
         return "alice"
@@ -3373,7 +3373,7 @@ def _build_result_person() -> _ResultPerson:
 @pytest.mark.asyncio
 async def test_call_tool_serializes_model_result_with_aliases_and_nested_values() -> None:
     """A Pydantic model result becomes its JSON-mode dump in structuredContent and text."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     person = _build_result_person()
 
     @registry.tool(output_schema=_ResultPerson)
@@ -3391,7 +3391,7 @@ async def test_call_tool_serializes_model_result_with_aliases_and_nested_values(
 @pytest.mark.asyncio
 async def test_call_tool_serializes_list_of_models_as_list_of_dicts() -> None:
     """A list of models becomes a list of dicts in structuredContent."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(output_schema=_ResultPeople)
     async def get_people() -> list[_ResultPerson]:
@@ -3406,7 +3406,7 @@ async def test_call_tool_serializes_list_of_models_as_list_of_dicts() -> None:
 @pytest.mark.asyncio
 async def test_call_tool_rejects_model_with_unserializable_field(caplog: pytest.LogCaptureFixture) -> None:
     """A model holding a non-JSON value raises the fixed ToolError and logs an escaped message."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(output_schema=_ResultOpaque)
     async def get_opaque() -> object:
@@ -3507,7 +3507,7 @@ def _gen_wrapped() -> Callable[..., AsyncGenerator[dict[str, object]]]:
 )
 async def test_call_tool_async_generator_any_annotation_collects_yields(make_tool: Callable[[], Callable]):
     """Any async generator function is a generator tool regardless of its return annotation."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     registry.tool(name="gen_tool")(make_tool())
 
     assert registry._tools["gen_tool"].is_generator is True
@@ -3525,7 +3525,7 @@ class _Slug(BaseModel):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("value", ["BAD", "toolongvalue"], ids=["pattern", "max-length"])
 async def test_call_tool_model_constraint_violation_is_invalid_params_without_calling_handler(value: str) -> None:
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     calls: list[str] = []
 
     @registry.tool(input_schema=_Slug)
@@ -3547,7 +3547,7 @@ async def test_call_tool_model_constraint_violation_is_invalid_params_without_ca
     ids=["dict", "instance", "string", "int"],
 )
 def test_tool_decorator_rejects_non_model_input_schema(bad: object) -> None:
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     async def handler(slug: str) -> str:
         return slug
@@ -3558,7 +3558,7 @@ def test_tool_decorator_rejects_non_model_input_schema(bad: object) -> None:
 
 @pytest.mark.unit
 def test_tool_decorator_dict_input_schema_message_names_migration() -> None:
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     async def handler(slug: str) -> str:
         return slug
@@ -3580,7 +3580,7 @@ def test_tool_decorator_rejects_plain_class_and_root_model_input_schema() -> Non
     class Wrapped(RootModel[dict[str, str]]):
         pass
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     async def handler(slug: str) -> str:
         return slug
@@ -3600,7 +3600,7 @@ def test_tool_decorator_rejects_model_with_non_object_root() -> None:
         def model_json_schema(cls, *args: object, **kwargs: object) -> dict[str, object]:
             return {"type": "string"}
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     async def handler(slug: str) -> str:
         return slug
@@ -3615,7 +3615,7 @@ def test_tool_decorator_rejects_model_field_missing_from_handler() -> None:
         slug: str
         extra_field: int = 0
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     async def handler(slug: str) -> str:
         return slug
@@ -3630,7 +3630,7 @@ def test_tool_decorator_accepts_model_field_missing_from_handler_with_var_keywor
         slug: str
         extra_field: int = 0
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(input_schema=Args)
     async def handler(slug: str, **kwargs: object) -> str:
@@ -3646,7 +3646,7 @@ def test_tool_decorator_rejects_model_field_sharing_name_with_injected_parameter
         slug: str
         request: str = ""
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     if with_kwargs:
 
@@ -3671,7 +3671,7 @@ def test_tool_decorator_rejects_model_field_sharing_name_with_depends_parameter(
     def get_user() -> str:
         return "u"
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     async def handler(slug: str, user: str = Depends(get_user)) -> str:
         return slug
@@ -3690,7 +3690,7 @@ def test_tool_decorator_rejects_required_handler_parameter_not_required_in_model
         slug: str
         count: int = 1
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     async def handler(slug: str, count: int) -> str:
         return slug
@@ -3721,7 +3721,7 @@ def test_tool_decorator_rejects_model_field_alias_differing_from_name(kind: str)
             model_config = ConfigDict(alias_generator=str.upper)
             slug: str
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     async def handler(slug: str) -> str:
         return slug
@@ -3732,7 +3732,7 @@ def test_tool_decorator_rejects_model_field_alias_differing_from_name(kind: str)
 
 @pytest.mark.unit
 def test_get_tool_returns_model_as_arguments_model_and_advertises_its_schema() -> None:
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(input_schema=_Slug)
     async def slugger(slug: str) -> str:
@@ -3758,7 +3758,7 @@ async def test_call_tool_model_validated_values_reach_handler() -> None:
         color: Color
         point: Point
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     received: list[tuple[object, object, object]] = []
 
     @registry.tool(input_schema=Args)
@@ -3778,7 +3778,7 @@ async def test_call_tool_model_omitted_optional_uses_handler_default_or_is_absen
         slug: str
         count: int = 99
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(input_schema=Args)
     async def with_default(slug: str, count: int = 3) -> int:
@@ -3807,7 +3807,7 @@ async def test_call_tool_model_validator_set_field_is_passed_to_handler() -> Non
             self.derived = self.slug.upper()
             return self
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(input_schema=Args)
     async def handler(slug: str, derived: str | None = None) -> str | None:
@@ -3832,7 +3832,7 @@ async def test_call_tool_model_unknown_key_handling(config: str, accepts_unknown
         model_config = ConfigDict(extra="forbid")
         slug: str
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     if config == "kwargs":
 
@@ -3864,7 +3864,7 @@ async def test_call_tool_model_unknown_key_handling(config: str, accepts_unknown
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_call_tool_model_tool_still_injects_request_and_context_beside_fields() -> None:
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
     seen: list[object] = []
 
     def get_user() -> str:
@@ -3897,7 +3897,7 @@ async def test_call_tool_create_model_runtime_tool_end_to_end() -> None:
     from pydantic import create_model
 
     model = create_model("RuntimeArgs", city=(str, ...), days=(int, 3))
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(name="forecast", input_schema=model)
     async def forecast(**kwargs: object) -> dict[str, object]:
@@ -3915,7 +3915,7 @@ def test_tool_rejects_defaulted_handler_parameter_missing_from_model() -> None:
     class OnlyA(BaseModel):
         a: int
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     async def handler(a: int, b: str = "x", **kwargs: object) -> dict:
         return {}
@@ -3935,7 +3935,7 @@ def test_tool_raises_value_error_when_model_cannot_produce_json_schema() -> None
         model_config = {"arbitrary_types_allowed": True}
         a: Opaque
 
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     async def handler(a: Opaque) -> dict:
         return {}
@@ -3949,7 +3949,7 @@ def test_tool_raises_value_error_when_model_cannot_produce_json_schema() -> None
 
 @pytest.mark.unit
 def test_tool_stores_scopes_as_tuple_in_declared_order():
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(scopes=["write", "read"])
     async def scoped() -> str:
@@ -3960,7 +3960,7 @@ def test_tool_stores_scopes_as_tuple_in_declared_order():
 
 @pytest.mark.unit
 def test_tool_defaults_scopes_to_empty_tuple():
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool()
     async def open_tool() -> str:
@@ -3971,7 +3971,7 @@ def test_tool_defaults_scopes_to_empty_tuple():
 
 @pytest.mark.unit
 def test_tool_removes_duplicate_scopes_keeping_first_seen_order():
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     @registry.tool(scopes=["b", "a", "b", "a", "c"])
     async def scoped() -> str:
@@ -3986,7 +3986,7 @@ def test_tool_removes_duplicate_scopes_keeping_first_seen_order():
     ["a", b"a", [], ["has space"], ['has"quote'], ["back\\slash"], ["café"], [""], ["ok", 1]],
 )
 def test_tool_rejects_invalid_scopes_with_value_error(bad_scopes: object):
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     with pytest.raises(ValueError, match="scopes"):
 
@@ -3997,8 +3997,8 @@ def test_tool_rejects_invalid_scopes_with_value_error(bad_scopes: object):
 
 @pytest.mark.unit
 def test_list_tools_output_unchanged_for_scoped_tool():
-    plain = MCPToolRegistry()
-    scoped = MCPToolRegistry()
+    plain = ToolRegistry()
+    scoped = ToolRegistry()
 
     @plain.tool(name="t", description="d")
     async def plain_tool(x: int) -> int:
@@ -4014,13 +4014,13 @@ def test_list_tools_output_unchanged_for_scoped_tool():
 @pytest.mark.unit
 def test_registry_exposes_no_plumbing_methods() -> None:
     for name in ("call_tool", "get_tool", "get_raw_tools", "shape_tool"):
-        assert not hasattr(MCPToolRegistry, name)
+        assert not hasattr(ToolRegistry, name)
 
 
 @pytest.mark.unit
 def test_tool_rejects_positional_description() -> None:
     """A positional description after name raises TypeError."""
-    registry = MCPToolRegistry()
+    registry = ToolRegistry()
 
     with pytest.raises(TypeError):
         registry.tool("n", "desc")  # ty: ignore[too-many-positional-arguments]

@@ -1,30 +1,32 @@
 """Unit tests for TaskRecord and the bundled task stores; guarantee checks are in tests/test_store_contract.py."""
 
 import asyncio
-import json
 from collections.abc import Callable
 from dataclasses import asdict, fields, replace
-from types import SimpleNamespace
+from datetime import UTC, datetime
 
 import pytest
 
 import fastapi_mcp_router
-from fastapi_mcp_router import InMemoryTaskStore, RedisTaskStore, TaskRecord, TaskStore
-from fastapi_mcp_router import redis_task_store as redis_task_store_module
+from fastapi_mcp_router import InMemoryTaskStore, RedisTaskStore, TaskLimitError, TaskRecord, TaskStore
 from fastapi_mcp_router import tasks as tasks_module
 from tests.store_doubles import JsonRoundTripTaskStore, YieldingRedis
 
 NOW = 1_000_000.0
-TS = "2026-01-01T00:00:00.000Z"
+TS = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+def at(epoch: float) -> datetime:
+    return datetime.fromtimestamp(epoch, UTC)
+
+
 _TERMINAL = {"completed", "failed", "cancelled"}
 
 
 @pytest.fixture(name="clock", autouse=True)
 def clock_fixture(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
     state = {"now": NOW}
-    fake_time = SimpleNamespace(time=lambda: state["now"])
-    monkeypatch.setattr(tasks_module, "time", fake_time)
-    monkeypatch.setattr(redis_task_store_module, "time", fake_time)
+    monkeypatch.setattr(tasks_module, "_utc_now", lambda: at(state["now"]))
 
     def set_now(value: float) -> None:
         state["now"] = value
@@ -33,7 +35,7 @@ def clock_fixture(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
 
 
 def _redis_store() -> TaskStore:
-    return RedisTaskStore(YieldingRedis())
+    return RedisTaskStore(redis_client=YieldingRedis())
 
 
 @pytest.fixture(
@@ -56,7 +58,7 @@ def make_record(
         owner=owner,
         created_at=TS,
         last_updated_at=TS,
-        expires_at=NOW + 3600,
+        expires_at=at(NOW + 3600),
         input_requests=input_requests or {},
         result=result,
     )
@@ -65,13 +67,14 @@ def make_record(
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_update_with_forged_owner_keeps_stored_owner_accounting(store: TaskStore) -> None:
-    assert await store.create(make_record("t", owner="alice"), 1)
+    await store.create(make_record("t", owner="alice"), 1)
     base = await store.get("t")
     assert base is not None
     assert await store.update(replace(base, owner="mallory", status="completed")) is not None
-    assert await store.create(make_record("u", owner="alice"), 1)
-    assert await store.create(make_record("m1", owner="mallory"), 1)
-    assert not await store.create(make_record("m2", owner="mallory"), 1)
+    await store.create(make_record("u", owner="alice"), 1)
+    await store.create(make_record("m1", owner="mallory"), 1)
+    with pytest.raises(TaskLimitError):
+        await store.create(make_record("m2", owner="mallory"), 1)
 
 
 @pytest.mark.unit
@@ -84,11 +87,11 @@ async def test_expiry_boundary_is_inclusive_and_frees_cap(store: TaskStore, cloc
     assert await store.get("t") is None
     base = make_record("t")
     assert await store.update(base) is None
-    assert await store.create(make_record("u"), 1)
+    await store.create(make_record("u"), 1)
 
 
 @pytest.mark.unit
-def test_task_record_fields_are_pinned_and_json_serializable() -> None:
+def test_task_record_fields_are_pinned() -> None:
     assert {f.name for f in fields(TaskRecord)} == {
         "task_id",
         "owner",
@@ -103,7 +106,7 @@ def test_task_record_fields_are_pinned_and_json_serializable() -> None:
         "revision",
     }
     record = make_record("t", input_requests={"k": {"a": 1}}, result={"x": 1})
-    assert json.loads(json.dumps(asdict(record)))["task_id"] == "t"
+    assert asdict(record)["task_id"] == "t"
     assert not record.is_terminal
     assert replace(record, status="failed").is_terminal
 

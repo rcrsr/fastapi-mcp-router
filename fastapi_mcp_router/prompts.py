@@ -33,7 +33,7 @@ from fastapi_mcp_router.injection import (
     _tool_error_as_mcp_error,
 )
 from fastapi_mcp_router.session import ToolContext
-from fastapi_mcp_router.types import Icon, icons_supported, require_icon_models
+from fastapi_mcp_router.types import F, Icon, icons_supported, require_icon_models
 
 logger = logging.getLogger(__name__)
 
@@ -162,7 +162,7 @@ class PromptRegistry:
         *,
         description: str | None = None,
         icons: list[Icon] | None = None,
-    ) -> Callable:
+    ) -> Callable[[F], F]:
         """Register function as MCP prompt.
 
         Decorator for registering sync or async functions as MCP prompts.
@@ -205,7 +205,7 @@ class PromptRegistry:
         """
         _reject_bare_decorator(name, "@prompt()")
 
-        def decorator(func: Callable) -> Callable:
+        def decorator(func: F) -> F:
             prompt_name = name or getattr(func, "__name__", "")
             if prompt_name in self._prompts:
                 raise ValueError(f"Prompt {prompt_name!r} is already registered. Use a different name")

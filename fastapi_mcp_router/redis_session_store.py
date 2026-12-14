@@ -12,15 +12,16 @@ import logging
 import random
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from enum import Enum
-from typing import Protocol, runtime_checkable
+from typing import cast
 
 from fastapi_mcp_router.exceptions import INTERNAL_ERROR, SERVER_ERROR, MCPError
-from fastapi_mcp_router.redis_keys import _text, _validate_key_prefix
+from fastapi_mcp_router.redis_keys import RedisClient, RedisPipeline, _text, _validate_key_prefix
 from fastapi_mcp_router.session_store import (
     _DEFAULT_MAX_SESSIONS,
+    _DEFAULT_SESSION_TTL_SECONDS,
     _QUEUE_MAX,
     _SUBSCRIPTIONS_MAX,
     _UNSET,
@@ -37,37 +38,6 @@ try:
     import redis.asyncio as _aioredis_runtime  # type: ignore[import-untyped]
 except ImportError:
     _aioredis_runtime = None
-
-
-class _AsyncRedisPipeline(Protocol):
-    """Structural protocol for the redis.asyncio pipeline object used by RedisSessionStore."""
-
-    def lrange(self, name: str, start: int, end: int) -> object: ...
-    def get(self, name: str) -> object: ...
-    def exists(self, *names: str) -> object: ...
-    def delete(self, *names: str) -> object: ...
-    def set(self, name: str, value: str, ex: int | None = None) -> object: ...
-    def expire(self, name: str, time: int) -> object: ...
-    def zadd(self, name: str, mapping: dict[str, float]) -> object: ...
-    def zremrangebyscore(self, name: str, min: float | str, max: float | str) -> object: ...
-    def zcard(self, name: str) -> object: ...
-    def zrem(self, name: str, *values: str) -> object: ...
-    async def execute(self) -> list[object]: ...
-
-
-@runtime_checkable
-class _AsyncRedisClient(Protocol):
-    """Structural protocol for the redis.asyncio.Redis interface used by RedisSessionStore."""
-
-    def get(self, name: str) -> Awaitable[str | bytes | None]: ...
-    def delete(self, *names: str) -> Awaitable[object]: ...
-    def eval(self, script: str, numkeys: int, *keys_and_args: str | int) -> Awaitable[object]: ...
-    def pipeline(self) -> _AsyncRedisPipeline: ...
-    def zadd(self, name: str, mapping: dict[str, float]) -> Awaitable[object]: ...
-    def zcount(self, name: str, min: float | str, max: float | str) -> Awaitable[int]: ...
-    def zrangebyscore(self, name: str, min: float | str, max: float | str) -> Awaitable[list[str | bytes]]: ...
-    def zremrangebyscore(self, name: str, min: float | str, max: float | str) -> Awaitable[object]: ...
-    def zrem(self, name: str, *values: str) -> Awaitable[object]: ...
 
 
 # Keep the logger name stable across the module split; operators and caplog tests rely on it.
@@ -125,8 +95,17 @@ class _Unchanged(Enum):
 _UNCHANGED = _Unchanged.UNCHANGED
 
 
-def _stored_owner(raw: str | bytes) -> str | _Unset | None:
-    """Return the owner in a stored session record, or _UNSET when it cannot be read.
+class _UnreadableOwner(Enum):
+    """Single-member sentinel meaning a stored session record has no readable owner."""
+
+    UNREADABLE = "unreadable"
+
+
+_UNREADABLE_OWNER = _UnreadableOwner.UNREADABLE
+
+
+def _stored_owner(raw: str | bytes) -> str | _UnreadableOwner | None:
+    """Return the owner in a stored session record, or _UNREADABLE_OWNER when it cannot be read.
 
     Reads only the owner field, so a record that _deserialize would reject still
     yields its owner when that field is a str or None.
@@ -135,16 +114,16 @@ def _stored_owner(raw: str | bytes) -> str | _Unset | None:
         raw: The serialized session record from Redis.
 
     Returns:
-        The owner string, None for an anonymous session, or _UNSET when the record
+        The owner string, None for an anonymous session, or _UNREADABLE_OWNER when the record
         is not JSON, not an object, or holds an owner that is not a str or None.
     """
     try:
         data = json.loads(raw)
     except ValueError:
         logger.warning("Unreadable session record; skipping owner cleanup")
-        return _UNSET
-    owner = data.get("owner") if isinstance(data, dict) else _UNSET
-    return owner if owner is None or isinstance(owner, str) else _UNSET
+        return _UNREADABLE_OWNER
+    owner = data.get("owner") if isinstance(data, dict) else _UNREADABLE_OWNER
+    return owner if owner is None or isinstance(owner, str) else _UNREADABLE_OWNER
 
 
 def _stored_subscriptions(raw: str | bytes) -> list[str]:
@@ -247,26 +226,37 @@ class RedisSessionStore(SessionStore):
 
         import redis.asyncio as aioredis
         client = aioredis.Redis.from_url("redis://localhost")
-        store = RedisSessionStore(redis_client=client, ttl_seconds=7200)
+        store = RedisSessionStore(redis_client=client)
         session = await store.create("2025-06-18", {}, {})
         found = await store.get(session.session_id)
         assert found is not None
     """
 
+    def _ttl(self) -> int:
+        """Return the public ``ttl_seconds`` attribute as a validated positive int.
+
+        Raises:
+            ValueError: If ``ttl_seconds`` was reassigned to something other than a positive int.
+        """
+        value: int | None = self.ttl_seconds
+        _validate_positive_limit("RedisSessionStore", "ttl_seconds", value, allow_none=False)
+        assert value is not None
+        return value
+
     def __init__(
         self,
-        redis_client: object,
-        ttl_seconds: int = 7200,
+        *,
+        redis_client: RedisClient,
+        ttl_seconds: int = _DEFAULT_SESSION_TTL_SECONDS,
         max_sessions: int | None = _DEFAULT_MAX_SESSIONS,
         max_sessions_per_caller: int | _Unset | None = _UNSET,
-        *,
         key_prefix: str = "mcp:",
     ) -> None:
         """Initialize with an existing async Redis connection.
 
         Args:
             redis_client: A ``redis.asyncio.Redis`` instance (already connected).
-            ttl_seconds: Session key TTL in seconds (default 7200).
+            ttl_seconds: Session key TTL in seconds (default 3600).
             max_sessions: Maximum live sessions (default 10000); None is unlimited.
             max_sessions_per_caller: Maximum live sessions bound to one owner. Defaults to
                 max(1, max_sessions // 10), or None when max_sessions is None; pass None
@@ -288,7 +278,7 @@ class RedisSessionStore(SessionStore):
         _validate_positive_limit("RedisSessionStore", "ttl_seconds", ttl_seconds, allow_none=False)
         resolved = _resolve_max_sessions_per_caller("RedisSessionStore", max_sessions, max_sessions_per_caller)
         self._key_prefix = _validate_key_prefix("RedisSessionStore", key_prefix)
-        self._redis: _AsyncRedisClient = redis_client  # type: ignore[assignment]  # ty:ignore[invalid-assignment]
+        self._redis = redis_client
         self.ttl_seconds = ttl_seconds
         self.max_sessions = max_sessions
         self.max_sessions_per_caller = resolved
@@ -312,15 +302,13 @@ class RedisSessionStore(SessionStore):
             f"{self._key_prefix}session-subscribers:" + hashlib.sha256(uri.encode(errors="surrogatepass")).hexdigest()
         )
 
-    def _index_session(
-        self, pipe: _AsyncRedisPipeline, session_id: str, uris: Iterable[str], expires_at: float
-    ) -> None:
+    def _index_session(self, pipe: RedisPipeline, session_id: str, uris: Iterable[str], expires_at: float) -> None:
         """Queue adds of the session to the session index and each URI set, refreshing their key expiry.
 
         Each URI set also drops members scored before the grace window, so a rarely-notified URI
         does not accumulate sessions that expired without a delete.
         """
-        key_ttl = self.ttl_seconds + _INDEX_GRACE_SECONDS
+        key_ttl = self._ttl() + _INDEX_GRACE_SECONDS
         stale_before = time.time() - _INDEX_GRACE_SECONDS
         pipe.zadd(self._index_key(), {session_id: expires_at})
         pipe.expire(self._index_key(), key_ttl)
@@ -330,7 +318,7 @@ class RedisSessionStore(SessionStore):
             pipe.zadd(key, {session_id: expires_at})
             pipe.expire(key, key_ttl)
 
-    def _unindex_session(self, pipe: _AsyncRedisPipeline, session_id: str, uris: Iterable[str]) -> None:
+    def _unindex_session(self, pipe: RedisPipeline, session_id: str, uris: Iterable[str]) -> None:
         """Queue removal of the session from the session index and each URI set."""
         for key in (self._index_key(), *(self._subscriber_key(uri) for uri in uris)):
             pipe.zrem(key, session_id)
@@ -346,12 +334,12 @@ class RedisSessionStore(SessionStore):
             MCPError: -32000 when enforce_limit refuses a new binding; -32603 if cleanup fails.
         """
         session_key = self._session_key(session.session_id)
-        expires_at = time.time() + self.ttl_seconds
+        expires_at = time.time() + self._ttl()
         limit = self.max_sessions_per_caller
         owner_key = self._owner_key(session.owner)
         track = limit is not None and track_owner
         pipe = self._redis.pipeline()
-        pipe.set(session_key, self._serialize(session), ex=self.ttl_seconds)
+        pipe.set(session_key, self._serialize(session), ex=self._ttl())
         self._index_session(pipe, session.session_id, session.subscriptions, expires_at)
         if track and enforce_limit:
             pipe.zremrangebyscore(owner_key, "-inf", time.time())
@@ -360,7 +348,7 @@ class RedisSessionStore(SessionStore):
         if track and enforce_limit:
             pipe.zcard(owner_key)
         if track:
-            pipe.expire(owner_key, self.ttl_seconds)
+            pipe.expire(owner_key, self._ttl())
         results = await pipe.execute()
         if track and enforce_limit and limit is not None and results[-3] == 1 and int(results[-2]) > limit:  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]
             await self._refuse_binding(session, owner_key)
@@ -494,15 +482,15 @@ class RedisSessionStore(SessionStore):
             False when the key was gone, after removing the index and owner entries just added.
         """
         session_key = self._session_key(session.session_id)
-        expires_at = time.time() + self.ttl_seconds
+        expires_at = time.time() + self._ttl()
         owner_key = self._owner_key(session.owner)
         track = self.max_sessions_per_caller is not None
         pipe = self._redis.pipeline()
-        pipe.expire(session_key, self.ttl_seconds)
+        pipe.expire(session_key, self._ttl())
         self._index_session(pipe, session.session_id, session.subscriptions, expires_at)
         if track:
             pipe.zadd(owner_key, {session.session_id: expires_at})
-            pipe.expire(owner_key, self.ttl_seconds)
+            pipe.expire(owner_key, self._ttl())
         results = await pipe.execute()
         if results[0]:
             return True
@@ -563,7 +551,7 @@ class RedisSessionStore(SessionStore):
             True when the write applied; False when another writer changed the record first.
         """
         applied = await self._redis.eval(
-            _COMPARE_AND_SET_SCRIPT, 1, self._session_key(session_id), raw, json.dumps(record), self.ttl_seconds
+            _COMPARE_AND_SET_SCRIPT, 1, self._session_key(session_id), raw, json.dumps(record), self._ttl()
         )
         return bool(applied)
 
@@ -575,7 +563,7 @@ class RedisSessionStore(SessionStore):
         session leaves nothing behind.
         """
         pipe = self._redis.pipeline()
-        self._index_session(pipe, session_id, (uri,), time.time() + self.ttl_seconds)
+        self._index_session(pipe, session_id, (uri,), time.time() + self._ttl())
         pipe.exists(self._session_key(session_id))
         results = await pipe.execute()
         if results[-1]:
@@ -604,7 +592,7 @@ class RedisSessionStore(SessionStore):
             await self._add_uri_entry(session_id, removed_uri)
             return
         pipe = self._redis.pipeline()
-        pipe.zadd(self._index_key(), {session_id: time.time() + self.ttl_seconds})
+        pipe.zadd(self._index_key(), {session_id: time.time() + self._ttl()})
         pipe.exists(self._session_key(session_id))
         results = await pipe.execute()
         if not results[-1]:
@@ -751,9 +739,10 @@ class RedisSessionStore(SessionStore):
             pipe = self._redis.pipeline()
             pipe.delete(self._session_key(session_id), self._queue_key(session_id))
             if raw is not None:
-                owner = _stored_owner(raw) if self.max_sessions_per_caller is not None else _UNSET
-                if owner is not _UNSET:
-                    pipe.zrem(self._owner_key(owner), session_id)
+                if self.max_sessions_per_caller is not None:
+                    owner = _stored_owner(raw)
+                    if owner is not _UNREADABLE_OWNER:
+                        pipe.zrem(self._owner_key(owner), session_id)
                 for uri in _stored_subscriptions(raw):
                     pipe.zrem(self._subscriber_key(uri), session_id)
             pipe.zrem(self._index_key(), session_id)
@@ -778,7 +767,7 @@ class RedisSessionStore(SessionStore):
         queue_key = self._queue_key(session_id)
         try:
             pushed = await self._redis.eval(
-                _CAPPED_PUSH_SCRIPT, 1, queue_key, json.dumps(message), _QUEUE_MAX, self.ttl_seconds
+                _CAPPED_PUSH_SCRIPT, 1, queue_key, json.dumps(message), _QUEUE_MAX, self._ttl()
             )
             if not pushed:
                 logger.warning("Message queue full for session %s; dropping message", log_tag(session_id))
@@ -831,7 +820,8 @@ class RedisSessionStore(SessionStore):
     async def _live_candidates(self, index_key: str) -> list[str]:
         """Return the ids in an index set scored within the grace window."""
         members = await self._redis.zrangebyscore(index_key, time.time() - _INDEX_GRACE_SECONDS, "+inf")
-        return [_text(member) for member in members]
+        # Without WITHSCORES every member is a str or bytes id.
+        return [_text(cast("str | bytes", member)) for member in members]
 
     async def list_sessions(self) -> list[str]:
         """Return the ids of all live sessions.

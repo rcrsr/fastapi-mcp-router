@@ -20,8 +20,13 @@ from fastapi_mcp_router import (
     SessionCallbacks,
     SessionConfig,
 )
-from fastapi_mcp_router.session_store import Session, _check_client_params_size
-from fastapi_mcp_router.types import McpSessionData, _format_owner
+from fastapi_mcp_router.session_store import (
+    Session,
+    SessionStore,
+    _check_client_params_size,
+    _session_refresh_seconds,
+)
+from fastapi_mcp_router.types import MCPSessionData, _format_owner
 from tests.conftest import SseCapture, accept_test_key
 
 # ---------------------------------------------------------------------------
@@ -623,16 +628,16 @@ async def test_isolate_users_when_validator_sets_connection_id() -> None:
 @pytest.mark.asyncio
 async def test_create_callback_session_when_validator_sets_connection_id() -> None:
     """Callback sessions bind to the validator's connection_id and reject other users."""
-    sessions: dict[str, McpSessionData] = {}
+    sessions: dict[str, MCPSessionData] = {}
 
-    async def getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> MCPSessionData | None:
         """Look up a session."""
         return sessions.get(session_id)
 
     async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
         """Create a session bound to the caller's ids."""
         sid = f"s-{uuid4()}"
-        sessions[sid] = McpSessionData(
+        sessions[sid] = MCPSessionData(
             session_id=sid,
             oauth_client_id=oauth_client_id,
             connection_id=connection_id,
@@ -770,17 +775,17 @@ async def test_initialize_deletes_session_when_update_raises() -> None:
     assert store._sessions == {}  # type: ignore[attr-defined]
 
 
-def _build_callback_app(sessions: dict[str, McpSessionData], store_none_ids: bool = False) -> FastAPI:
+def _build_callback_app(sessions: dict[str, MCPSessionData], store_none_ids: bool = False) -> FastAPI:
     """Build a callback-session app whose creator stores the caller's ids, or None ids when asked."""
 
-    async def getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> MCPSessionData | None:
         """Look up a session."""
         return sessions.get(session_id)
 
     async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
         """Create a session bound to the caller's ids, or to no ids."""
         sid = f"s-{uuid4()}"
-        sessions[sid] = McpSessionData(
+        sessions[sid] = MCPSessionData(
             session_id=sid,
             oauth_client_id=None if store_none_ids else oauth_client_id,
             connection_id=None if store_none_ids else connection_id,
@@ -875,7 +880,7 @@ async def test_callback_initialize_with_empty_ids_returns_401_without_calling_cr
         created.append("called")
         return "s-1"
 
-    async def getter(session_id: str) -> McpSessionData | None:
+    async def getter(session_id: str) -> MCPSessionData | None:
         """Never find a session."""
         return None
 
@@ -926,7 +931,7 @@ async def test_unbound_callback_session_is_rejected_for_identified_caller() -> N
     from fastapi_mcp_router.session import SamplingManager
 
     sessions = {
-        "unbound": McpSessionData(
+        "unbound": MCPSessionData(
             session_id="unbound", oauth_client_id=None, connection_id=None, last_event_id=0, created_at=datetime.now()
         )
     }
@@ -965,7 +970,7 @@ def test_session_data_owner_matches_caller_identity(oauth_id: UUID | None, conne
     """The derived owner equals the caller identity for the same state ids."""
     from fastapi_mcp_router.auth import _caller_identity
 
-    data = McpSessionData(
+    data = MCPSessionData(
         session_id="s",
         oauth_client_id=oauth_id,
         connection_id=connection_id,
@@ -978,9 +983,9 @@ def test_session_data_owner_matches_caller_identity(oauth_id: UUID | None, conne
 
 @pytest.mark.unit
 def test_session_data_rejects_owner_argument() -> None:
-    """Passing owner= to McpSessionData raises TypeError."""
+    """Passing owner= to MCPSessionData raises TypeError."""
     with pytest.raises(TypeError):
-        McpSessionData(  # type: ignore[call-arg]
+        MCPSessionData(  # type: ignore[call-arg]
             session_id="s",
             oauth_client_id=None,
             connection_id=None,
@@ -999,7 +1004,7 @@ async def test_callback_client_reply_from_non_owner_is_ignored_with_202() -> Non
     from fastapi_mcp_router.session import SamplingManager
 
     reply = {"jsonrpc": "2.0", "id": "r1", "result": {}}
-    sessions: dict[str, McpSessionData] = {}
+    sessions: dict[str, MCPSessionData] = {}
     async with _client(_build_callback_app(sessions)) as client:
         init = await client.post("/mcp", json=_INIT_BODY, headers={"Authorization": "Bearer tok-a"})
         sid = init.headers["Mcp-Session-Id"]
@@ -1127,6 +1132,17 @@ async def test_create_returns_and_stores_new_session_after_sweep() -> None:
 # ---------------------------------------------------------------------------
 # InMemorySessionStore max_sessions cap
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [0, None, True])
+async def test_create_rejects_invalid_ttl_assigned_after_construction(bad: int | None) -> None:
+    """Reassigning ttl_seconds to a non-positive-int fails loudly on the next internal read."""
+    store = InMemorySessionStore()
+    store.ttl_seconds = bad
+    with pytest.raises(ValueError, match=r"InMemorySessionStore\.ttl_seconds must be a positive int\."):
+        await store.create(protocol_version="2025-06-18", client_info={}, capabilities={})
 
 
 @pytest.mark.unit
@@ -1626,3 +1642,61 @@ async def test_initialize_rejects_third_anonymous_session_under_derived_per_call
         assert rejected.status_code == 200
         assert rejected.json()["error"]["code"] == -32000
         assert "Mcp-Session-Id" not in rejected.headers
+
+
+@pytest.mark.unit
+def test_in_memory_session_store_rejects_positional_arguments() -> None:
+    with pytest.raises(TypeError):
+        InMemorySessionStore(3600)  # type: ignore[misc]
+
+
+class _MinimalSessionStore(SessionStore):
+    async def create(self, protocol_version: str, client_info: dict, capabilities: dict) -> Session:
+        raise NotImplementedError
+
+    async def get(self, session_id: str) -> Session | None:
+        return None
+
+    async def peek(self, session_id: str) -> Session | None:
+        return None
+
+    async def update(self, session: Session) -> None:
+        return None
+
+    async def delete(self, session_id: str) -> None:
+        return None
+
+    async def enqueue_message(self, session_id: str, message: dict) -> None:
+        return None
+
+    async def dequeue_messages(self, session_id: str) -> list[dict]:
+        return []
+
+    async def list_sessions(self) -> list[str]:
+        return []
+
+    async def find_subscribers(self, uri: str) -> list[str]:
+        return []
+
+
+@pytest.mark.unit
+def test_session_store_subclass_inherits_unknown_limits() -> None:
+    """A store that declares no limits reports None for ttl_seconds and max_sessions."""
+    store = _MinimalSessionStore()
+
+    assert store.ttl_seconds is None
+    assert store.max_sessions is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ttl_seconds", [0, -5, True])
+def test_session_refresh_seconds_falls_back_to_ceiling_for_non_positive_ttl(ttl_seconds: int) -> None:
+    store = InMemorySessionStore()
+    store.ttl_seconds = ttl_seconds
+
+    assert _session_refresh_seconds(store, 15.0) == 15.0
+
+
+@pytest.mark.unit
+def test_session_refresh_seconds_halves_a_short_positive_ttl() -> None:
+    assert _session_refresh_seconds(InMemorySessionStore(ttl_seconds=4), 15.0) == 2.0
