@@ -1051,16 +1051,14 @@ async def test_get_prompt_tool_error_by_phase(phase: str) -> None:
         return []
 
     # Act
-    with pytest.raises((ToolError, MCPError)) as exc_info:
+    with pytest.raises(MCPError) as exc_info:
         await registry._get_prompt("ask")
 
     # Assert
-    if phase == "dependency":
-        assert exc_info.value is boom
-    else:
-        assert isinstance(exc_info.value, MCPError)
-        assert exc_info.value.code == -32603
-        assert exc_info.value.message == "Prompt handler failed"
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == "boom"
+    assert exc_info.value.__cause__ is boom
+    assert exc_info.value.data is None
 
 
 @pytest.mark.unit
@@ -1165,7 +1163,7 @@ async def test_prompts_get_dependency_tool_error_returns_internal_error() -> Non
 
     # Assert
     assert response.json()["error"]["code"] == -32603
-    assert response.json()["error"]["message"] == "Internal error"
+    assert response.json()["error"]["message"] == "boom"
 
 
 @pytest.mark.unit

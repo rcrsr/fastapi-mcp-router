@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 
-from fastapi_mcp_router.exceptions import MCPError
+from fastapi_mcp_router.exceptions import INVALID_PARAMS, SERVER_ERROR, MCPError
 from fastapi_mcp_router.telemetry import log_tag
 from fastapi_mcp_router.types import EventSubscriber, SessionCallbacks
 
@@ -391,7 +391,7 @@ def _check_client_params_size(client_info: object, capabilities: object) -> None
     size = sum(len(text.encode(errors="surrogatepass")) for text in compact)
     if size > _MAX_CLIENT_PARAMS_BYTES:
         raise MCPError(
-            code=-32602,
+            code=INVALID_PARAMS,
             message=f"Invalid params: clientInfo and capabilities exceed {_MAX_CLIENT_PARAMS_BYTES} bytes",
         )
 
@@ -635,7 +635,7 @@ class InMemorySessionStore(SessionStore):
             if now - self._last_sweep >= timedelta(seconds=interval):
                 self._sweep_expired(now)
             if self.max_sessions is not None and len(self._sessions) >= self.max_sessions:
-                raise MCPError(code=-32000, message="Too many active sessions")
+                raise MCPError(code=SERVER_ERROR, message="Too many active sessions")
             self._sessions[session.session_id] = session
         return session
 
@@ -718,7 +718,7 @@ class InMemorySessionStore(SessionStore):
             limit = self.max_sessions_per_caller
             if limit is not None and self._bound_count(session, datetime.now(UTC)) >= limit:
                 del self._sessions[session.session_id]
-                raise MCPError(code=-32000, message="Too many active sessions for this caller")
+                raise MCPError(code=SERVER_ERROR, message="Too many active sessions for this caller")
             self._bound[session.session_id] = session.owner
             self._bound_by_owner.setdefault(session.owner, set()).add(session.session_id)
 

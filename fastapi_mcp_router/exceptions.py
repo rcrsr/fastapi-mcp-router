@@ -8,9 +8,14 @@ This module defines two exception types for different error scenarios:
    - LLM cannot recover - request terminates with error
 
 2. ToolError - Business logic errors (recoverable)
-   - Use for: Tool execution failures, validation errors, resource not found
-   - Result: MCP tool response with isError: true
+   - Use for: Tool execution failures, validation errors, a record or entity
+     a tool looked up does not exist
+   - Result: MCP tool response with isError: true (tools only)
    - LLM receives error context and can potentially recover
+   - From a resource handler or provider, a prompt handler, or their
+     dependencies, a ToolError becomes -32603 keeping its message, with
+     details as data.details; to reject an unknown resource URI, raise
+     MCPError(INVALID_PARAMS, ...)
 
 Guidelines:
 - Raise MCPError for protocol violations (-32700 to -32603)
@@ -18,9 +23,22 @@ Guidelines:
 - Use standard JSON-RPC error codes when applicable
 """
 
-_HEADER_MISMATCH = -32020
-_MISSING_REQUIRED_CLIENT_CAPABILITY = -32021
-_UNSUPPORTED_PROTOCOL_VERSION = -32022
+import logging
+from typing import Final
+
+from pydantic_core import to_jsonable_python
+
+logger = logging.getLogger(__name__)
+
+PARSE_ERROR: Final[int] = -32700
+INVALID_REQUEST: Final[int] = -32600
+METHOD_NOT_FOUND: Final[int] = -32601
+INVALID_PARAMS: Final[int] = -32602
+INTERNAL_ERROR: Final[int] = -32603
+SERVER_ERROR: Final[int] = -32000
+HEADER_MISMATCH: Final[int] = -32020
+MISSING_REQUIRED_CLIENT_CAPABILITY: Final[int] = -32021
+UNSUPPORTED_PROTOCOL_VERSION: Final[int] = -32022
 
 
 class MCPError(Exception):
@@ -99,19 +117,22 @@ class _InvalidToolArguments(MCPError):
         Args:
             message: Human-readable description of the invalid arguments
         """
-        super().__init__(code=-32602, message=message)
+        super().__init__(code=INVALID_PARAMS, message=message)
 
 
 class ToolError(Exception):
     r"""Tool execution error for business logic failures.
 
     This exception represents recoverable business logic errors during tool
-    execution. When raised, the tool returns a result with isError: true,
+    execution. When raised in a tool, the tool returns a result with isError: true,
     allowing the LLM to see the error context and potentially recover through
-    retry, alternative approaches, or error handling logic.
+    retry, alternative approaches, or error handling logic. From a resource
+    handler or provider, a prompt handler, or their dependencies, a ToolError
+    becomes a -32603 error keeping its message, with details as data.details;
+    to reject an unknown resource URI, raise MCPError(INVALID_PARAMS, ...).
 
     Use ToolError instead of MCPError when:
-    - Resource not found (file, record, entity)
+    - A record or entity a tool looked up does not exist
     - Business validation fails (invalid state, constraints violated)
     - External service errors (API failures, timeouts)
     - Permission denied (user lacks access)
@@ -127,7 +148,7 @@ class ToolError(Exception):
         details: Optional structured error context
 
     Example:
-        >>> # Resource not found
+        >>> # File a tool looked up does not exist
         >>> raise ToolError(
         ...     message="File not found: /path/to/file.txt",
         ...     details={"path": "/path/to/file.txt", "exists": False}
@@ -166,6 +187,21 @@ class ToolError(Exception):
         self.message = message
         self.details = details
         super().__init__(message)
+
+
+def _jsonable_details(e: ToolError) -> dict[str, object] | None:
+    """Return ``{"details": <JSON values>}`` for a ToolError's details, or None when unset.
+
+    An empty dict is still returned wrapped. Details that cannot be converted are
+    dropped, with one ERROR log naming only the exception type.
+    """
+    if e.details is None:
+        return None
+    try:
+        return {"details": to_jsonable_python(e.details)}
+    except Exception as conversion_error:
+        logger.error("ToolError details could not be converted: %s", type(conversion_error).__name__)
+        return None
 
 
 class _InputRequired(BaseException):

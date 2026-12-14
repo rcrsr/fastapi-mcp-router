@@ -23,7 +23,7 @@ from fastapi.dependencies.models import Dependant
 from pydantic import BaseModel, PydanticUserError, RootModel, TypeAdapter, ValidationError
 from pydantic_core import to_jsonable_python
 
-from fastapi_mcp_router.exceptions import MCPError, ToolError, _InvalidToolArguments
+from fastapi_mcp_router.exceptions import INTERNAL_ERROR, INVALID_PARAMS, MCPError, ToolError, _InvalidToolArguments
 from fastapi_mcp_router.injection import (
     _NOT_INJECTED,
     _UNMATCHED,
@@ -62,7 +62,7 @@ def _unknown_tool_error(name: str) -> MCPError:
     Returns:
         MCPError with code -32602 (Invalid params) and "Tool not found: {name}".
     """
-    return MCPError(code=-32602, message=f"Tool not found: {name}")
+    return MCPError(code=INVALID_PARAMS, message=f"Tool not found: {name}")
 
 
 async def _generator_owning_stack(gen: AsyncGenerator[dict], stack: AsyncExitStack) -> AsyncGenerator[dict]:
@@ -154,7 +154,7 @@ def _structured_result(value: object, model: type[BaseModel]) -> dict[str, objec
     except ValidationError as e:
         # Validation errors quote the offending values, so log only the type.
         logger.error("Tool result does not match its output schema: %s", type(e).__name__)
-        raise MCPError(code=-32603, message=_OUTPUT_MISMATCH_MESSAGE) from e
+        raise MCPError(code=INTERNAL_ERROR, message=_OUTPUT_MISMATCH_MESSAGE) from e
     converted, text = _encode_result(validated, model)
     return {"structuredContent": converted, "content": [{"type": "text", "text": text}]}
 
@@ -1203,7 +1203,7 @@ class MCPToolRegistry:
                 return result
             # Reached only when a yield dependency suppressed the handler's exception.
             logger.error("Tool %.80r execution failed: exception suppressed by a dependency", name)
-            raise MCPError(code=-32603, message="Tool execution failed")
+            raise MCPError(code=INTERNAL_ERROR, message="Tool execution failed")
         except ToolError:
             # Re-raise ToolError without wrapping
             # Let router handler convert to isError: true response
@@ -1213,7 +1213,7 @@ class MCPToolRegistry:
             raise
         except Exception as e:
             logger.error("Tool %.80r execution failed: %s", name, type(e).__name__, exc_info=True)
-            raise MCPError(code=-32603, message="Tool execution failed") from e
+            raise MCPError(code=INTERNAL_ERROR, message="Tool execution failed") from e
 
     async def _run_tool(
         self,
@@ -1419,7 +1419,8 @@ class MCPToolRegistry:
 
         Raises:
             ToolError: If the generator yields a non-dict value
-            ToolError: If the generator raises an exception during iteration
+            MCPError: If the generator raises MCPError, re-raised unchanged
+            ToolError: If the generator raises any other exception during iteration
         """
         results: list[dict] = []
         try:
@@ -1431,6 +1432,8 @@ class MCPToolRegistry:
                         )
                     results.append(item)
         except ToolError:
+            raise
+        except MCPError:
             raise
         except Exception as e:
             logger.error("Generator tool %.80r execution failed: %s", tool_name, type(e).__name__, exc_info=True)

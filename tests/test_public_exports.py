@@ -6,6 +6,7 @@ are absent, and an app built from the exported names serves tool calls,
 including a stateful app (Bearer auth plus session callbacks).
 """
 
+import importlib
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from types import ModuleType
@@ -347,3 +348,27 @@ def test_config_export_present_and_importable(name: str) -> None:
     """Test each config class is in __all__ and importable from the top-level package."""
     assert name in fastapi_mcp_router.__all__
     assert hasattr(fastapi_mcp_router, name), f"{name!r} in __all__ but not importable"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("name", "literal"),
+    [
+        ("PARSE_ERROR", -32700),
+        ("INVALID_REQUEST", -32600),
+        ("METHOD_NOT_FOUND", -32601),
+        ("INVALID_PARAMS", -32602),
+        ("INTERNAL_ERROR", -32603),
+        ("SERVER_ERROR", -32000),
+        ("HEADER_MISMATCH", -32020),
+        ("MISSING_REQUIRED_CLIENT_CAPABILITY", -32021),
+        ("UNSUPPORTED_PROTOCOL_VERSION", -32022),
+    ],
+)
+def test_error_code_constant_exported_with_wire_value(name: str, literal: int) -> None:
+    """Test each error-code constant is exported at top level with its wire value."""
+    exceptions_module = importlib.import_module("fastapi_mcp_router.exceptions")
+
+    assert getattr(fastapi_mcp_router, name) == literal
+    assert name in fastapi_mcp_router.__all__
+    assert getattr(exceptions_module, name) == literal

@@ -27,7 +27,7 @@ from functools import partial
 from typing import Final, Literal
 from urllib.parse import urlsplit
 
-from fastapi_mcp_router.exceptions import MCPError, TaskExistsError
+from fastapi_mcp_router.exceptions import INTERNAL_ERROR, INVALID_PARAMS, SERVER_ERROR, MCPError, TaskExistsError
 from fastapi_mcp_router.telemetry import log_tag
 
 logger = logging.getLogger(__name__)
@@ -330,12 +330,12 @@ def _validate_elicitation_response(client_response: object, requested_schema: di
             -32603 if the schema holds an invalid ``pattern``.
     """
     if not isinstance(client_response, dict):
-        raise MCPError(code=-32602, message="Elicitation response must be an object")
+        raise MCPError(code=INVALID_PARAMS, message="Elicitation response must be an object")
     action = client_response.get("action", "cancel")
     content = client_response.get("content")
     if not isinstance(action, str) or action not in _ELICITATION_ACTIONS:
         raise MCPError(
-            code=-32602,
+            code=INVALID_PARAMS,
             message="Elicitation action must be one of: accept, decline, cancel",
         )
     # Validate content against requestedSchema only for accept action
@@ -343,7 +343,7 @@ def _validate_elicitation_response(client_response: object, requested_schema: di
         if content is None:
             if requested_schema.get("required"):
                 raise MCPError(
-                    code=-32602,
+                    code=INVALID_PARAMS,
                     message="Elicitation accept response requires content for the requested schema",
                 )
         else:
@@ -364,11 +364,11 @@ def _validate_url_elicitation_response(answer: object) -> dict[str, object]:
         MCPError: -32602 if the answer is not an object or the action is unknown.
     """
     if not isinstance(answer, dict):
-        raise MCPError(code=-32602, message="Elicitation response must be an object")
+        raise MCPError(code=INVALID_PARAMS, message="Elicitation response must be an object")
     action = answer.get("action", "cancel")
     if not isinstance(action, str) or action not in _ELICITATION_ACTIONS:
         raise MCPError(
-            code=-32602,
+            code=INVALID_PARAMS,
             message="Elicitation action must be one of: accept, decline, cancel",
         )
     return {"action": action}
@@ -409,7 +409,7 @@ def _check_required_fields(content: dict, schema: dict) -> None:
     for field_name in required:
         if field_name not in content:
             raise MCPError(
-                code=-32602,
+                code=INVALID_PARAMS,
                 message=f"Elicitation content missing required field: {field_name}",
             )
 
@@ -500,7 +500,7 @@ _ELICITATION_FORMATS: dict[str, Callable[[str], bool]] = {
 
 def _field_error(field_name: str, problem: str) -> MCPError:
     """Build the -32602 error for a content field; it never includes the client value."""
-    return MCPError(code=-32602, message=f"Elicitation content field {field_name!r} {problem}")
+    return MCPError(code=INVALID_PARAMS, message=f"Elicitation content field {field_name!r} {problem}")
 
 
 def _limit(prop: dict, keyword: str) -> float | None:
@@ -556,7 +556,7 @@ def _check_pattern(field_name: str, value: str, pattern: object) -> None:
         matched = re.compile(_ecma_dollar_anchors(pattern), re.ASCII).search(value) is not None
     except re.error as e:
         logger.error("Invalid pattern in elicitation schema for field %.80r: %.80r", field_name, e)
-        raise MCPError(code=-32603, message="Internal error") from e
+        raise MCPError(code=INTERNAL_ERROR, message="Internal error") from e
     if not matched:
         raise _field_error(field_name, "does not match the required pattern")
 
@@ -665,7 +665,7 @@ def _validate_object_content(content: object, schema: dict) -> dict:
     """
     if not isinstance(content, dict):
         raise MCPError(
-            code=-32602,
+            code=INVALID_PARAMS,
             message=f"Elicitation content must be an object, got {type(content).__name__}",
         )
     _check_required_fields(content, schema)
@@ -713,7 +713,7 @@ def _validate_elicitation_content(content: object, schema: dict) -> object:
     typed = _ELICITATION_TYPES.get(schema_type) if isinstance(schema_type, str) else None
     if typed is not None and not typed[0](content):
         raise MCPError(
-            code=-32602,
+            code=INVALID_PARAMS,
             message=f"Elicitation content must be {typed[1]}, got {type(content).__name__}",
         )
     return content
@@ -722,14 +722,14 @@ def _validate_elicitation_content(content: object, schema: dict) -> object:
 def _validate_sampling_response(answer: object) -> dict[str, object]:
     """Return a sampling answer unchanged once it is known to be a JSON object."""
     if not isinstance(answer, dict):
-        raise MCPError(code=-32602, message="Sampling response must be an object")
+        raise MCPError(code=INVALID_PARAMS, message="Sampling response must be an object")
     return answer
 
 
 def _validate_roots_response(answer: object) -> dict[str, object]:
     """Return a roots answer unchanged once it is known to carry a roots list."""
     if not isinstance(answer, dict) or not isinstance(answer.get("roots"), list):
-        raise MCPError(code=-32602, message="Roots response must be an object with a roots list")
+        raise MCPError(code=INVALID_PARAMS, message="Roots response must be an object with a roots list")
     return answer
 
 
@@ -763,7 +763,7 @@ def _validate_input(request: Mapping[str, object], answer: object) -> object:
         if mode == "form" and isinstance(requested_schema, dict):
             return _validate_elicitation_response(answer, requested_schema)
     logger.error("Cannot validate answer for malformed or unsupported input request: method=%.80r", method)
-    raise MCPError(code=-32603, message="Internal error")
+    raise MCPError(code=INTERNAL_ERROR, message="Internal error")
 
 
 def _create_task_result(record: TaskRecord) -> dict[str, object]:
@@ -925,7 +925,7 @@ class _TaskSupervisor:
             await asyncio.shield(cleanup)
             raise
         if not created:
-            raise MCPError(code=-32000, message="Too many active tasks")
+            raise MCPError(code=SERVER_ERROR, message="Too many active tasks")
         runtime = _Runtime(runner=runner, expires_at=record.expires_at)
         runtime.watcher = asyncio.ensure_future(self._watch(record.task_id, runtime))
         self._runtimes[record.task_id] = runtime
@@ -954,7 +954,7 @@ class _TaskSupervisor:
         """
         record = await self._store.get(task_id)
         if record is None or record.owner != owner:
-            raise MCPError(code=-32602, message=_UNKNOWN_TASK_MESSAGE)
+            raise MCPError(code=INVALID_PARAMS, message=_UNKNOWN_TASK_MESSAGE)
         return record
 
     async def await_input(self, task_id: str, key: str, request: dict[str, object]) -> object:
@@ -977,14 +977,14 @@ class _TaskSupervisor:
             raise asyncio.CancelledError
         existing = runtime.pending.get(key)
         if existing is not None and not existing.done():
-            raise MCPError(code=-32602, message=f"Input request key {key!r} is already pending")
+            raise MCPError(code=INVALID_PARAMS, message=f"Input request key {key!r} is already pending")
         runtime.request_revisions.pop(key, None)
         future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         runtime.pending[key] = future
 
         def add_request(current: TaskRecord) -> TaskRecord | None:
             if key in current.input_requests:
-                raise MCPError(code=-32602, message=f"Input request key {key!r} is already pending")
+                raise MCPError(code=INVALID_PARAMS, message=f"Input request key {key!r} is already pending")
             return replace(
                 current,
                 status="input_required",

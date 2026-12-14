@@ -8,7 +8,7 @@ Reference for every public export of `fastapi_mcp_router`. These names are the p
 | Configuration | [`AuthConfig`](#authconfig), [`OAuthConfig`](#oauthconfig), [`SessionConfig`](#sessionconfig), [`StatelessConfig`](#statelessconfig), [`TaskConfig`](#taskconfig), [`TelemetryConfig`](#telemetryconfig), [`ServerInfo`](#serverinfo), [`ServerIcon`](#servericon), [`TASKS_EXTENSION`](#tasks_extension) |
 | Tool handler types | [`ToolContext`](#toolcontext), [`ProgressCallback`](#progresscallback), [`ToolAnnotations`](#toolannotations), [`Icon`](#icon), [`ToolResponse`](#toolresponse), [`ResourceTemplate`](#resourcetemplate) |
 | Content blocks | [`TextContent`](#textcontent), [`ImageContent`](#imagecontent), [`AudioContent`](#audiocontent), [`ResourceLinkContent`](#resourcelinkcontent), [`EmbeddedResource`](#embeddedresource), [`EmbeddedResourceContents`](#embeddedresourcecontents) |
-| Errors | [`MCPError`](#mcperror), [`ToolError`](#toolerror), [`TaskExistsError`](#taskexistserror) |
+| Errors | [`MCPError`](#mcperror), [`ToolError`](#toolerror), [`TaskExistsError`](#taskexistserror), [`PARSE_ERROR`](#parse_error), [`INVALID_REQUEST`](#invalid_request), [`METHOD_NOT_FOUND`](#method_not_found), [`INVALID_PARAMS`](#invalid_params), [`INTERNAL_ERROR`](#internal_error), [`SERVER_ERROR`](#server_error), [`HEADER_MISMATCH`](#header_mismatch), [`MISSING_REQUIRED_CLIENT_CAPABILITY`](#missing_required_client_capability), [`UNSUPPORTED_PROTOCOL_VERSION`](#unsupported_protocol_version) |
 | Session and task stores | [`SessionStore`](#sessionstore), [`InMemorySessionStore`](#inmemorysessionstore), [`RedisSessionStore`](#redissessionstore), [`Session`](#session), [`McpSessionData`](#mcpsessiondata), [`SubscriptionResult`](#subscriptionresult), [`TaskStore`](#taskstore), [`InMemoryTaskStore`](#inmemorytaskstore), [`RedisTaskStore`](#redistaskstore), [`TaskRecord`](#taskrecord), [`TaskStatus`](#taskstatus) |
 | Store contract checks (implemented in `fastapi_mcp_router.testing`) | [`SessionStoreHarness`](#sessionstoreharness), [`SESSION_STORE_CHECKS`](#session_store_checks), [`TaskStoreHarness`](#taskstoreharness), [`TASK_STORE_CHECKS`](#task_store_checks) |
 | Callback types | [`AuthValidator`](#authvalidator), [`ToolFilter`](#toolfilter), [`ScopeReader`](#scopereader), [`EventSubscriber`](#eventsubscriber) |
@@ -715,12 +715,12 @@ MCPError(
 
 | Code | Meaning |
 |------|---------|
-| `-32700` | Parse error |
-| `-32600` | Invalid request |
-| `-32601` | Method not found |
-| `-32602` | Invalid params |
-| `-32603` | Internal error |
-| `-32000` to `-32099` | Server-defined |
+| `-32700` | Parse error ([`PARSE_ERROR`](#parse_error)) |
+| `-32600` | Invalid request ([`INVALID_REQUEST`](#invalid_request)) |
+| `-32601` | Method not found ([`METHOD_NOT_FOUND`](#method_not_found)) |
+| `-32602` | Invalid params ([`INVALID_PARAMS`](#invalid_params)) |
+| `-32603` | Internal error ([`INTERNAL_ERROR`](#internal_error)) |
+| `-32000` to `-32099` | Server-defined ([`SERVER_ERROR`](#server_error), [`HEADER_MISMATCH`](#header_mismatch), [`MISSING_REQUIRED_CLIENT_CAPABILITY`](#missing_required_client_capability), [`UNSUPPORTED_PROTOCOL_VERSION`](#unsupported_protocol_version)) |
 
 ## ToolError
 
@@ -728,7 +728,9 @@ MCPError(
 from fastapi_mcp_router import ToolError
 ```
 
-Recoverable business logic error. Returns `isError: true` response so the LLM can see and recover.
+Recoverable business logic error. From a tool handler it returns an `isError: true` result so the LLM can see and recover.
+
+Outside tools, no `isError` result exists. A `ToolError` from a resource handler, a resource provider's `list_resources` or `read_resource`, or a prompt handler becomes a JSON-RPC `-32603` ([`INTERNAL_ERROR`](#internal_error)) error that keeps the message, with `data.details` set to `details` (converted to JSON values, an empty dict included) when `details` is not `None`. `details` that cannot be converted are dropped and the error carries no `data`. A `ToolError` from a dependency or a `yield` teardown on those paths takes the same shape. On `tools/call`, a `ToolError` is an `isError` result: its message is the first text block and, when `details` is not `None`, a second text block holds the JSON of `details`, converted the same way. `details` that cannot be converted are dropped, leaving only the message block.
 
 ### Constructor
 
@@ -753,6 +755,78 @@ from fastapi_mcp_router import TaskExistsError
 ```
 
 `ValueError` subclass. Raise it from `TaskStore.create` when the `task_id` already exists. The router re-raises it untouched; it treats any other exception from `create` as a possibly partial write and cancels the record.
+
+## PARSE_ERROR
+
+```python
+from fastapi_mcp_router import PARSE_ERROR
+```
+
+`Final[int]` constant, `-32700`. Parse error (invalid JSON).
+
+## INVALID_REQUEST
+
+```python
+from fastapi_mcp_router import INVALID_REQUEST
+```
+
+`Final[int]` constant, `-32600`. Invalid request (malformed request object, or a body over `max_body_bytes`).
+
+## METHOD_NOT_FOUND
+
+```python
+from fastapi_mcp_router import METHOD_NOT_FOUND
+```
+
+`Final[int]` constant, `-32601`. Method not found.
+
+## INVALID_PARAMS
+
+```python
+from fastapi_mcp_router import INVALID_PARAMS
+```
+
+`Final[int]` constant, `-32602`. Invalid params (bad arguments, unknown resource, prompt, or task).
+
+## INTERNAL_ERROR
+
+```python
+from fastapi_mcp_router import INTERNAL_ERROR
+```
+
+`Final[int]` constant, `-32603`. Internal error.
+
+## SERVER_ERROR
+
+```python
+from fastapi_mcp_router import SERVER_ERROR
+```
+
+`Final[int]` constant, `-32000`. Server-defined error, e.g. a rejected session or a resource limit.
+
+## HEADER_MISMATCH
+
+```python
+from fastapi_mcp_router import HEADER_MISMATCH
+```
+
+`Final[int]` constant, `-32020`. `2026-07-28` request header does not match the request body.
+
+## MISSING_REQUIRED_CLIENT_CAPABILITY
+
+```python
+from fastapi_mcp_router import MISSING_REQUIRED_CLIENT_CAPABILITY
+```
+
+`Final[int]` constant, `-32021`. `2026-07-28` request lacks a capability the method requires.
+
+## UNSUPPORTED_PROTOCOL_VERSION
+
+```python
+from fastapi_mcp_router import UNSUPPORTED_PROTOCOL_VERSION
+```
+
+`Final[int]` constant, `-32022`. `2026-07-28` request names an unsupported protocol version.
 
 ## ResourceProvider
 
@@ -804,7 +878,7 @@ Dataclass for resource metadata: `uri`, `name`, `description`, optional `mime_ty
 from fastapi_mcp_router import ResourceContents
 ```
 
-Dataclass for resource content: `uri`, optional `mime_type`, and mutually exclusive `text` and `blob` (base64) fields. A provider's `read_resource` returns one.
+Dataclass for resource content: `uri`, optional `mime_type`, and exactly one of `text` or `blob` (base64). Construction raises `ValueError` when both or neither are set; an empty string counts as set. A provider's `read_resource` returns one.
 
 ## EmbeddedResourceContents
 
@@ -880,7 +954,7 @@ async SessionStore.add_subscription(session_id: str, uri: str, max_subscriptions
 async SessionStore.remove_subscription(session_id: str, uri: str) -> bool
 ```
 
-`wait_for_messages` returns the queued messages, waiting up to `timeout` seconds for one to arrive. The router calls it on every stream tick in place of `dequeue_messages`. The default dequeues at once, then polls `dequeue_messages` once a second until the deadline; both bundled stores use it, so delivery can lag a `notify_*` call by about a second. A store with a push channel may override it to wake sooner. It must not return `[]` before the timeout, a message enqueued during the wait is returned by that call or the next wait or dequeue and is never lost unless the call is cancelled after it has taken messages off the queue, and a `timeout` of zero or less checks once without blocking. The router cancels a pending wait only when the stream ends. If the store raises, an SSE stream logs a warning, with the traceback for any exception other than `MCPError`, and retries on the next tick, and five consecutive failures end the stream with an `event: error` frame; a `subscriptions/listen` stream ends with an error frame carrying an `MCPError`'s code and message, or `-32603` "Internal error" for any other exception.
+`wait_for_messages` returns the queued messages, waiting up to `timeout` seconds for one to arrive. The router calls it on every stream tick in place of `dequeue_messages`. The default dequeues at once, then polls `dequeue_messages` once a second until the deadline; both bundled stores use it, so delivery can lag a `notify_*` call by about a second. A store with a push channel may override it to wake sooner. It must not return `[]` before the timeout, a message enqueued during the wait is returned by that call or the next wait or dequeue and is never lost unless the call is cancelled after it has taken messages off the queue, and a `timeout` of zero or less checks once without blocking. The router cancels a pending wait only when the stream ends. If the store raises, an SSE stream logs a warning, with the traceback for any exception other than `MCPError`, and retries on the next tick, and five consecutive failures end the stream with an `event: error` frame; a `subscriptions/listen` stream ends with an error frame carrying an `MCPError`'s code and message, and its data when set, or `-32603` "Internal error" for any other exception.
 
 `resources/subscribe` and `resources/unsubscribe` call these instead of editing a `Session` and calling `update()`. They are not abstract: the defaults call `get()`, change `subscriptions`, and call `update()`, which loses a concurrent change on a store whose `update()` replaces the whole record. A store whose `get()` or `update()` can suspend between the read and the write must override both with an atomic step; the defaults keep the guarantee only when `get()` and `update()` never suspend between the read and the write.
 

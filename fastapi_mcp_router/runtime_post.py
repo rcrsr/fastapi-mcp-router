@@ -18,7 +18,7 @@ from fastapi_mcp_router.auth import (
     _missing_validator_hint,
     _session_owner_mismatch,
 )
-from fastapi_mcp_router.exceptions import MCPError
+from fastapi_mcp_router.exceptions import INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, PARSE_ERROR, MCPError
 from fastapi_mcp_router.protocol import json_rpc_error
 from fastapi_mcp_router.runtime_base import _MethodCall
 from fastapi_mcp_router.runtime_sse import _delete_session_quietly, _keep_session_alive, _SseRuntime
@@ -109,7 +109,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
     def _parse_and_validate(
         self,
         raw_body: bytes,
-    ) -> tuple[dict, str | None, object, dict] | Response:
+    ) -> tuple[dict, str | None, object, object] | Response:
         """Parse raw bytes into JSON-RPC body and extract fields.
 
         Returns (body, method, request_id, params) on success.
@@ -131,7 +131,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                 content={
                     "jsonrpc": "2.0",
                     "error": {
-                        "code": -32700,
+                        "code": PARSE_ERROR,
                         "message": "Parse error: Empty request body. Send JSON-RPC 2.0 formatted requests.",
                     },
                     "id": None,
@@ -144,7 +144,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             logger.error("JSON parse error: %s", type(e).__name__, exc_info=True)
             return json_rpc_error(
                 request_id=None,
-                code=-32700,
+                code=PARSE_ERROR,
                 message=f"Parse error: {e}",
             )
 
@@ -153,7 +153,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             logger.warning("Invalid JSON-RPC request: body is a JSON %s, not an object", type(body).__name__)
             return json_rpc_error(
                 request_id=None,
-                code=-32600,
+                code=INVALID_REQUEST,
                 message="Invalid Request: body must be a JSON object",
             )
         method = body.get("method")
@@ -168,7 +168,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             return rejection
 
         request_id = body.get("id")
-        params = body.get("params") or {}
+        params = body.get("params", {})
         return (body, method, request_id, params)
 
     @staticmethod
@@ -186,7 +186,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             logger.warning("Invalid JSON-RPC version: %.80r", body.get("jsonrpc"))
             return json_rpc_error(
                 request_id=body.get("id"),
-                code=-32600,
+                code=INVALID_REQUEST,
                 message="Invalid JSON-RPC version",
             )
 
@@ -194,7 +194,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             logger.warning("Invalid JSON-RPC request: method must be a string")
             return json_rpc_error(
                 request_id=body.get("id"),
-                code=-32600,
+                code=INVALID_REQUEST,
                 message="Invalid Request: method must be a string",
             )
         return None
@@ -472,7 +472,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         if caller is not None and (persisted is None or persisted.owner != caller):
             await _delete_session_quietly(store.delete, store_new.session_id)
             raise MCPError(
-                code=-32603,
+                code=INTERNAL_ERROR,
                 message="Session store did not persist the session owner",
             )
         logger.info("session_store: new session created via initialize: %s", log_tag(store_new.session_id))
@@ -633,7 +633,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             return None
         except Exception as e:
             logger.error("Internal error: %s", type(e).__name__, exc_info=True)
-            return _error_frame(request_id, -32603, "Internal error")
+            return _error_frame(request_id, INTERNAL_ERROR, "Internal error")
 
     async def _flush_leftovers(self, stream: _RequestStream, active_session_id: str | None, request_id: object) -> None:
         """Move messages left on a closed request stream to the session queue.
@@ -690,7 +690,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         if method == "initialize" and isinstance(params, dict) and "protocolVersion" in params:
             requested = params["protocolVersion"]
             if not isinstance(requested, str):
-                raise MCPError(code=-32602, message="Invalid params: protocolVersion must be a string")
+                raise MCPError(code=INVALID_PARAMS, message="Invalid params: protocolVersion must be a string")
             if requested:
                 return _negotiate_initialize_version(requested)
         protocol_version = header_version
@@ -881,7 +881,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             # ValueError should not occur here since we already parsed the body
             # This catch is for any other unexpected ValueError
             logger.error("Unexpected ValueError: %s", type(e).__name__, exc_info=True)
-            return json_rpc_error(request_id=state.request_id, code=-32603, message="Internal error")
+            return json_rpc_error(request_id=state.request_id, code=INTERNAL_ERROR, message="Internal error")
         except asyncio.CancelledError:
             # A cancelled call gets no JSON-RPC reply; a real server-task cancellation propagates.
             current = asyncio.current_task()
@@ -900,7 +900,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         except Exception as e:
             # Unexpected errors return Internal error
             logger.error("Internal error: %s", type(e).__name__, exc_info=True)
-            return json_rpc_error(request_id=state.request_id, code=-32603, message="Internal error")
+            return json_rpc_error(request_id=state.request_id, code=INTERNAL_ERROR, message="Internal error")
 
     async def _authenticate_post(self, request: Request) -> tuple[str | None, str | None] | Response:
         """Check Origin, then credentials, for a POST.
@@ -960,7 +960,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         request._body = body
         return body
 
-    async def _read_and_parse(self, request: Request) -> tuple[dict, str | None, object, dict] | Response:
+    async def _read_and_parse(self, request: Request) -> tuple[dict, str | None, object, object] | Response:
         """Read the body within the size limit, then parse it.
 
         Args:
@@ -1010,8 +1010,19 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                 body,
                 method,
                 request_id,
-                params,
+                params if isinstance(params, dict) else {},
                 _caller_identity(request, api_key, bearer_token),
+            )
+
+        # 3a. Legacy params must be an object; a notification (no `id` member) is dropped, not answered
+        if not isinstance(params, dict):
+            logger.warning("Invalid JSON-RPC request: params is a %s, not an object", type(params).__name__)
+            if "id" not in body:
+                return Response(status_code=202)
+            return json_rpc_error(
+                request_id=request_id,
+                code=INVALID_PARAMS,
+                message="Invalid params: params must be an object",
             )
 
         # 3b. Protocol version

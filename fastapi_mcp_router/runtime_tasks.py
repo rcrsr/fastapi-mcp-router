@@ -15,7 +15,9 @@ from fastapi_mcp_router.auth import (
     _warn_if_tasks_anonymous,
 )
 from fastapi_mcp_router.exceptions import (
-    _MISSING_REQUIRED_CLIENT_CAPABILITY,
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    MISSING_REQUIRED_CLIENT_CAPABILITY,
     MCPError,
     _InputRequired,
 )
@@ -224,7 +226,7 @@ class _StatelessToolContext:
                 if run.task_id is not None:
                     return
                 if self.shutdown_event.is_set():
-                    raise MCPError(code=-32603, message="Server is shutting down")
+                    raise MCPError(code=INTERNAL_ERROR, message="Server is shutting down")
                 created = await run.supervisor.start(run.owner, cast(asyncio.Task[dict[str, object]], run.runner))
                 run.created = created
                 run.task_id = created.task_id
@@ -245,7 +247,7 @@ class _StatelessToolContext:
         if capability not in self.client_caps:
             required: dict[str, object] = {capability: {mode: {}} if mode == "url" else {}}
             raise MCPError(
-                code=_MISSING_REQUIRED_CLIENT_CAPABILITY,
+                code=MISSING_REQUIRED_CLIENT_CAPABILITY,
                 message=f"Client did not declare the {capability} capability",
                 data={"requiredCapabilities": required},
             )
@@ -255,13 +257,13 @@ class _StatelessToolContext:
             allowed = has_url if mode == "url" else (has_form or not has_url)
             if not allowed:
                 raise MCPError(
-                    code=_MISSING_REQUIRED_CLIENT_CAPABILITY,
+                    code=MISSING_REQUIRED_CLIENT_CAPABILITY,
                     message=f"Client did not declare the {capability}.{mode} capability",
                     data={"requiredCapabilities": {capability: {mode: {}}}},
                 )
         elif mode == "url":
             raise MCPError(
-                code=_MISSING_REQUIRED_CLIENT_CAPABILITY,
+                code=MISSING_REQUIRED_CLIENT_CAPABILITY,
                 message=f"Client did not declare the {capability}.url capability",
                 data={"requiredCapabilities": {capability: {"url": {}}}},
             )
@@ -320,7 +322,7 @@ class _StatelessToolContext:
         request_hash = _request_hash(method, request_params)
         if input_round.asked.setdefault(resolved, request_hash) != request_hash:
             raise MCPError(
-                code=-32602,
+                code=INVALID_PARAMS,
                 message=f"Input request key {resolved!r} was used for two different requests",
             )
         if resolved in input_round.answers and input_round.expected.get(resolved, request_hash) == request_hash:
@@ -490,7 +492,9 @@ class _TasksRuntime(_RuntimeBase):
             return result
         stamped = self._stamp_stateless_result("tools/call", result)
         if not await self._finish_task_guarded(task_run, "completed", result=stamped):
-            await self._finish_task_guarded(task_run, "failed", error={"code": -32603, "message": "Internal error"})
+            await self._finish_task_guarded(
+                task_run, "failed", error={"code": INTERNAL_ERROR, "message": "Internal error"}
+            )
         return {}
 
     async def _fail_task(self, task_run: _TaskRun, exc: Exception) -> None:
@@ -512,7 +516,7 @@ class _TasksRuntime(_RuntimeBase):
                 type(exc).__name__,
                 exc_info=exc,
             )
-            error = {"code": -32603, "message": "Internal error"}
+            error = {"code": INTERNAL_ERROR, "message": "Internal error"}
         await self._finish_task_guarded(task_run, "failed", error=error)
 
     async def _finish_task_guarded(
@@ -674,10 +678,10 @@ class _TasksRuntime(_RuntimeBase):
         """
         input_responses = params.get("inputResponses", {})
         if not isinstance(input_responses, dict):
-            raise MCPError(code=-32602, message="Invalid params: inputResponses must be an object")
+            raise MCPError(code=INVALID_PARAMS, message="Invalid params: inputResponses must be an object")
         state = params.get("requestState")
         if "requestState" in params and not isinstance(state, str):
-            raise MCPError(code=-32602, message="Invalid params: requestState must be a string")
+            raise MCPError(code=INVALID_PARAMS, message="Invalid params: requestState must be a string")
         name = str(params.get("name", ""))
         arguments = params.get("arguments")
 
@@ -733,7 +737,7 @@ class _TasksRuntime(_RuntimeBase):
             self.state_secret,
         )
         if len(new_state) > _MAX_REQUEST_STATE_CHARS:
-            raise MCPError(code=-32603, message="requestState would exceed the maximum size")
+            raise MCPError(code=INTERNAL_ERROR, message="requestState would exceed the maximum size")
         return {"resultType": "input_required", "inputRequests": input_round.pending, "requestState": new_state}
 
     def _client_declares_tasks(self, params: dict) -> bool:
@@ -745,7 +749,7 @@ class _TasksRuntime(_RuntimeBase):
         """Raise -32021 unless the client declared the tasks extension."""
         if not self._client_declares_tasks(params):
             raise MCPError(
-                code=_MISSING_REQUIRED_CLIENT_CAPABILITY,
+                code=MISSING_REQUIRED_CLIENT_CAPABILITY,
                 message=f"Client did not declare the {TASKS_EXTENSION} extension",
                 data={"requiredCapabilities": {"extensions": {TASKS_EXTENSION: {}}}},
             )
@@ -774,7 +778,7 @@ class _TasksRuntime(_RuntimeBase):
         self._require_tasks_declared(params)
         task_id = params.get("taskId")
         if not isinstance(task_id, str) or not task_id:
-            raise MCPError(code=-32602, message="Invalid params: taskId must be a non-empty string")
+            raise MCPError(code=INVALID_PARAMS, message="Invalid params: taskId must be a non-empty string")
         if method == "tasks/get":
             return _task_detail(await supervisor.get(task_id, caller))
         if method == "tasks/cancel":
@@ -782,7 +786,7 @@ class _TasksRuntime(_RuntimeBase):
             return {}
         input_responses = params.get("inputResponses")
         if not isinstance(input_responses, dict):
-            raise MCPError(code=-32602, message="Invalid params: inputResponses must be an object")
+            raise MCPError(code=INVALID_PARAMS, message="Invalid params: inputResponses must be an object")
         await supervisor.answer(task_id, caller, input_responses)
         return {}
 

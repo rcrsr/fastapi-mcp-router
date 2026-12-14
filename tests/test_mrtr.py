@@ -66,6 +66,12 @@ def _register_tools(mcp: MCPRouter) -> None:
         return f"hello {answer['content']['name']}"
 
     @mcp.tool()
+    async def ask_stream(ctx: ToolContext) -> AsyncGenerator[dict]:
+        """Elicit a name from inside a generator tool."""
+        answer = await ctx.elicit("Your name?", NAME_SCHEMA, key="name")
+        yield {"hello": answer["content"]["name"]}
+
+    @mcp.tool()
     async def ask_keys(ctx: ToolContext) -> str:
         """Report the keys of the elicited content."""
         answer = await ctx.elicit("Your name?", NAME_SCHEMA, key="name")
@@ -736,6 +742,20 @@ async def test_undeclared_capability_is_missing_capability_error_and_records_not
     error = response.json()["error"]
     assert error["code"] == -32021
     assert error["data"] == {"requiredCapabilities": {"elicitation": {}}}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_generator_tool_missing_capability_is_missing_capability_error(
+    client: httpx2.AsyncClient,
+) -> None:
+    response = await _call(client, "ask_stream", caps={})
+
+    assert response.status_code == 400
+    body = response.json()
+    assert "result" not in body
+    assert body["error"]["code"] == -32021
+    assert body["error"]["data"] == {"requiredCapabilities": {"elicitation": {}}}
 
 
 @pytest.mark.integration

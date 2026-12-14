@@ -18,7 +18,7 @@ import time
 from collections.abc import Collection, Mapping
 from typing import cast
 
-from fastapi_mcp_router.exceptions import _HEADER_MISMATCH, _UNSUPPORTED_PROTOCOL_VERSION, MCPError
+from fastapi_mcp_router.exceptions import HEADER_MISMATCH, INVALID_PARAMS, UNSUPPORTED_PROTOCOL_VERSION, MCPError
 from fastapi_mcp_router.protocol import decode_request_state
 from fastapi_mcp_router.registry import MCPToolRegistry
 from fastapi_mcp_router.session import _normalise_log_level
@@ -190,7 +190,7 @@ def _stateless_rejection(
     """
     header_version = (headers.get("MCP-Protocol-Version") or "").strip()
     if not header_version:
-        return _HEADER_MISMATCH, "Missing MCP-Protocol-Version header", None
+        return HEADER_MISMATCH, "Missing MCP-Protocol-Version header", None
     return (
         _meta_rejection(params)
         or _version_rejection(header_version, cast(dict, params))
@@ -209,13 +209,13 @@ def _meta_rejection(params: object) -> _Rejection | None:
         None when well formed, otherwise (error code, message, error data).
     """
     if not isinstance(params, dict) or not isinstance(params.get("_meta"), dict):
-        return -32602, "Invalid params: _meta is required", None
+        return INVALID_PARAMS, "Invalid params: _meta is required", None
     meta = params["_meta"]
     meta_version = meta.get(_META_PROTOCOL_VERSION)
     if not isinstance(meta_version, str) or not meta_version:
-        return -32602, f"Invalid params: _meta {_META_PROTOCOL_VERSION} is required", None
+        return INVALID_PARAMS, f"Invalid params: _meta {_META_PROTOCOL_VERSION} is required", None
     if not isinstance(meta.get(_META_CLIENT_CAPABILITIES), dict):
-        return -32602, f"Invalid params: _meta {_META_CLIENT_CAPABILITIES} is required", None
+        return INVALID_PARAMS, f"Invalid params: _meta {_META_CLIENT_CAPABILITIES} is required", None
     return None
 
 
@@ -232,13 +232,13 @@ def _version_rejection(header_version: str, params: dict) -> _Rejection | None:
     meta_version = params["_meta"][_META_PROTOCOL_VERSION]
     if header_version != meta_version:
         return (
-            _HEADER_MISMATCH,
+            HEADER_MISMATCH,
             f"MCP-Protocol-Version header {header_version!r} does not match _meta protocolVersion {meta_version!r}",
             None,
         )
     if header_version not in _STATELESS_PROTOCOL_VERSIONS:
         return (
-            _UNSUPPORTED_PROTOCOL_VERSION,
+            UNSUPPORTED_PROTOCOL_VERSION,
             f"Unsupported protocol version: {header_version}",
             {"supported": list(_ALL_PROTOCOL_VERSIONS), "requested": header_version},
         )
@@ -259,7 +259,7 @@ def _routing_rejection(headers: Mapping[str, str], method: str, params: dict, ta
     """
     method_header = (headers.get("Mcp-Method") or "").strip()
     if method_header != method:
-        return _HEADER_MISMATCH, f"Mcp-Method header {method_header!r} does not match method {method!r}", None
+        return HEADER_MISMATCH, f"Mcp-Method header {method_header!r} does not match method {method!r}", None
 
     skip_name_check = method in _TASK_METHODS and not tasks_enabled
     name_key = None if skip_name_check else _MCP_NAME_PARAM.get(method)
@@ -268,10 +268,10 @@ def _routing_rejection(headers: Mapping[str, str], method: str, params: dict, ta
         name_header = (headers.get("Mcp-Name") or "").strip()
         decoded = _decode_header_value(name_header)
         if decoded is None:
-            return _HEADER_MISMATCH, "Mcp-Name header has a malformed base64 value", None
+            return HEADER_MISMATCH, "Mcp-Name header has a malformed base64 value", None
         if decoded != expected_name:
             return (
-                _HEADER_MISMATCH,
+                HEADER_MISMATCH,
                 f"Mcp-Name header {name_header!r} does not match {name_key} {expected_name!r}",
                 None,
             )
@@ -300,14 +300,14 @@ def _argument_rejection(
     if method == "tools/call":
         mismatch = _param_header_mismatch(headers, params, registry, excluded_tools)
         if mismatch is not None:
-            return _HEADER_MISMATCH, mismatch, None
+            return HEADER_MISMATCH, mismatch, None
 
     meta = params["_meta"]
     if _META_LOG_LEVEL in meta:
         try:
             _normalise_log_level(meta[_META_LOG_LEVEL])
         except MCPError as e:
-            return -32602, e.message, None
+            return INVALID_PARAMS, e.message, None
     return None
 
 
@@ -383,7 +383,7 @@ def _negotiate_protocol_version(requested: str) -> str:
     """
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", requested):
         raise MCPError(
-            code=-32602,
+            code=INVALID_PARAMS,
             message=f"Unsupported protocol version: {requested}",
             data={
                 "supported": list(_SUPPORTED_PROTOCOL_VERSIONS),
@@ -393,7 +393,7 @@ def _negotiate_protocol_version(requested: str) -> str:
     eligible = [version for version in _SUPPORTED_PROTOCOL_VERSIONS if version <= requested]
     if not eligible:
         raise MCPError(
-            code=-32602,
+            code=INVALID_PARAMS,
             message=f"Unsupported protocol version: {requested}",
             data={
                 "supported": list(_SUPPORTED_PROTOCOL_VERSIONS),
@@ -456,11 +456,11 @@ def _answers_from_request_state(
             than the TTL. One message covers every cause so a probe learns nothing.
     """
     if len(token) > _MAX_REQUEST_STATE_CHARS:
-        raise MCPError(code=-32602, message=_INVALID_REQUEST_STATE)
+        raise MCPError(code=INVALID_PARAMS, message=_INVALID_REQUEST_STATE)
     try:
         payload = decode_request_state(token, secret)
     except ValueError as e:
-        raise MCPError(code=-32602, message=_INVALID_REQUEST_STATE) from e
+        raise MCPError(code=INVALID_PARAMS, message=_INVALID_REQUEST_STATE) from e
     issued_at = payload.get("issuedAt")
     answers = payload.get("answers")
     pending = payload.get("pending")
@@ -478,5 +478,5 @@ def _answers_from_request_state(
         and all(isinstance(h, str) for h in pending.values())
     )
     if not bound or time.time() - cast(int, issued_at) > ttl_seconds:
-        raise MCPError(code=-32602, message=_INVALID_REQUEST_STATE)
+        raise MCPError(code=INVALID_PARAMS, message=_INVALID_REQUEST_STATE)
     return cast("dict[str, dict[str, object]]", answers), cast("dict[str, str]", pending)

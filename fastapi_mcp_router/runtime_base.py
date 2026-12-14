@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 from starlette.responses import Response
 
+from fastapi_mcp_router.exceptions import INVALID_REQUEST, SERVER_ERROR
 from fastapi_mcp_router.methods import (
     _validate_icons,
 )
@@ -478,7 +479,7 @@ class _RuntimeBase:
         """
         response = json_rpc_error(
             request_id,
-            -32000,
+            SERVER_ERROR,
             "Insufficient scope",
             data={"requiredScopes": list(required)},
             status_code=403,
@@ -505,7 +506,7 @@ class _RuntimeBase:
             return None
         logger.info("Rejected request with Origin %.80r not in allowed_origins", origin)
         return json_rpc_error(
-            None, -32000, "Origin not allowed; configure allowed_origins to permit it.", status_code=403
+            None, SERVER_ERROR, "Origin not allowed; configure allowed_origins to permit it.", status_code=403
         )
 
     def _body_too_large_response(self) -> JSONResponse:
@@ -515,7 +516,7 @@ class _RuntimeBase:
             A 413 JSON-RPC error response.
         """
         return json_rpc_error(
-            None, -32600, f"Request body exceeds the {self._max_body_bytes}-byte limit", status_code=413
+            None, INVALID_REQUEST, f"Request body exceeds the {self._max_body_bytes}-byte limit", status_code=413
         )
 
     def _accepted_response(self) -> Response:

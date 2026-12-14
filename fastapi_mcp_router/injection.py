@@ -19,7 +19,14 @@ from fastapi.dependencies.utils import get_dependant, solve_dependencies
 from fastapi.params import Depends, File, Form
 from starlette.exceptions import HTTPException
 
-from fastapi_mcp_router.exceptions import MCPError, ToolError
+from fastapi_mcp_router.exceptions import (
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    METHOD_NOT_FOUND,
+    MCPError,
+    ToolError,
+    _jsonable_details,
+)
 from fastapi_mcp_router.session import SamplingManager, ToolContext
 from fastapi_mcp_router.types import ProgressCallback
 
@@ -410,7 +417,7 @@ def _validation_error(errors: list[object]) -> MCPError:
             entries.append(f"{loc}: {msg}" if loc else msg)
         else:
             entries.append(str(err))
-    return MCPError(code=-32602, message="Dependency validation failed: " + _join_capped(entries))
+    return MCPError(code=INVALID_PARAMS, message="Dependency validation failed: " + _join_capped(entries))
 
 
 def _http_exception_error(e: HTTPException) -> MCPError:
@@ -419,7 +426,7 @@ def _http_exception_error(e: HTTPException) -> MCPError:
         message = _truncate(e.detail, _MAX_ERROR_ENTRY_CHARS)
     else:
         message = "Dependency validation failed: " + _truncate(str(e.detail), _MAX_ERROR_ENTRY_CHARS)
-    return MCPError(code=-32602, message=message, data={"status": e.status_code})
+    return MCPError(code=INVALID_PARAMS, message=message, data={"status": e.status_code})
 
 
 def _dependency_failure(dependant: Dependant, e: Exception) -> MCPError:
@@ -430,7 +437,17 @@ def _dependency_failure(dependant: Dependant, e: Exception) -> MCPError:
         type(e).__name__,
         exc_info=True,
     )
-    return MCPError(code=-32603, message="Dependency failed")
+    return MCPError(code=INTERNAL_ERROR, message="Dependency failed")
+
+
+def _tool_error_as_mcp_error(e: ToolError) -> MCPError:
+    """Return the -32603 error carrying a ToolError's message and, when set, its details.
+
+    The details go in ``data["details"]`` converted to JSON values; an empty dict is
+    still sent. Details that cannot be converted are dropped, with one ERROR log
+    naming only the exception type.
+    """
+    return MCPError(code=INTERNAL_ERROR, message=e.message, data=_jsonable_details(e))
 
 
 async def _solve_handler_dependencies(
@@ -453,7 +470,8 @@ async def _solve_handler_dependencies(
     Raises:
         MCPError: -32602 for validation errors and HTTPException below 500;
             -32603 for HTTPException from 500 and any other Exception.
-        ToolError: Passed through from a dependency.
+        ToolError: Passed through from a dependency; the caller maps it with
+            ``_tool_error_as_mcp_error``.
     """
     active = (
         request
@@ -530,7 +548,7 @@ def _request_value(kind: str, name: str, param: Parameter, request: object | Non
         return request
     if param.default is Parameter.empty:
         raise MCPError(
-            code=-32603,
+            code=INTERNAL_ERROR,
             message=f"{kind} {name} requires Request but none provided",
         )
     return _NOT_INJECTED
@@ -556,7 +574,7 @@ def _sampling_value(param: Parameter, sampling_manager: object | None) -> object
         return _NOT_INJECTED
     if not _annotation_allows_none(param.annotation):
         raise MCPError(
-            code=-32601,
+            code=METHOD_NOT_FOUND,
             message="Sampling requires stateful mode: pass sessions=SessionConfig(store=..., sampling_enabled=True)",
         )
     return None
