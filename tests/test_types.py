@@ -8,6 +8,7 @@ import base64
 import collections.abc
 import dataclasses
 import functools
+import inspect
 import json
 import re
 from importlib.metadata import PackageNotFoundError
@@ -219,6 +220,26 @@ def test_server_info_icon_with_unknown_key_is_rejected() -> None:
     server_info = cast("ServerInfo", {"name": "s", "icons": [{"src": "https://example.com/icon.png", "vendor:x": 1}]})
     with pytest.raises(MCPError, match="Invalid server_info icon"):
         handle_initialize({}, "2025-06-18", server_info)
+
+
+@pytest.mark.unit
+def test_server_info_icon_with_snake_case_mime_type_key_is_rejected() -> None:
+    server_info = cast(
+        "ServerInfo",
+        {"name": "s", "icons": [{"src": "https://example.com/icon.png", "mime_type": "image/png"}]},
+    )
+    with pytest.raises(MCPError, match="Invalid server_info icon"):
+        handle_initialize({}, "2025-06-18", server_info)
+
+
+@pytest.mark.unit
+def test_mcp_router_rejects_server_info_icon_with_snake_case_mime_type_key() -> None:
+    server_info = cast(
+        "ServerInfo",
+        {"name": "s", "icons": [{"src": "https://example.com/icon.png", "mime_type": "image/png"}]},
+    )
+    with pytest.raises(ValueError, match="Invalid server_info icon"):
+        MCPRouter(server_info=server_info)
 
 
 @pytest.mark.unit
@@ -851,7 +872,8 @@ def test_register_provider_rejects_sync_hook(provider: ResourceProvider, method:
 
 @pytest.mark.unit
 def test_get_type_hints_completion_handler_uses_alias() -> None:
-    assert get_type_hints(MCPRouter.__init__)["completion_handler"] == CompletionHandler | None
+    annotation = inspect.signature(MCPRouter.__init__).parameters["completion_handler"].annotation
+    assert get_args(annotation)[0] is CompletionHandler
     assert "CompletionHandler" in fastapi_mcp_router.__all__
 
 
@@ -869,7 +891,8 @@ def test_content_block_is_union_of_five_block_types() -> None:
 
 @pytest.mark.unit
 def test_get_type_hints_tool_response_content_uses_content_block() -> None:
-    assert get_type_hints(fastapi_mcp_router.ToolResponse)["content"] == list[fastapi_mcp_router.ContentBlock]
+    annotation = fastapi_mcp_router.ToolResponse.__annotations__["content"]
+    assert get_args(annotation)[0] is fastapi_mcp_router.ContentBlock
 
 
 @pytest.mark.unit

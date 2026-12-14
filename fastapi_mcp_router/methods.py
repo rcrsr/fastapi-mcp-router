@@ -9,11 +9,12 @@ HTTP, sessions, or streams.
 """
 
 import json
-from collections.abc import AsyncGenerator, Collection, Sequence
+from collections.abc import AsyncGenerator, Collection, Mapping, Sequence
 from typing import cast
 
 from fastapi import BackgroundTasks, Request
 from pydantic import BaseModel, ValidationError
+from pydantic_core import PydanticCustomError
 
 from fastapi_mcp_router._version import __version__
 from fastapi_mcp_router.exceptions import INVALID_PARAMS, MCPError, ToolError, _InvalidToolArguments, _jsonable_details
@@ -288,6 +289,9 @@ def _as_content_blocks(
 def _validate_icons(icons: Sequence[object]) -> None:
     """Validate a sequence of icon dicts against the Icon scheme/MIME allowlist.
 
+    Icons are wire-shaped dicts and must use wire (camelCase) keys such as
+    `mimeType`; the snake_case field name `mime_type` is rejected.
+
     Shared by `MCPRouter` (construction-time `server_info` check)
     and `_merged_server_info` (per-request `server_info` check); each caller
     catches `ValidationError` and re-raises as its own exception type.
@@ -297,9 +301,21 @@ def _validate_icons(icons: Sequence[object]) -> None:
             validate.
 
     Raises:
-        ValidationError: If any icon fails `Icon`'s scheme/MIME validation.
+        ValidationError: If any icon fails `Icon`'s scheme/MIME validation or
+            carries the snake_case `mime_type` key.
     """
     for icon in icons:
+        if isinstance(icon, Mapping) and "mime_type" in icon:
+            raise ValidationError.from_exception_data(
+                "Icon",
+                [
+                    {
+                        "type": PydanticCustomError("mime_type_key", "use the wire key 'mimeType', not 'mime_type'"),
+                        "loc": ("mime_type",),
+                        "input": icon,
+                    }
+                ],
+            )
         Icon.model_validate(icon)
 
 

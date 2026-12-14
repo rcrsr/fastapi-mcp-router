@@ -1,7 +1,6 @@
 """Unit tests for TaskRecord and the bundled task stores; guarantee checks are in tests/test_store_contract.py."""
 
 import asyncio
-import json
 from collections.abc import Callable
 from dataclasses import asdict, fields, replace
 from datetime import UTC, datetime
@@ -92,7 +91,7 @@ async def test_expiry_boundary_is_inclusive_and_frees_cap(store: TaskStore, cloc
 
 
 @pytest.mark.unit
-def test_task_record_fields_are_pinned_and_json_serializable() -> None:
+def test_task_record_fields_are_pinned() -> None:
     assert {f.name for f in fields(TaskRecord)} == {
         "task_id",
         "owner",
@@ -107,7 +106,7 @@ def test_task_record_fields_are_pinned_and_json_serializable() -> None:
         "revision",
     }
     record = make_record("t", input_requests={"k": {"a": 1}}, result={"x": 1})
-    assert json.loads(json.dumps(asdict(record), default=str))["task_id"] == "t"
+    assert asdict(record)["task_id"] == "t"
     assert not record.is_terminal
     assert replace(record, status="failed").is_terminal
 

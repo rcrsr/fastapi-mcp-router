@@ -649,7 +649,8 @@ class MCPLoggingHandler:
         self._session_store = session_store
         self._levels: dict[str, str] = {}
         store_cap = session_store.max_sessions
-        self._max_levels = _DEFAULT_MAX_SESSIONS if store_cap is None else store_cap
+        valid_cap = isinstance(store_cap, int) and not isinstance(store_cap, bool) and store_cap > 0
+        self._max_levels = store_cap if valid_cap else _DEFAULT_MAX_SESSIONS
 
     def forget(self, session_id: str) -> None:
         """Drop the stored log level for a session; does nothing when none is stored.

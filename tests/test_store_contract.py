@@ -28,6 +28,7 @@ from fastapi_mcp_router import tasks as tasks_module
 from fastapi_mcp_router.exceptions import TaskExistsError, TaskLimitError
 from fastapi_mcp_router.testing import (
     check_cap_counts_only_non_terminal_per_owner,
+    check_create_round_trips_every_field,
     check_declared_limits_are_none_or_positive,
 )
 from tests.store_doubles import (
@@ -361,8 +362,8 @@ async def test_run_task_store_round_trip_check_fails_on_store_dropping_subsecond
     async def make_store() -> TaskStore:
         return _SubsecondDroppingTaskStore()
 
-    with pytest.raises(AssertionError, match=r"\w"):
-        await TASK_STORE_CHECKS[0](TaskStoreHarness(make_store=make_store))
+    with pytest.raises(AssertionError, match=r"every field equal to"):
+        await check_create_round_trips_every_field(TaskStoreHarness(make_store=make_store))
 
 
 @pytest.mark.unit

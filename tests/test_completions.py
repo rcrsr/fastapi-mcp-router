@@ -318,3 +318,54 @@ async def test_completion_complete_tool_error_nan_details_drops_data() -> None:
     assert error["code"] == -32603
     assert error["message"] == "no completions for tenant"
     assert "data" not in error
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ref", "argument"),
+    [("str", {"name": "fruit", "value": "a"}), ({"type": "ref/prompt", "name": "p"}, 5)],
+)
+async def test_completion_complete_non_object_ref_or_argument_returns_32602(ref: object, argument: object) -> None:
+    async def handler(ref: dict, argument: dict) -> dict:
+        """Fail the test if reached with invalid params."""
+        raise AssertionError("handler must not be called")
+
+    app = _make_app(completion_handler=handler)
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "completion/complete",
+                "params": {"ref": ref, "argument": argument},
+            },
+            headers=_HEADERS,
+        )
+
+    assert resp.json()["error"]["code"] == -32602
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_completion_complete_omitted_ref_and_argument_reach_handler_as_empty_dicts() -> None:
+    received: list[tuple[dict, dict]] = []
+
+    async def handler(ref: dict, argument: dict) -> dict:
+        """Record the arguments the router passes."""
+        received.append((ref, argument))
+        return {"values": []}
+
+    app = _make_app(completion_handler=handler)
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "completion/complete", "params": {}},
+            headers=_HEADERS,
+        )
+
+    assert "result" in resp.json()
+    assert received == [({}, {})]

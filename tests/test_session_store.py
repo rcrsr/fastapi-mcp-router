@@ -20,7 +20,12 @@ from fastapi_mcp_router import (
     SessionCallbacks,
     SessionConfig,
 )
-from fastapi_mcp_router.session_store import Session, SessionStore, _check_client_params_size
+from fastapi_mcp_router.session_store import (
+    Session,
+    SessionStore,
+    _check_client_params_size,
+    _session_refresh_seconds,
+)
 from fastapi_mcp_router.types import MCPSessionData, _format_owner
 from tests.conftest import SseCapture, accept_test_key
 
@@ -1681,3 +1686,17 @@ def test_session_store_subclass_inherits_unknown_limits() -> None:
 
     assert store.ttl_seconds is None
     assert store.max_sessions is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ttl_seconds", [0, -5, True])
+def test_session_refresh_seconds_falls_back_to_ceiling_for_non_positive_ttl(ttl_seconds: int) -> None:
+    store = InMemorySessionStore()
+    store.ttl_seconds = ttl_seconds
+
+    assert _session_refresh_seconds(store, 15.0) == 15.0
+
+
+@pytest.mark.unit
+def test_session_refresh_seconds_halves_a_short_positive_ttl() -> None:
+    assert _session_refresh_seconds(InMemorySessionStore(ttl_seconds=4), 15.0) == 2.0

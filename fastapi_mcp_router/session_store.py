@@ -368,9 +368,10 @@ def _session_refresh_seconds(store: SessionStore, ceiling: float) -> float:
     Returns:
         Seconds between session refreshes.
     """
-    if store.ttl_seconds is not None:
-        return min(ceiling, store.ttl_seconds / 2)
-    return ceiling
+    ttl = store.ttl_seconds
+    if isinstance(ttl, bool) or not isinstance(ttl, int | float) or ttl <= 0:
+        return ceiling
+    return min(ceiling, ttl / 2)
 
 
 # Shortest gap between sweeps of a full in-memory store, so a flood of creates cannot rescan it each time.
@@ -902,11 +903,8 @@ class InMemorySessionStore(SessionStore):
         """
         async with self._lock:
             now = datetime.now(UTC)
-            return [
-                session_id
-                for session_id, session in self._sessions.items()
-                if now - session.last_activity <= timedelta(seconds=self._ttl())
-            ]
+            ttl = timedelta(seconds=self._ttl())
+            return [session_id for session_id, session in self._sessions.items() if now - session.last_activity <= ttl]
 
     async def find_subscribers(self, uri: str) -> list[str]:
         """Return the ids of live sessions subscribed to the given resource URI.
@@ -919,8 +917,9 @@ class InMemorySessionStore(SessionStore):
         """
         async with self._lock:
             now = datetime.now(UTC)
+            ttl = timedelta(seconds=self._ttl())
             return [
                 session_id
                 for session_id, session in self._sessions.items()
-                if now - session.last_activity <= timedelta(seconds=self._ttl()) and uri in session.subscriptions
+                if now - session.last_activity <= ttl and uri in session.subscriptions
             ]
