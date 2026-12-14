@@ -5,6 +5,7 @@ ProgressCallback, SamplingManager, ToolContext, ``Depends`` markers), keeps them
 out of generated schemas, and produces the values injected at call time.
 """
 
+import ast
 import logging
 import types
 from collections.abc import Callable, Generator, MutableMapping
@@ -263,13 +264,17 @@ def _returns_tool_response(func: Callable) -> bool:
 
     Matches ``ToolResponse``, a subclass, and a union or ``Annotated`` holding
     either. A string annotation is resolved against the handler's globals; one
-    that cannot be resolved does not match.
+    that cannot be resolved (e.g. ``ToolResponse`` imported only under
+    ``TYPE_CHECKING``) is read syntactically and matches when ``ToolResponse``
+    is the annotation itself, one side of ``|``, a member of ``Optional`` or
+    ``Union``, or the first argument of ``Annotated``.
 
     Args:
         func: Handler to inspect.
 
     Returns:
-        True if the resolved return annotation is or contains ToolResponse
+        True if the return annotation is or contains ToolResponse, read from
+        the resolved type or, when unresolvable, from the annotation text
     """
     annotation = getattr(func, "__annotations__", {}).get("return")
     if isinstance(annotation, str):
@@ -279,8 +284,47 @@ def _returns_tool_response(func: Callable) -> bool:
         try:
             annotation = get_type_hints(shim, include_extras=True)["return"]
         except (NameError, TypeError, AttributeError, SyntaxError):
-            return False
+            return _names_tool_response(annotation)
     return _is_type_or_contains_type(annotation, ToolResponse, "ToolResponse")
+
+
+def _names_tool_response(annotation: str) -> bool:
+    """Check whether an unresolvable annotation string names ToolResponse.
+
+    Mirrors the resolved check: ``ToolResponse`` itself, either side of ``|``,
+    a member of ``Optional``/``Union``, or the first argument of ``Annotated``.
+    Other generics such as ``list[ToolResponse]`` do not match.
+
+    Args:
+        annotation: Return annotation text.
+
+    Returns:
+        True if the text names ToolResponse in one of those positions; False
+        if it does not or is not valid syntax
+    """
+    try:
+        tree = ast.parse(annotation, mode="eval").body
+    except SyntaxError:
+        return False
+    return _node_names_tool_response(tree)
+
+
+def _node_names_tool_response(node: ast.expr) -> bool:
+    """Check one annotation node against the positions that count as ToolResponse."""
+    if isinstance(node, ast.Name):
+        return node.id == "ToolResponse"
+    if isinstance(node, ast.Attribute):
+        return node.attr == "ToolResponse"
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return _node_names_tool_response(node.left) or _node_names_tool_response(node.right)
+    if isinstance(node, ast.Subscript):
+        origin = node.value.id if isinstance(node.value, ast.Name) else getattr(node.value, "attr", None)
+        members = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+        if origin in ("Optional", "Union"):
+            return any(_node_names_tool_response(m) for m in members)
+        if origin == "Annotated":
+            return _node_names_tool_response(members[0])
+    return False
 
 
 class _DependsShim:

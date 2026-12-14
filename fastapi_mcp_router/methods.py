@@ -764,6 +764,8 @@ async def handle_tools_call(
         MCPError: If the tool has an output_schema and its result, or a
             stateful generator's collected yields, fails that model
             (-32603 Internal error); the result is never sent
+        MCPError: If a returned content block, including one in a
+            ToolResponse, is invalid (-32602 Invalid params)
         MCPError: Propagated from registry._call_tool for protocol errors
 
     Example:

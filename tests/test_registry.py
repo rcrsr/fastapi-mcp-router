@@ -8,6 +8,7 @@ import base64
 import functools
 import json
 import logging
+import types
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import AsyncExitStack
 from datetime import datetime
@@ -130,6 +131,57 @@ def test_reject_output_schema_with_tool_response_return(handler: Callable[[], ob
 
     with pytest.raises(ValueError, match="ToolResponse"):
         registry.tool(output_schema=_AnalysisOutput)(handler)  # ty: ignore[invalid-argument-type]
+
+
+def _handler_returning(annotation: str) -> Callable[[], object]:
+    """Build a handler whose return annotation is text that cannot be resolved (empty globals)."""
+    from tests.postponed_handlers import handler_with_type_checking_tool_response
+
+    code = handler_with_type_checking_tool_response.__code__
+    handler = types.FunctionType(code, {}, "unresolvable_handler")
+    handler.__annotations__ = {"return": annotation}
+    return handler
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "annotation",
+    ["ToolResponse", "ToolResponse | None", "Optional[ToolResponse]", "Annotated[ToolResponse, 'x']"],
+    ids=["plain", "union-none", "optional", "annotated"],
+)
+def test_reject_output_schema_with_unresolvable_tool_response_return(annotation: str):
+    """An unresolvable annotation that names ToolResponse is rejected with output_schema."""
+    registry = ToolRegistry()
+
+    with pytest.raises(ValueError, match="ToolResponse"):
+        registry.tool(output_schema=_AnalysisOutput)(_handler_returning(annotation))  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "annotation",
+    ["list[ToolResponse]", "dict[str, ToolResponse]", "Annotated[str, 'ToolResponse']", "Missing"],
+    ids=["list", "dict", "annotated-metadata", "unrelated"],
+)
+def test_accept_output_schema_with_unresolvable_non_tool_response_return(annotation: str):
+    """An unresolvable annotation that only mentions ToolResponse elsewhere is accepted."""
+    registry = ToolRegistry()
+
+    registry.tool(output_schema=_AnalysisOutput)(_handler_returning(annotation))  # ty: ignore[invalid-argument-type]
+
+    assert len(registry.list_tools()) == 1
+
+
+@pytest.mark.unit
+def test_accept_output_schema_with_unresolvable_return_handler():
+    """A handler whose return annotation names nothing importable registers with output_schema."""
+    from tests.postponed_handlers import handler_with_unresolvable_return
+
+    registry = ToolRegistry()
+
+    registry.tool(output_schema=_AnalysisOutput)(handler_with_unresolvable_return)
+
+    assert len(registry.list_tools()) == 1
 
 
 @pytest.mark.unit
