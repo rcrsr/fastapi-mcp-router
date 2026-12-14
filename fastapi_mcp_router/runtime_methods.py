@@ -859,7 +859,7 @@ class _MethodsRuntime(_TasksRuntime):
         try:
             completion_result = await self.completion_handler(ref, argument)
         except ToolError as e:
-            raise _tool_error_as_mcp_error(e) from e
+            raise _tool_error_as_mcp_error(e, "completion") from e
         completion_dict: dict[str, object] = {}
         if isinstance(completion_result, dict):
             for k, v in completion_result.items():

@@ -145,3 +145,5 @@ async def complete(ref: dict, argument: dict) -> dict:
 
 mcp = MCPRouter(completion_handler=complete)
 ```
+
+A `ToolError` from the completion handler returns a JSON-RPC `-32603` that keeps its message, with `data.details` set when `details` is not `None`, matching [resource and prompt handlers](#depends-and-request) and [Protocol](protocol.md).

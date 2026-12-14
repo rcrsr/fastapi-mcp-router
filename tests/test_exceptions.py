@@ -5,6 +5,8 @@ two classes stay distinct.
 """
 
 import ast
+import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -134,3 +136,34 @@ def test_jsonable_details_over_size_cap_is_dropped_and_logs_only_size(caplog: py
     assert payload is None
     assert len([r for r in caplog.records if r.levelname == "ERROR"]) == 1
     assert "s3cret" not in caplog.text
+
+
+def _details_of_json_size(size: int) -> dict[str, object]:
+    """Return details whose JSON encoding is exactly ``size`` bytes."""
+    overhead = len(json.dumps({"k": ""}))
+    return {"k": "x" * (size - overhead)}
+
+
+@pytest.mark.unit
+def test_jsonable_details_at_cap_keeps_details() -> None:
+    """Details whose JSON is exactly the byte cap are kept."""
+    details = _details_of_json_size(exceptions_module._MAX_DETAILS_BYTES)
+
+    result = exceptions_module._jsonable_details(ToolError("m", details=details))
+
+    assert result == {"details": details}
+
+
+@pytest.mark.unit
+def test_jsonable_details_one_byte_over_cap_drops_and_logs_size(caplog: pytest.LogCaptureFixture) -> None:
+    """Details one byte over the cap are dropped, and the ERROR log carries the byte size."""
+    size = exceptions_module._MAX_DETAILS_BYTES + 1
+    details = _details_of_json_size(size)
+
+    with caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.exceptions"):
+        result = exceptions_module._jsonable_details(ToolError("m", details=details))
+
+    assert result is None
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert str(size) in errors[0].getMessage()

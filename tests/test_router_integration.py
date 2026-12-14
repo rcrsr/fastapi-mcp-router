@@ -1597,3 +1597,19 @@ def test_tools_call_tool_error_non_finite_details_drops_block(mcp: MCPRouter, cl
     result = post_mcp(client, request).json()["result"]
 
     assert result["content"] == [{"type": "text", "text": "tenant disabled"}]
+
+
+@pytest.mark.integration
+def test_tools_call_tool_error_over_cap_details_returns_only_message_block(
+    mcp: MCPRouter, client: TestClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Details over the 64 KiB cap are dropped, leaving only the message block."""
+    _register_denied_tool(mcp, {"blob": "x" * (64 * 1024)})
+    request = make_jsonrpc_request(method="tools/call", params={"name": "denied", "arguments": {}})
+
+    with caplog.at_level("ERROR"):
+        result = post_mcp(client, request).json()["result"]
+
+    assert result["isError"] is True
+    assert result["content"] == [{"type": "text", "text": "tenant disabled"}]
+    assert any("exceeds the" in r.getMessage() for r in caplog.records if r.levelname == "ERROR")

@@ -460,7 +460,7 @@ async def _run_handler(
     except MCPError:
         raise
     except ToolError as e:
-        raise _tool_error_as_mcp_error(e) from e
+        raise _tool_error_as_mcp_error(e, "prompt") from e
     except Exception as e:
         logger.exception("Prompt %s failed: %.80r", phase, name)
         raise MCPError(code=INTERNAL_ERROR, message="Prompt handler failed") from e

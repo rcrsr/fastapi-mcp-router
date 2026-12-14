@@ -440,15 +440,22 @@ def _dependency_failure(dependant: Dependant, e: Exception) -> MCPError:
     return MCPError(code=INTERNAL_ERROR, message="Dependency failed")
 
 
-def _tool_error_as_mcp_error(e: ToolError) -> MCPError:
+def _tool_error_as_mcp_error(e: ToolError, source: str) -> MCPError:
     """Return the -32603 error carrying a ToolError's message and, when set, its details.
 
     The details go in ``data["details"]`` converted to JSON values; an empty dict is
     still sent. Details that cannot be converted are dropped, with one ERROR log
-    naming only the exception type. One WARNING names the ToolError type, never its
-    message or details.
+    naming only the exception type. One WARNING names the ToolError type and
+    ``source``, never its message or details.
+
+    Args:
+        e: The ToolError to map.
+        source: Fixed label of the call site, never user-controlled, for the log.
+
+    Returns:
+        The MCPError to raise.
     """
-    logger.warning("%s mapped to -32603", type(e).__name__)
+    logger.warning("%s from %s mapped to -32603", type(e).__name__, source)
     return MCPError(code=INTERNAL_ERROR, message=e.message, data=_jsonable_details(e))
 
 

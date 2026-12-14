@@ -2476,6 +2476,22 @@ async def test_read_resource_provider_tool_error_maps_to_internal_error_with_det
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_read_resource_provider_tool_error_logs_provider_label(caplog: pytest.LogCaptureFixture) -> None:
+    """A provider ToolError logs a warning labelled as coming from the resource provider."""
+    registry = ResourceRegistry()
+    registry.register_provider("prov://", provider=_ToolErrorProvider())
+
+    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.injection"), pytest.raises(MCPError):
+        await registry.read_resource("prov://1")
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "from resource provider mapped" in warnings[0].getMessage()
+    assert "acme" not in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_read_resource_dependency_teardown_failure_returns_internal_error() -> None:
     """An exception raised while a generator dependency tears down maps to -32603."""
     registry = ResourceRegistry()
@@ -3020,4 +3036,5 @@ async def test_read_resource_tool_error_logs_warning_without_message_or_details(
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
     assert "ToolError" in warnings[0].getMessage()
+    assert "from resource mapped" in warnings[0].getMessage()
     assert "private" not in caplog.text
