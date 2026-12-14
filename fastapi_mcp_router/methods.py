@@ -191,9 +191,8 @@ def build_content_block(
     ``"resource_link"``, or ``"resource"``) and serializes it to the wire shape, omitting unset
     optional fields rather than emitting them as ``null``. ``ImageContent``,
     ``AudioContent``, ``ResourceLinkContent``, and ``EmbeddedResource`` are emitted unconditionally
-    regardless of negotiated protocol version. Resource links in tool results
-    date from `2025-06-18`, so a `2025-03-26` client can receive a block type
-    its spec version does not define.
+    regardless of negotiated protocol version; ``handle_tools_call`` turns resource
+    links into text blocks for clients below `2025-06-18`, which do not define them.
 
     Args:
         block: Content model instance or dict with a ``type`` discriminator.
@@ -512,6 +511,7 @@ def handle_tools_list(
 
 
 _ARGUMENT_ERRORS_AS_RESULT_MIN_VERSION = "2025-11-25"
+_RESOURCE_LINK_MIN_VERSION = "2025-06-18"
 
 
 def _invalid_arguments_as_result(protocol_version: str) -> bool:
@@ -547,6 +547,27 @@ def _gate_structured_content(wire: dict[str, object], protocol_version: str) -> 
     return gated
 
 
+def _gate_resource_links(wire: dict[str, object], protocol_version: str) -> dict[str, object]:
+    """Replace resource_link content blocks with text blocks for versions that lack them.
+
+    Before "2025-06-18" the spec defines no resource_link block, so each one
+    becomes a text block whose text is the link's uri; a name, when present,
+    precedes the uri as "name: uri". A resource_link block without a string uri,
+    other blocks, and other wires are returned unchanged.
+    """
+    content = wire.get("content")
+    if protocol_version >= _RESOURCE_LINK_MIN_VERSION or not isinstance(content, list):
+        return wire
+    gated: list[object] = []
+    for block in content:
+        if isinstance(block, dict) and block.get("type") == "resource_link" and isinstance(block.get("uri"), str):
+            name = block.get("name")
+            gated.append({"type": "text", "text": f"{name}: {block['uri']}" if name else block["uri"]})
+        else:
+            gated.append(block)
+    return {**wire, "content": gated}
+
+
 async def _tool_result_wire(
     registry: ToolRegistry,
     tool_name: str,
@@ -561,7 +582,7 @@ async def _tool_result_wire(
         tool_name: Name of the tool that ran.
         result: Value returned by `ToolRegistry._call_tool`.
         use_stateful_streaming: Whether a generator result is collected for the POST response.
-        negotiated_version: Protocol version that gates structuredContent; content blocks are not gated.
+        negotiated_version: Protocol version that gates structuredContent and resource_link content blocks.
 
     Returns:
         The wire-format result dict.
@@ -782,7 +803,8 @@ async def handle_tools_call(
             tool_context=tool_context,
         )
 
-        return await _tool_result_wire(registry, tool_name, result, use_stateful_streaming, negotiated_version)
+        wire = await _tool_result_wire(registry, tool_name, result, use_stateful_streaming, negotiated_version)
+        return _gate_resource_links(wire, negotiated_version)
 
     except ToolError as e:
         # Business logic errors return isError: true so the LLM can see the error and recover;

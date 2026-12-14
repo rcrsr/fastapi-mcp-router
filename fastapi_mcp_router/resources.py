@@ -24,7 +24,7 @@ import os
 import re
 import stat
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Callable
+from collections.abc import Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from inspect import Parameter, iscoroutinefunction
@@ -152,14 +152,6 @@ class ResourceProvider(ABC):
         ...
         ...     async def read_resource(self, uri: str) -> ResourceContents:
         ...         return ResourceContents(uri=uri, text="content")
-        ...
-        ...     async def subscribe(self, uri: str) -> bool:
-        ...         return False
-        ...
-        ...     async def unsubscribe(self, uri: str) -> bool:
-        ...         return False
-        ...
-        ...     # watch() is optional; omit it to inherit the default no-op iterator
     """
 
     @abstractmethod
@@ -190,40 +182,6 @@ class ResourceProvider(ABC):
             ToolError: Becomes -32603 keeping its message and ``data["details"]``
             Exception: Any other exception becomes -32603 with a fixed message and is logged
         """
-
-    @abstractmethod
-    async def subscribe(self, uri: str) -> bool:
-        """Subscribe to change notifications for a resource.
-
-        Args:
-            uri: Resource URI to subscribe to
-
-        Returns:
-            True if subscriptions are supported, False otherwise
-        """
-
-    @abstractmethod
-    async def unsubscribe(self, uri: str) -> bool:
-        """Unsubscribe from change notifications for a resource.
-
-        Args:
-            uri: Resource URI to unsubscribe from
-
-        Returns:
-            True if unsubscription succeeded, False otherwise
-        """
-
-    async def watch(self) -> AsyncIterator[Resource]:
-        """Async generator yielding resources as they change.
-
-        Optional override. Returns an empty async iterator by default.
-        Subclasses that support live watching should override this method.
-
-        Returns:
-            AsyncIterator of changed Resource objects; empty by default
-        """
-        return
-        yield  # pragma: no cover
 
 
 class _ResourceDefinition:
@@ -622,28 +580,6 @@ class FileResourceProvider(ResourceProvider):
             blob=base64.b64encode(raw_bytes).decode("ascii"),
         )
 
-    async def subscribe(self, uri: str) -> bool:
-        """Return False; FileResourceProvider does not support subscriptions.
-
-        Args:
-            uri: Resource URI (unused)
-
-        Returns:
-            Always False
-        """
-        return False
-
-    async def unsubscribe(self, uri: str) -> bool:
-        """Return False; FileResourceProvider does not support subscriptions.
-
-        Args:
-            uri: Resource URI (unused)
-
-        Returns:
-            Always False
-        """
-        return False
-
 
 def _resolve_file_uri(uri: str, root_path: Path, allowed_extensions: set[str]) -> Path:
     """Resolve a root-relative file URI to a validated regular file under root_path.
@@ -907,7 +843,7 @@ class ResourceRegistry:
             provider: ResourceProvider instance to handle matching URIs
 
         Raises:
-            ValueError: If list_resources, subscribe or unsubscribe is not async; if a FileResourceProvider
+            ValueError: If list_resources is not async; if a FileResourceProvider
                 is registered under a prefix other than
                 "file://" or "file:///"; it lists root-relative "file:///" URIs that another
                 prefix would never route to it, or if a provider is already registered under
@@ -922,12 +858,6 @@ class ResourceRegistry:
                 f"Resource provider {type(provider).__name__}.list_resources must be async. "
                 "Add 'async def' to function definition."
             )
-        for hook in ("subscribe", "unsubscribe"):
-            if not iscoroutinefunction(getattr(provider, hook)):
-                raise ValueError(
-                    f"Resource provider {type(provider).__name__}.{hook} must be async. "
-                    "Add 'async def' to function definition."
-                )
         if isinstance(provider, FileResourceProvider) and uri_prefix not in ("file://", "file:///"):
             raise ValueError(
                 f'FileResourceProvider must be registered under "file://" or "file:///", got {uri_prefix!r}'

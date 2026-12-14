@@ -199,7 +199,7 @@ async def get_order(order_id: int, db=Depends(get_db)) -> dict:
 
 ## Content Blocks
 
-Tools may return `TextContent`, `ImageContent`, `AudioContent`, `ResourceLinkContent`, or `EmbeddedResource` (inline `text` or `blob` resource contents), or a list mixing them. A dict whose `type` is `text`, `image`, `audio`, `resource_link`, or `resource` (or a list of only such dicts and content models) is also treated as content blocks; any other dict or list is serialized as JSON text.
+Tools may return `TextContent`, `ImageContent`, `AudioContent`, `ResourceLinkContent`, or `EmbeddedResource` (inline `text` or `blob` resource contents), or a list mixing them. A dict whose `type` is `text`, `image`, `audio`, `resource_link`, or `resource` (or a list of only such dicts and content models) is also treated as content blocks; any other dict or list is serialized as JSON text. A `resource_link` block reaches a `2025-03-26` client as a text block (`name: uri`).
 
 ```python
 from fastapi_mcp_router import EmbeddedResource

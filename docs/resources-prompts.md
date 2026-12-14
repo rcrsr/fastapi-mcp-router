@@ -82,15 +82,6 @@ class DatabaseProvider(ResourceProvider):
     async def read_resource(self, uri: str) -> ResourceContents:
         data = await fetch_from_db(uri)
         return ResourceContents(uri=uri, text=json.dumps(data))  # exactly one of text or blob
-
-    async def subscribe(self, uri: str) -> bool:
-        return False  # Subscriptions not supported
-
-    async def unsubscribe(self, uri: str) -> bool:
-        return False
-
-    async def watch(self):
-        raise NotImplementedError
 ```
 
 ### Resource Subscriptions

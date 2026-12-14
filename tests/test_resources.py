@@ -205,12 +205,6 @@ class _TextOnlyProvider(ResourceProvider):
     async def read_resource(self, uri: str) -> ResourceContents:
         return ResourceContents(uri=uri, text="plain")
 
-    async def subscribe(self, uri: str) -> bool:
-        return False
-
-    async def unsubscribe(self, uri: str) -> bool:
-        return False
-
 
 async def _read_contents_entry(mcp: MCPRouter, version: str, uri: str) -> dict:
     """Post resources/read at the given protocol version and return contents[0]."""
@@ -384,26 +378,26 @@ async def test_resources_read_returns_32601_when_none_registered() -> None:
 
 
 # ---------------------------------------------------------------------------
-# ResourceProvider interface has exactly 4 abstract methods; watch is optional
+# ResourceProvider interface has exactly 2 abstract methods
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
-def test_resource_provider_has_four_abstract_methods() -> None:
-    """ResourceProvider ABC defines exactly 4 abstract methods; watch is optional."""
-    required_abstract = {"list_resources", "read_resource", "subscribe", "unsubscribe"}
+def test_resource_provider_has_two_abstract_methods() -> None:
+    """ResourceProvider ABC defines exactly list_resources and read_resource as abstract methods."""
+    required_abstract = {"list_resources", "read_resource"}
     for method_name in required_abstract:
         assert hasattr(ResourceProvider, method_name), f"ResourceProvider missing method: {method_name}"
         static_method = inspect.getattr_static(ResourceProvider, method_name)
         is_abstract = getattr(static_method, "__isabstractmethod__", False)
         assert is_abstract, f"ResourceProvider.{method_name} must be abstract"
+    assert ResourceProvider.__abstractmethods__ == required_abstract
     assert inspect.iscoroutinefunction(ResourceProvider.list_resources)
 
 
 @pytest.mark.unit
-@pytest.mark.asyncio
-async def test_resource_provider_watch_default_is_empty_async_generator() -> None:
-    """ResourceProvider.watch() default implementation yields nothing."""
+def test_register_provider_accepts_provider_without_subscription_hooks() -> None:
+    """A provider that defines only list_resources and read_resource registers."""
 
     class MinimalProvider(ResourceProvider):
         async def list_resources(self) -> list:
@@ -412,15 +406,8 @@ async def test_resource_provider_watch_default_is_empty_async_generator() -> Non
         async def read_resource(self, uri: str) -> ResourceContents:
             return ResourceContents(uri=uri, text="")
 
-        async def subscribe(self, uri: str) -> bool:
-            return False
-
-        async def unsubscribe(self, uri: str) -> bool:
-            return False
-
-    provider = MinimalProvider()
-    results = [r async for r in provider.watch()]
-    assert results == []
+    for target in (ResourceRegistry(), MCPRouter()):
+        target.register_provider("x://", provider=MinimalProvider())
 
 
 # ---------------------------------------------------------------------------
@@ -1987,12 +1974,6 @@ async def test_list_resources_and_templates_split_static_templated_and_provider(
         async def read_resource(self, uri: str) -> ResourceContents:
             return ResourceContents(uri=uri, text="p")
 
-        async def subscribe(self, uri: str) -> bool:
-            return False
-
-        async def unsubscribe(self, uri: str) -> bool:
-            return False
-
     registry.register_provider("p://", provider=_StubProvider())
 
     uris = [r.uri for r in await registry.list_resources()]
@@ -2214,12 +2195,6 @@ class _FailingProvider(ResourceProvider):
     async def read_resource(self, uri: str) -> ResourceContents:
         raise RuntimeError(_SECRET_ERROR)
 
-    async def subscribe(self, uri: str) -> bool:
-        return False
-
-    async def unsubscribe(self, uri: str) -> bool:
-        return False
-
 
 def _handler_failing_router() -> MCPRouter:
     mcp = MCPRouter()
@@ -2289,12 +2264,6 @@ class _ListToolErrorProvider(ResourceProvider):
 
     async def read_resource(self, uri: str) -> ResourceContents:
         raise self.error
-
-    async def subscribe(self, uri: str) -> bool:
-        return False
-
-    async def unsubscribe(self, uri: str) -> bool:
-        return False
 
 
 @pytest.mark.integration
@@ -2458,12 +2427,6 @@ class _ToolErrorProvider(ResourceProvider):
 
     async def read_resource(self, uri: str) -> ResourceContents:
         raise ToolError("provider denied", details={"tenant": "acme"})
-
-    async def subscribe(self, uri: str) -> bool:
-        return False
-
-    async def unsubscribe(self, uri: str) -> bool:
-        return False
 
 
 @pytest.mark.unit
@@ -2734,12 +2697,6 @@ def test_register_provider_rejects_sync_list_resources() -> None:
 
         async def read_resource(self, uri: str) -> ResourceContents:
             return ResourceContents(uri=uri, text="")
-
-        async def subscribe(self, uri: str) -> bool:
-            return False
-
-        async def unsubscribe(self, uri: str) -> bool:
-            return False
 
     with pytest.raises(ValueError, match=r"\.list_resources must be async"):
         ResourceRegistry().register_provider("sync://", provider=_SyncProvider())

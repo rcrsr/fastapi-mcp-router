@@ -24,9 +24,6 @@ from fastapi_mcp_router import (
     InMemorySessionStore,
     MCPRouter,
     OAuthConfig,
-    Resource,
-    ResourceContents,
-    ResourceProvider,
     ServerInfo,
     SessionCallbacks,
     SessionConfig,
@@ -806,7 +803,6 @@ def _assert_identity_decorator_hint(factory: object) -> None:
 def test_get_type_hints_decorator_factories_return_same_typevar_both_sides() -> None:
     from fastapi_mcp_router.prompts import PromptRegistry
     from fastapi_mcp_router.registry import ToolRegistry
-    from fastapi_mcp_router.resources import ResourceRegistry
 
     for factory in (
         MCPRouter.tool,
@@ -835,39 +831,6 @@ def test_decorators_return_original_function() -> None:
     assert mcp.tool()(tool_fn) is tool_fn
     assert mcp.resource("test://r")(resource_fn) is resource_fn
     assert mcp.prompt()(prompt_fn) is prompt_fn
-
-
-class _SyncSubscribeProvider(ResourceProvider):
-    async def list_resources(self) -> list[Resource]:
-        return []
-
-    async def read_resource(self, uri: str) -> ResourceContents:
-        return ResourceContents(uri=uri, text="")
-
-    def subscribe(self, uri: str) -> bool:
-        return False
-
-    async def unsubscribe(self, uri: str) -> bool:
-        return False
-
-
-class _SyncUnsubscribeProvider(_SyncSubscribeProvider):
-    async def subscribe(self, uri: str) -> bool:
-        return False
-
-    def unsubscribe(self, uri: str) -> bool:
-        return False
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("provider", "method"),
-    [(_SyncSubscribeProvider(), "subscribe"), (_SyncUnsubscribeProvider(), "unsubscribe")],
-)
-def test_register_provider_rejects_sync_hook(provider: ResourceProvider, method: str) -> None:
-    for target in (ResourceRegistry(), MCPRouter()):
-        with pytest.raises(ValueError, match=rf"\.{method} must be async"):
-            target.register_provider("x://", provider=provider)
 
 
 @pytest.mark.unit

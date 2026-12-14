@@ -74,7 +74,7 @@ For `initialize`, the body version is applied first:
 | *(absent or empty)* | `2025-06-18` | `2025-06-18` |
 | `123` | *(any)* | *(rejected)*: `-32602` |
 
-The negotiated version is never the raw client string unless it exactly matches a supported version. Content blocks (`image`, `audio`, `resource_link`, `resource`) are sent as the tool returns them on every negotiated version. Icons on tool, prompt, resource, and resource-template list entries are omitted below `2025-11-25`.
+The negotiated version is never the raw client string unless it exactly matches a supported version. Content blocks (`image`, `audio`, `resource`) are sent as the tool returns them on every negotiated version; a `resource_link` block, which `2025-03-26` does not define, is sent to a `2025-03-26` client as a text block holding the link's `name: uri` (or the uri alone when `name` is empty). Icons on tool, prompt, resource, and resource-template list entries are omitted below `2025-11-25`.
 
 ### Stateless Negotiation (2026-07-28)
 

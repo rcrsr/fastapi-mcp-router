@@ -345,19 +345,6 @@ class _StubProvider(ResourceProvider):
         """Return stub text content."""
         return ResourceContents(uri=uri, text="stub-content")
 
-    async def subscribe(self, uri: str) -> bool:
-        """Subscriptions not supported."""
-        return False
-
-    async def unsubscribe(self, uri: str) -> bool:
-        """Unsubscription not supported."""
-        return False
-
-    async def watch(self):
-        """No-op watch."""
-        return
-        yield  # pragma: no cover
-
 
 @pytest.mark.integration
 @pytest.mark.asyncio

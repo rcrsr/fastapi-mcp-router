@@ -65,7 +65,7 @@ That's it. Your FastAPI app now speaks MCP over Streamable HTTP.
 - **Tasks extension** for long-running calls polled with `tasks/get`, with an in-memory or Redis task store. See [Tasks](docs/tasks.md).
 - **Pagination**: every `*/list` method, including `resources/templates/list`, takes a `cursor`.
 - **Notifications**: `notify_tools_list_changed()` and siblings push list changes to sessions and listen streams.
-- **Content blocks**: image, audio, resource link, and embedded resource results on every protocol version.
+- **Content blocks**: image, audio, and embedded resource results on every protocol version; resource links degrade to text on `2025-03-26`.
 - **Icons**: validated `Icon` on tools (`title`/`icons`) and `ServerIcon` on `ServerInfo`.
 - **Streamable HTTP**: JSON or SSE response based on the `Accept` header.
 - **Generator tools**: write the tool as an async generator (`async def` with `yield`); the router collects the yields into one result.

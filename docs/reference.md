@@ -183,7 +183,7 @@ MCPRouter.register_provider(uri_prefix: str, *, provider: ResourceProvider) -> N
 
 Registers a `ResourceProvider` for all URIs starting with `uri_prefix`.
 
-**Raises:** `ValueError` if `list_resources`, `subscribe` or `unsubscribe` is not `async def` (the message names the method), if a `FileResourceProvider` is registered under a prefix other than `file://` or `file:///`, or if a provider is already registered under `uri_prefix`.
+**Raises:** `ValueError` if `list_resources` is not `async def`, if a `FileResourceProvider` is registered under a prefix other than `file://` or `file:///`, or if a provider is already registered under `uri_prefix`.
 
 #### shutdown()
 
@@ -686,7 +686,7 @@ Sent on every negotiated protocol version, like `ImageContent`.
 from fastapi_mcp_router import ResourceLinkContent
 ```
 
-Pydantic model that points a tool result at a resource without embedding its full content.
+Pydantic model that points a tool result at a resource without embedding its full content. A `2025-03-26` client, which predates resource links, receives it as a text block (`name: uri`).
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -883,7 +883,7 @@ from fastapi_mcp_router import UNSUPPORTED_PROTOCOL_VERSION
 from fastapi_mcp_router import ResourceProvider
 ```
 
-ABC for resource providers. Implement async `list_resources` and `read_resource`, plus `subscribe` and `unsubscribe` (all four `async def`; `register_provider` raises `ValueError` naming the method when `list_resources`, `subscribe` or `unsubscribe` is sync); `watch` is optional. Register one with [`MCPRouter.register_provider()`](#register_provider).
+ABC for resource providers. Implement async `list_resources` and `read_resource` (both `async def`; `register_provider` raises `ValueError` when `list_resources` is sync). Resource subscriptions are tracked by the session store, not the provider. Register one with [`MCPRouter.register_provider()`](#register_provider).
 
 ## FileResourceProvider
 

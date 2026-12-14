@@ -22,7 +22,7 @@ from pydantic import ValidationError
 
 from fastapi_mcp_router import MCPRouter
 from fastapi_mcp_router.exceptions import MCPError
-from fastapi_mcp_router.methods import build_content_block, handle_tools_call
+from fastapi_mcp_router.methods import _gate_resource_links, build_content_block, handle_tools_call
 from fastapi_mcp_router.registry import ToolRegistry
 from fastapi_mcp_router.types import (
     AudioContent,
@@ -151,9 +151,16 @@ def test_build_content_block_audio_data_uri_scheme_raises_mcp_error():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-@pytest.mark.parametrize("negotiated_version", ["2025-11-25", "2025-06-18", "2025-03-26"])
-async def test_handle_tools_call_emits_all_content_types_in_order(negotiated_version):
-    """Text, image, audio, and resource_link blocks are all emitted in order on every version, no omission."""
+@pytest.mark.parametrize(
+    ("negotiated_version", "link_block"),
+    [
+        ("2025-11-25", {"type": "resource_link", "uri": "file:///tmp/report.csv", "name": "report.csv"}),
+        ("2025-06-18", {"type": "resource_link", "uri": "file:///tmp/report.csv", "name": "report.csv"}),
+        ("2025-03-26", {"type": "text", "text": "report.csv: file:///tmp/report.csv"}),
+    ],
+)
+async def test_handle_tools_call_emits_all_content_types_in_order(negotiated_version, link_block):
+    """Content blocks keep their order; a resource_link degrades to text below 2025-06-18."""
     # Arrange
     registry = ToolRegistry()
 
@@ -180,7 +187,7 @@ async def test_handle_tools_call_emits_all_content_types_in_order(negotiated_ver
         {"type": "text", "text": "caption"},
         {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"},
         {"type": "audio", "data": "ZmFrZQ==", "mimeType": "audio/wav"},
-        {"type": "resource_link", "uri": "file:///tmp/report.csv", "name": "report.csv"},
+        link_block,
     ]
     assert "isError" not in result or result["isError"] is False
 
@@ -264,7 +271,7 @@ async def test_tools_call_resource_link_content_with_icon_over_http_flat_shape()
 @pytest.mark.asyncio
 @pytest.mark.parametrize("protocol_version", ["2025-11-25", "2025-06-18", "2025-03-26"])
 async def test_tools_call_all_content_blocks_emitted_over_http(protocol_version: str):
-    """Integration: flat image/audio/resource_link blocks are emitted (not omitted) on every version."""
+    """Integration: flat image/audio/resource_link blocks are emitted; the link is text on 2025-03-26."""
     # Arrange
     mcp = MCPRouter()
 
@@ -296,7 +303,9 @@ async def test_tools_call_all_content_blocks_emitted_over_http(protocol_version:
         {"type": "text", "text": "caption"},
         {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"},
         {"type": "audio", "data": "ZmFrZQ==", "mimeType": "audio/wav"},
-        {"type": "resource_link", "uri": "file:///tmp/report.csv", "name": "report.csv"},
+        {"type": "text", "text": "report.csv: file:///tmp/report.csv"}
+        if protocol_version == "2025-03-26"
+        else {"type": "resource_link", "uri": "file:///tmp/report.csv", "name": "report.csv"},
     ]
     assert body["result"].get("isError", False) is False
 
@@ -508,3 +517,34 @@ async def test_handle_tools_call_block_with_annotations_or_meta_keeps_keys_on_wi
 
     # Assert
     assert result["content"] == [content]
+
+
+_LINK = {"type": "resource_link", "uri": "file:///a", "name": "a"}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("wire", "version", "expected"),
+    [
+        ({"content": [{**_LINK, "name": ""}]}, "2025-03-26", [{"type": "text", "text": "file:///a"}]),
+        ({"content": [_LINK]}, "2025-03-26", [{"type": "text", "text": "a: file:///a"}]),
+        ({"content": [_LINK]}, "2025-06-18", [_LINK]),
+        ({"content": [{"type": "resource_link", "name": "a"}]}, "2025-03-26", [{"type": "resource_link", "name": "a"}]),
+        ({"content": [{"type": "resource_link", "uri": 5}]}, "2025-03-26", [{"type": "resource_link", "uri": 5}]),
+    ],
+)
+def test_gate_resource_links_rewrites_only_well_formed_links_before_2025_06_18(
+    wire: dict[str, object], version: str, expected: list[object]
+):
+    """Links with a string uri become text below 2025-06-18; malformed or newer-version wires are untouched."""
+    assert _gate_resource_links(wire, version)["content"] == expected
+
+
+@pytest.mark.unit
+def test_gate_resource_links_keeps_structured_content_for_supplied_wire():
+    """A supplied wire's structuredContent is untouched while its resource_link content degrades."""
+    wire: dict[str, object] = {"structuredContent": {"k": 1}, "content": [_LINK]}
+
+    result = _gate_resource_links(wire, "2025-03-26")
+
+    assert result == {"structuredContent": {"k": 1}, "content": [{"type": "text", "text": "a: file:///a"}]}
