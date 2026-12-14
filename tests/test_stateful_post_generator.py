@@ -13,7 +13,7 @@ from collections.abc import AsyncGenerator
 import httpx2
 import pytest
 
-from fastapi_mcp_router import AuthConfig, InMemorySessionStore, MCPRouter, SessionConfig
+from fastapi_mcp_router import AuthConfig, InMemorySessionStore, MCPError, MCPRouter, SessionConfig
 from tests.conftest import accept_test_key, mount_mcp
 
 # ---------------------------------------------------------------------------
@@ -259,3 +259,26 @@ async def test_session_generator_result_equals_sessionless_result(items: list[di
     assert "result" in session_body, f"Expected result key, got: {session_body}"
     assert "result" in sessionless_body, f"Expected result key, got: {sessionless_body}"
     assert session_body["result"] == sessionless_body["result"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_stateful_post_generator_mcp_error_is_jsonrpc_error() -> None:
+    """A generator tool raising MCPError returns that JSON-RPC error, not an isError result."""
+    mcp = _make_router()
+
+    @mcp.tool()
+    async def mcp_error_gen() -> AsyncGenerator[dict]:
+        """Raise a protocol error after one yield."""
+        yield {"partial": True}
+        raise MCPError(code=-32602, message="bad params from generator")
+
+    app = mount_mcp(mcp)
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        session_id = await _initialize_session(client)
+        body = await _call_tool(client, session_id, "mcp_error_gen", {})
+
+    assert "result" not in body, f"Expected no result, got: {body}"
+    assert body["error"]["code"] == -32602
+    assert body["error"]["message"] == "bad params from generator"

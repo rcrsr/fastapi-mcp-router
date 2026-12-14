@@ -18,7 +18,7 @@ from collections.abc import Awaitable, Callable
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from fastapi_mcp_router.exceptions import MCPError
+from fastapi_mcp_router.exceptions import INTERNAL_ERROR, INVALID_PARAMS, METHOD_NOT_FOUND, MCPError
 from fastapi_mcp_router.redis_session_store import RedisSessionStore as RedisSessionStore
 from fastapi_mcp_router.session_store import _DEFAULT_MAX_SESSIONS
 from fastapi_mcp_router.session_store import InMemorySessionStore as InMemorySessionStore
@@ -201,7 +201,7 @@ def _normalise_log_level(level: object) -> str:
     if normalised not in _LOG_LEVEL_PRIORITY:
         valid = ", ".join(_LOG_LEVEL_PRIORITY)
         raise MCPError(
-            code=-32602,
+            code=INVALID_PARAMS,
             message=f"Invalid log level: {level!r}. Valid levels: {valid}",
         )
     return normalised
@@ -288,7 +288,7 @@ def _client_error_to_mcp_error(error: object) -> MCPError:
         characters removed and is truncated so client text cannot inject log
         lines or inflate the JSON-RPC error.
     """
-    code = -32603
+    code = INTERNAL_ERROR
     message = "Client returned an error"
     if isinstance(error, dict):
         raw_code = error.get("code")
@@ -341,7 +341,7 @@ class SamplingManager:
         """
         if session_store is None:
             raise MCPError(
-                code=-32601,
+                code=METHOD_NOT_FOUND,
                 message="Sampling requires stateful mode (pass sessions=SessionConfig(store=...))",
             )
         self._session_store = session_store
@@ -386,7 +386,7 @@ class SamplingManager:
         """
         if not self._sampling_enabled:
             raise MCPError(
-                code=-32601,
+                code=METHOD_NOT_FOUND,
                 message="Sampling is not enabled on this server",
             )
         request_id = str(uuid.uuid4())
@@ -415,7 +415,7 @@ class SamplingManager:
             return await asyncio.wait_for(future, timeout=_SAMPLING_TIMEOUT)
         except TimeoutError as err:
             raise MCPError(
-                code=-32603,
+                code=INTERNAL_ERROR,
                 message=f"Sampling request timed out after {_SAMPLING_TIMEOUT:.0f}s",
             ) from err
         finally:
@@ -551,7 +551,7 @@ class ElicitationManager:
             return _validate_elicitation_response(client_response, requested_schema)
         except TimeoutError as err:
             raise MCPError(
-                code=-32603,
+                code=INTERNAL_ERROR,
                 message=f"Elicitation request timed out after {_ELICITATION_TIMEOUT:.0f}s",
             ) from err
         finally:
@@ -644,7 +644,7 @@ class MCPLoggingHandler:
         """
         if session_store is None:
             raise MCPError(
-                code=-32601,
+                code=METHOD_NOT_FOUND,
                 message="Logging requires stateful mode (pass sessions=SessionConfig(store=...))",
             )
         self._session_store = session_store
@@ -917,7 +917,7 @@ class ToolContext:
         """
         _validate_key(key)
         if self._sample is None:
-            raise MCPError(code=-32601, message=_UNBOUND_SAMPLING)
+            raise MCPError(code=METHOD_NOT_FOUND, message=_UNBOUND_SAMPLING)
         extra: dict[str, object] = {} if key is None else {"key": key}
         return await self._sample(
             messages,
@@ -958,7 +958,7 @@ class ToolContext:
         """
         _validate_key(key)
         if self._elicit is None:
-            raise MCPError(code=-32601, message=_UNBOUND_ELICITATION)
+            raise MCPError(code=METHOD_NOT_FOUND, message=_UNBOUND_ELICITATION)
         if key is None:
             return await self._elicit(message, requested_schema)
         return await self._elicit(message, requested_schema, key=key)
@@ -995,7 +995,7 @@ class ToolContext:
         _validate_key(key)
         _validate_elicitation_url(url)
         if self._elicit_url is None:
-            raise MCPError(code=-32601, message=_UNBOUND_URL_ELICITATION)
+            raise MCPError(code=METHOD_NOT_FOUND, message=_UNBOUND_URL_ELICITATION)
         if key is None:
             return await self._elicit_url(message, url)
         return await self._elicit_url(message, url, key=key)
@@ -1025,7 +1025,7 @@ class ToolContext:
         """
         _validate_key(key)
         if self._list_roots is None:
-            raise MCPError(code=-32601, message=_UNBOUND_ROOTS)
+            raise MCPError(code=METHOD_NOT_FOUND, message=_UNBOUND_ROOTS)
         if key is None:
             return await self._list_roots()
         return await self._list_roots(key=key)

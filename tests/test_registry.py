@@ -437,6 +437,29 @@ async def test_call_tool_missing_required_argument():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mid_stream", [False, True], ids=["before_first_yield", "mid_stream"])
+async def test_call_tool_generator_reraises_mcperror_unchanged(mid_stream: bool) -> None:
+    """An MCPError raised by a generator tool propagates as the same object."""
+    registry = MCPToolRegistry()
+    original = MCPError(code=-32021, message="capability missing", data={"requiredCapabilities": {"x": {}}})
+
+    @registry.tool()
+    async def gen_raises_mcp() -> AsyncGenerator[dict]:
+        if mid_stream:
+            yield {"partial": True}
+        raise original
+        yield {}  # pragma: no cover
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry._call_tool("gen_raises_mcp", {})
+
+    assert exc_info.value is original
+    assert exc_info.value.code == -32021
+    assert exc_info.value.data == {"requiredCapabilities": {"x": {}}}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_call_tool_reraises_mcperror():
     """Test calling tool that raises MCPError re-raises without wrapping."""
     registry = MCPToolRegistry()

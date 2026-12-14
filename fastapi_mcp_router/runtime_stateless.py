@@ -14,7 +14,12 @@ from starlette.responses import Response
 
 import fastapi_mcp_router.session_store as session_store_module
 from fastapi_mcp_router.exceptions import (
-    _MISSING_REQUIRED_CLIENT_CAPABILITY,
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    INVALID_REQUEST,
+    METHOD_NOT_FOUND,
+    MISSING_REQUIRED_CLIENT_CAPABILITY,
+    SERVER_ERROR,
     MCPError,
 )
 from fastapi_mcp_router.protocol import (
@@ -34,6 +39,7 @@ from fastapi_mcp_router.stateless import (
 from fastapi_mcp_router.streams import (
     _CleanupStreamingResponse,
     _CommitStream,
+    _error_frame,
     _RequestStream,
 )
 from fastapi_mcp_router.tasks import (
@@ -133,18 +139,23 @@ def _listen_notifications_rejection(request_id: object, notifications: dict) -> 
     """
     for key in _LISTEN_LIST_CHANGED_KEYS:
         if key in notifications and not isinstance(notifications[key], bool):
-            return json_rpc_error(request_id, -32602, f"Invalid params: {key} must be a boolean", status_code=400)
+            return json_rpc_error(
+                request_id, INVALID_PARAMS, f"Invalid params: {key} must be a boolean", status_code=400
+            )
     if "resourceSubscriptions" not in notifications:
         return None
     uris = notifications["resourceSubscriptions"]
     if not isinstance(uris, list) or not all(isinstance(uri, str) for uri in uris):
         return json_rpc_error(
-            request_id, -32602, "Invalid params: resourceSubscriptions must be an array of strings", status_code=400
+            request_id,
+            INVALID_PARAMS,
+            "Invalid params: resourceSubscriptions must be an array of strings",
+            status_code=400,
         )
     if len(uris) > session_store_module._SUBSCRIPTIONS_MAX:
         return json_rpc_error(
             request_id,
-            -32602,
+            INVALID_PARAMS,
             f"Subscription limit exceeded (max {session_store_module._SUBSCRIPTIONS_MAX})",
             status_code=400,
         )
@@ -152,7 +163,7 @@ def _listen_notifications_rejection(request_id: object, notifications: dict) -> 
         for uri in uris:
             _check_uri_length(uri)
     except MCPError as e:
-        return json_rpc_error(request_id, e.code, e.message, status_code=400)
+        return json_rpc_error(request_id, e.code, e.message, e.data, status_code=400)
     return None
 
 
@@ -169,7 +180,7 @@ def _listen_client_params_rejection(request_id: object, meta: dict) -> Response 
     try:
         _check_client_params_size(meta.get(f"{_META_PREFIX}clientInfo"), meta[_META_CLIENT_CAPABILITIES])
     except MCPError as e:
-        return json_rpc_error(request_id, e.code, e.message, status_code=400)
+        return json_rpc_error(request_id, e.code, e.message, e.data, status_code=400)
     return None
 
 
@@ -252,11 +263,11 @@ class _StatelessRuntime(_MethodsRuntime):
             )
         except MCPError as e:
             logger.warning("MCP protocol error: %.80r (code: %s)", e.message, e.code)
-            status = 400 if e.code == _MISSING_REQUIRED_CLIENT_CAPABILITY else 200
+            status = 400 if e.code == MISSING_REQUIRED_CLIENT_CAPABILITY else 200
             return json_rpc_error(request_id, e.code, e.message, e.data, status_code=status)
         except Exception as e:
             logger.error("Internal error: %s", type(e).__name__, exc_info=True)
-            return json_rpc_error(request_id, -32603, "Internal error")
+            return json_rpc_error(request_id, INTERNAL_ERROR, "Internal error")
         if isinstance(dispatched, Response):
             return dispatched
         return json_rpc_response(request_id, self._stamp_stateless_result("tools/call", dispatched))
@@ -384,7 +395,7 @@ class _StatelessRuntime(_MethodsRuntime):
             A JSON-RPC error response for invalid requests, otherwise the SSE stream.
         """
         if self.session_store is None:
-            raise MCPError(-32601, "Method not found: subscriptions/listen")
+            raise MCPError(METHOD_NOT_FOUND, "Method not found: subscriptions/listen")
         store = self.session_store
         rejection = self._listen_rejection(request, params, request_id)
         if rejection is not None:
@@ -393,7 +404,9 @@ class _StatelessRuntime(_MethodsRuntime):
 
         # The slot is reserved before the first await so concurrent opens cannot overshoot the cap.
         if not self._reserve_listen_slot(caller):
-            return json_rpc_error(request_id, -32000, "Too many open subscriptions/listen streams", status_code=429)
+            return json_rpc_error(
+                request_id, SERVER_ERROR, "Too many open subscriptions/listen streams", status_code=429
+            )
         # Register before the first await so no change made while ownership is being read is missed.
         for task_id in state.requested_task_ids:
             self.task_feeds.setdefault(task_id, []).append(state.task_feed)
@@ -430,18 +443,20 @@ class _StatelessRuntime(_MethodsRuntime):
             The JSON-RPC error response for the first problem found, or None when valid.
         """
         if not _is_wire_id(request_id):
-            return json_rpc_error(None, -32600, "Invalid request: id must be a string or integer", status_code=400)
+            return json_rpc_error(
+                None, INVALID_REQUEST, "Invalid request: id must be a string or integer", status_code=400
+            )
         notifications = params.get("notifications")
         if not isinstance(notifications, dict):
             return json_rpc_error(
-                request_id, -32602, "Invalid params: notifications must be an object", status_code=400
+                request_id, INVALID_PARAMS, "Invalid params: notifications must be an object", status_code=400
             )
         rejection = _listen_notifications_rejection(request_id, notifications)
         if rejection is None:
             rejection = self._listen_task_ids_rejection(params, request_id, notifications)
         if rejection is None and "text/event-stream" not in request.headers.get("Accept", ""):
             rejection = json_rpc_error(
-                request_id, -32600, "subscriptions/listen requires Accept: text/event-stream", status_code=400
+                request_id, INVALID_REQUEST, "subscriptions/listen requires Accept: text/event-stream", status_code=400
             )
         if rejection is None:
             rejection = _listen_client_params_rejection(request_id, params["_meta"])
@@ -467,12 +482,12 @@ class _StatelessRuntime(_MethodsRuntime):
         raw_task_ids = notifications["taskIds"]
         if not isinstance(raw_task_ids, list) or not all(isinstance(task_id, str) for task_id in raw_task_ids):
             return json_rpc_error(
-                request_id, -32602, "Invalid params: taskIds must be an array of strings", status_code=400
+                request_id, INVALID_PARAMS, "Invalid params: taskIds must be an array of strings", status_code=400
             )
         if len(raw_task_ids) > session_store_module._SUBSCRIPTIONS_MAX:
             return json_rpc_error(
                 request_id,
-                -32602,
+                INVALID_PARAMS,
                 f"Subscription limit exceeded (max {session_store_module._SUBSCRIPTIONS_MAX})",
                 status_code=400,
             )
@@ -637,12 +652,12 @@ class _StatelessRuntime(_MethodsRuntime):
                     yield ": keepalive\n\n"
         except MCPError as e:
             logger.warning("Listen stream ended by store error: %.80r (code: %s)", e.message, e.code)
-            yield state.frame({"jsonrpc": "2.0", "id": request_id, "error": {"code": e.code, "message": e.message}})
+            yield state.frame(_error_frame(request_id, e.code, e.message, e.data))
             return
         except Exception:
             logger.exception("Listen stream ended by unexpected store error")
             yield state.frame(
-                {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": "Internal error"}}
+                {"jsonrpc": "2.0", "id": request_id, "error": {"code": INTERNAL_ERROR, "message": "Internal error"}}
             )
             return
         yield state.frame(
@@ -699,7 +714,7 @@ class _StatelessRuntime(_MethodsRuntime):
         routable = method in self._stateless_routable_methods()
         self._count_stateless_request(method, routable)
         early_rejection = (
-            json_rpc_error(request_id, -32601, f"Method not found: {method}", status_code=404)
+            json_rpc_error(request_id, METHOD_NOT_FOUND, f"Method not found: {method}", status_code=404)
             if not routable
             else (self._checked_scope(request, params, request_id, excluded) if method == "tools/call" else None)
         )
@@ -780,7 +795,7 @@ class _StatelessRuntime(_MethodsRuntime):
                 caller=caller,
             )
         except MCPError as e:
-            if e.code != _MISSING_REQUIRED_CLIENT_CAPABILITY:
+            if e.code != MISSING_REQUIRED_CLIENT_CAPABILITY:
                 raise
             logger.warning("MCP protocol error: %.80r (code: %s)", e.message, e.code)
             return json_rpc_error(request_id, e.code, e.message, e.data, status_code=400)

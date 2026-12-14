@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from fastapi import BackgroundTasks, Request
 from fastapi.dependencies.models import Dependant
 
-from fastapi_mcp_router.exceptions import MCPError, ToolError
+from fastapi_mcp_router.exceptions import INTERNAL_ERROR, INVALID_PARAMS, MCPError, ToolError
 from fastapi_mcp_router.injection import (
     _NOT_INJECTED,
     _build_dependant,
@@ -30,6 +30,7 @@ from fastapi_mcp_router.injection import (
     _request_value,
     _resolved_signature,
     _solve_handler_dependencies,
+    _tool_error_as_mcp_error,
 )
 from fastapi_mcp_router.session import ToolContext
 from fastapi_mcp_router.types import Icon, icons_supported, require_icon_models
@@ -366,12 +367,14 @@ class PromptRegistry:
         Raises:
             MCPError: code -32602 if prompt not found
             MCPError: code -32602 if a required argument is missing
-            MCPError: code -32603 if handler raises an exception
+            MCPError: code -32603 "Prompt handler failed" if the handler raises
+                any other exception
             MCPError: code -32602 if a dependency fails validation or raises
                 an HTTPException below 500; -32603 for any other dependency failure
             MCPError: code -32603 if a dependency's teardown fails
-            ToolError: Passed through bare when a dependency raises it while
-                solving; a ToolError from the handler or a teardown is -32603.
+            MCPError: code -32603 with the ToolError's message, and its details as
+                data["details"], if a dependency (while solving or in teardown) or the
+                handler raises a ToolError
 
         Example:
             >>> result = await prompts._get_prompt(
@@ -382,7 +385,7 @@ class PromptRegistry:
             user
         """
         if name not in self._prompts:
-            raise MCPError(code=-32602, message=f"Prompt not found: {name}")
+            raise MCPError(code=INVALID_PARAMS, message=f"Prompt not found: {name}")
 
         defn = self._prompts[name]
         call_args = arguments or {}
@@ -391,7 +394,7 @@ class PromptRegistry:
         for arg in defn.arguments:
             if arg.required and arg.name not in call_args:
                 raise MCPError(
-                    code=-32602,
+                    code=INVALID_PARAMS,
                     message=f"Missing required argument: {arg.name}",
                 )
 
@@ -434,10 +437,11 @@ async def _run_handler(
     yield dependency sees it, as in a FastAPI route.
 
     Raises:
-        ToolError: Passed through bare when a dependency raises it while solving.
-        MCPError: Passed through bare; -32603 "Prompt handler failed" when the
-            handler or a dependency teardown raises anything else, or when a yield
-            dependency suppresses the handler's exception.
+        MCPError: Passed through bare; -32603 with the ToolError's message, and its
+            details as ``data["details"]``, when a dependency, the handler, or a
+            dependency teardown raises a ToolError; -32603 "Prompt handler failed"
+            when they raise anything else, or when a yield dependency suppresses
+            the handler's exception.
     """
     phase = "solve"
     try:
@@ -455,17 +459,14 @@ async def _run_handler(
             return messages
     except MCPError:
         raise
-    except ToolError:
-        if phase == "solve":
-            raise
-        logger.exception("Prompt %s failed: %.80r", phase, name)
-        raise MCPError(code=-32603, message="Prompt handler failed") from None
+    except ToolError as e:
+        raise _tool_error_as_mcp_error(e) from e
     except Exception as e:
         logger.exception("Prompt %s failed: %.80r", phase, name)
-        raise MCPError(code=-32603, message="Prompt handler failed") from e
+        raise MCPError(code=INTERNAL_ERROR, message="Prompt handler failed") from e
     # Reached only when a yield dependency suppressed the handler's exception.
     logger.error("Prompt handler failed: %.80r (exception suppressed by a dependency)", name)
-    raise MCPError(code=-32603, message="Prompt handler failed")
+    raise MCPError(code=INTERNAL_ERROR, message="Prompt handler failed")
 
 
 def _with_request(

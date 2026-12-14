@@ -9,7 +9,20 @@ transport, serving MCP protocol versions 2026-07-28 (statelessly), 2025-11-25,
 from fastapi_mcp_router._version import __version__ as __version__
 
 # Public API exports
-from fastapi_mcp_router.exceptions import MCPError, TaskExistsError, ToolError
+from fastapi_mcp_router.exceptions import (
+    HEADER_MISMATCH,
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    INVALID_REQUEST,
+    METHOD_NOT_FOUND,
+    MISSING_REQUIRED_CLIENT_CAPABILITY,
+    PARSE_ERROR,
+    SERVER_ERROR,
+    UNSUPPORTED_PROTOCOL_VERSION,
+    MCPError,
+    TaskExistsError,
+    ToolError,
+)
 from fastapi_mcp_router.protocol import encode_cursor, paginate
 from fastapi_mcp_router.redis_session_store import RedisSessionStore
 from fastapi_mcp_router.redis_task_store import RedisTaskStore
@@ -67,9 +80,18 @@ from fastapi_mcp_router.types import (
 )
 
 __all__ = [
+    "HEADER_MISMATCH",
+    "INTERNAL_ERROR",
+    "INVALID_PARAMS",
+    "INVALID_REQUEST",
+    "METHOD_NOT_FOUND",
+    "MISSING_REQUIRED_CLIENT_CAPABILITY",
+    "PARSE_ERROR",
+    "SERVER_ERROR",
     "SESSION_STORE_CHECKS",
     "TASKS_EXTENSION",
     "TASK_STORE_CHECKS",
+    "UNSUPPORTED_PROTOCOL_VERSION",
     "AudioContent",
     "AuthConfig",
     "AuthValidator",

@@ -887,6 +887,10 @@ async def test_deleting_the_session_ends_the_stream_with_a_complete_result(monke
     ("error", "expected"),
     [
         (MCPError(-32000, "queue down"), {"code": -32000, "message": "queue down"}),
+        (
+            MCPError(-32000, "queue down", data={"shard": 3}),
+            {"code": -32000, "message": "queue down", "data": {"shard": 3}},
+        ),
         (ConnectionError("redis://secret-host:6379 refused"), {"code": -32603, "message": "Internal error"}),
     ],
 )

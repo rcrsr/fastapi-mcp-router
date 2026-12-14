@@ -4,8 +4,15 @@ Tests MCPError and ToolError defaults, string form, inheritance, and that the
 two classes stay distinct.
 """
 
+import ast
+import json
+import logging
+from pathlib import Path
+
 import pytest
 
+import fastapi_mcp_router
+from fastapi_mcp_router import exceptions as exceptions_module
 from fastapi_mcp_router.exceptions import MCPError, ToolError
 
 # MCPError tests
@@ -69,3 +76,94 @@ def test_mcperror_and_toolerror_are_distinct():
     assert not isinstance(tool_error, MCPError)
     assert isinstance(mcp_error, Exception)
     assert isinstance(tool_error, Exception)
+
+
+_PACKAGE_DIR = Path(fastapi_mcp_router.__file__).parent
+
+
+@pytest.mark.unit
+def test_source_modules_use_named_error_code_constants():
+    """Test no module except exceptions.py spells a JSON-RPC error code as a literal."""
+    offenders: list[str] = []
+    for path in sorted(_PACKAGE_DIR.glob("*.py")):
+        if path.name == "exceptions.py":
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if (
+                isinstance(node, ast.UnaryOp)
+                and isinstance(node.op, ast.USub)
+                and isinstance(node.operand, ast.Constant)
+                and isinstance(node.operand.value, int)
+                and 32000 <= node.operand.value <= 32768
+            ):
+                offenders.append(f"{path.name}:{node.lineno}")
+
+    assert offenders == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "name",
+    ["_HEADER_MISMATCH", "_MISSING_REQUIRED_CLIENT_CAPABILITY", "_UNSUPPORTED_PROTOCOL_VERSION"],
+)
+def test_exceptions_module_drops_private_error_code_names(name: str):
+    """Test the old underscore error-code names no longer exist."""
+    assert not hasattr(exceptions_module, name)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_jsonable_details_non_finite_float_is_dropped_and_logged(bad: float, caplog: pytest.LogCaptureFixture) -> None:
+    """NaN and infinity are not valid JSON, so the details are dropped with one ERROR log."""
+    error = ToolError("denied", details={"v": bad})
+
+    with caplog.at_level("ERROR", logger="fastapi_mcp_router.exceptions"):
+        payload = exceptions_module._jsonable_details(error)
+
+    assert payload is None
+    assert len([r for r in caplog.records if r.levelname == "ERROR"]) == 1
+
+
+@pytest.mark.unit
+def test_jsonable_details_over_size_cap_is_dropped_and_logs_only_size(caplog: pytest.LogCaptureFixture) -> None:
+    """Details whose JSON exceeds the cap are dropped; the log names the size, not the content."""
+    secret = "s3cret" * 20000
+    error = ToolError("denied", details={"blob": secret})
+
+    with caplog.at_level("ERROR", logger="fastapi_mcp_router.exceptions"):
+        payload = exceptions_module._jsonable_details(error)
+
+    assert payload is None
+    assert len([r for r in caplog.records if r.levelname == "ERROR"]) == 1
+    assert "s3cret" not in caplog.text
+
+
+def _details_of_json_size(size: int) -> dict[str, object]:
+    """Return details whose JSON encoding is exactly ``size`` bytes."""
+    overhead = len(json.dumps({"k": ""}))
+    return {"k": "x" * (size - overhead)}
+
+
+@pytest.mark.unit
+def test_jsonable_details_at_cap_keeps_details() -> None:
+    """Details whose JSON is exactly the byte cap are kept."""
+    details = _details_of_json_size(exceptions_module._MAX_DETAILS_BYTES)
+
+    result = exceptions_module._jsonable_details(ToolError("m", details=details))
+
+    assert result == {"details": details}
+
+
+@pytest.mark.unit
+def test_jsonable_details_one_byte_over_cap_drops_and_logs_size(caplog: pytest.LogCaptureFixture) -> None:
+    """Details one byte over the cap are dropped, and the ERROR log carries the byte size."""
+    size = exceptions_module._MAX_DETAILS_BYTES + 1
+    details = _details_of_json_size(size)
+
+    with caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.exceptions"):
+        result = exceptions_module._jsonable_details(ToolError("m", details=details))
+
+    assert result is None
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert str(size) in errors[0].getMessage()

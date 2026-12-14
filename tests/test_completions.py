@@ -12,7 +12,7 @@ import httpx2
 import pytest
 from fastapi import FastAPI
 
-from fastapi_mcp_router import MCPRouter
+from fastapi_mcp_router import MCPRouter, ToolError
 from tests.conftest import mount_mcp
 
 # ---------------------------------------------------------------------------
@@ -263,3 +263,58 @@ def test_construct_router_with_sync_completion_handler_raises() -> None:
 
     with pytest.raises(ValueError, match=r"completion_handler must be an `async def` callable, got .*sync_handler"):
         MCPRouter(completion_handler=sync_handler)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_completion_complete_tool_error_keeps_message_and_details() -> None:
+    """A ToolError from the completion handler is -32603 with its message and data.details."""
+    boom = ToolError("no completions for tenant", details={"tenant": "acme"})
+
+    async def handler(ref: dict, argument: dict) -> dict:
+        """Raise a ToolError."""
+        raise boom
+
+    app = _make_app(completion_handler=handler)
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/mcp",
+            json=_completion_request(
+                ref={"type": "ref/prompt", "name": "my_prompt"},
+                argument={"name": "fruit", "value": "a"},
+            ),
+            headers=_HEADERS,
+        )
+
+    error = resp.json()["error"]
+    assert error["code"] == -32603
+    assert error["message"] == "no completions for tenant"
+    assert error["data"] == {"details": {"tenant": "acme"}}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_completion_complete_tool_error_nan_details_drops_data() -> None:
+    """NaN in the details is dropped: -32603 with the message and no data."""
+
+    async def handler(ref: dict, argument: dict) -> dict:
+        """Raise a ToolError with non-finite details."""
+        raise ToolError("no completions for tenant", details={"v": float("nan")})
+
+    app = _make_app(completion_handler=handler)
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/mcp",
+            json=_completion_request(
+                ref={"type": "ref/prompt", "name": "my_prompt"},
+                argument={"name": "fruit", "value": "a"},
+            ),
+            headers=_HEADERS,
+        )
+
+    error = resp.json()["error"]
+    assert error["code"] == -32603
+    assert error["message"] == "no completions for tenant"
+    assert "data" not in error

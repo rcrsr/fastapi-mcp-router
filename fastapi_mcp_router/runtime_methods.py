@@ -13,8 +13,13 @@ from starlette.responses import Response
 import fastapi_mcp_router.session_store as session_store_module
 import fastapi_mcp_router.streams as streams_module
 from fastapi_mcp_router.exceptions import (
+    INVALID_PARAMS,
+    METHOD_NOT_FOUND,
+    SERVER_ERROR,
     MCPError,
+    ToolError,
 )
+from fastapi_mcp_router.injection import _tool_error_as_mcp_error
 from fastapi_mcp_router.methods import (
     _paginate_or_raise,
     _shape_resource,
@@ -115,7 +120,7 @@ class _MethodsRuntime(_TasksRuntime):
             session = await store_ref.get(sid)
             client_caps = session.capabilities if session is not None else None
             if not isinstance(client_caps, dict) or capability not in client_caps:
-                raise MCPError(code=-32601, message=f"Client does not support {label}")
+                raise MCPError(code=METHOD_NOT_FOUND, message=f"Client does not support {label}")
 
         async def _log(level: str, data: object, logger_name: str | None) -> None:
             if logging_ref is not None:
@@ -133,7 +138,7 @@ class _MethodsRuntime(_TasksRuntime):
         ) -> dict:
             await _require_capability("sampling", "sampling")
             if sampling_ref is None:
-                raise MCPError(code=-32601, message="Sampling requires stateful mode")
+                raise MCPError(code=METHOD_NOT_FOUND, message="Sampling requires stateful mode")
             return await sampling_ref.create_message(
                 sid,
                 messages,
@@ -148,7 +153,7 @@ class _MethodsRuntime(_TasksRuntime):
         async def _elicit(message: str, requested_schema: dict, key: str | None = None) -> dict:
             await _require_capability("elicitation", "elicitation")
             if elicitation_ref is None:
-                raise MCPError(code=-32601, message="Elicitation requires stateful mode")
+                raise MCPError(code=METHOD_NOT_FOUND, message="Elicitation requires stateful mode")
             return cast(dict, await elicitation_ref.create(sid, message, requested_schema, send=send_ref))
 
         return ToolContext(
@@ -209,7 +214,7 @@ class _MethodsRuntime(_TasksRuntime):
         )
         handler = self._method_handler(call)
         if handler is None:
-            raise MCPError(-32601, f"Method not found: {method}")
+            raise MCPError(METHOD_NOT_FOUND, f"Method not found: {method}")
         return await handler(call)
 
     def _method_handler(self, call: _MethodCall) -> _MethodHandler | None:
@@ -362,7 +367,7 @@ class _MethodsRuntime(_TasksRuntime):
         if set(tool.scopes) <= set(granted):
             return None
         logger.info("Insufficient scope for tool %.80r", tool.name)
-        return self._insufficient_scope_response(request_id, tool.scopes), MCPError(-32000, "Insufficient scope")
+        return self._insufficient_scope_response(request_id, tool.scopes), MCPError(SERVER_ERROR, "Insufficient scope")
 
     def _record_failed_tools_call(self, params: dict, exc: Exception) -> None:
         """Emit the tools/call span for a call that failed before its handler ran.
@@ -690,14 +695,14 @@ class _MethodsRuntime(_TasksRuntime):
             MCPError: -32601 without a session store; -32602 for a missing, over-long, or unknown-session uri.
         """
         if self.session_store is None:
-            raise MCPError(-32601, f"{call.method} requires stateful mode")
+            raise MCPError(METHOD_NOT_FOUND, f"{call.method} requires stateful mode")
         uri = call.params.get("uri") if call.params else None
         if not uri:
-            raise MCPError(-32602, "Missing uri parameter")
+            raise MCPError(INVALID_PARAMS, "Missing uri parameter")
         _check_uri_length(str(uri))
         session = await self.session_store.get(call.active_session_id or "")
         if session is None:
-            raise MCPError(-32602, "Session not found")
+            raise MCPError(INVALID_PARAMS, "Session not found")
         return self.session_store, session, str(uri)
 
     async def _handle_resources_subscribe(self, call: _MethodCall) -> dict | Response:
@@ -706,9 +711,9 @@ class _MethodsRuntime(_TasksRuntime):
         store, session, uri = await self._subscription_session(call)
         result = await store.add_subscription(session.session_id, uri, session_store_module._SUBSCRIPTIONS_MAX)
         if result is SubscriptionResult.LIMIT_REACHED:
-            raise MCPError(-32602, "Subscription limit exceeded (max 100)")
+            raise MCPError(INVALID_PARAMS, "Subscription limit exceeded (max 100)")
         if result is SubscriptionResult.SESSION_NOT_FOUND:
-            raise MCPError(-32602, "Session not found")
+            raise MCPError(INVALID_PARAMS, "Session not found")
         return {}
 
     async def _handle_resources_unsubscribe(self, call: _MethodCall) -> dict | Response:
@@ -716,7 +721,7 @@ class _MethodsRuntime(_TasksRuntime):
         logger.info("Handling resources/unsubscribe request")
         store, session, uri = await self._subscription_session(call)
         if not await store.remove_subscription(session.session_id, uri):
-            raise MCPError(-32602, "Session not found")
+            raise MCPError(INVALID_PARAMS, "Session not found")
         return {}
 
     async def _handle_ping(self, call: _MethodCall) -> dict | Response:
@@ -734,7 +739,7 @@ class _MethodsRuntime(_TasksRuntime):
             MCPError: -32601 Method not found.
         """
         if not self.resource_registry._has_resources():
-            raise MCPError(-32601, f"Method not found: {method}")
+            raise MCPError(METHOD_NOT_FOUND, f"Method not found: {method}")
         return self.resource_registry
 
     def _require_prompts(self, method: str | None) -> PromptRegistry:
@@ -747,7 +752,7 @@ class _MethodsRuntime(_TasksRuntime):
             MCPError: -32601 Method not found.
         """
         if not self.prompt_registry._has_prompts():
-            raise MCPError(-32601, f"Method not found: {method}")
+            raise MCPError(METHOD_NOT_FOUND, f"Method not found: {method}")
         return self.prompt_registry
 
     async def _handle_resources_list(self, call: _MethodCall) -> dict | Response:
@@ -778,16 +783,14 @@ class _MethodsRuntime(_TasksRuntime):
         registry = self._require_resources(call.method)
         uri = call.params.get("uri", "") if call.params else ""
         contents = await registry.read_resource(str(uri), request=call.request, background_tasks=call.background_tasks)
-        return {
-            "contents": [
-                {
-                    "uri": contents.uri,
-                    "mimeType": contents.mime_type,
-                    "text": contents.text,
-                    "blob": contents.blob,
-                }
-            ]
-        }
+        entry: dict[str, object] = {"uri": contents.uri}
+        if contents.mime_type is not None:
+            entry["mimeType"] = contents.mime_type
+        if contents.text is not None:
+            entry["text"] = contents.text
+        if contents.blob is not None:
+            entry["blob"] = contents.blob
+        return {"contents": [entry]}
 
     async def _handle_prompts_list(self, call: _MethodCall) -> dict | Response:
         """Answer prompts/list with one page of prompts."""
@@ -831,13 +834,13 @@ class _MethodsRuntime(_TasksRuntime):
         logger.info("Handling logging/setLevel request")
         if self._logging_handler is None:
             raise MCPError(
-                code=-32601,
+                code=METHOD_NOT_FOUND,
                 message="logging/setLevel requires stateful mode",
             )
         level = call.params.get("level") if call.params else None
         if not level or not isinstance(level, str):
             raise MCPError(
-                code=-32602,
+                code=INVALID_PARAMS,
                 message="Missing required parameter: level",
             )
         self._logging_handler.set_level(call.active_session_id or "", level)
@@ -848,12 +851,15 @@ class _MethodsRuntime(_TasksRuntime):
         logger.info("Handling completion/complete request")
         if self.completion_handler is None:
             raise MCPError(
-                code=-32601,
+                code=METHOD_NOT_FOUND,
                 message="completion/complete not supported",
             )
         ref = call.params.get("ref", {}) if call.params else {}
         argument = call.params.get("argument", {}) if call.params else {}
-        completion_result = await self.completion_handler(ref, argument)
+        try:
+            completion_result = await self.completion_handler(ref, argument)
+        except ToolError as e:
+            raise _tool_error_as_mcp_error(e) from e
         completion_dict: dict[str, object] = {}
         if isinstance(completion_result, dict):
             for k, v in completion_result.items():

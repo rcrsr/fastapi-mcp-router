@@ -1051,16 +1051,14 @@ async def test_get_prompt_tool_error_by_phase(phase: str) -> None:
         return []
 
     # Act
-    with pytest.raises((ToolError, MCPError)) as exc_info:
+    with pytest.raises(MCPError) as exc_info:
         await registry._get_prompt("ask")
 
     # Assert
-    if phase == "dependency":
-        assert exc_info.value is boom
-    else:
-        assert isinstance(exc_info.value, MCPError)
-        assert exc_info.value.code == -32603
-        assert exc_info.value.message == "Prompt handler failed"
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == "boom"
+    assert exc_info.value.__cause__ is boom
+    assert exc_info.value.data is None
 
 
 @pytest.mark.unit
@@ -1165,7 +1163,7 @@ async def test_prompts_get_dependency_tool_error_returns_internal_error() -> Non
 
     # Assert
     assert response.json()["error"]["code"] == -32603
-    assert response.json()["error"]["message"] == "Internal error"
+    assert response.json()["error"]["message"] == "boom"
 
 
 @pytest.mark.unit
@@ -1263,3 +1261,20 @@ def test_prompt_rejects_positional_description() -> None:
 
     with pytest.raises(TypeError):
         registry.prompt("n", "d")  # ty: ignore[too-many-positional-arguments]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+async def test_get_prompt_tool_error_non_finite_details_are_dropped(bad: float) -> None:
+    """NaN and infinity in details are dropped so the JSON-RPC error stays renderable."""
+    registry = PromptRegistry()
+
+    @registry.prompt()
+    async def ask() -> list[dict]:
+        raise ToolError("boom", details={"v": bad})
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry._get_prompt("ask")
+
+    assert exc_info.value.data is None

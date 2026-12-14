@@ -9,6 +9,7 @@ import os
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, BinaryIO, cast
 
@@ -192,6 +193,92 @@ async def test_resources_read_returns_text_content() -> None:
     contents = body["result"]["contents"]
     assert len(contents) == 1
     assert contents[0]["text"] == "value:hello"
+
+
+class _TextOnlyProvider(ResourceProvider):
+    """Provider returning text contents without a mime type."""
+
+    async def list_resources(self) -> list[Resource]:
+        return []
+
+    async def read_resource(self, uri: str) -> ResourceContents:
+        return ResourceContents(uri=uri, text="plain")
+
+    def subscribe(self, uri: str) -> bool:
+        return False
+
+    def unsubscribe(self, uri: str) -> bool:
+        return False
+
+
+async def _read_contents_entry(mcp: MCPRouter, version: str, uri: str) -> dict:
+    """Post resources/read at the given protocol version and return contents[0]."""
+    params: dict[str, object] = {"uri": uri}
+    headers = {"MCP-Protocol-Version": version, "X-API-Key": "test-key"}
+    if version == "2026-07-28":
+        params["_meta"] = {
+            "io.modelcontextprotocol/protocolVersion": version,
+            "io.modelcontextprotocol/clientCapabilities": {},
+        }
+        headers["Mcp-Method"] = "resources/read"
+        headers["Mcp-Name"] = uri
+    transport = httpx2.ASGITransport(app=mount_mcp(mcp))
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post("/mcp", json=_rpc("resources/read", params), headers=headers)
+    assert resp.status_code == 200
+    contents = resp.json()["result"]["contents"]
+    assert len(contents) == 1
+    return contents[0]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["2025-06-18", "2026-07-28"])
+async def test_resources_read_provider_text_without_mime_type_omits_null_keys(version: str) -> None:
+    """A provider text entry without a mime type has exactly the uri and text keys."""
+    mcp = MCPRouter()
+    mcp.register_provider("mem://", provider=_TextOnlyProvider())
+
+    entry = await _read_contents_entry(mcp, version, "mem://note")
+
+    assert set(entry) == {"uri", "text"}
+    assert entry["text"] == "plain"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["2025-06-18", "2026-07-28"])
+async def test_resources_read_bytes_handler_emits_blob_without_text(version: str) -> None:
+    """A handler returning bytes yields exactly the uri, mimeType and blob keys."""
+    mcp = MCPRouter()
+
+    @mcp.resource("bin://{key}", name="Bin", description="Binary by key")
+    async def get_bin(key: str) -> bytes:
+        """Return bytes for key."""
+        return b"\x00\x01"
+
+    entry = await _read_contents_entry(mcp, version, "bin://a")
+
+    assert set(entry) == {"uri", "mimeType", "blob"}
+    assert base64.b64decode(entry["blob"]) == b"\x00\x01"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["2025-06-18", "2026-07-28"])
+async def test_resources_read_str_handler_omits_blob(version: str) -> None:
+    """A handler returning str yields exactly the uri, mimeType and text keys."""
+    mcp = MCPRouter()
+
+    @mcp.resource("txt://{key}", name="Txt", description="Text by key")
+    async def get_txt(key: str) -> str:
+        """Return text for key."""
+        return key
+
+    entry = await _read_contents_entry(mcp, version, "txt://a")
+
+    assert set(entry) == {"uri", "mimeType", "text"}
+    assert "blob" not in entry
 
 
 # ---------------------------------------------------------------------------
@@ -2185,42 +2272,205 @@ async def test_resource_failure_chains_original_exception() -> None:
     assert str(exc_info.value.__cause__) == _SECRET_ERROR
 
 
+class _ListToolErrorProvider(ResourceProvider):
+    def __init__(self, error: ToolError) -> None:
+        self.error = error
+
+    async def list_resources(self) -> list[Resource]:
+        raise self.error
+
+    async def read_resource(self, uri: str) -> ResourceContents:
+        raise self.error
+
+    def subscribe(self, uri: str) -> bool:
+        return False
+
+    def unsubscribe(self, uri: str) -> bool:
+        return False
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_list_resources_provider_tool_error_returns_internal_error_with_details() -> None:
+    mcp = MCPRouter()
+    mcp.register_provider("prov://", provider=_ListToolErrorProvider(ToolError("nope", details={"tenant": "acme"})))
+    transport = httpx2.ASGITransport(app=mount_mcp(mcp))
+
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post("/mcp", json=_rpc("resources/list", None), headers=_MCP_HEADERS)
+
+    error = resp.json()["error"]
+    assert error["code"] == -32603
+    assert error["message"] == "nope"
+    assert error["data"] == {"details": {"tenant": "acme"}}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("text", "blob"),
+    [(None, None), ("hello", "aGVsbG8=")],
+    ids=["neither", "both"],
+)
+def test_resource_contents_requires_exactly_one_of_text_or_blob(text: str | None, blob: str | None) -> None:
+    """ResourceContents rejects neither or both of text and blob at construction."""
+    with pytest.raises(ValueError, match="exactly one of text or blob"):
+        ResourceContents(uri="prov://x", text=text, blob=blob)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("text", "blob"), [("", None), (None, "")], ids=["empty_text", "empty_blob"])
+def test_resource_contents_accepts_empty_string_content(text: str | None, blob: str | None) -> None:
+    """An empty string counts as set, so empty resources stay valid."""
+    contents = ResourceContents(uri="prov://x", text=text, blob=blob)
+
+    assert (contents.text, contents.blob) == (text, blob)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_list_resources_provider_tool_error_chains_original() -> None:
+    boom = ToolError("nope", details={"tenant": "acme"})
+    registry = ResourceRegistry()
+    registry.register_provider("prov://", provider=_ListToolErrorProvider(boom))
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.list_resources()
+
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == "nope"
+    assert exc_info.value.data == {"details": {"tenant": "acme"}}
+    assert exc_info.value.__cause__ is boom
+
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["dependency", "handler", "teardown"])
-async def test_read_resource_tool_error_follows_phase_contract(phase: str) -> None:
-    """A dependency ToolError passes through; handler and teardown ToolErrors map to -32603."""
+async def test_read_resource_tool_error_maps_to_internal_error_in_every_phase(phase: str) -> None:
+    """A ToolError in any phase becomes -32603 carrying its message, chained from it, with no data."""
     registry = ResourceRegistry()
+    boom = ToolError("tenant disabled")
 
     def denied() -> str:
         """Dependency that raises a ToolError."""
         if phase == "dependency":
-            raise ToolError("tenant disabled")
+            raise boom
         return "svc"
 
     async def torn_down() -> AsyncIterator[str]:
         """Yield a value, then raise a ToolError on teardown when requested."""
         yield denied()
         if phase == "teardown":
-            raise ToolError("teardown denied")
+            raise boom
 
     @registry.resource("tool://{id}", name="Tool", description="Tool error resource")
     async def get_item(id: str, svc: Annotated[str, Depends(torn_down)]) -> str:
         """Return the item."""
         if phase == "handler":
-            raise ToolError("handler denied")
+            raise boom
         return f"{svc}:{id}"
-
-    if phase == "dependency":
-        with pytest.raises(ToolError, match="tenant disabled"):
-            await registry.read_resource("tool://1")
-        return
 
     with pytest.raises(MCPError) as exc_info:
         await registry.read_resource("tool://1")
 
     assert exc_info.value.code == -32603
-    assert exc_info.value.message == "Resource handler failed"
+    assert exc_info.value.message == "tenant disabled"
+    assert exc_info.value.__cause__ is boom
+    assert exc_info.value.data is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_read_resource_tool_error_details_become_data_details() -> None:
+    """ToolError details are carried as data.details, including an empty dict."""
+    registry = ResourceRegistry()
+
+    @registry.resource("det://{id}", name="Det", description="Details resource")
+    async def get_item(id: str) -> str:
+        """Fail with details."""
+        if id == "empty":
+            raise ToolError("no rows", details={})
+        raise ToolError("denied", details={"tenant": "acme", "limit": 3})
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.read_resource("det://1")
+    with pytest.raises(MCPError) as empty_info:
+        await registry.read_resource("det://empty")
+
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == "denied"
+    assert exc_info.value.data == {"details": {"tenant": "acme", "limit": 3}}
+    assert empty_info.value.data == {"details": {}}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_read_resource_tool_error_details_are_converted_to_json_values() -> None:
+    """Non-JSON details such as a datetime become their JSON form."""
+    registry = ResourceRegistry()
+
+    @registry.resource("det://{id}", name="Det", description="Details resource")
+    async def get_item(id: str) -> str:
+        """Fail with a datetime detail."""
+        raise ToolError("expired", details={"at": datetime(2024, 1, 2, 3, 4, 5)})
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.read_resource("det://1")
+
+    assert exc_info.value.data == {"details": {"at": "2024-01-02T03:04:05"}}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_read_resource_unserializable_tool_error_details_are_dropped_and_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Details that cannot be converted keep code and message, drop data, and log one ERROR naming the type."""
+    registry = ResourceRegistry()
+
+    @registry.resource("det://{id}", name="Det", description="Details resource")
+    async def get_item(id: str) -> str:
+        """Fail with unserializable details."""
+        raise ToolError("denied", details={"obj": object()})
+
+    with caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.injection"), pytest.raises(MCPError) as exc_info:
+        await registry.read_resource("det://1")
+
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == "denied"
+    assert exc_info.value.data is None
+    assert len(errors) == 1
+    assert "PydanticSerializationError" in errors[0].getMessage()
+    assert "object object at" not in caplog.text
+
+
+class _ToolErrorProvider(ResourceProvider):
+    async def list_resources(self) -> list[Resource]:
+        return []
+
+    async def read_resource(self, uri: str) -> ResourceContents:
+        raise ToolError("provider denied", details={"tenant": "acme"})
+
+    def subscribe(self, uri: str) -> bool:
+        return False
+
+    def unsubscribe(self, uri: str) -> bool:
+        return False
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_read_resource_provider_tool_error_maps_to_internal_error_with_details() -> None:
+    """A provider ToolError becomes -32603 with its message and details, chained from it."""
+    registry = ResourceRegistry()
+    registry.register_provider("prov://", provider=_ToolErrorProvider())
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.read_resource("prov://1")
+
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == "provider denied"
+    assert exc_info.value.data == {"details": {"tenant": "acme"}}
     assert isinstance(exc_info.value.__cause__, ToolError)
 
 
@@ -2362,27 +2612,38 @@ async def test_resources_read_http_solves_dependencies_only_with_depends(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_resources_read_http_dependency_tool_error_is_internal_error() -> None:
-    """A dependency ToolError over resources/read reaches the client as -32603 Internal error."""
+@pytest.mark.parametrize("version", ["2025-06-18", "2026-07-28"])
+async def test_resources_read_http_tool_error_carries_message_and_details(version: str) -> None:
+    """A ToolError over resources/read reaches the client as -32603 with its message and data.details."""
     mcp = MCPRouter()
 
     def denied() -> str:
         """Dependency that raises a ToolError."""
-        raise ToolError("tenant disabled")
+        raise ToolError("tenant disabled", details={"tenant": "acme"})
 
     @mcp.resource("tool://{id}", name="Tool", description="Tool error resource")
     async def get_item(id: str, svc: Annotated[str, Depends(denied)]) -> str:
         """Return the item."""
         return svc
 
+    params: dict[str, object] = {"uri": "tool://1"}
+    headers = {"MCP-Protocol-Version": version, "X-API-Key": "test-key"}
+    if version == "2026-07-28":
+        params["_meta"] = {
+            "io.modelcontextprotocol/protocolVersion": version,
+            "io.modelcontextprotocol/clientCapabilities": {},
+        }
+        headers["Mcp-Method"] = "resources/read"
+        headers["Mcp-Name"] = "tool://1"
     app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.post("/mcp", json=_rpc("resources/read", {"uri": "tool://1"}), headers=_MCP_HEADERS)
+        resp = await client.post("/mcp", json=_rpc("resources/read", params), headers=headers)
 
     error = resp.json()["error"]
     assert error["code"] == -32603
-    assert error["message"] == "Internal error"
+    assert error["message"] == "tenant disabled"
+    assert error["data"] == {"details": {"tenant": "acme"}}
 
 
 @pytest.mark.unit
@@ -2720,3 +2981,21 @@ def test_register_provider_rejects_positional_provider() -> None:
 
     with pytest.raises(TypeError):
         registry.register_provider("p://", FileResourceProvider("/tmp"))  # ty: ignore[missing-argument, too-many-positional-arguments]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+async def test_read_resource_tool_error_non_finite_details_are_dropped(bad: float) -> None:
+    """NaN and infinity in details are dropped so the JSON-RPC error stays renderable."""
+    registry = ResourceRegistry()
+
+    @registry.resource("nan://{id}", name="Nan", description="Non-finite details")
+    async def get_item(id: str) -> str:
+        """Fail with non-finite details."""
+        raise ToolError("denied", details={"v": bad})
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.read_resource("nan://1")
+
+    assert exc_info.value.data is None

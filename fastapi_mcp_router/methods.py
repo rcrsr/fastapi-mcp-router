@@ -8,6 +8,7 @@ content-block, resource, and pagination shaping they use. Nothing here touches
 HTTP, sessions, or streams.
 """
 
+import json
 from collections.abc import AsyncGenerator, Collection, Sequence
 from typing import cast
 
@@ -15,7 +16,7 @@ from fastapi import BackgroundTasks, Request
 from pydantic import BaseModel, ValidationError
 
 from fastapi_mcp_router._version import __version__
-from fastapi_mcp_router.exceptions import MCPError, ToolError, _InvalidToolArguments
+from fastapi_mcp_router.exceptions import INVALID_PARAMS, MCPError, ToolError, _InvalidToolArguments, _jsonable_details
 from fastapi_mcp_router.protocol import paginate
 from fastapi_mcp_router.registry import (
     MCPToolRegistry,
@@ -125,7 +126,7 @@ def _paginate_or_raise(
     try:
         return paginate(items, cursor, page_size=page_size)
     except ValueError as e:
-        raise MCPError(code=-32602, message="Invalid params: malformed pagination cursor") from e
+        raise MCPError(code=INVALID_PARAMS, message="Invalid params: malformed pagination cursor") from e
 
 
 _CONTENT_MODEL_BY_TYPE: dict[str, type[BaseModel]] = {
@@ -173,7 +174,7 @@ def _validate_content_data_scheme(data: str, content_type: str, field_name: str 
         return
     scheme = scheme_candidate.split(":", 1)[0]
     raise MCPError(
-        code=-32602,
+        code=INVALID_PARAMS,
         message=(
             f"Invalid {content_type} content: '{field_name}' must be a raw base64-encoded string, "
             f"not a {scheme!r} scheme value"
@@ -223,7 +224,7 @@ def build_content_block(
     block_type = _content_block_type(block)
     model_cls = _CONTENT_MODEL_BY_TYPE.get(block_type or "")
     if model_cls is None:
-        raise MCPError(code=-32602, message=f"Unknown content block type: {block_type!r}")
+        raise MCPError(code=INVALID_PARAMS, message=f"Unknown content block type: {block_type!r}")
 
     model = block if isinstance(block, model_cls) else model_cls.model_validate(block)
 
@@ -327,7 +328,7 @@ def _merged_server_info(server_info: ServerInfo | None) -> dict[str, object]:
         try:
             _validate_icons(icons)
         except ValidationError as e:
-            raise MCPError(code=-32602, message=f"Invalid server_info icon: {e}") from e
+            raise MCPError(code=INVALID_PARAMS, message=f"Invalid server_info icon: {e}") from e
 
     default_info: dict[str, object] = {"name": "fastapi-mcp-router", "version": __version__}
     return {**default_info, **(server_info or {})}
@@ -746,10 +747,10 @@ async def handle_tools_call(
     arguments = params.get("arguments", {})
 
     if not tool_name or not isinstance(tool_name, str):
-        raise MCPError(code=-32602, message="Missing required parameter: name")
+        raise MCPError(code=INVALID_PARAMS, message="Missing required parameter: name")
 
     if not isinstance(arguments, dict):
-        raise MCPError(code=-32602, message="Invalid arguments: must be an object")
+        raise MCPError(code=INVALID_PARAMS, message="Invalid arguments: must be an object")
 
     if excluded_tools and tool_name in excluded_tools:
         raise _unknown_tool_error(tool_name)
@@ -776,12 +777,13 @@ async def handle_tools_call(
         return await _tool_result_wire(registry, tool_name, result, use_stateful_streaming, negotiated_version)
 
     except ToolError as e:
-        # Business logic errors return isError: true
-        # This allows LLM to see the error and potentially recover
-        return {
-            "content": [{"type": "text", "text": e.message}],
-            "isError": True,
-        }
+        # Business logic errors return isError: true so the LLM can see the error and recover;
+        # details, when set, follow the message as a second text block holding JSON.
+        content: list[dict[str, object]] = [{"type": "text", "text": e.message}]
+        payload = _jsonable_details(e)
+        if payload is not None:
+            content.append({"type": "text", "text": json.dumps(payload["details"])})
+        return {"content": content, "isError": True}
     except _InvalidToolArguments as e:
         if not _invalid_arguments_as_result(negotiated_version):
             raise

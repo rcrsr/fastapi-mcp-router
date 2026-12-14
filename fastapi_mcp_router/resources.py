@@ -35,13 +35,14 @@ from typing import cast
 from fastapi import BackgroundTasks, Request
 from fastapi.dependencies.models import Dependant
 
-from fastapi_mcp_router.exceptions import MCPError, ToolError
+from fastapi_mcp_router.exceptions import INTERNAL_ERROR, INVALID_PARAMS, METHOD_NOT_FOUND, MCPError, ToolError
 from fastapi_mcp_router.injection import (
     _build_dependant,
     _depends_marker,
     _reject_bare_decorator,
     _resolved_signature,
     _solve_handler_dependencies,
+    _tool_error_as_mcp_error,
 )
 from fastapi_mcp_router.types import Icon, require_icon_models
 
@@ -61,7 +62,7 @@ def _check_uri_length(uri: str) -> None:
         MCPError: -32602 if the URI is longer than 2,048 characters.
     """
     if len(uri) > _MAX_URI_LENGTH:
-        raise MCPError(code=-32602, message=f"Resource URI exceeds {_MAX_URI_LENGTH} characters")
+        raise MCPError(code=INVALID_PARAMS, message=f"Resource URI exceeds {_MAX_URI_LENGTH} characters")
 
 
 _DEFAULT_ALLOWED_EXTENSIONS = {".txt", ".md", ".json", ".yaml"}
@@ -113,7 +114,8 @@ class ResourceTemplate:
 class ResourceContents:
     """MCP resource content payload.
 
-    Either text or blob must be set; they are mutually exclusive.
+    Exactly one of text or blob must be set; construction raises ValueError
+    otherwise. An empty string counts as set.
 
     Attributes:
         uri: Resource URI this content belongs to
@@ -126,6 +128,15 @@ class ResourceContents:
     mime_type: str | None = None
     text: str | None = None
     blob: str | None = None
+
+    def __post_init__(self) -> None:
+        """Reject contents that set neither or both of text and blob.
+
+        Raises:
+            ValueError: If text and blob are both None or both set.
+        """
+        if (self.text is None) == (self.blob is None):
+            raise ValueError(f"ResourceContents for {self.uri!r} needs exactly one of text or blob")
 
 
 class ResourceProvider(ABC):
@@ -157,6 +168,11 @@ class ResourceProvider(ABC):
 
         Returns:
             List of Resource objects this provider exposes
+
+        Raises:
+            MCPError: Reaches the client unchanged
+            ToolError: Becomes -32603 keeping its message and ``data["details"]``
+            Exception: Any other exception becomes -32603 with a fixed message and is logged
         """
 
     @abstractmethod
@@ -170,7 +186,9 @@ class ResourceProvider(ABC):
             ResourceContents with text or blob content
 
         Raises:
-            MCPError: If the resource cannot be read
+            MCPError: If the resource cannot be read; reaches the client unchanged
+            ToolError: Becomes -32603 keeping its message and ``data["details"]``
+            Exception: Any other exception becomes -32603 with a fixed message and is logged
         """
 
     @abstractmethod
@@ -653,9 +671,9 @@ def _resolve_file_uri(uri: str, root_path: Path, allowed_extensions: set[str]) -
     # Reject path traversal before any resolution
     path_obj = Path(raw)
     if ".." in path_obj.parts:
-        raise MCPError(code=-32602, message=f"Path traversal not allowed: {uri}")
+        raise MCPError(code=INVALID_PARAMS, message=f"Path traversal not allowed: {uri}")
 
-    not_found = MCPError(code=-32602, message=f"Resource not found: {uri}", data={"uri": uri})
+    not_found = MCPError(code=INVALID_PARAMS, message=f"Resource not found: {uri}", data={"uri": uri})
 
     try:
         candidate = (root_path / path_obj).resolve()
@@ -692,7 +710,7 @@ def _validate_file_size(file_size: int, uri: str) -> None:
     """
     if file_size > _FILE_SIZE_LIMIT:
         raise MCPError(
-            code=-32602,
+            code=INVALID_PARAMS,
             message=f"File exceeds 10 MB limit ({file_size} bytes): {uri}",
         )
 
@@ -717,11 +735,11 @@ def _read_file_within_limit(candidate: Path, uri: str) -> bytes:
     with os.fdopen(fd, "rb") as handle:
         file_stat = os.fstat(handle.fileno())
         if not stat.S_ISREG(file_stat.st_mode):
-            raise MCPError(code=-32602, message=f"Resource not found: {uri}", data={"uri": uri})
+            raise MCPError(code=INVALID_PARAMS, message=f"Resource not found: {uri}", data={"uri": uri})
         _validate_file_size(file_stat.st_size, uri)
         data = handle.read(_FILE_SIZE_LIMIT + 1)
     if len(data) > _FILE_SIZE_LIMIT:
-        raise MCPError(code=-32602, message=f"File exceeds 10 MB limit: {uri}")
+        raise MCPError(code=INVALID_PARAMS, message=f"File exceeds 10 MB limit: {uri}")
     return data
 
 
@@ -943,6 +961,10 @@ class ResourceRegistry:
 
         Raises:
             MCPError: -32601 if no resources are registered
+            MCPError: Passed through unchanged if a provider raises one
+            MCPError: -32603 with the ToolError's message, and its details as
+                ``data["details"]``, if a provider raises a ToolError
+            MCPError: -32603 if a provider raises anything else ("Provider list_resources failed")
 
         Example:
             >>> resources = await registry.list_resources()
@@ -950,7 +972,7 @@ class ResourceRegistry:
             ...     print(r.uri, r.name)
         """
         if not self._has_resources():
-            raise MCPError(code=-32601, message="No resources registered")
+            raise MCPError(code=METHOD_NOT_FOUND, message="No resources registered")
 
         result: list[Resource] = []
 
@@ -972,9 +994,11 @@ class ResourceRegistry:
                 result.extend(await provider.list_resources())
             except MCPError:
                 raise
+            except ToolError as e:
+                raise _tool_error_as_mcp_error(e) from e
             except Exception as e:
                 logger.exception("Provider list_resources failed for prefix %s", prefix)
-                raise MCPError(code=-32603, message="Provider list_resources failed") from e
+                raise MCPError(code=INTERNAL_ERROR, message="Provider list_resources failed") from e
 
         return result
 
@@ -1032,10 +1056,12 @@ class ResourceRegistry:
             MCPError: -32602 if no handler or provider matches the URI
             MCPError: -32602 for dependency validation errors or HTTPException below 500
             MCPError: -32603 if a dependency fails unexpectedly ("Dependency failed")
-            MCPError: -32603 if the handler or a dependency teardown raises, or a
-                yield dependency suppresses the handler's exception ("Resource handler failed")
+            MCPError: -32603 with the ToolError's message, and its details as
+                ``data["details"]``, if a dependency, the handler, a dependency teardown,
+                or a provider raises a ToolError
+            MCPError: -32603 if the handler or a dependency teardown raises anything else,
+                or a yield dependency suppresses the handler's exception ("Resource handler failed")
             MCPError: -32603 if the handler returns an unsupported type
-            ToolError: Passed through from a dependency while it is solved.
 
         Example:
             >>> contents = await registry.read_resource("docs://readme")
@@ -1058,11 +1084,13 @@ class ResourceRegistry:
                     return await provider.read_resource(uri)
                 except MCPError:
                     raise
+                except ToolError as e:
+                    raise _tool_error_as_mcp_error(e) from e
                 except Exception as e:
                     logger.exception("Resource read failed for provider prefix %s", prefix)
-                    raise MCPError(code=-32603, message="Resource read failed") from e
+                    raise MCPError(code=INTERNAL_ERROR, message="Resource read failed") from e
 
-        raise MCPError(code=-32602, message=f"Unknown resource URI: {uri}", data={"uri": uri})
+        raise MCPError(code=INVALID_PARAMS, message=f"Unknown resource URI: {uri}", data={"uri": uri})
 
 
 async def _invoke_handler(
@@ -1090,13 +1118,14 @@ async def _invoke_handler(
     Raises:
         MCPError: -32602 for dependency validation errors or HTTPException below 500
         MCPError: -32603 if a dependency fails ("Dependency failed")
-        MCPError: -32603 if the handler or a dependency teardown raises, or a
-            yield dependency suppresses the handler's exception ("Resource handler failed")
+        MCPError: -32603 with the ToolError's message, and its details as
+            ``data["details"]``, if a dependency, the handler, or a dependency
+            teardown raises a ToolError
+        MCPError: -32603 if the handler or a dependency teardown raises anything else,
+            or a yield dependency suppresses the handler's exception ("Resource handler failed")
         MCPError: -32603 if the handler returns an unsupported type
-        ToolError: Passed through from a dependency while it is solved.
     """
     call_kwargs: dict[str, object] = dict(kwargs)
-    solved = defn.dependant is None
     returned = False
     try:
         async with AsyncExitStack() as stack:
@@ -1109,23 +1138,19 @@ async def _invoke_handler(
                         stack,
                     )
                 )
-                solved = True
             result = await defn.handler(**call_kwargs)
             returned = True
     except MCPError:
         raise
     except ToolError as e:
-        if not solved:
-            raise
-        logger.exception("Resource handler failed for template %s", defn.uri_template)
-        raise MCPError(code=-32603, message="Resource handler failed") from e
+        raise _tool_error_as_mcp_error(e) from e
     except Exception as e:
         logger.exception("Resource handler failed for template %s", defn.uri_template)
-        raise MCPError(code=-32603, message="Resource handler failed") from e
+        raise MCPError(code=INTERNAL_ERROR, message="Resource handler failed") from e
     if not returned:
         # A yield dependency suppressed the handler's exception.
         logger.error("Resource handler failed for template %s (suppressed by a dependency)", defn.uri_template)
-        raise MCPError(code=-32603, message="Resource handler failed")
+        raise MCPError(code=INTERNAL_ERROR, message="Resource handler failed")
     return _normalize_handler_result(result, uri, defn.mime_type)
 
 
@@ -1165,6 +1190,6 @@ def _normalize_handler_result(result: object, uri: str, mime_type: str | None) -
         )
 
     raise MCPError(
-        code=-32603,
+        code=INTERNAL_ERROR,
         message=f"Resource handler returned unsupported type: {type(result).__name__}",
     )

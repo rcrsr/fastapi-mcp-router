@@ -151,7 +151,7 @@ The [Origin check](auth.md#origin-validation) runs first inside the handler (a `
 | 11 | Method not routable (unknown, `initialize`, `ping`, `logging/setLevel`, or a feature that is not configured) | 404 | `-32601` |
 | 11a | Caller lacks a scope the called tool declares (`tools/call` only, after `tool_filter`; see [Tool Scopes](auth.md#tool-scopes)) | 403 | `-32000`, `data.requiredScopes`, with `WWW-Authenticate: Bearer error="insufficient_scope"` |
 | 12 | Tool needs a client capability that `clientCapabilities` did not declare (raised by `ctx.sample()` / `ctx.elicit()` / `ctx.elicit_url()`, or a `tasks/*` call or `required`-task tool call without the tasks extension declared) | 400 if no SSE frame has been sent yet, otherwise carried in the SSE stream | `-32021`, `data.requiredCapabilities` (`{"elicitation": {"form": {}}}` for `ctx.elicit()` when the client declared only `url`; `{"elicitation": {"url": {}}}` for `ctx.elicit_url()` without `url`) |
-| 13 | Any other JSON-RPC error (unknown tool name `-32602`, invalid params except `subscriptions/listen` params (HTTP 400), `ToolError`, internal error) | 200 | as raised |
+| 13 | Any other JSON-RPC error (unknown tool name `-32602`, invalid params except `subscriptions/listen` params (HTTP 400), a `ToolError` from a resource handler, resource provider, prompt, or completion handler (`-32603` with the message kept and `data.details` when `details` is set), internal error) | 200 | as raised |
 
 Every error response in this table is a JSON-RPC envelope echoing the request `id`.
 
@@ -276,8 +276,8 @@ Standard JSON-RPC codes plus the codes this library defines:
 | `-32700` | Parse error (invalid JSON) | Any request |
 | `-32600` | Invalid request | Any request; a POST body over `max_body_bytes` (HTTP 413, `id` null) |
 | `-32601` | Method not found | Unknown or unroutable method; a `ToolContext` operation that is unavailable in the request mode |
-| `-32602` | Invalid params | `clientInfo` plus `capabilities` over 16,384 bytes on `initialize`, `subscriptions/listen` params (HTTP 400), unknown tool, invalid arguments on versions before `2025-11-25`, bad cursor, bad `requestState`, unknown task |
-| `-32603` | Internal error | Unexpected handler or store failure |
+| `-32602` | Invalid params | `clientInfo` plus `capabilities` over 16,384 bytes on `initialize`, `subscriptions/listen` params (HTTP 400), unknown tool, invalid arguments on versions before `2025-11-25`, bad cursor, bad `requestState`, unknown task, non-object `params` (including `null`) on a legacy request; a legacy notification (no `id` member) with such params gets 202 and no body |
+| `-32603` | Internal error | Unexpected handler or store failure; a `ToolError` from a resource handler, resource provider, prompt, or completion handler, which keeps its message and carries `data.details` when `details` is set (raise `MCPError(INVALID_PARAMS, ...)` for an unknown resource instead) |
 | `-32000` | Limit reached, or Origin not allowed | Too many active tasks (`ctx.start_task()`), too many listen streams (HTTP 429; a legacy `GET /mcp` over the same limit returns 429 with `too_many_streams`, not a JSON-RPC error), or too many sessions (`max_sessions` or `max_sessions_per_caller` of `InMemorySessionStore` or `RedisSessionStore`; HTTP 200, on `initialize` and on `subscriptions/listen`); a disallowed `Origin` header on any request, with `id` null (HTTP 403, see [Origin Validation](auth.md#origin-validation)); a caller missing a scope the called tool declares (HTTP 403, `data.requiredScopes`, `WWW-Authenticate` with `error="insufficient_scope"`, see [Tool Scopes](auth.md#tool-scopes)) |
 | `-32020` | Header mismatch | A `2026-07-28` routing header is missing or disagrees with the body (HTTP 400) |
 | `-32021` | Missing client capability | The client did not declare a capability the call needs; see `data.requiredCapabilities` (HTTP 400 before any SSE frame) |

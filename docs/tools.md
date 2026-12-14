@@ -172,7 +172,7 @@ A `yield` dependency sees the handler's own exception, as in a FastAPI route. If
 Errors from dependencies and teardown, by handler kind:
 
 - **Tools:** A passed-through dependency `ToolError` is an `isError` result on `tools/call`. Errors from the handler and from `yield` teardown keep their usual handling.
-- **Resources and prompts:** A dependency `ToolError` is a JSON-RPC `-32603` "Internal error" on `resources/read` and `prompts/get`. A `ToolError` from the handler is `-32603` "Resource handler failed" or "Prompt handler failed", with the details in the server log. An exception from a `yield` teardown, `ToolError` included, gives the same `-32603`.
+- **Resources and prompts:** A `ToolError` from a dependency, the handler, or a `yield` teardown is a JSON-RPC `-32603` on `resources/read` and `prompts/get` that keeps the `ToolError` message, with `data.details` set when `details` is not `None`. Any other exception from the handler or a teardown is `-32603` "Resource handler failed" or "Prompt handler failed", with the details in the server log.
 - **Pass-through:** On resources and prompts, an `MCPError` or `BaseException` from the handler or a teardown passes through.
 
 **Limits:**
@@ -227,7 +227,7 @@ async def process_batch(items: list[str]) -> AsyncGenerator[dict, None]:
 
 In every mode the router collects all yields into one result and handles it like a returned list; yields are not streamed as individual SSE events. When every yield is a content-block dict, the yields are the `content`. Otherwise the list (including an empty list) becomes one JSON text block, so the example above gives one JSON text block in every mode. With `output_schema` set, `structuredContent` is the array of yielded items.
 
-Every yield must be a dict: any other yield, including a Pydantic model or content-block instance yielded directly, produces a `ToolError` with `isError: true`. Models inside a yielded dict are converted as for a returned value. A generator that raises produces an `isError: true` result with the fixed message `Generator raised an exception`; the details go to the server log. Raise `ToolError` to show text to the client.
+Every yield must be a dict: any other yield, including a Pydantic model or content-block instance yielded directly, produces a `ToolError` with `isError: true`. Models inside a yielded dict are converted as for a returned value. A generator that raises an exception other than `ToolError` or `MCPError` produces an `isError: true` result with the fixed message `Generator raised an exception`; the details go to the server log. Raise `ToolError` to show text to the client. An `MCPError` raised in the generator, such as the `-32021` that `ctx.elicit()` raises when the client did not declare elicitation, passes through unchanged, as it does from a plain tool.
 
 ## Explicit Schemas
 
@@ -359,7 +359,21 @@ raise ToolError(
 )
 ```
 
-Use `ToolError` for: resource not found, validation failures, external API errors, permission denied.
+The result's first text block is the message. When `details` is not `None`, a second text block holds the JSON of `details` (converted to JSON values, so a `datetime` becomes an ISO string), so the example above returns:
+
+```json
+{
+  "content": [
+    {"type": "text", "text": "File not found: /path/to/file.txt"},
+    {"type": "text", "text": "{\"path\": \"/path/to/file.txt\"}"}
+  ],
+  "isError": true
+}
+```
+
+`details` that cannot be converted, hold NaN or infinity, or exceed 64 KiB of JSON are dropped with one ERROR log, leaving only the message block. The message and details reach the client, so they must not hold secrets or PII.
+
+Use `ToolError` for: a record a tool looked up does not exist, validation failures, external API errors, permission denied.
 
 ### Error Flow
 

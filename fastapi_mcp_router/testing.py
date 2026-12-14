@@ -34,7 +34,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import TypedDict
 
-from fastapi_mcp_router.exceptions import TaskExistsError
+from fastapi_mcp_router.exceptions import SERVER_ERROR, TaskExistsError
 from fastapi_mcp_router.session_store import _QUEUE_MAX, Session, SessionStore, SubscriptionResult
 from fastapi_mcp_router.stateless import (
     _ALL_PROTOCOL_VERSIONS,
@@ -124,7 +124,7 @@ async def check_create_round_trips_every_field(harness: TaskStoreHarness) -> Non
         input_requests={"k": {"method": "elicitation/create", "params": {"n": [1, 2]}}},
         input_responses={"k": {"action": "accept", "content": {"x": "y"}}},
         result={"content": [{"type": "text", "text": "ok"}]},
-        error={"code": -32000, "message": "m", "data": {"d": [1]}},
+        error={"code": SERVER_ERROR, "message": "m", "data": {"d": [1]}},
         revision=7,
     )
     stored = await store.create(record, None)

@@ -81,7 +81,7 @@ class DatabaseProvider(ResourceProvider):
 
     async def read_resource(self, uri: str) -> ResourceContents:
         data = await fetch_from_db(uri)
-        return ResourceContents(uri=uri, text=json.dumps(data))
+        return ResourceContents(uri=uri, text=json.dumps(data))  # exactly one of text or blob
 
     def subscribe(self, uri: str) -> bool:
         return False  # Subscriptions not supported
@@ -128,7 +128,7 @@ Resource and prompt handlers both take `Depends()` parameters. The same FastAPI 
 
 Only prompt handlers get `Request` injected. A prompt handler's `Request` parameter receives the request of its `prompts/get` call. A resource handler gets the request through a dependency that takes `Request`; a `Request` parameter on the resource handler itself is not injected. `Depends` and `Request` parameters are not prompt arguments.
 
-A `ToolError` raised by a dependency while it is solved is passed through and reaches the client as `-32603` "Internal error". A `ToolError` or other exception from a resource or prompt handler, or from a `yield` teardown, is `-32603` "Resource handler failed" or "Prompt handler failed", with the details in the server log.
+A `ToolError` from a dependency, a resource or prompt handler, a resource provider, or a `yield` teardown reaches the client as a JSON-RPC `-32603` that keeps the message, with `data.details` set when `details` is not `None`. To reject an unknown resource, raise `MCPError(INVALID_PARAMS, ...)` instead. Any other exception from a handler or teardown is `-32603` "Resource handler failed" or "Prompt handler failed", with the details in the server log.
 
 ## Completions
 
@@ -145,3 +145,5 @@ async def complete(ref: dict, argument: dict) -> dict:
 
 mcp = MCPRouter(completion_handler=complete)
 ```
+
+A `ToolError` from the completion handler returns a JSON-RPC `-32603` that keeps its message, with `data.details` set when `details` is not `None`, matching [resource and prompt handlers](#depends-and-request) and [Protocol](protocol.md).

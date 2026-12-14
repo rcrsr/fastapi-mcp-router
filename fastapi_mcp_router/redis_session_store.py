@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Protocol, runtime_checkable
 
-from fastapi_mcp_router.exceptions import MCPError
+from fastapi_mcp_router.exceptions import INTERNAL_ERROR, SERVER_ERROR, MCPError
 from fastapi_mcp_router.redis_keys import _text, _validate_key_prefix
 from fastapi_mcp_router.session_store import (
     _DEFAULT_MAX_SESSIONS,
@@ -113,7 +113,7 @@ def _redis_error(operation: str, exc: BaseException) -> MCPError:
         MCPError with code -32603 and a message free of Redis connection details.
     """
     logger.error("Redis error %s", operation, exc_info=exc)
-    return MCPError(code=-32603, message=f"Redis error {operation}")
+    return MCPError(code=INTERNAL_ERROR, message=f"Redis error {operation}")
 
 
 class _Unchanged(Enum):
@@ -375,7 +375,7 @@ class RedisSessionStore(SessionStore):
             await pipe.execute()
         except Exception as e:
             raise _redis_error("updating session", e) from e
-        raise MCPError(code=-32000, message="Too many active sessions for this caller")
+        raise MCPError(code=SERVER_ERROR, message="Too many active sessions for this caller")
 
     async def _reserve_slot(self) -> None:
         """Prune index entries older than the grace window and refuse a new session at the cap."""
@@ -383,7 +383,7 @@ class RedisSessionStore(SessionStore):
         now = time.time()
         await self._redis.zremrangebyscore(index_key, "-inf", now - _INDEX_GRACE_SECONDS)
         if self.max_sessions is not None and await self._redis.zcount(index_key, now, "+inf") >= self.max_sessions:
-            raise MCPError(code=-32000, message="Too many active sessions")
+            raise MCPError(code=SERVER_ERROR, message="Too many active sessions")
 
     def _serialize(self, session: Session) -> str:
         return json.dumps(

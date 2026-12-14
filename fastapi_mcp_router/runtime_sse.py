@@ -17,7 +17,7 @@ from fastapi_mcp_router.auth import (
     _missing_validator_hint,
     _session_owner_mismatch,
 )
-from fastapi_mcp_router.exceptions import MCPError
+from fastapi_mcp_router.exceptions import INTERNAL_ERROR, MCPError
 from fastapi_mcp_router.runtime_base import _RuntimeBase
 from fastapi_mcp_router.session_store import SessionStore, _session_refresh_seconds
 from fastapi_mcp_router.stateless import _is_stateless_request
@@ -603,7 +603,7 @@ class _SseRuntime(_RuntimeBase):
                 {
                     "jsonrpc": "2.0",
                     "id": None,
-                    "error": {"code": -32603, "message": "Internal stream error"},
+                    "error": {"code": INTERNAL_ERROR, "message": "Internal stream error"},
                 }
             )
             yield f"event: error\ndata: {error_payload}\n\n"

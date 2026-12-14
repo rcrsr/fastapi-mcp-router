@@ -7,6 +7,7 @@ header validation, and JSON-RPC error handling.
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
+from datetime import UTC, datetime
 from typing import cast
 from unittest.mock import patch
 from uuid import UUID
@@ -554,6 +555,64 @@ def test_tools_call_tool_error_returns_is_error_true(client: TestClient):
     assert "This is a tool error" in data["result"]["content"][0]["text"]
 
 
+def _register_denied_tool(mcp: MCPRouter, details: dict[str, object] | None) -> None:
+    """Register a tool named denied that raises a ToolError carrying details."""
+
+    @mcp.tool()
+    async def denied() -> str:
+        """Raise a ToolError with the given details."""
+        raise ToolError("tenant disabled", details=details)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("protocol_version", ["2025-06-18", "2025-11-25"])
+def test_tools_call_tool_error_details_returns_json_text_block(
+    mcp: MCPRouter, client: TestClient, protocol_version: str
+) -> None:
+    """A ToolError's details follow its message as a second text block holding JSON."""
+    _register_denied_tool(mcp, {"tenant": "acme", "since": datetime(2026, 1, 2, tzinfo=UTC)})
+    request = make_jsonrpc_request(method="tools/call", params={"name": "denied", "arguments": {}})
+
+    response = post_mcp(client, request, protocol_version=protocol_version)
+
+    result = response.json()["result"]
+    assert result["isError"] is True
+    assert result["content"] == [
+        {"type": "text", "text": "tenant disabled"},
+        {"type": "text", "text": '{"tenant": "acme", "since": "2026-01-02T00:00:00Z"}'},
+    ]
+
+
+@pytest.mark.integration
+def test_tools_call_tool_error_without_details_returns_one_text_block(mcp: MCPRouter, client: TestClient) -> None:
+    """A ToolError without details keeps the single message block."""
+    _register_denied_tool(mcp, None)
+    request = make_jsonrpc_request(method="tools/call", params={"name": "denied", "arguments": {}})
+
+    result = post_mcp(client, request).json()["result"]
+
+    assert result["content"] == [{"type": "text", "text": "tenant disabled"}]
+
+
+@pytest.mark.integration
+def test_tools_call_tool_error_unconvertible_details_drops_block_and_logs(
+    mcp: MCPRouter, client: TestClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Details that cannot become JSON are dropped with one ERROR log; the message block stays."""
+    _register_denied_tool(mcp, {"handle": object()})
+    request = make_jsonrpc_request(method="tools/call", params={"name": "denied", "arguments": {}})
+
+    with caplog.at_level("ERROR"):
+        result = post_mcp(client, request).json()["result"]
+
+    assert result["isError"] is True
+    assert result["content"] == [{"type": "text", "text": "tenant disabled"}]
+    errors = [
+        r for r in caplog.records if r.levelname == "ERROR" and "details could not be converted" in r.getMessage()
+    ]
+    assert len(errors) == 1
+
+
 @pytest.mark.integration
 def test_tools_call_mcp_error_returns_json_rpc_error(client: TestClient):
     """Test tool that raises MCPError returns JSON-RPC error."""
@@ -757,6 +816,77 @@ def test_non_object_body_returns_invalid_request(
     assert data["id"] is None
     assert data["error"]["code"] == -32600
     assert data["error"]["message"] == "Invalid Request: body must be a JSON object"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("protocol_version", ["2025-06-18", "2025-11-25"])
+@pytest.mark.parametrize("params", [[], [1], "", "x", 0, 1, True, False, None])
+def test_non_object_params_returns_invalid_params(
+    client: TestClient, caplog: pytest.LogCaptureFixture, params: object, protocol_version: str
+):
+    """A legacy request whose params is present but not an object gets -32602 with the id echoed."""
+    request = {"jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": params}
+
+    with caplog.at_level("DEBUG"):
+        response = post_mcp(client, request, protocol_version=protocol_version)
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["id"] == 7
+    assert data["error"]["code"] == -32602
+    assert data["error"]["message"] == "Invalid params: params must be an object"
+    assert not [record for record in caplog.records if record.levelname == "ERROR"]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("protocol_version", ["2025-06-18", "2025-11-25"])
+def test_omitted_params_still_succeeds_on_legacy(client: TestClient, protocol_version: str):
+    """A legacy request with no params key is treated as empty params."""
+    response = post_mcp(client, make_jsonrpc_request("tools/list"), protocol_version=protocol_version)
+
+    assert response.status_code == 200
+    assert "tools" in response.json()["result"]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("params", [[], [1]])
+def test_non_object_params_stateless_returns_meta_required(client: TestClient, params: object):
+    """A 2026-07-28 request with non-object params keeps the stateless _meta error."""
+    request = {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": params}
+
+    response = post_mcp(client, request, protocol_version="2026-07-28")
+
+    assert response.status_code == 400
+    data = response.json()
+    assert data["error"]["code"] == -32602
+    assert data["error"]["message"] == "Invalid params: _meta is required"
+
+
+@pytest.mark.integration
+def test_notification_with_non_object_params_returns_202(client: TestClient):
+    """A legacy notification with non-object params is accepted with 202 and no body."""
+    request = {"jsonrpc": "2.0", "method": "notifications/initialized", "params": [1]}
+
+    response = post_mcp(client, request)
+
+    assert response.status_code == 202
+    assert response.content == b""
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("protocol_version", ["2025-06-18", "2025-11-25"])
+def test_null_id_with_non_object_params_returns_invalid_params(client: TestClient, protocol_version: str):
+    """A request with "id": null is not a notification, so non-object params get a JSON-RPC error."""
+    request = {"jsonrpc": "2.0", "id": None, "method": "tools/list", "params": 5}
+
+    response = post_mcp(client, request, protocol_version=protocol_version)
+
+    assert response.status_code == 200
+    data = response.json()
+    assert "id" in data
+    assert data["id"] is None
+    assert data["error"]["code"] == -32602
+    assert data["error"]["message"] == "Invalid params: params must be an object"
 
 
 @pytest.mark.integration
@@ -1455,3 +1585,31 @@ def test_hint_response_keeps_error_resource_metadata_and_challenge():
     }
     assert "resource_metadata" in hinted.json()
     assert hinted.headers["www-authenticate"] == generic.headers["www-authenticate"]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_tools_call_tool_error_non_finite_details_drops_block(mcp: MCPRouter, client: TestClient, bad: float) -> None:
+    """NaN and infinity in details are dropped so the result never carries invalid JSON."""
+    _register_denied_tool(mcp, {"v": bad})
+    request = make_jsonrpc_request(method="tools/call", params={"name": "denied", "arguments": {}})
+
+    result = post_mcp(client, request).json()["result"]
+
+    assert result["content"] == [{"type": "text", "text": "tenant disabled"}]
+
+
+@pytest.mark.integration
+def test_tools_call_tool_error_over_cap_details_returns_only_message_block(
+    mcp: MCPRouter, client: TestClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Details over the 64 KiB cap are dropped, leaving only the message block."""
+    _register_denied_tool(mcp, {"blob": "x" * (64 * 1024)})
+    request = make_jsonrpc_request(method="tools/call", params={"name": "denied", "arguments": {}})
+
+    with caplog.at_level("ERROR"):
+        result = post_mcp(client, request).json()["result"]
+
+    assert result["isError"] is True
+    assert result["content"] == [{"type": "text", "text": "tenant disabled"}]
+    assert any("exceeds the" in r.getMessage() for r in caplog.records if r.levelname == "ERROR")
