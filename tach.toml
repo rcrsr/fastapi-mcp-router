@@ -102,6 +102,7 @@ depends_on = [
 path = "fastapi_mcp_router.runtime_methods"
 depends_on = [
   "fastapi_mcp_router.exceptions",
+  "fastapi_mcp_router.injection",
   "fastapi_mcp_router.methods",
   "fastapi_mcp_router.prompts",
   "fastapi_mcp_router.protocol",

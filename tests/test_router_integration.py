@@ -1585,3 +1585,15 @@ def test_hint_response_keeps_error_resource_metadata_and_challenge():
     }
     assert "resource_metadata" in hinted.json()
     assert hinted.headers["www-authenticate"] == generic.headers["www-authenticate"]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_tools_call_tool_error_non_finite_details_drops_block(mcp: MCPRouter, client: TestClient, bad: float) -> None:
+    """NaN and infinity in details are dropped so the result never carries invalid JSON."""
+    _register_denied_tool(mcp, {"v": bad})
+    request = make_jsonrpc_request(method="tools/call", params={"name": "denied", "arguments": {}})
+
+    result = post_mcp(client, request).json()["result"]
+
+    assert result["content"] == [{"type": "text", "text": "tenant disabled"}]

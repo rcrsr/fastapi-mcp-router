@@ -1261,3 +1261,20 @@ def test_prompt_rejects_positional_description() -> None:
 
     with pytest.raises(TypeError):
         registry.prompt("n", "d")  # ty: ignore[too-many-positional-arguments]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+async def test_get_prompt_tool_error_non_finite_details_are_dropped(bad: float) -> None:
+    """NaN and infinity in details are dropped so the JSON-RPC error stays renderable."""
+    registry = PromptRegistry()
+
+    @registry.prompt()
+    async def ask() -> list[dict]:
+        raise ToolError("boom", details={"v": bad})
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry._get_prompt("ask")
+
+    assert exc_info.value.data is None

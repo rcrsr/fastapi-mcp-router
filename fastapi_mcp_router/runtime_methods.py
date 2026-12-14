@@ -17,7 +17,9 @@ from fastapi_mcp_router.exceptions import (
     METHOD_NOT_FOUND,
     SERVER_ERROR,
     MCPError,
+    ToolError,
 )
+from fastapi_mcp_router.injection import _tool_error_as_mcp_error
 from fastapi_mcp_router.methods import (
     _paginate_or_raise,
     _shape_resource,
@@ -854,7 +856,10 @@ class _MethodsRuntime(_TasksRuntime):
             )
         ref = call.params.get("ref", {}) if call.params else {}
         argument = call.params.get("argument", {}) if call.params else {}
-        completion_result = await self.completion_handler(ref, argument)
+        try:
+            completion_result = await self.completion_handler(ref, argument)
+        except ToolError as e:
+            raise _tool_error_as_mcp_error(e) from e
         completion_dict: dict[str, object] = {}
         if isinstance(completion_result, dict):
             for k, v in completion_result.items():

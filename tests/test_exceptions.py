@@ -107,3 +107,30 @@ def test_source_modules_use_named_error_code_constants():
 def test_exceptions_module_drops_private_error_code_names(name: str):
     """Test the old underscore error-code names no longer exist."""
     assert not hasattr(exceptions_module, name)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_jsonable_details_non_finite_float_is_dropped_and_logged(bad: float, caplog: pytest.LogCaptureFixture) -> None:
+    """NaN and infinity are not valid JSON, so the details are dropped with one ERROR log."""
+    error = ToolError("denied", details={"v": bad})
+
+    with caplog.at_level("ERROR", logger="fastapi_mcp_router.exceptions"):
+        payload = exceptions_module._jsonable_details(error)
+
+    assert payload is None
+    assert len([r for r in caplog.records if r.levelname == "ERROR"]) == 1
+
+
+@pytest.mark.unit
+def test_jsonable_details_over_size_cap_is_dropped_and_logs_only_size(caplog: pytest.LogCaptureFixture) -> None:
+    """Details whose JSON exceeds the cap are dropped; the log names the size, not the content."""
+    secret = "s3cret" * 20000
+    error = ToolError("denied", details={"blob": secret})
+
+    with caplog.at_level("ERROR", logger="fastapi_mcp_router.exceptions"):
+        payload = exceptions_module._jsonable_details(error)
+
+    assert payload is None
+    assert len([r for r in caplog.records if r.levelname == "ERROR"]) == 1
+    assert "s3cret" not in caplog.text

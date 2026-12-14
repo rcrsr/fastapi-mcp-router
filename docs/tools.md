@@ -371,7 +371,7 @@ The result's first text block is the message. When `details` is not `None`, a se
 }
 ```
 
-`details` that cannot be converted are dropped with one ERROR log, leaving only the message block.
+`details` that cannot be converted, hold NaN or infinity, or exceed 64 KiB of JSON are dropped with one ERROR log, leaving only the message block. The message and details reach the client, so they must not hold secrets or PII.
 
 Use `ToolError` for: a record a tool looked up does not exist, validation failures, external API errors, permission denied.
 

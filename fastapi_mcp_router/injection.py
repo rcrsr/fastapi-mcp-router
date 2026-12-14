@@ -445,8 +445,10 @@ def _tool_error_as_mcp_error(e: ToolError) -> MCPError:
 
     The details go in ``data["details"]`` converted to JSON values; an empty dict is
     still sent. Details that cannot be converted are dropped, with one ERROR log
-    naming only the exception type.
+    naming only the exception type. One WARNING names the ToolError type, never its
+    message or details.
     """
+    logger.warning("%s mapped to -32603", type(e).__name__)
     return MCPError(code=INTERNAL_ERROR, message=e.message, data=_jsonable_details(e))
 
 

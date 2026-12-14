@@ -2981,3 +2981,43 @@ def test_register_provider_rejects_positional_provider() -> None:
 
     with pytest.raises(TypeError):
         registry.register_provider("p://", FileResourceProvider("/tmp"))  # ty: ignore[missing-argument, too-many-positional-arguments]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+async def test_read_resource_tool_error_non_finite_details_are_dropped(bad: float) -> None:
+    """NaN and infinity in details are dropped so the JSON-RPC error stays renderable."""
+    registry = ResourceRegistry()
+
+    @registry.resource("nan://{id}", name="Nan", description="Non-finite details")
+    async def get_item(id: str) -> str:
+        """Fail with non-finite details."""
+        raise ToolError("denied", details={"v": bad})
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry.read_resource("nan://1")
+
+    assert exc_info.value.data is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_read_resource_tool_error_logs_warning_without_message_or_details(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A ToolError mapped to -32603 logs a warning naming only the type."""
+    registry = ResourceRegistry()
+
+    @registry.resource("warn://{id}", name="Warn", description="Warns")
+    async def get_item(id: str) -> str:
+        """Fail with a ToolError."""
+        raise ToolError("private-message", details={"k": "private-detail"})
+
+    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.injection"), pytest.raises(MCPError):
+        await registry.read_resource("warn://1")
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "ToolError" in warnings[0].getMessage()
+    assert "private" not in caplog.text

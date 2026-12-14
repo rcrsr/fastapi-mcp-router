@@ -23,12 +23,15 @@ Guidelines:
 - Use standard JSON-RPC error codes when applicable
 """
 
+import json
 import logging
 from typing import Final
 
 from pydantic_core import to_jsonable_python
 
 logger = logging.getLogger(__name__)
+
+_MAX_DETAILS_BYTES: Final[int] = 64 * 1024
 
 PARSE_ERROR: Final[int] = -32700
 INVALID_REQUEST: Final[int] = -32600
@@ -147,6 +150,10 @@ class ToolError(Exception):
         message: Human-readable error description for LLM
         details: Optional structured error context
 
+    The message and details are sent to the client, on resource, prompt, and
+    completion paths as well as tools, so they must not hold secrets or PII.
+    Details that are not finite JSON or exceed 64 KiB are dropped with an ERROR log.
+
     Example:
         >>> # File a tool looked up does not exist
         >>> raise ToolError(
@@ -192,16 +199,23 @@ class ToolError(Exception):
 def _jsonable_details(e: ToolError) -> dict[str, object] | None:
     """Return ``{"details": <JSON values>}`` for a ToolError's details, or None when unset.
 
-    An empty dict is still returned wrapped. Details that cannot be converted are
-    dropped, with one ERROR log naming only the exception type.
+    An empty dict is still returned wrapped. Details that cannot be converted, hold
+    NaN or infinity, or exceed 64 KiB of JSON are dropped, with one ERROR log naming
+    only the exception type or the size.
     """
     if e.details is None:
         return None
     try:
-        return {"details": to_jsonable_python(e.details)}
+        converted = to_jsonable_python(e.details)
+        encoded = json.dumps(converted, allow_nan=False)
     except Exception as conversion_error:
         logger.error("ToolError details could not be converted: %s", type(conversion_error).__name__)
         return None
+    size = len(encoded.encode())
+    if size > _MAX_DETAILS_BYTES:
+        logger.error("ToolError details dropped: %d bytes exceeds the %d byte cap", size, _MAX_DETAILS_BYTES)
+        return None
+    return {"details": converted}
 
 
 class _InputRequired(BaseException):
