@@ -74,7 +74,7 @@ For `initialize`, the body version is applied first:
 | *(absent or empty)* | `2025-06-18` | `2025-06-18` |
 | `123` | *(any)* | *(rejected)*: `-32602` |
 
-The negotiated version is never the raw client string unless it exactly matches a supported version. Content blocks gated to `2025-11-25` (`image`, `audio`, `resource_link`) are included only when the negotiated version is `2025-11-25` or later.
+The negotiated version is never the raw client string unless it exactly matches a supported version. Content blocks (`image`, `audio`, `resource_link`, `resource`) are sent as the tool returns them on every negotiated version. Icons on tool, prompt, resource, and resource-template list entries are omitted below `2025-11-25`.
 
 ### Stateless Negotiation (2026-07-28)
 
@@ -86,7 +86,7 @@ There is no `initialize` handshake and no `Mcp-Session-Id`. The version, client 
 - **Not routable:** `initialize`, `ping`, `logging/setLevel`, `resources/subscribe`, and `resources/unsubscribe`. `subscriptions/listen` replaces the subscribe methods.
 - **Origin check:** The [Origin check](auth.md#origin-validation) runs first inside the handler, before everything below, and returns 403 for a disallowed Origin. A `rate_limit_dependency` and Starlette's 405 for an unregistered method run earlier.
 - **GET and DELETE:** With a stateless `MCP-Protocol-Version` header they return HTTP 405 with `Allow: POST`, without authenticating.
-- **Legacy DELETE:** It does authenticate. Missing or invalid credentials return 401, and a session owned by a different caller returns 404. With callback sessions and no `SessionCallbacks.deleter`, DELETE returns 405 after authentication, with `Allow: GET, POST` when `SessionConfig(legacy_sse=True)`, else `Allow: POST`.
+- **Legacy DELETE:** It does authenticate. Missing or invalid credentials return 401, and a session owned by a different caller returns 404. With callback sessions and no `SessionCallbacks.deleter`, DELETE returns 405 after authentication, with `Allow: GET, POST` when `SessionConfig(legacy_sse=True)` and the caller sent a Bearer token, else `Allow: POST`.
 - **POST:** Authentication runs after the Origin check, exactly as for legacy requests.
 
 ## Pagination

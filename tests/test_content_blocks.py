@@ -5,7 +5,7 @@ Unit tests cover build_content_block: wire shapes for text/image/audio/resource_
 (emitted regardless of negotiated protocol version, since none of these types
 are 2025-11-25-only additions), and invalid data-scheme rejection. Also
 cover handle_tools_call routing content-block tool results through the
-builder with the negotiated version, including mixed-content ordering.
+builder, including mixed-content ordering.
 
 Integration tests cover the same behavior through a real HTTP round trip
 (httpx2.AsyncClient against a mounted FastAPI app), per the unit/integration
@@ -40,7 +40,7 @@ def test_build_content_block_text_flat_shape():
     block = TextContent(text="hello")
 
     # Act
-    result = build_content_block(block, "2025-06-18")
+    result = build_content_block(block)
 
     # Assert
     assert result == {"type": "text", "text": "hello"}
@@ -52,7 +52,7 @@ def test_build_content_block_image_flat_shape():
     block = ImageContent(data="aGVsbG8=", mimeType="image/png")
 
     # Act
-    result = build_content_block(block, "2025-11-25")
+    result = build_content_block(block)
 
     # Assert
     assert result == {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"}
@@ -64,7 +64,7 @@ def test_build_content_block_audio_flat_shape():
     block = AudioContent(data="ZmFrZQ==", mimeType="audio/wav")
 
     # Act
-    result = build_content_block(block, "2025-11-25")
+    result = build_content_block(block)
 
     # Assert
     assert result == {"type": "audio", "data": "ZmFrZQ==", "mimeType": "audio/wav"}
@@ -76,7 +76,7 @@ def test_build_content_block_resource_link_minimum_shape_omits_unset_fields():
     block = ResourceLinkContent(uri="file:///tmp/report.csv", name="report.csv")
 
     # Act
-    result = build_content_block(block, "2025-11-25")
+    result = build_content_block(block)
 
     # Assert
     assert result == {"type": "resource_link", "uri": "file:///tmp/report.csv", "name": "report.csv"}
@@ -96,7 +96,7 @@ def test_build_content_block_resource_link_full_shape_with_all_optional_fields_s
     )
 
     # Act
-    result = build_content_block(block, "2025-11-25")
+    result = build_content_block(block)
 
     # Assert
     assert result == {
@@ -112,33 +112,13 @@ def test_build_content_block_resource_link_full_shape_with_all_optional_fields_s
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "block",
-    [
-        TextContent(text="hello"),
-        ImageContent(data="aGVsbG8=", mimeType="image/png"),
-        AudioContent(data="ZmFrZQ==", mimeType="audio/wav"),
-        ResourceLinkContent(uri="file:///tmp/report.csv", name="report.csv"),
-    ],
-)
-@pytest.mark.parametrize("negotiated_version", ["2025-06-18", "2025-03-26"])
-def test_build_content_block_not_gated_below_2025_11_25(block, negotiated_version):
-    # Act
-    result = build_content_block(block, negotiated_version)
-
-    # Assert
-    assert result is not None
-    assert result["type"] == block.type
-
-
-@pytest.mark.unit
 def test_build_content_block_image_invalid_data_scheme_raises_mcp_error_naming_scheme():
     # Arrange
     block = ImageContent(data="https://example.com/evil.png", mimeType="image/png")
 
     # Act / Assert
     with pytest.raises(MCPError) as exc_info:
-        build_content_block(block, "2025-11-25")
+        build_content_block(block)
 
     assert exc_info.value.code == -32602
     assert "https" in exc_info.value.message
@@ -151,7 +131,7 @@ def test_build_content_block_audio_invalid_data_scheme_raises_mcp_error_naming_s
 
     # Act / Assert
     with pytest.raises(MCPError) as exc_info:
-        build_content_block(block, "2025-11-25")
+        build_content_block(block)
 
     assert exc_info.value.code == -32602
     assert "ftp" in exc_info.value.message
@@ -164,7 +144,7 @@ def test_build_content_block_audio_data_uri_scheme_raises_mcp_error():
 
     # Act / Assert
     with pytest.raises(MCPError) as exc_info:
-        build_content_block(block, "2025-11-25")
+        build_content_block(block)
 
     assert exc_info.value.code == -32602
 
@@ -212,7 +192,7 @@ def test_build_content_block_unknown_type_raises_mcp_error():
 
     # Act / Assert
     with pytest.raises(MCPError) as exc_info:
-        build_content_block(block, "2025-11-25")
+        build_content_block(block)
 
     assert exc_info.value.code == -32602
 
@@ -337,7 +317,7 @@ def test_build_content_block_embedded_resource_text_wire_shape():
     block = EmbeddedResource(resource={"uri": "file:///a.txt", "mimeType": "text/plain", "text": "hi"})  # type: ignore[arg-type]
 
     # Act
-    result = build_content_block(block, "2025-11-25")
+    result = build_content_block(block)
 
     # Assert
     assert result == {
@@ -352,7 +332,7 @@ def test_build_content_block_embedded_resource_blob_wire_shape():
     block: dict[str, object] = {"type": "resource", "resource": {"uri": "file:///a.bin", "blob": "aGVsbG8="}}
 
     # Act
-    result = build_content_block(block, "2025-11-25")
+    result = build_content_block(block)
 
     # Assert
     assert result == {"type": "resource", "resource": {"uri": "file:///a.bin", "blob": "aGVsbG8="}}
@@ -376,7 +356,7 @@ def test_build_content_block_embedded_resource_blob_scheme_raises_invalid_params
 
     # Act / Assert
     with pytest.raises(MCPError) as exc_info:
-        build_content_block(block, "2025-11-25")
+        build_content_block(block)
     assert exc_info.value.code == -32602
 
 

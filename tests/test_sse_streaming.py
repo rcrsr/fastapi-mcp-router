@@ -244,7 +244,7 @@ async def test_sse_expired_session_returns_404(session_client: StatefulSession) 
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_sse_api_key_returns_405_in_stateful_mode() -> None:
-    """GET with X-API-Key (no Bearer token) in stateful mode returns HTTP 405.
+    """GET with X-API-Key (no Bearer token) in stateful mode returns HTTP 405 with ``Allow: POST``.
 
     The router returns 405 when session callbacks are configured but the
     connection is not an OAuth (Bearer token) connection.
@@ -286,6 +286,7 @@ async def test_sse_api_key_returns_405_in_stateful_mode() -> None:
         )
 
     assert response.status_code == 405
+    assert response.headers["Allow"] == "POST"
     data = response.json()
     assert data["error"] == "method_not_allowed"
 

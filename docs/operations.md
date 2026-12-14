@@ -4,10 +4,28 @@ Read this page when you move from one local process to production. It covers AWS
 
 ## AWS Lambda
 
-Wrap the app with Mangum:
+Wrap the app with Mangum. Lambda never sees a loopback client, so without an `AuthConfig` every request gets 401; see [Authentication](auth.md).
 
 ```python
+import os
+import secrets
+
+from fastapi import FastAPI, Request
 from mangum import Mangum
+
+from fastapi_mcp_router import AuthConfig, MCPRouter
+
+API_KEY = os.environ["MCP_API_KEY"]
+
+
+async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+    # Compare bytes: compare_digest raises TypeError on non-ASCII str.
+    return api_key is not None and secrets.compare_digest(api_key.encode(), API_KEY.encode())
+
+
+app = FastAPI()
+mcp = MCPRouter(auth=AuthConfig(validator=auth_validator))
+app.include_router(mcp, prefix="/mcp")
 
 handler = Mangum(app, lifespan="off")
 ```
@@ -21,11 +39,13 @@ import os
 
 import redis.asyncio as aioredis
 
-from fastapi_mcp_router import MCPRouter, RedisTaskStore, StatelessConfig, TaskConfig
+from fastapi_mcp_router import AuthConfig, MCPRouter, RedisTaskStore, StatelessConfig, TaskConfig
 
 client = aioredis.Redis.from_url(os.environ["REDIS_URL"])  # e.g. rediss://user:password@my-redis:6379
 
-router = MCPRouter(
+# Replaces the `mcp = MCPRouter(...)` line in the block above.
+mcp = MCPRouter(
+    auth=AuthConfig(validator=auth_validator),  # the validator from the block above
     tasks=TaskConfig(store=RedisTaskStore(client)),
     # Every container must read the same secret.
     stateless=StatelessConfig(request_state_secret=os.environ["MCP_REQUEST_STATE_SECRET"]),

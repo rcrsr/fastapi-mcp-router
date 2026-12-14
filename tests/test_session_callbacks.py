@@ -70,8 +70,8 @@ def _build_app(
         return sid
 
     async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
-        """Accept tok-a and tok-b."""
-        return bearer_token in {"tok-a", "tok-b"}
+        """Accept the bearer tokens tok-a and tok-b, and the API key key-a."""
+        return bearer_token in {"tok-a", "tok-b"} or api_key == "key-a"
 
     app = FastAPI()
 
@@ -185,6 +185,20 @@ async def test_delete_callback_session_without_deleter_legacy_sse_off_allows_pos
 
     assert resp.status_code == 405
     assert resp.headers["Allow"] == "POST"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_delete_callback_session_without_deleter_api_key_caller_allows_post() -> None:
+    """An API-key caller cannot open the legacy GET stream, so the 405 Allow header lists only POST."""
+    sessions: dict[str, McpSessionData] = {}
+    async with _client(_build_app(sessions)) as client:
+        sid = await _init(client)
+        resp = await client.delete("/mcp", headers={"X-API-Key": "key-a", "Mcp-Session-Id": sid})
+
+    assert resp.status_code == 405
+    assert resp.headers["Allow"] == "POST"
+    assert sid in sessions
 
 
 @pytest.mark.integration

@@ -416,10 +416,12 @@ Frozen positional dataclass grouping the callbacks for callback-based session pe
 | `creator` | `SessionCreator` | required | Async callback that persists a new session, including `oauth_client_id` and `connection_id` |
 | `deleter` | `SessionDeleter \| None` | `None` | Async callback `(session_id) -> object` that deletes a session. Without it, clients cannot end sessions |
 
+**GET behavior** (with `legacy_sse=True`, after the Origin check, the stateless 405, and authentication): a caller without a Bearer token, such as an API-key caller, gets 405 with `Allow: POST`.
+
 **DELETE behavior** (after the Origin check, the stateless 405, and authentication):
 - With a `deleter`: the owner's DELETE calls `deleter(session_id)` and returns 204.
 - A missing `Mcp-Session-Id` header, an unknown session, or a session owned by another caller returns 404.
-- Without a `deleter`: 405 with `Allow: GET, POST` when `legacy_sse=True`, else `Allow: POST`.
+- Without a `deleter`: 405 with `Allow: GET, POST` when `legacy_sse=True` and the caller sent a Bearer token, else `Allow: POST`.
 - Exceptions from `getter` or `deleter` on DELETE propagate as HTTP 500.
 
 **Refusal cleanup:** when creation is refused because the session `getter` returns is not bound to the creating caller (HTTP 500, "Failed to create session"), the router calls `deleter` with the created ID and logs a deleter failure. `creator` must therefore return the ID of a newly created session: the router cannot tell whether the ID is new, so an existing session's ID returned by `creator` is deleted on refusal. A `getter` that raises after `creator` succeeded also triggers the deleter before the error propagates. A non-string ID from `creator` is never passed to the deleter. Without a `deleter` the refused session stays in your storage. A `getter` that returns `None` does not trigger the deleter.
@@ -617,7 +619,7 @@ Pydantic model for image content in MCP tool responses. Flat base64-encoded wire
 | `data` | `str` | (required) | Base64-encoded image bytes |
 | `mimeType` | `str` | (required) | MIME type, e.g. `"image/png"` |
 
-Only emitted on the wire when the connection's negotiated protocol version is `2025-11-25` or later; on older negotiated versions the block is silently omitted (see [Protocol version negotiation](protocol.md#protocol-version-negotiation)).
+Sent on the wire on every negotiated protocol version (see [Protocol version negotiation](protocol.md#protocol-version-negotiation)).
 
 **Example — returning an image from a tool:**
 
@@ -647,7 +649,7 @@ Pydantic model for audio content in MCP tool responses. Same flat base64-encoded
 | `data` | `str` | (required) | Base64-encoded audio bytes |
 | `mimeType` | `str` | (required) | MIME type, e.g. `"audio/mpeg"` |
 
-Gated the same way as `ImageContent`: omitted on the wire for connections negotiated below `2025-11-25`.
+Sent on every negotiated protocol version, like `ImageContent`.
 
 ## ResourceLinkContent
 
@@ -668,7 +670,7 @@ Pydantic model that points a tool result at a resource without embedding its ful
 | `icons` | `list[Icon] \| None` | `None` | Icons for the resource |
 | `size` | `int \| None` | `None` | Resource size in bytes |
 
-Gated the same way as `ImageContent`: omitted on the wire for connections negotiated below `2025-11-25`.
+Sent on every negotiated protocol version, like `ImageContent`.
 
 A tool may return a single content-block instance (`TextContent`, `ImageContent`, `AudioContent`, `ResourceLinkContent`, or `EmbeddedResource`) or a list mixing them to emit multiple blocks in one response — the router recognizes these types directly and skips JSON/text wrapping.
 

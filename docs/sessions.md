@@ -175,6 +175,7 @@ mcp = MCPRouter(
 - **Owner:** `McpSessionData.owner` is a read-only property derived from `oauth_client_id` and `connection_id` (`oauth+conn:{n}:{oauth_client_id}:{connection_id}` when both are set, else `oauth:{oauth_client_id}`, else `conn:{connection_id}`, else `None`). There is no `owner=` argument. Persist both ids in `creator` and return them from `getter`. GET and POST with a session ID from a different caller then get 404.
 - **No identity:** `creator` is not called when both ids are unset or empty; the request gets 401.
 - **Creation fails closed:** When the session that `getter` returns is not bound to the creating caller, the router logs an error, refuses the session, and the request gets HTTP 500 (`internal_error`, "Failed to create session"). With a `deleter`, the router deletes the refused session (a failing `deleter` is logged) and the client still gets the 500. Without one, the refused session stays in your store, so the creator must bind the ids it receives. A `getter` that returns `None` does not trigger the `deleter`.
+- **GET:** With `legacy_sse=True`, a legacy GET from a caller without a Bearer token, such as an API-key caller, returns 405 with `Allow: POST`.
 - **DELETE:** With a `deleter`, DELETE with a session ID calls it for the owner and returns 204. Without one, DELETE returns 405.
 
 ## Message Queue

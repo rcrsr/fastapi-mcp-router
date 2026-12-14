@@ -184,7 +184,6 @@ def _validate_content_data_scheme(data: str, content_type: str, field_name: str 
 
 def build_content_block(
     block: _ContentBlock | dict[str, object],
-    negotiated_version: str,
 ) -> dict[str, object]:
     """Build a single MCP content block for the wire.
 
@@ -193,17 +192,12 @@ def build_content_block(
     ``"resource_link"``, or ``"resource"``) and serializes it to the wire shape, omitting unset
     optional fields rather than emitting them as ``null``. ``ImageContent``,
     ``AudioContent``, ``ResourceLinkContent``, and ``EmbeddedResource`` are emitted unconditionally
-    regardless of negotiated protocol version: image content has existed
-    since the first spec revision, audio content was added in `2025-03-26`,
-    and resource links in tool results were added in `2025-06-18`. None of
-    these predate the negotiated version range this router supports, so none
-    are gated. ``negotiated_version`` is retained on the signature for
-    content types that may require version gating in the future.
+    regardless of negotiated protocol version. Resource links in tool results
+    date from `2025-06-18`, so a `2025-03-26` client can receive a block type
+    its spec version does not define.
 
     Args:
         block: Content model instance or dict with a ``type`` discriminator.
-        negotiated_version: The protocol version negotiated for this
-            connection (e.g. "2025-11-25").
 
     Returns:
         The wire-shape dict for the block.
@@ -214,10 +208,10 @@ def build_content_block(
             carries a URI scheme instead of raw base64.
 
     Example:
-        >>> build_content_block(TextContent(text="hi"), "2025-06-18")
+        >>> build_content_block(TextContent(text="hi"))
         {'type': 'text', 'text': 'hi'}
         >>> build_content_block(
-        ...     ImageContent(data="aGVsbG8=", mimeType="image/png"), "2025-06-18"
+        ...     ImageContent(data="aGVsbG8=", mimeType="image/png")
         ... )
         {'type': 'image', 'data': 'aGVsbG8=', 'mimeType': 'image/png'}
     """
@@ -553,7 +547,7 @@ async def _tool_result_wire(
         tool_name: Name of the tool that ran.
         result: Value returned by `MCPToolRegistry._call_tool`.
         use_stateful_streaming: Whether a generator result is collected for the POST response.
-        negotiated_version: Protocol version gating structured and rich content.
+        negotiated_version: Protocol version that gates structuredContent; content blocks are not gated.
 
     Returns:
         The wire-format result dict.
@@ -588,7 +582,7 @@ async def _tool_result_wire(
     # block through the shared builder for a consistent wire shape.
     content_blocks = _as_content_blocks(result)
     if content_blocks is not None:
-        blocks_result = {"content": [build_content_block(block, negotiated_version) for block in content_blocks]}
+        blocks_result = {"content": [build_content_block(block) for block in content_blocks]}
         _json_text(blocks_result)
         return blocks_result
 
@@ -658,11 +652,11 @@ async def handle_tools_call(
             declare a ``sampling_manager: SamplingManager`` parameter. Enables
             server-to-client LLM sampling requests.
         negotiated_version: The protocol version negotiated for this
-            connection, used to gate image/audio/resource_link content
-            blocks when a tool returns content-block model instances.
-            Defaults to the oldest supported version (most restrictive
-            gating) when not explicitly provided. Versions before
-            "2025-06-18" never get structuredContent, only text.
+            connection. It decides whether structuredContent is kept (see the
+            paragraph above on the default) and whether invalid arguments
+            become an isError result (from "2025-11-25") or a -32602 error.
+            Content blocks are sent on every version. Defaults to the oldest
+            supported version, "2025-03-26", when not explicitly provided.
         tool_context: Optional ToolContext injected into tools that declare a
             ``ToolContext`` parameter. A detached context is used when None.
         excluded_tools: Optional collection of tool names hidden for this
