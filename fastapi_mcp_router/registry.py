@@ -36,12 +36,14 @@ from fastapi_mcp_router.injection import (
     _join_capped,
     _reject_bare_decorator,
     _resolved_signature,
+    _returns_tool_response,
     _solve_handler_dependencies,
 )
 from fastapi_mcp_router.types import (
     F,
     Icon,
     ToolAnnotations,
+    ToolResponse,
     _scope_tokens,
     any_json_output_supported,
     icons_supported,
@@ -144,10 +146,14 @@ def _structured_result(value: object, model: type[BaseModel]) -> dict[str, objec
         "content" (the string itself, else its JSON encoding).
 
     Raises:
-        MCPError: -32603 with a fixed message when the value does not validate
-            against the model. The message and the log carry no result values.
+        MCPError: -32603 with a fixed message when the value is a ToolResponse
+            or does not validate against the model. The message and the log
+            carry no result values.
         ToolError: If the validated value is not JSON-serializable (including NaN/Infinity).
     """
+    if isinstance(value, ToolResponse):
+        logger.error("Tool result is a ToolResponse but the tool declares an output_schema")
+        raise MCPError(code=INTERNAL_ERROR, message=_OUTPUT_MISMATCH_MESSAGE)
     try:
         validated = model.model_validate(value)
     except ValidationError as e:
@@ -257,7 +263,7 @@ def _require_model_class(tool_name: str, input_schema: object) -> type[BaseModel
 
 
 def _resolve_output_model(
-    tool_name: str, output_schema: object, is_generator: bool
+    tool_name: str, output_schema: object, is_generator: bool, func: Callable
 ) -> tuple[type[BaseModel] | None, dict[str, object] | None]:
     """Return the output model and the outputSchema it advertises.
 
@@ -265,6 +271,7 @@ def _resolve_output_model(
         tool_name: Tool name, used in error messages.
         output_schema: Value passed as output_schema.
         is_generator: Whether the handler is an async generator.
+        func: The handler, inspected for a ToolResponse return annotation.
 
     Returns:
         The model and its serialization-mode JSON schema, or (None, None) when
@@ -274,11 +281,17 @@ def _resolve_output_model(
         ValueError: If the value is a dict, an instance or anything but a
             BaseModel subclass (RootModel subclasses are accepted), the model
             declares no fields or computed fields, it cannot produce a JSON
-            schema, or a generator's root schema is not an array.
+            schema, a generator's root schema is not an array, or the handler
+            returns ToolResponse.
     """
     if output_schema is None:
         return None, None
     where = f"Tool {tool_name!r}"
+    if _returns_tool_response(func):
+        raise ValueError(
+            f"{where}: a handler returning ToolResponse cannot set output_schema; "
+            "return the structured value or drop output_schema"
+        )
     if isinstance(output_schema, dict):
         raise ValueError(
             f"{where}: output_schema takes a Pydantic model class, not a dict. Describe the result with a "
@@ -563,7 +576,8 @@ class ToolRegistry:
                 and the text content holds the JSON of that same value. A RootModel
                 describes a result that is not an object. A result that fails
                 validation raises MCPError -32603 and nothing is sent. A generator
-                tool needs a model whose root schema type is "array". A dict, an
+                tool needs a model whose root schema type is "array". A handler annotated
+                to return ToolResponse cannot set output_schema. A dict, an
                 instance or any non-model value raises ValueError at registration.
             title: Human-readable display label for the tool. Distinct from name;
                 never defaults to it. Omitted from tools/list when not provided.
@@ -607,7 +621,9 @@ class ToolRegistry:
                 client parameter without default that is not a required field
             ValueError: If output_schema is a dict, an instance or not a model
                 class, cannot produce a JSON schema, or is given for an async
-                generator handler whose model root schema type is not array
+                generator handler whose model root schema type is not array,
+                or the handler's return annotation is ToolResponse (or a
+                subclass or union containing it)
             ValueError: If icons holds a non-Icon entry, or annotations is
                 not a ToolAnnotations instance
 
@@ -684,7 +700,7 @@ class ToolRegistry:
             mcp_headers = _collect_mcp_headers(tool_name, schema)
 
             is_gen = isasyncgenfunction(func)
-            output_model, advertised_output_schema = _resolve_output_model(tool_name, output_schema, is_gen)
+            output_model, advertised_output_schema = _resolve_output_model(tool_name, output_schema, is_gen, func)
 
             tool_icons = require_icon_models(f"Tool {tool_name!r}", icons) if icons is not None else None
             if annotations is not None and not isinstance(annotations, ToolAnnotations):

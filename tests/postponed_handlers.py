@@ -25,6 +25,8 @@ async def postponed_handler(
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from fastapi_mcp_router import ToolResponse
+
 
 def attacker_free_user() -> str:
     """Return the dependency-provided user."""
@@ -41,3 +43,8 @@ async def handler_with_unresolvable_return(
 async def handler_with_unresolvable_parameter(message: Sequence[str]) -> str:
     """Take a parameter whose annotation names nothing importable."""
     return "".join(message)
+
+
+async def handler_with_type_checking_tool_response() -> ToolResponse:
+    """Return nothing; ToolResponse is imported only for type checkers."""
+    raise NotImplementedError

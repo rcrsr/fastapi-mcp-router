@@ -93,6 +93,7 @@ When `output_schema` is set, `tools/call` returns both `structuredContent` and b
 - **`2025-11-25` and `2025-06-18`:** structured content must be an object. An `outputSchema` whose top-level `type` is not `object` is omitted from `tools/list`, and a non-object result is text only. A schema without `type` (`$ref`, `oneOf`) is kept. A tool-supplied raw dict whose `structuredContent` is not an object has that key dropped.
 - **`2025-03-26`:** `outputSchema` and `structuredContent` are omitted, including on requests with no session and no version header. A tool-supplied raw dict has its `structuredContent` dropped whatever the value's type.
 - **Dropped `structuredContent`:** On every version that drops a tool-supplied `structuredContent`, a dict whose `content` is missing or an empty list gets one text block holding the value (a string as-is, anything else as JSON). Any other `content` is returned unchanged.
+- **No `ToolResponse`:** A tool with `output_schema` cannot return a `ToolResponse` (see [Content Blocks](#content-blocks)). A `ToolResponse` return annotation raises `ValueError` at registration, and a `ToolResponse` returned at call time is a `-32603` error. Return the structured value, and report errors with `ToolError`.
 - **Explicit only:** The schema is never inferred from the return annotation; only `output_schema=Model` produces one. The advertised `outputSchema` is `Model.model_json_schema(mode="serialization")`, computed once at registration, so computed fields and serialized types such as `Decimal` match what the tool sends. A dict, an instance, or any non-model value raises `ValueError` at registration, as does a model that cannot produce a JSON schema, and a model that declares no fields (a bare `BaseModel`, a bare `RootModel`, or a model with neither fields nor computed fields). A generator tool needs a model whose root schema is an array, such as `RootModel[list[Item]]`.
 - **JSON conversion:** Results are converted as a FastAPI route converts its return value, with `pydantic_core.to_jsonable_python`. A Pydantic model becomes its by-alias JSON dump, and dataclasses, `datetime`, `UUID`, `Enum`, `Decimal`, sets and tuples become JSON, at any depth. This includes a wire-format dict the tool returns itself (one with a `structuredContent` key). `NaN`, `Infinity`, a self-referential value, and a type Pydantic cannot serialize give an `isError: true` result on every protocol version. The message is the fixed `Tool result is not JSON-serializable`; the exception type goes to the server log.
 - **Validation:** Each structured result is validated against the model before it is sent. `structuredContent` is the by-alias JSON dump of the validated value, so a key the model does not declare is dropped, and the text block holds the JSON of that same value. A result that fails validation is a server fault: the call returns a JSON-RPC `-32603` error with the fixed message `Tool result does not match its output schema` and nothing else is sent. Neither the message nor the log carries result values; the log holds only the exception type. This applies to a generator tool's collected yields too.
@@ -201,6 +202,8 @@ async def get_order(order_id: int, db=Depends(get_db)) -> dict:
 
 Tools may return `TextContent`, `ImageContent`, `AudioContent`, `ResourceLinkContent`, or `EmbeddedResource` (inline `text` or `blob` resource contents), or a list mixing them. A dict whose `type` is `text`, `image`, `audio`, `resource_link`, or `resource` (or a list of only such dicts and content models) is also treated as content blocks; any other dict or list is serialized as JSON text. A `resource_link` block reaches a `2025-03-26` client as a text block (`name: uri`).
 
+A returned `ToolResponse` is the result: its blocks are built as above, and the result carries `isError: true` only when `is_error` is set. Use it to return content blocks with an error flag. It does not combine with `output_schema`.
+
 ```python
 from fastapi_mcp_router import EmbeddedResource
 
@@ -227,7 +230,7 @@ async def process_batch(items: list[str]) -> AsyncGenerator[dict, None]:
 
 In every mode the router collects all yields into one result and handles it like a returned list; yields are not streamed as individual SSE events. When every yield is a content-block dict, the yields are the `content`. Otherwise the list (including an empty list) becomes one JSON text block, so the example above gives one JSON text block in every mode. With `output_schema` set, `structuredContent` is the array of yielded items.
 
-Every yield must be a dict: any other yield, including a Pydantic model or content-block instance yielded directly, produces a `ToolError` with `isError: true`. Models inside a yielded dict are converted as for a returned value. A generator that raises an exception other than `ToolError` or `MCPError` produces an `isError: true` result with the fixed message `Generator raised an exception`; the details go to the server log. Raise `ToolError` to show text to the client. An `MCPError` raised in the generator, such as the `-32021` that `ctx.elicit()` raises when the client did not declare elicitation, passes through unchanged, as it does from a plain tool.
+Every yield must be a dict: any other yield, including a Pydantic model, content-block instance, or `ToolResponse` yielded directly, produces a `ToolError` with `isError: true`. Models inside a yielded dict are converted as for a returned value. A generator that raises an exception other than `ToolError` or `MCPError` produces an `isError: true` result with the fixed message `Generator raised an exception`; the details go to the server log. Raise `ToolError` to show text to the client. An `MCPError` raised in the generator, such as the `-32021` that `ctx.elicit()` raises when the client did not declare elicitation, passes through unchanged, as it does from a plain tool.
 
 ## Explicit Schemas
 
@@ -374,6 +377,8 @@ The result's first text block is the message. When `details` is not `None`, a se
 `details` that cannot be converted, hold NaN or infinity, or exceed 64 KiB of JSON are dropped with one ERROR log, leaving only the message block. The message and details reach the client, so they must not hold secrets or PII.
 
 Use `ToolError` for: a record a tool looked up does not exist, validation failures, external API errors, permission denied.
+
+To return content blocks (an image, a resource) together with `isError: true`, return a `ToolResponse` with `is_error=True` instead of raising; see [Content Blocks](#content-blocks).
 
 ### Error Flow
 

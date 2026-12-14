@@ -613,6 +613,8 @@ Pydantic model for MCP tool responses.
 | `content` | `list[ContentBlock]` | (required) | Content blocks: any of the five block types |
 | `is_error` | `bool` | `False` | Error flag |
 
+A tool that returns a `ToolResponse` sends it as the result. The blocks are built as for returned content blocks, and `isError: true` is added only when `is_error` is set. A `resource_link` block reaches a `2025-03-26` client as a text block. No `structuredContent` is sent. A `ToolResponse` does not combine with `output_schema`: a handler annotated `-> ToolResponse` with `output_schema` raises `ValueError` at registration, and a `ToolResponse` returned by a schema tool is a JSON-RPC `-32603` error at call time.
+
 ## ContentBlock
 
 ```python

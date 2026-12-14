@@ -31,6 +31,7 @@ from fastapi_mcp_router.types import (
     ImageContent,
     ResourceLinkContent,
     TextContent,
+    ToolResponse,
 )
 
 
@@ -310,13 +311,13 @@ async def test_tools_call_all_content_blocks_emitted_over_http(protocol_version:
     assert body["result"].get("isError", False) is False
 
 
-async def _call_tool(registry: ToolRegistry, name: str) -> dict[str, object]:
+async def _call_tool(registry: ToolRegistry, name: str, version: str = "2025-11-25") -> dict[str, object]:
     return await handle_tools_call(
         registry,
         {"name": name, "arguments": {}},
         request=cast(Request, None),
         background_tasks=cast(BackgroundTasks, None),
-        negotiated_version="2025-11-25",
+        negotiated_version=version,
     )
 
 
@@ -548,3 +549,97 @@ def test_gate_resource_links_keeps_structured_content_for_supplied_wire():
     result = _gate_resource_links(wire, "2025-03-26")
 
     assert result == {"structuredContent": {"k": 1}, "content": [{"type": "text", "text": "a: file:///a"}]}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ("2025-06-18", {"type": "resource_link", "uri": "file:///a", "name": "a"}),
+        ("2025-03-26", {"type": "text", "text": "a: file:///a"}),
+    ],
+)
+async def test_handle_tools_call_tool_response_resource_link_follows_negotiated_version(
+    version: str, expected: dict[str, object]
+):
+    """A ResourceLinkContent in a ToolResponse is a link block from 2025-06-18 and text before it."""
+    registry = ToolRegistry()
+
+    @registry.tool()
+    async def link_tool() -> ToolResponse:
+        return ToolResponse(content=[ResourceLinkContent(uri="file:///a", name="a")])
+
+    result = await _call_tool(registry, "link_tool", version)
+
+    assert result["content"] == [expected]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_handle_tools_call_tool_response_invalid_image_data_raises_invalid_params():
+    """An ImageContent with a data: URL inside a ToolResponse is rejected with -32602."""
+    registry = ToolRegistry()
+
+    @registry.tool()
+    async def bad_image_tool() -> ToolResponse:
+        return ToolResponse(content=[ImageContent(data="data:image/png;base64,aGVsbG8=", mimeType="image/png")])
+
+    with pytest.raises(MCPError) as exc_info:
+        await _call_tool(registry, "bad_image_tool")
+
+    assert exc_info.value.code == -32602
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_handle_tools_call_tool_response_text_omits_unset_optional_keys():
+    """A TextContent with unset annotations and _meta serializes with no None keys."""
+    registry = ToolRegistry()
+
+    @registry.tool()
+    async def text_tool() -> ToolResponse:
+        return ToolResponse(content=[TextContent(text="hi")])
+
+    result = await _call_tool(registry, "text_tool")
+
+    assert result["content"] == [{"type": "text", "text": "hi"}]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("is_error", "expected"),
+    [(False, {"content": []}), (True, {"content": [], "isError": True})],
+)
+async def test_handle_tools_call_tool_response_empty_content_keeps_empty_list(
+    is_error: bool, expected: dict[str, object]
+):
+    """An empty ToolResponse yields an empty content list, with isError only when set."""
+    registry = ToolRegistry()
+
+    @registry.tool()
+    async def empty_tool() -> ToolResponse:
+        return ToolResponse(content=[], is_error=is_error)
+
+    result = await _call_tool(registry, "empty_tool")
+
+    assert result == expected
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_handle_tools_call_list_of_tool_responses_stays_json_text():
+    """A list holding ToolResponse values is ordinary data and is not unwrapped."""
+    registry = ToolRegistry()
+
+    @registry.tool()
+    async def list_tool() -> list[ToolResponse]:
+        return [ToolResponse(content=[TextContent(text="x")])]
+
+    result = await _call_tool(registry, "list_tool")
+
+    content = cast(list[dict[str, object]], result["content"])
+    assert len(content) == 1
+    assert content[0]["type"] == "text"
+    assert json.loads(cast(str, content[0]["text"]))[0]["content"][0]["text"] == "x"

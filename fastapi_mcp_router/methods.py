@@ -38,6 +38,7 @@ from fastapi_mcp_router.types import (
     ResourceLinkContent,
     ServerInfo,
     TextContent,
+    ToolResponse,
     any_json_output_supported,
     icons_supported,
     structured_output_supported,
@@ -568,6 +569,25 @@ def _gate_resource_links(wire: dict[str, object], protocol_version: str) -> dict
     return {**wire, "content": gated}
 
 
+def _content_blocks_wire(
+    blocks: Sequence[ContentBlock | dict[str, object]], is_error: bool = False
+) -> dict[str, object]:
+    """Build a tools/call result from content-block models, checking it serializes to JSON.
+
+    Args:
+        blocks: Content-block model instances to render through the shared builder.
+        is_error: Whether to add ``isError: true`` to the result.
+
+    Returns:
+        The wire-format result dict; ``isError`` is present only when true.
+    """
+    wire: dict[str, object] = {"content": [build_content_block(block) for block in blocks]}
+    if is_error:
+        wire["isError"] = True
+    _json_text(wire)
+    return wire
+
+
 async def _tool_result_wire(
     registry: ToolRegistry,
     tool_name: str,
@@ -585,9 +605,11 @@ async def _tool_result_wire(
         negotiated_version: Protocol version that gates structuredContent and resource_link content blocks.
 
     Returns:
-        The wire-format result dict.
+        The wire-format result dict. A ``ToolResponse`` becomes its content blocks,
+        plus ``isError: true`` only when its ``is_error`` is set.
 
     Raises:
+        MCPError: -32602 when a content block is invalid (e.g. malformed image data).
         ToolError: When a collected generator raises mid-iteration.
         MCPError: -32603 when collected yields do not validate against the tool's output model.
     """
@@ -612,14 +634,16 @@ async def _tool_result_wire(
             supplied = cast(dict[str, object], _encode_result(supplied)[0])
         return _gate_structured_content(supplied, negotiated_version)
 
+    # Tool returned a ToolResponse: its blocks are sent as-is, with isError only when set
+    if isinstance(result, ToolResponse):
+        return _content_blocks_wire(result.content, result.is_error)
+
     # Tool returned one or more content-block model instances directly
     # (e.g. ImageContent, mixed TextContent + ImageContent) — build each
     # block through the shared builder for a consistent wire shape.
     content_blocks = _as_content_blocks(result)
     if content_blocks is not None:
-        blocks_result = {"content": [build_content_block(block) for block in content_blocks]}
-        _json_text(blocks_result)
-        return blocks_result
+        return _content_blocks_wire(content_blocks)
 
     # Wrap successful result in MCP format; dict/list results become a JSON string, strings stay as-is
     return {"content": [{"type": "text", "text": _encode_result(result)[1]}]}
@@ -700,7 +724,8 @@ async def handle_tools_call(
 
     Returns:
         Dictionary containing:
-        - content: List of content items (currently single text item)
+        - content: List of content blocks (text, image, audio, resource link, or
+          embedded resource); a ToolResponse returns its blocks unchanged
         - isError: Optional boolean, true if tool execution failed, including
           argument validation failures when negotiated_version is
           "2025-11-25" or later (no structuredContent in that case)
@@ -714,6 +739,9 @@ async def handle_tools_call(
                 {"type": "text", "text": <result as string or JSON>}
             ]
         }
+
+        A returned ToolResponse yields {"content": [<its blocks>]}, with
+        "isError": true added only when its is_error is true.
 
         A stateful generator without output_schema returns the same shape as
         a returned value: its content blocks when every yield is one, else one
@@ -736,6 +764,8 @@ async def handle_tools_call(
         MCPError: If the tool has an output_schema and its result, or a
             stateful generator's collected yields, fails that model
             (-32603 Internal error); the result is never sent
+        MCPError: If a returned content block, including one in a
+            ToolResponse, is invalid (-32602 Invalid params)
         MCPError: Propagated from registry._call_tool for protocol errors
 
     Example:

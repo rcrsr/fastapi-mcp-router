@@ -8,6 +8,7 @@ import base64
 import functools
 import json
 import logging
+import types
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import AsyncExitStack
 from datetime import datetime
@@ -32,8 +33,17 @@ from fastapi import (
 )
 from pydantic import BaseModel, Field, RootModel, ValidationError, computed_field
 
-from fastapi_mcp_router import Icon, MCPError, ToolAnnotations, ToolContext, ToolError
-from fastapi_mcp_router.registry import ToolRegistry
+from fastapi_mcp_router import (
+    Icon,
+    MCPError,
+    MCPRouter,
+    TextContent,
+    ToolAnnotations,
+    ToolContext,
+    ToolError,
+    ToolResponse,
+)
+from fastapi_mcp_router.registry import ToolDefinition, ToolRegistry
 
 
 class _AnalysisOutput(BaseModel):
@@ -78,6 +88,149 @@ def test_reject_fieldless_output_schema(bad: type[BaseModel]):
 
     with pytest.raises(ValueError, match="no fields"):
         registry.tool(output_schema=bad)(handler)
+
+
+class _ToolResponseSub(ToolResponse):
+    """A ToolResponse subclass for annotation checks."""
+
+
+async def _returns_tool_response() -> ToolResponse:
+    """Return a response."""
+    return ToolResponse(content=[])
+
+
+async def _returns_string_tool_response() -> "ToolResponse":
+    """Return a response."""
+    return ToolResponse(content=[])
+
+
+async def _returns_optional_tool_response() -> ToolResponse | None:
+    """Return a response."""
+    return None
+
+
+async def _returns_subclass_tool_response() -> _ToolResponseSub:
+    """Return a response."""
+    return _ToolResponseSub(content=[])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "handler",
+    [
+        _returns_tool_response,
+        _returns_string_tool_response,
+        _returns_optional_tool_response,
+        _returns_subclass_tool_response,
+    ],
+    ids=["plain", "string", "optional", "subclass"],
+)
+def test_reject_output_schema_with_tool_response_return(handler: Callable[[], object]):
+    """A handler returning ToolResponse cannot set output_schema."""
+    registry = ToolRegistry()
+
+    with pytest.raises(ValueError, match="ToolResponse"):
+        registry.tool(output_schema=_AnalysisOutput)(handler)  # ty: ignore[invalid-argument-type]
+
+
+def _handler_returning(annotation: str) -> Callable[[], object]:
+    """Build a handler whose return annotation is text that cannot be resolved (empty globals)."""
+    from tests.postponed_handlers import handler_with_type_checking_tool_response
+
+    code = handler_with_type_checking_tool_response.__code__
+    handler = types.FunctionType(code, {}, "unresolvable_handler")
+    handler.__annotations__ = {"return": annotation}
+    return handler
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "annotation",
+    ["ToolResponse", "ToolResponse | None", "Optional[ToolResponse]", "Annotated[ToolResponse, 'x']"],
+    ids=["plain", "union-none", "optional", "annotated"],
+)
+def test_reject_output_schema_with_unresolvable_tool_response_return(annotation: str):
+    """An unresolvable annotation that names ToolResponse is rejected with output_schema."""
+    registry = ToolRegistry()
+
+    with pytest.raises(ValueError, match="ToolResponse"):
+        registry.tool(output_schema=_AnalysisOutput)(_handler_returning(annotation))  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "annotation",
+    ["list[ToolResponse]", "dict[str, ToolResponse]", "Annotated[str, 'ToolResponse']", "Missing"],
+    ids=["list", "dict", "annotated-metadata", "unrelated"],
+)
+def test_accept_output_schema_with_unresolvable_non_tool_response_return(annotation: str):
+    """An unresolvable annotation that only mentions ToolResponse elsewhere is accepted."""
+    registry = ToolRegistry()
+
+    registry.tool(output_schema=_AnalysisOutput)(_handler_returning(annotation))  # ty: ignore[invalid-argument-type]
+
+    assert len(registry.list_tools()) == 1
+
+
+@pytest.mark.unit
+def test_accept_output_schema_with_unresolvable_return_handler():
+    """A handler whose return annotation names nothing importable registers with output_schema."""
+    from tests.postponed_handlers import handler_with_unresolvable_return
+
+    registry = ToolRegistry()
+
+    registry.tool(output_schema=_AnalysisOutput)(handler_with_unresolvable_return)
+
+    assert len(registry.list_tools()) == 1
+
+
+@pytest.mark.unit
+def test_reject_output_schema_with_tool_response_return_via_router():
+    """MCPRouter.tool forwards to the same ToolResponse check."""
+    router = MCPRouter()
+
+    with pytest.raises(ValueError, match="ToolResponse"):
+        router.tool(output_schema=_AnalysisOutput)(_returns_tool_response)
+
+
+async def _returns_dict() -> dict[str, object]:
+    """Return a dict."""
+    return {}
+
+
+async def _returns_unannotated():
+    """Return nothing."""
+    return {}
+
+
+async def _returns_unresolvable() -> dict[str, object]:
+    """Return nothing."""
+    return {}
+
+
+_returns_unresolvable.__annotations__["return"] = "Missing"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("handler", "schema"),
+    [
+        (_returns_tool_response, None),
+        (_returns_dict, _AnalysisOutput),
+        (_returns_unannotated, _AnalysisOutput),
+        (_returns_unresolvable, _AnalysisOutput),
+    ],
+    ids=["no-schema", "dict", "unannotated", "unresolvable"],
+)
+def test_accept_output_schema_without_tool_response_return(
+    handler: Callable[[], object], schema: type[BaseModel] | None
+):
+    """Registration succeeds unless a ToolResponse return meets an output_schema."""
+    registry = ToolRegistry()
+
+    registry.tool(output_schema=schema)(handler)  # ty: ignore[invalid-argument-type]
+
+    assert len(registry.list_tools()) == 1
 
 
 @pytest.mark.unit
@@ -1560,6 +1713,13 @@ def _collect_refs(node: object) -> list[str]:
     return []
 
 
+def _defined_tool(registry: ToolRegistry, name: str) -> ToolDefinition:
+    """Return the registered definition, failing the test when the name is unknown."""
+    definition = registry._get_tool(name)
+    assert definition is not None
+    return definition
+
+
 def _assert_refs_resolve(schema: dict[str, object]) -> list[str]:
     defs = cast(dict[str, object], schema["$defs"])
     refs = _collect_refs(schema)
@@ -1578,7 +1738,7 @@ def test_nested_model_parameter_emits_resolvable_defs():
     async def move(address: _Address) -> str:
         return "ok"
 
-    schema = registry._get_tool("move").input_schema
+    schema = _defined_tool(registry, "move").input_schema
     assert "_Address" in cast(dict[str, object], schema["$defs"])
     _assert_refs_resolve(schema)
 
@@ -1591,7 +1751,7 @@ def test_enum_parameter_emits_resolvable_defs():
     async def paint(color: _Color) -> str:
         return "ok"
 
-    schema = registry._get_tool("paint").input_schema
+    schema = _defined_tool(registry, "paint").input_schema
     assert "_Color" in cast(dict[str, object], schema["$defs"])
     _assert_refs_resolve(schema)
 
@@ -1604,7 +1764,7 @@ def test_optional_model_parameter_is_anyof_ref_and_null():
     async def move(address: _Address | None = None) -> str:
         return "ok"
 
-    schema = registry._get_tool("move").input_schema
+    schema = _defined_tool(registry, "move").input_schema
     prop = cast(dict[str, object], schema["properties"])["address"]
     any_of = cast(dict[str, list[dict[str, object]]], prop)["anyOf"]
     assert {"$ref": "#/$defs/_Address"} in any_of
@@ -1620,7 +1780,7 @@ def test_recursive_model_parameter_ref_resolves():
     async def walk(root: _Node) -> str:
         return "ok"
 
-    schema = registry._get_tool("walk").input_schema
+    schema = _defined_tool(registry, "walk").input_schema
     _assert_refs_resolve(schema)
 
 
@@ -1632,7 +1792,7 @@ def test_tuple_parameter_uses_prefix_items_without_array_items():
     async def pair(value: tuple[int, str]) -> str:
         return "ok"
 
-    schema = registry._get_tool("pair").input_schema
+    schema = _defined_tool(registry, "pair").input_schema
     prop = cast(dict[str, object], cast(dict[str, object], schema["properties"])["value"])
     assert "prefixItems" in prop
     assert not isinstance(prop.get("items"), list)
@@ -1646,7 +1806,7 @@ def test_scalar_tool_schema_has_only_root_keys():
     async def greet(name: str) -> str:
         return name
 
-    schema = registry._get_tool("greet").input_schema
+    schema = _defined_tool(registry, "greet").input_schema
     assert set(schema) == {"type", "properties", "required"}
 
 
@@ -1673,7 +1833,7 @@ def test_model_with_json_schema_2020_12_keywords_is_listed_with_them():
             },
         )
         name: str | None = None
-        address: address_model | None = None
+        address: address_model | None = None  # ty: ignore[invalid-type-form]  # model built dynamically
         contactMethod: Literal["phone", "email"] | None = None
         phone: str | None = None
         email: str | None = None
@@ -1684,9 +1844,9 @@ def test_model_with_json_schema_2020_12_keywords_is_listed_with_them():
     async def contact(**kwargs: object) -> str:
         return "ok"
 
-    schema = registry.list_tools()[0]["inputSchema"]
+    schema = cast(dict[str, object], registry.list_tools()[0]["inputSchema"])
     assert schema["$schema"] == "https://json-schema.org/draft/2020-12/schema"
-    assert schema["$defs"]["address"]["$anchor"] == "addressDef"
+    assert cast(dict[str, dict[str, object]], schema["$defs"])["address"]["$anchor"] == "addressDef"
     assert schema["additionalProperties"] is False
     assert schema["allOf"] == [{"anyOf": [{"required": ["phone"]}, {"required": ["email"]}]}]
     assert schema["then"] == {"required": ["phone"]}
@@ -1711,7 +1871,7 @@ async def test_call_tool_passes_model_instance_for_model_param():
     await registry._call_tool("move", {"address": {"street": "Main"}})
 
     assert isinstance(received[0], _Address)
-    assert cast(_Address, received[0]).street == "Main"
+    assert received[0].street == "Main"
 
 
 @pytest.mark.unit
@@ -1889,7 +2049,7 @@ async def test_call_tool_input_schema_model_validates_nested_model_value():
     await registry._call_tool("move", {"address": {"street": "Main"}})
 
     assert received == [_Address(street="Main")]
-    assert registry._get_tool("move").arguments_model is MoveArgs
+    assert _defined_tool(registry, "move").arguments_model is MoveArgs
 
 
 @pytest.mark.unit
@@ -1919,7 +2079,7 @@ def test_generated_schema_tools_store_arguments_model_including_no_param_tools()
     async def noargs() -> str:
         return "ok"
 
-    assert registry._get_tool("noargs").arguments_model is not None
+    assert _defined_tool(registry, "noargs").arguments_model is not None
 
 
 @pytest.mark.unit
@@ -2341,8 +2501,8 @@ def test_tool_decorator_excludes_injected_framework_types_from_generated_schema(
 
     definition = registry._tools["handler"]
     schema = definition.input_schema
-    assert set(schema["properties"]) == {"query"}
-    assert "req" not in schema.get("required", [])
+    assert set(cast(dict[str, object], schema["properties"])) == {"query"}
+    assert "req" not in cast(list[str], schema.get("required", []))
     assert "req" not in definition.arguments_model.model_fields
 
 
@@ -2526,7 +2686,7 @@ async def test_call_tool_resolves_security_marker_and_hides_it_from_schema(form:
 
     result = await registry._call_tool("handler", {"value": "v"}, request=None, background_tasks=None)
 
-    assert set(registry._tools["handler"].input_schema["properties"]) == {"value"}
+    assert set(cast(dict[str, object], registry._tools["handler"].input_schema["properties"])) == {"value"}
     assert "v:secured-user" in str(result)
 
 
@@ -2542,7 +2702,7 @@ async def test_call_tool_resolves_optional_annotated_depends():
 
     result = await registry._call_tool("handler", {"value": "v"}, request=None, background_tasks=None)
 
-    assert set(registry._tools["handler"].input_schema["properties"]) == {"value"}
+    assert set(cast(dict[str, object], registry._tools["handler"].input_schema["properties"])) == {"value"}
     assert "v:sync-user" in str(result)
 
 
@@ -2665,7 +2825,7 @@ def test_tool_decorator_excludes_request_subclass_from_generated_schema():
     async def handler(query: str, req: MyRequest) -> str:
         return query
 
-    assert set(registry._tools["handler"].input_schema["properties"]) == {"query"}
+    assert set(cast(dict[str, object], registry._tools["handler"].input_schema["properties"])) == {"query"}
 
 
 @pytest.mark.unit
@@ -2686,7 +2846,7 @@ async def test_call_tool_handles_postponed_annotations():
         background_tasks=BackgroundTasks(),
     )
 
-    assert set(registry._tools["postponed_handler"].input_schema["properties"]) == {"query"}
+    assert set(cast(dict[str, object], registry._tools["postponed_handler"].input_schema["properties"])) == {"query"}
     assert "q:dep-user" in str(result)
 
 
@@ -2916,7 +3076,7 @@ async def test_solve_handler_dependencies_maps_validation_errors_to_invalid_para
     def many(**kwargs: str) -> str:
         return "x"
 
-    many.__signature__ = _many_headers_signature()  # type: ignore[attr-defined]
+    many.__signature__ = _many_headers_signature()  # ty: ignore[missing-attribute]  # dynamic attribute
 
     async def handler(v: Annotated[str, Depends(many)]) -> str:
         return v
@@ -3135,7 +3295,7 @@ async def test_call_tool_tears_down_dependency_when_collected_generator_fails(fa
     @registry.tool()
     async def stream(res: Annotated[str, Depends(resource)]) -> AsyncGenerator[dict]:
         if failure == "non_dict":
-            yield "oops"  # type: ignore[misc]
+            yield "oops"  # ty: ignore[invalid-yield]  # intentionally non-dict
         else:
             yield {"res": res}
             raise RuntimeError("boom")
@@ -3431,6 +3591,26 @@ def test_structured_result_converts_datetime_outside_model() -> None:
 
 
 @pytest.mark.unit
+def test_structured_result_rejects_tool_response_with_internal_error(caplog: pytest.LogCaptureFixture) -> None:
+    """A ToolResponse under an output_schema is a -32603 with the fixed message and a value-free log."""
+    from fastapi_mcp_router.registry import _OUTPUT_MISMATCH_MESSAGE, _structured_result
+
+    permissive = RootModel[object]
+    response = ToolResponse(content=[TextContent(text="secret-content-text")])
+
+    with (
+        caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.registry"),
+        pytest.raises(MCPError) as exc_info,
+    ):
+        _structured_result(response, permissive)
+
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == _OUTPUT_MISMATCH_MESSAGE
+    assert "Tool result is a ToolResponse but the tool declares an output_schema" in caplog.text
+    assert "secret-content-text" not in caplog.text
+
+
+@pytest.mark.unit
 def test_structured_result_rejects_unknown_type() -> None:
     """A value Pydantic cannot serialize raises the fixed ToolError."""
     from fastapi_mcp_router.registry import _structured_result
@@ -3508,7 +3688,7 @@ def _gen_wrapped() -> Callable[..., AsyncGenerator[dict[str, object]]]:
 async def test_call_tool_async_generator_any_annotation_collects_yields(make_tool: Callable[[], Callable]):
     """Any async generator function is a generator tool regardless of its return annotation."""
     registry = ToolRegistry()
-    registry.tool(name="gen_tool")(make_tool())
+    registry.tool(name="gen_tool")(cast(types.FunctionType, make_tool()))
 
     assert registry._tools["gen_tool"].is_generator is True
     assert await registry._call_tool("gen_tool", {}) == [{"n": 1}]
@@ -3553,7 +3733,7 @@ def test_tool_decorator_rejects_non_model_input_schema(bad: object) -> None:
         return slug
 
     with pytest.raises(ValueError, match=r"input_schema.*Pydantic model class"):
-        registry.tool(input_schema=bad)(handler)
+        registry.tool(input_schema=bad)(handler)  # ty: ignore[invalid-argument-type]  # wrong type on purpose
 
 
 @pytest.mark.unit
@@ -3567,7 +3747,7 @@ def test_tool_decorator_dict_input_schema_message_names_migration() -> None:
         ValueError,
         match=r"(?s)input_schema.*Pydantic model class.*Annotated\[T, Field\(.*pydantic\.create_model",
     ):
-        registry.tool(input_schema={"type": "object"})(handler)
+        registry.tool(input_schema={"type": "object"})(handler)  # ty: ignore[invalid-argument-type]  # wrong type on purpose
 
 
 @pytest.mark.unit
@@ -3586,7 +3766,7 @@ def test_tool_decorator_rejects_plain_class_and_root_model_input_schema() -> Non
         return slug
 
     with pytest.raises(ValueError, match="input_schema"):
-        registry.tool(input_schema=Plain)(handler)
+        registry.tool(input_schema=Plain)(handler)  # ty: ignore[invalid-argument-type]  # wrong type on purpose
     with pytest.raises(ValueError, match="RootModel"):
         registry.tool(input_schema=Wrapped)(handler)
 
@@ -3636,7 +3816,7 @@ def test_tool_decorator_accepts_model_field_missing_from_handler_with_var_keywor
     async def handler(slug: str, **kwargs: object) -> str:
         return slug
 
-    assert registry._get_tool("handler").arguments_model is Args
+    assert _defined_tool(registry, "handler").arguments_model is Args
 
 
 @pytest.mark.unit
@@ -3738,10 +3918,10 @@ def test_get_tool_returns_model_as_arguments_model_and_advertises_its_schema() -
     async def slugger(slug: str) -> str:
         return slug
 
-    tool = registry._get_tool("slugger")
+    tool = _defined_tool(registry, "slugger")
     assert tool.arguments_model is _Slug
     assert tool.input_schema == _Slug.model_json_schema()
-    assert tool.input_schema["properties"]["slug"]["pattern"] == r"^[a-z]+$"
+    assert cast(dict[str, dict[str, object]], tool.input_schema["properties"])["slug"]["pattern"] == r"^[a-z]+$"
 
 
 @pytest.mark.unit
@@ -3903,7 +4083,7 @@ async def test_call_tool_create_model_runtime_tool_end_to_end() -> None:
     async def forecast(**kwargs: object) -> dict[str, object]:
         return dict(kwargs)
 
-    assert registry._get_tool("forecast").input_schema["required"] == ["city"]
+    assert _defined_tool(registry, "forecast").input_schema["required"] == ["city"]
     assert await registry._call_tool("forecast", {"city": "Oslo"}) == {"city": "Oslo"}
     assert await registry._call_tool("forecast", {"city": "Oslo", "days": "5"}) == {"city": "Oslo", "days": 5}
 
@@ -3990,7 +4170,7 @@ def test_tool_rejects_invalid_scopes_with_value_error(bad_scopes: object):
 
     with pytest.raises(ValueError, match="scopes"):
 
-        @registry.tool(scopes=bad_scopes)  # type: ignore[arg-type]
+        @registry.tool(scopes=bad_scopes)  # ty: ignore[invalid-argument-type]  # wrong type on purpose
         async def scoped() -> str:
             return "ok"
 
