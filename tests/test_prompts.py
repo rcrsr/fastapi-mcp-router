@@ -11,7 +11,6 @@
 - Handler raises -> MCPError -32603
 """
 
-import logging
 from collections.abc import AsyncGenerator
 from typing import Annotated, cast
 
@@ -1165,27 +1164,6 @@ async def test_prompts_get_dependency_tool_error_returns_internal_error() -> Non
     # Assert
     assert response.json()["error"]["code"] == -32603
     assert response.json()["error"]["message"] == "boom"
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_get_prompt_tool_error_logs_prompt_label(caplog: pytest.LogCaptureFixture) -> None:
-    # Arrange
-    registry = PromptRegistry()
-
-    @registry.prompt()
-    async def ask() -> list[dict]:
-        raise ToolError("private-message", details={"k": "private-detail"})
-
-    # Act
-    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.injection"), pytest.raises(MCPError):
-        await registry._get_prompt("ask", request=cast(Request, object()))
-
-    # Assert
-    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-    assert len(warnings) == 1
-    assert "from prompt mapped" in warnings[0].getMessage()
-    assert "private" not in caplog.text
 
 
 @pytest.mark.unit

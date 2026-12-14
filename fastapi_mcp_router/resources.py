@@ -995,7 +995,7 @@ class ResourceRegistry:
             except MCPError:
                 raise
             except ToolError as e:
-                raise _tool_error_as_mcp_error(e, "resource provider") from e
+                raise _tool_error_as_mcp_error(e) from e
             except Exception as e:
                 logger.exception("Provider list_resources failed for prefix %s", prefix)
                 raise MCPError(code=INTERNAL_ERROR, message="Provider list_resources failed") from e
@@ -1085,7 +1085,7 @@ class ResourceRegistry:
                 except MCPError:
                     raise
                 except ToolError as e:
-                    raise _tool_error_as_mcp_error(e, "resource provider") from e
+                    raise _tool_error_as_mcp_error(e) from e
                 except Exception as e:
                     logger.exception("Resource read failed for provider prefix %s", prefix)
                     raise MCPError(code=INTERNAL_ERROR, message="Resource read failed") from e
@@ -1143,7 +1143,7 @@ async def _invoke_handler(
     except MCPError:
         raise
     except ToolError as e:
-        raise _tool_error_as_mcp_error(e, "resource") from e
+        raise _tool_error_as_mcp_error(e) from e
     except Exception as e:
         logger.exception("Resource handler failed for template %s", defn.uri_template)
         raise MCPError(code=INTERNAL_ERROR, message="Resource handler failed") from e

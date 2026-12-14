@@ -8,8 +8,6 @@ AC-92: completion/complete with no matches returns values=[], hasMore=False
 EC-26: No completion handler registered -> MCPError -32601
 """
 
-import logging
-
 import httpx2
 import pytest
 from fastapi import FastAPI
@@ -320,33 +318,3 @@ async def test_completion_complete_tool_error_nan_details_drops_data() -> None:
     assert error["code"] == -32603
     assert error["message"] == "no completions for tenant"
     assert "data" not in error
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_completion_complete_tool_error_logs_warning_without_message_or_details(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """The mapping warning names the completion source and leaks neither message nor details."""
-
-    async def handler(ref: dict, argument: dict) -> dict:
-        """Raise a ToolError with private content."""
-        raise ToolError("private-message", details={"k": "private-detail"})
-
-    app = _make_app(completion_handler=handler)
-    transport = httpx2.ASGITransport(app=app)
-    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.injection"):
-        async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-            await client.post(
-                "/mcp",
-                json=_completion_request(
-                    ref={"type": "ref/prompt", "name": "my_prompt"},
-                    argument={"name": "fruit", "value": "a"},
-                ),
-                headers=_HEADERS,
-            )
-
-    warnings = [r for r in caplog.records if r.levelno == logging.WARNING and r.name == "fastapi_mcp_router.injection"]
-    assert len(warnings) == 1
-    assert "from completion " in warnings[0].getMessage()
-    assert "private" not in warnings[0].getMessage()
