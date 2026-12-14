@@ -32,7 +32,16 @@ from fastapi import (
 )
 from pydantic import BaseModel, Field, RootModel, ValidationError, computed_field
 
-from fastapi_mcp_router import Icon, MCPError, ToolAnnotations, ToolContext, ToolError
+from fastapi_mcp_router import (
+    Icon,
+    MCPError,
+    MCPRouter,
+    TextContent,
+    ToolAnnotations,
+    ToolContext,
+    ToolError,
+    ToolResponse,
+)
 from fastapi_mcp_router.registry import ToolRegistry
 
 
@@ -78,6 +87,98 @@ def test_reject_fieldless_output_schema(bad: type[BaseModel]):
 
     with pytest.raises(ValueError, match="no fields"):
         registry.tool(output_schema=bad)(handler)
+
+
+class _ToolResponseSub(ToolResponse):
+    """A ToolResponse subclass for annotation checks."""
+
+
+async def _returns_tool_response() -> ToolResponse:
+    """Return a response."""
+    return ToolResponse(content=[])
+
+
+async def _returns_string_tool_response() -> "ToolResponse":
+    """Return a response."""
+    return ToolResponse(content=[])
+
+
+async def _returns_optional_tool_response() -> ToolResponse | None:
+    """Return a response."""
+    return None
+
+
+async def _returns_subclass_tool_response() -> _ToolResponseSub:
+    """Return a response."""
+    return _ToolResponseSub(content=[])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "handler",
+    [
+        _returns_tool_response,
+        _returns_string_tool_response,
+        _returns_optional_tool_response,
+        _returns_subclass_tool_response,
+    ],
+    ids=["plain", "string", "optional", "subclass"],
+)
+def test_reject_output_schema_with_tool_response_return(handler: Callable[[], object]):
+    """A handler returning ToolResponse cannot set output_schema."""
+    registry = ToolRegistry()
+
+    with pytest.raises(ValueError, match="ToolResponse"):
+        registry.tool(output_schema=_AnalysisOutput)(handler)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+def test_reject_output_schema_with_tool_response_return_via_router():
+    """MCPRouter.tool forwards to the same ToolResponse check."""
+    router = MCPRouter()
+
+    with pytest.raises(ValueError, match="ToolResponse"):
+        router.tool(output_schema=_AnalysisOutput)(_returns_tool_response)
+
+
+async def _returns_dict() -> dict[str, object]:
+    """Return a dict."""
+    return {}
+
+
+async def _returns_unannotated():
+    """Return nothing."""
+    return {}
+
+
+async def _returns_unresolvable() -> dict[str, object]:
+    """Return nothing."""
+    return {}
+
+
+_returns_unresolvable.__annotations__["return"] = "Missing"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("handler", "schema"),
+    [
+        (_returns_tool_response, None),
+        (_returns_dict, _AnalysisOutput),
+        (_returns_unannotated, _AnalysisOutput),
+        (_returns_unresolvable, _AnalysisOutput),
+    ],
+    ids=["no-schema", "dict", "unannotated", "unresolvable"],
+)
+def test_accept_output_schema_without_tool_response_return(
+    handler: Callable[[], object], schema: type[BaseModel] | None
+):
+    """Registration succeeds unless a ToolResponse return meets an output_schema."""
+    registry = ToolRegistry()
+
+    registry.tool(output_schema=schema)(handler)  # ty: ignore[invalid-argument-type]
+
+    assert len(registry.list_tools()) == 1
 
 
 @pytest.mark.unit
@@ -3428,6 +3529,26 @@ def test_structured_result_converts_datetime_outside_model() -> None:
     result = _structured_result({"when": datetime(2026, 1, 1)}, RootModel[dict[str, object]])
 
     assert result["structuredContent"] == {"when": "2026-01-01T00:00:00"}
+
+
+@pytest.mark.unit
+def test_structured_result_rejects_tool_response_with_internal_error(caplog: pytest.LogCaptureFixture) -> None:
+    """A ToolResponse under an output_schema is a -32603 with the fixed message and a value-free log."""
+    from fastapi_mcp_router.registry import _OUTPUT_MISMATCH_MESSAGE, _structured_result
+
+    permissive = RootModel[object]
+    response = ToolResponse(content=[TextContent(text="secret-content-text")])
+
+    with (
+        caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.registry"),
+        pytest.raises(MCPError) as exc_info,
+    ):
+        _structured_result(response, permissive)
+
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == _OUTPUT_MISMATCH_MESSAGE
+    assert "Tool result is a ToolResponse but the tool declares an output_schema" in caplog.text
+    assert "secret-content-text" not in caplog.text
 
 
 @pytest.mark.unit

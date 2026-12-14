@@ -28,7 +28,7 @@ from fastapi_mcp_router.exceptions import (
     _jsonable_details,
 )
 from fastapi_mcp_router.session import SamplingManager, ToolContext
-from fastapi_mcp_router.types import ProgressCallback
+from fastapi_mcp_router.types import ProgressCallback, ToolResponse
 
 logger = logging.getLogger(__name__)
 
@@ -256,6 +256,31 @@ def _resolved_signature(func: Callable) -> Signature:
                 ) from e
         parameters.append(p)
     return sig.replace(parameters=parameters)
+
+
+def _returns_tool_response(func: Callable) -> bool:
+    """Check whether a handler's return annotation is ToolResponse or contains it.
+
+    Matches ``ToolResponse``, a subclass, and a union or ``Annotated`` holding
+    either. A string annotation is resolved against the handler's globals; one
+    that cannot be resolved does not match.
+
+    Args:
+        func: Handler to inspect.
+
+    Returns:
+        True if the resolved return annotation is or contains ToolResponse
+    """
+    annotation = getattr(func, "__annotations__", {}).get("return")
+    if isinstance(annotation, str):
+        shim = types.SimpleNamespace(
+            __annotations__={"return": annotation}, __globals__=getattr(func, "__globals__", {})
+        )
+        try:
+            annotation = get_type_hints(shim, include_extras=True)["return"]
+        except (NameError, TypeError, AttributeError, SyntaxError):
+            return False
+    return _is_type_or_contains_type(annotation, ToolResponse, "ToolResponse")
 
 
 class _DependsShim:

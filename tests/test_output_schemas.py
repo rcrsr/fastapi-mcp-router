@@ -17,12 +17,15 @@ from pydantic import BaseModel, ConfigDict, Field, RootModel, computed_field
 
 from fastapi_mcp_router import (
     AuthConfig,
+    ImageContent,
     InMemorySessionStore,
     MCPRouter,
     SessionConfig,
     StatelessConfig,
+    TextContent,
     ToolContext,
     ToolError,
+    ToolResponse,
 )
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.methods import handle_tools_call
@@ -433,6 +436,12 @@ class _Item(BaseModel):
     when: datetime
 
 
+_RESPONSE_BLOCKS = [TextContent(text="caption"), ImageContent(data="aGVsbG8=", mimeType="image/png")]
+_RESPONSE_WIRE = [
+    {"type": "text", "text": "caption"},
+    {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"},
+]
+
 _ITEM_DUMP = {"itemId": 3, "when": "2026-01-01T00:00:00"}
 
 
@@ -570,6 +579,11 @@ def _register_serialization_tools(target: MCPRouter | ToolRegistry) -> None:
         """Return a value that violates its own output schema."""
         return {"x": "a"}
 
+    @target.tool(output_schema=_AnyValue)
+    async def schema_returns_tool_response() -> object:
+        """Return a ToolResponse although the tool declares an output schema."""
+        return ToolResponse(content=list(_RESPONSE_BLOCKS))
+
     @target.tool(output_schema=_User)
     async def returns_user_subclass() -> object:
         """Return a subclass instance holding an undeclared secret field."""
@@ -626,6 +640,16 @@ def _register_serialization_tools(target: MCPRouter | ToolRegistry) -> None:
     async def plain_stdlib_values() -> object:
         """Return datetime, UUID and set values outside any model."""
         return {"when": datetime(2026, 1, 1), "id": UUID(int=1), "tags": {"a"}}
+
+    @target.tool()
+    async def returns_tool_response() -> ToolResponse:
+        """Return a ToolResponse with a text and an image block."""
+        return ToolResponse(content=list(_RESPONSE_BLOCKS))
+
+    @target.tool()
+    async def returns_error_tool_response() -> ToolResponse:
+        """Return an error ToolResponse with a text and an image block."""
+        return ToolResponse(content=list(_RESPONSE_BLOCKS), is_error=True)
 
 
 def _build_serialization_registry() -> ToolRegistry:
@@ -1113,9 +1137,10 @@ async def test_model_result_with_output_schema_is_serialized(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["schema_mismatch", "schema_returns_tool_response"])
 @pytest.mark.parametrize("mode", _MODES)
 async def test_result_violating_output_model_returns_internal_error_and_no_structured_content(
-    serialization_client: httpx2.AsyncClient, mode: str
+    serialization_client: httpx2.AsyncClient, mode: str, tool_name: str
 ) -> None:
     """A result that fails its output model is a -32603 JSON-RPC error with a fixed message and no result."""
     if mode == "legacy-json":
@@ -1123,12 +1148,12 @@ async def test_result_violating_output_model_returns_internal_error_and_no_struc
             "jsonrpc": "2.0",
             "id": 7,
             "method": "tools/call",
-            "params": {"name": "schema_mismatch", "arguments": {}},
+            "params": {"name": tool_name, "arguments": {}},
         }
         response = await serialization_client.post("/mcp", json=payload, headers=_HEADERS)
     else:
         accept = "text/event-stream" if mode == "stateless-sse" else "application/json"
-        response = await _stateless_call(serialization_client, "schema_mismatch", accept=accept)
+        response = await _stateless_call(serialization_client, tool_name, accept=accept)
 
     assert response.status_code == 200
     if response.headers["content-type"].startswith("text/event-stream"):
@@ -1398,3 +1423,30 @@ async def test_drop_subclass_only_fields_from_structured_result(
     assert json.loads(result["content"][0]["text"]) == {"name": "ann"}
     assert "password" not in result["content"][0]["text"]
     assert "hunter2" not in result["content"][0]["text"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", _MODES)
+async def test_tool_response_result_is_sent_as_content_blocks(
+    serialization_client: httpx2.AsyncClient, mode: str
+) -> None:
+    """A ToolResponse from a tool without an output schema becomes its content blocks, with no structuredContent."""
+    result = await _call_in_mode(serialization_client, mode, "returns_tool_response")
+
+    assert result["content"] == _RESPONSE_WIRE
+    assert "isError" not in result
+    assert "structuredContent" not in result
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", _MODES)
+async def test_error_tool_response_result_keeps_blocks_and_sets_is_error(
+    serialization_client: httpx2.AsyncClient, mode: str
+) -> None:
+    """A ToolResponse with is_error=True keeps its blocks, including the image, and sets isError."""
+    result = await _call_in_mode(serialization_client, mode, "returns_error_tool_response")
+
+    assert result["isError"] is True
+    assert result["content"] == _RESPONSE_WIRE

@@ -654,7 +654,8 @@ class MCPRouter(APIRouter):
                 each result against the model, returning structuredContent
                 alongside the text content, for protocol versions 2025-06-18 and
                 later; earlier versions get text content only. A result that
-                fails validation is a -32603 error. A dict raises ValueError; see
+                fails validation is a -32603 error. A dict raises ValueError, as
+                does a handler annotated to return ToolResponse; see
                 ToolRegistry.tool for the rules.
             title: Human-readable display label for the tool. Distinct from name;
                 never defaults to it. Omitted from tools/list when not provided.
@@ -695,7 +696,8 @@ class MCPRouter(APIRouter):
                 disagrees with the handler; nothing is registered
             ValueError: If output_schema is a dict, an instance or not a model
                 class, cannot produce a JSON schema, or is given for an async
-                generator handler whose model root schema type is not array
+                generator handler whose model root schema type is not array,
+                or the handler returns ToolResponse
             ValueError: If icons holds a non-Icon entry, or annotations is
                 not a ToolAnnotations instance
 

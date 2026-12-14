@@ -588,6 +588,10 @@ class ToolResponse(BaseModel):
     to the LLM, allowing it to understand what went wrong and potentially retry
     or adjust its approach.
 
+    A tool that returns a ToolResponse sends it as the result: its blocks, plus
+    ``isError: true`` when is_error is set. It does not combine with
+    ``output_schema``; report errors from a schema tool with ``ToolError``.
+
     Attributes:
         content: List of content blocks (text, image, audio, resource link, or embedded resource)
         is_error: Whether this response represents an error (default: False)

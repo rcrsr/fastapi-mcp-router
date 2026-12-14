@@ -265,7 +265,7 @@ Enabled only by passing `tasks=TaskConfig()`, and only on stateless versions. `s
 | `taskId` missing, not a string, or empty; `inputResponses` not an object | 200 | `-32602` |
 | Unknown, expired, or another caller's task | 200 | `-32602` "Unknown task" |
 
-A task failure appears inside `tasks/get` as `error`: `MCPError` from the handler keeps its code, message, and data; an unexpected exception becomes `-32603` "Internal error". `ToolError`, invalid arguments, and non-strict-JSON results complete the task with `result.isError` true.
+A task failure appears inside `tasks/get` as `error`: `MCPError` from the handler keeps its code, message, and data; an unexpected exception becomes `-32603` "Internal error". `ToolError`, invalid arguments, non-strict-JSON results, and a returned `ToolResponse` with `is_error=True` complete the task with `result.isError` true.
 
 ## Error Codes
 
