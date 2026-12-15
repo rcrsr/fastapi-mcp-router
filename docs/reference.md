@@ -8,6 +8,7 @@ Reference for every public export of `fastapi_mcp_router`. These names are the p
 | Configuration | [`AuthConfig`](#authconfig), [`OAuthConfig`](#oauthconfig), [`SessionConfig`](#sessionconfig), [`StatelessConfig`](#statelessconfig), [`TaskConfig`](#taskconfig), [`TelemetryConfig`](#telemetryconfig), [`ServerInfo`](#serverinfo), [`ServerIcon`](#servericon), [`TASKS_EXTENSION`](#tasks_extension) |
 | Tool handler types | [`ToolContext`](#toolcontext), [`ProgressCallback`](#progresscallback), [`CompletionHandler`](#completionhandler), [`ToolAnnotations`](#toolannotations), [`Icon`](#icon), [`ToolResponse`](#toolresponse), [`ResourceTemplate`](#resourcetemplate) |
 | Content blocks | [`TextContent`](#textcontent), [`ImageContent`](#imagecontent), [`AudioContent`](#audiocontent), [`ResourceLinkContent`](#resourcelinkcontent), [`EmbeddedResource`](#embeddedresource), [`EmbeddedResourceContents`](#embeddedresourcecontents) |
+| Resources | [`ResourceProvider`](#resourceprovider), [`FileResourceProvider`](#fileresourceprovider), [`Resource`](#resource-1), [`ResourceContents`](#resourcecontents) |
 | Errors | [`MCPRouterError`](#mcproutererror), [`MCPError`](#mcperror), [`ToolError`](#toolerror), [`TaskExistsError`](#taskexistserror), [`TaskLimitError`](#tasklimiterror), [`PARSE_ERROR`](#parse_error), [`INVALID_REQUEST`](#invalid_request), [`METHOD_NOT_FOUND`](#method_not_found), [`INVALID_PARAMS`](#invalid_params), [`INTERNAL_ERROR`](#internal_error), [`SERVER_ERROR`](#server_error), [`HEADER_MISMATCH`](#header_mismatch), [`MISSING_REQUIRED_CLIENT_CAPABILITY`](#missing_required_client_capability), [`UNSUPPORTED_PROTOCOL_VERSION`](#unsupported_protocol_version) |
 | Session and task stores | [`SessionStore`](#sessionstore), [`InMemorySessionStore`](#inmemorysessionstore), [`RedisSessionStore`](#redissessionstore), [`RedisClient`](#redisclient), [`RedisPipeline`](#redispipeline), [`Session`](#session), [`MCPSessionData`](#mcpsessiondata), [`SubscriptionResult`](#subscriptionresult), [`TaskStore`](#taskstore), [`InMemoryTaskStore`](#inmemorytaskstore), [`RedisTaskStore`](#redistaskstore), [`TaskRecord`](#taskrecord), [`TaskStatus`](#taskstatus) |
 | Store contract checks (implemented in `fastapi_mcp_router.testing`) | [`SessionStoreHarness`](#sessionstoreharness), [`SESSION_STORE_CHECKS`](#session_store_checks), [`TaskStoreHarness`](#taskstoreharness), [`TASK_STORE_CHECKS`](#task_store_checks) |
@@ -104,8 +105,8 @@ Decorator. Registers an async function as an MCP tool.
 | `input_schema` | Auto-generated | `BaseModel` subclass describing the parameters; advertised as `model_json_schema()`, plus `additionalProperties: false` when unknown arguments are rejected, and used to validate arguments. A `dict` raises `ValueError` (see [Explicit Schemas](tools.md#explicit-schemas)) |
 | `annotations` | `None` | A `ToolAnnotations` model (e.g., `ToolAnnotations(readOnlyHint=True)`); a `dict` raises `ValueError` at registration. See [ToolAnnotations](#toolannotations). |
 | `output_schema` | `None` | Pydantic model class (`RootModel` subclasses allowed) for the structured result; enables `structuredContent`. `outputSchema` is `model_json_schema(mode="serialization")`; each result is validated and a failure is `-32603`. A dict or non-model raises `ValueError`. Neither `outputSchema` nor `structuredContent` is emitted on `2025-03-26` (including requests with no session and no version header); the tool still returns text |
-| `title` | `None` | Human-readable tool title |
-| `icons` | `None` | List of `Icon` models; a `dict` entry raises `ValueError` at registration. See [Icon](#icon). |
+| `title` | `None` | Human-readable tool title. See [Titles and Icons](tools.md#titles-and-icons) |
+| `icons` | `None` | List of `Icon` models; a `dict` entry raises `ValueError` at registration. See [Icon](#icon) and [Titles and Icons](tools.md#titles-and-icons). |
 | `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`; `"required"` only checks the client declaration and does not force `start_task()`. Provisional. See [Tasks extension](protocol.md#tasks-extension-iomodelcontextprotocoltasks) |
 | `scopes` | `None` | Sequence of scope tokens a caller must all hold to call the tool; duplicates are removed, first-seen order kept. Requires a router built with `auth=AuthConfig(validator=..., granted_scopes=...)`: registering a tool with scopes on a router without it raises `ValueError`. Scopes are enforced only by such a router, and are not advertised in `tools/list`. A caller missing one gets HTTP 403 `insufficient_scope`; see [Tool Scopes](auth.md#tool-scopes) |
 
@@ -209,7 +210,7 @@ app = FastAPI(lifespan=lifespan)
 
 #### Notification Triggers
 
-All four methods are no-ops when no session store was configured (`sessions=SessionConfig(store=...)`) (stateless mode never enqueues notifications). They enqueue a JSON-RPC notification onto every live session's message queue (or, for `notify_resource_updated`, onto the queues of sessions subscribed to that specific URI); delivery happens the next time each session drains its queue (e.g. on the SSE stream or a subsequent `dequeue_messages` call). Each `2026-07-28` `subscriptions/listen` stream owns such a session, so the notifications also reach those streams, filtered by the keys the stream subscribed to (`toolsListChanged`, `promptsListChanged`, `resourcesListChanged`, or the URIs in `resourceSubscriptions`). See [subscriptions/listen](protocol.md#subscriptionslisten).
+For when clients receive these, see [List-Change Notifications](tools.md#list-change-notifications). All four methods are no-ops when no session store was configured (`sessions=SessionConfig(store=...)`) (stateless mode never enqueues notifications). They enqueue a JSON-RPC notification onto every live session's message queue (or, for `notify_resource_updated`, onto the queues of sessions subscribed to that specific URI); delivery happens the next time each session drains its queue (e.g. on the SSE stream or a subsequent `dequeue_messages` call). Each `2026-07-28` `subscriptions/listen` stream owns such a session, so the notifications also reach those streams, filtered by the keys the stream subscribed to (`toolsListChanged`, `promptsListChanged`, `resourcesListChanged`, or the URIs in `resourceSubscriptions`). See [subscriptions/listen](protocol.md#subscriptionslisten).
 
 ```python
 async MCPRouter.notify_tools_list_changed() -> None
@@ -493,6 +494,31 @@ Per-request handle injected into tools that declare a `ToolContext` parameter. E
 
 For how each operation behaves per request mode, see [ToolContext by mode](tool-context.md#toolcontext-by-mode).
 
+### Constructor
+
+```python
+ToolContext(
+    *, progress=None, log=None, sample=None, elicit=None,
+    list_roots=None, elicit_url=None, start_task=None,
+)
+```
+
+The router builds a `ToolContext` on real calls. Build your own to unit-test a tool with stubs. Every argument is a keyword-only callable that defaults to `None` (unbound).
+
+| Argument | Receives | When unbound |
+|----------|----------|--------------|
+| `progress` | `current, total, message` from `report_progress()` | `report_progress()` does nothing |
+| `log` | `level, data, logger` from `log()` | `log()` validates the level, then does nothing |
+| `sample` | the `sample()` arguments | `sample()` raises `MCPError` (-32601) |
+| `elicit` | the `elicit()` arguments | `elicit()` raises `MCPError` (-32601) |
+| `elicit_url` | the `elicit_url()` arguments | `elicit_url()` raises `MCPError` (-32601) |
+| `list_roots` | the `list_roots()` arguments | `list_roots()` raises `MCPError` (-32601) |
+| `start_task` | no arguments | `start_task()` does nothing |
+
+`key=` is passed to `sample`, `elicit`, `elicit_url`, and `list_roots` only when the caller gave one.
+
+### Methods
+
 | Method | Description |
 |--------|-------------|
 | `await report_progress(current, total, message=None)` | Emit a progress notification; no-op when unbound |
@@ -589,7 +615,7 @@ Pydantic model for per-item icons attached to tools, resources, resource templat
 - `ValueError` if the icon is SVG and contains `<script>`, an event-handler attribute (e.g. `onload=`), a `javascript:` URI, or other executable content — including such content hidden inside a base64-encoded `data:` payload
 - `ValueError` if `mime_type` is set to a value outside the allowed image-type list
 
-Executable-content filtering is a best-effort blocklist, not an exhaustive sanitizer: it screens out common script/event-handler patterns at registration time but is not a substitute for render-time defenses. Consumers rendering icon `src` values (especially inline SVG or `data:` payloads) should still enforce a restrictive CSP (`script-src 'none'`) and/or sanitize with a library such as DOMPurify before rendering.
+For how icons appear on tools, see [Titles and Icons](tools.md#titles-and-icons). Executable-content filtering is a best-effort blocklist, not an exhaustive sanitizer: it screens out common script/event-handler patterns at registration time but is not a substitute for render-time defenses. Consumers rendering icon `src` values (especially inline SVG or `data:` payloads) should still enforce a restrictive CSP (`script-src 'none'`) and/or sanitize with a library such as DOMPurify before rendering.
 
 **Example:**
 
@@ -607,7 +633,7 @@ Icons on tools are only emitted in `tools/list` when the connection's negotiated
 from fastapi_mcp_router import ToolResponse
 ```
 
-Pydantic model for MCP tool responses.
+Pydantic model for MCP tool responses. For returning one from a handler, see [Returning a ToolResponse](tools.md#returning-a-toolresponse).
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -762,7 +788,8 @@ MCPError(
 | `-32601` | Method not found ([`METHOD_NOT_FOUND`](#method_not_found)) |
 | `-32602` | Invalid params ([`INVALID_PARAMS`](#invalid_params)) |
 | `-32603` | Internal error ([`INTERNAL_ERROR`](#internal_error)) |
-| `-32000` to `-32099` | Server-defined ([`SERVER_ERROR`](#server_error), [`HEADER_MISMATCH`](#header_mismatch), [`MISSING_REQUIRED_CLIENT_CAPABILITY`](#missing_required_client_capability), [`UNSUPPORTED_PROTOCOL_VERSION`](#unsupported_protocol_version)) |
+| `-32000` to `-32019` | Server-defined ([`SERVER_ERROR`](#server_error)) |
+| `-32020` to `-32099` | Protocol-defined ([`HEADER_MISMATCH`](#header_mismatch), [`MISSING_REQUIRED_CLIENT_CAPABILITY`](#missing_required_client_capability), [`UNSUPPORTED_PROTOCOL_VERSION`](#unsupported_protocol_version)) |
 
 ## ToolError
 
@@ -888,6 +915,19 @@ from fastapi_mcp_router import ResourceProvider
 
 ABC for resource providers. Implement async `list_resources` and `read_resource` (both `async def`; `register_provider` raises `ValueError` when `list_resources` is sync). Resource subscriptions are tracked by the session store, not the provider. Register one with [`MCPRouter.register_provider()`](#register_provider).
 
+### list_resources() / read_resource()
+
+```python
+async ResourceProvider.list_resources() -> list[Resource]
+async ResourceProvider.read_resource(uri: str) -> ResourceContents
+```
+
+Error mapping for both methods:
+
+- `MCPError` passes through unchanged.
+- [`ToolError`](#toolerror) becomes `-32603` with its message and `data.details`.
+- Any other exception is logged and becomes `-32603` ("Provider list_resources failed" or "Resource read failed").
+
 ## FileResourceProvider
 
 ```python
@@ -899,7 +939,7 @@ Sandboxed local filesystem provider.
 ```python
 FileResourceProvider(
     root_path: str | Path,
-    allowed_extensions: set[str] = {".txt", ".md", ".json", ".yaml"},
+    allowed_extensions: set[str] | None = None,
     list_cache_ttl_seconds: float | None = None,
 )
 ```
@@ -907,7 +947,7 @@ FileResourceProvider(
 | Argument | Default | Description |
 |----------|---------|-------------|
 | `root_path` | required | Root directory for sandboxed file access |
-| `allowed_extensions` | `{".txt", ".md", ".json", ".yaml"}` | Permitted file extensions |
+| `allowed_extensions` | `None` | Permitted file extensions; `None` means `{".txt", ".md", ".json", ".yaml"}` |
 | `list_cache_ttl_seconds` | `None` | Seconds to reuse a listing; `None` walks the tree on every `list_resources` call (see below for concurrent calls) |
 
 **Raises:** `ValueError` if `list_cache_ttl_seconds` is not a positive, finite number or `None` (`bool` is rejected).
@@ -1158,8 +1198,6 @@ async def test_store_meets_contract(check):
 
 ## SessionStoreHarness
 
-**Provisional.** `SessionStoreHarness` and `SESSION_STORE_CHECKS` may change in a minor release. See [Stability](stability.md#provisional-features).
-
 ```python
 from fastapi_mcp_router import SessionStoreHarness
 ```
@@ -1167,8 +1205,6 @@ from fastapi_mcp_router import SessionStoreHarness
 Frozen, keyword-only dataclass handed to each contract check. `make_store: Callable[[], Awaitable[SessionStore]]` builds the store under test. `expire: Callable[[SessionStore, str], Awaitable[None]]` ends one session's lifetime the way the backend's own expiry would. `elapse: Callable[[SessionStore, str, float], Awaitable[None]] | None = None` lets `seconds` of one session's inactivity pass the way the backend's clock would. Without it, `check_peek_does_not_extend_lifetime` and `check_get_extends_lifetime` raise `unittest.SkipTest`, as they do for a store whose `ttl_seconds` is `None`.
 
 ## SESSION_STORE_CHECKS
-
-**Provisional.** See [SessionStoreHarness](#sessionstoreharness).
 
 ```python
 from fastapi_mcp_router import SESSION_STORE_CHECKS

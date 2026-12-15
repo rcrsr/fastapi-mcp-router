@@ -59,7 +59,7 @@ A minor may tighten a security default, or add a default-on check, only to fix a
 
 ## Provisional features
 
-Some features implement spec text that is not final, or add new public surface whose shape may still change. They are marked Provisional in the [API Reference](reference.md) and listed here.
+Some features are built on spec text that is not final (draft). They are marked Provisional in the [API Reference](reference.md) and listed here.
 
 A minor release may change a provisional feature. The change is marked BREAKING and has a migration note. There is no runtime warning. A feature becomes stable in the first minor release after its spec text is final.
 
@@ -79,22 +79,15 @@ Provisional at 1.0 is the tasks extension:
 - `ToolContext.start_task()`
 - `task_support`
 
-The Provisional rule wins over the Redis data and wire behavior rules for the tasks extension. Task Redis keys, task record fields, and tasks wire behavior may change in a minor release. Each change is marked BREAKING.
+The Provisional rule wins over the wire behavior rules and the [Redis data](#redis-data) rules for the tasks extension. Task record fields, task Redis key names (`{prefix}task:*`, `{prefix}task-owner:*`, `{prefix}task-finished:*`) and tasks wire behavior may change in a minor release while the extension is Provisional. Each change is marked BREAKING. Once the extension is stable, the [Redis data](#redis-data) rule covers the task keys.
 
 See [Tasks](tasks.md).
-
-Provisional at 1.0 is also the session store contract suite:
-
-- `SessionStoreHarness`
-- `SESSION_STORE_CHECKS`
-
-See [Testing a custom store](testing.md#testing-a-custom-store).
 
 ## Extension base classes
 
 `SessionStore`, `TaskStore`, and `ResourceProvider` are meant to be subclassed. A minor release may add a method to them only with a default implementation; `SessionStore.wait_for_messages()` has one. A new abstract method or a stricter contract is breaking.
 
-`SessionStoreHarness`, `SESSION_STORE_CHECKS`, `TaskStoreHarness`, and `TASK_STORE_CHECKS` are Provisional; see [Provisional features](#provisional-features). A minor release may add a check to a tuple only for a guarantee the store docstring already states. Check function names are test ids, so renaming one can change your test report but not the guarantee.
+The task suite (`TaskStoreHarness`, `TASK_STORE_CHECKS`) is Provisional; see [Provisional features](#provisional-features). `SessionStoreHarness` and `SESSION_STORE_CHECKS` are stable. A minor release may add a check to a tuple only for a guarantee the store docstring already states. Check function names are test ids, so renaming one can change your test report but not the guarantee.
 
 ## Telemetry
 

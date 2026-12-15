@@ -525,10 +525,11 @@ class InMemorySessionStore(SessionStore):
 
     Expired sessions are removed lazily by get(), peek(), enqueue_message() and
     dequeue_messages(). create() also sweeps every expired session, at most once
-    per ttl_seconds, so sessions that are never read again do not accumulate. When the store is full (max_sessions,
-    default 10000; None disables the cap), create() sweeps immediately regardless of the interval, then raises
-    MCPError (-32000) if it is still full. Every live entry counts, including
-    subscriptions/listen sessions.
+    per ttl_seconds, so sessions that are never read again do not accumulate.
+    When the store is full (max_sessions, default 10000; None disables the
+    cap), the sweep runs at most once per min(1 s, ttl_seconds), then create()
+    raises MCPError (-32000) if the store is still full. Every live entry
+    counts, including subscriptions/listen sessions.
 
     The first update() of a session binds it when max_sessions_per_caller is not None.
     The binding counts the other live bound sessions with the same owner (owner

@@ -305,8 +305,8 @@ class MCPRouter(APIRouter):
     """Unified MCP router extending FastAPI APIRouter.
 
     Provides decorator-based tool, resource, and prompt registration alongside
-    MCP JSON-RPC endpoint setup. All MCP endpoints (GET, POST, DELETE) are
-    added automatically on construction.
+    MCP JSON-RPC endpoint setup. The POST and DELETE routes are added on
+    construction, plus GET only when ``SessionConfig(legacy_sse=True)``.
 
     Use ``app.include_router(mcp, prefix="/mcp")`` to mount endpoints.
 
