@@ -91,7 +91,7 @@ The task suite (`TaskStoreHarness`, `TASK_STORE_CHECKS`) is Provisional; see [Pr
 
 ## Telemetry
 
-Span names and attributes follow the OpenTelemetry RPC conventions. They may change in a minor release, with a Changelog entry. Logger names, log text, and log levels are not covered.
+Span names follow the OpenTelemetry RPC conventions. Span names, metric names, and attributes may change in a minor release, with a Changelog entry. Logger names, log text, and log levels are not covered.
 
 ## Supported releases
 
