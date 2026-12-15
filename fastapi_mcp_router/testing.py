@@ -14,14 +14,17 @@ check against a store; with pytest::
         await check(TaskStoreHarness(make_store=make_my_store))
 
 The session checks work the same way with ``SessionStoreHarness`` and ``SESSION_STORE_CHECKS``;
-the harness also supplies ``expire``, which ends one session's lifetime as the backend's expiry would.
+the harness also supplies ``expire``, which ends one session's lifetime as the backend's expiry would,
+and optionally ``elapse``, which lets part of a session's lifetime pass; without ``elapse`` the two
+lifetime checks raise ``unittest.SkipTest`` (pytest reports it as a skip).
 
 Each check builds a store through the harness, creates only records of its own (fresh ids and
 owners), so it needs no empty database, and raises ``AssertionError`` naming the guarantee and the
 observed value. Task checks finish their anonymous records; other records, anonymously bound
 sessions included, stay until they expire and count toward a shared backend's limits until then.
 Run the suite under its own namespace (for the Redis stores, a dedicated ``key_prefix``). Expiry
-uses real time with generous slack; no check asserts that a short-lived record is still live.
+checks use real time with generous slack; no check asserts that a short-lived record is still live.
+The session lifetime checks never wait: they age a session through the harness's ``elapse``.
 """
 
 import asyncio
@@ -29,6 +32,7 @@ import base64
 import copy
 import logging
 import time
+import unittest
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
@@ -535,10 +539,37 @@ class SessionStoreHarness:
             stores may share one backend, so checks never rely on the backend being empty.
         expire: Coroutine function ending one session's lifetime the way the backend's own expiry
             would, so the session is absent afterwards. Called with the store and the session id.
+        elapse: Optional coroutine function letting ``seconds`` of one session's inactivity pass the
+            way the backend's clock would. Called with the store, the session id and the seconds.
+            Without it the lifetime checks raise ``unittest.SkipTest``.
     """
 
     make_store: Callable[[], Awaitable[SessionStore]]
     expire: Callable[[SessionStore, str], Awaitable[None]]
+    elapse: Callable[[SessionStore, str, float], Awaitable[None]] | None = None
+
+
+async def _lifetime_fixture(
+    harness: SessionStoreHarness,
+) -> tuple[SessionStore, Session, Callable[[], Awaitable[None]]]:
+    """Return a store, a new session and a coroutine function that elapses 60% of the store's ttl.
+
+    Raises:
+        unittest.SkipTest: If the harness has no ``elapse`` hook or the store's ttl_seconds is None.
+    """
+    elapse = harness.elapse
+    if elapse is None:
+        raise unittest.SkipTest("lifetime check needs SessionStoreHarness.elapse")
+    store = await harness.make_store()
+    ttl = store.ttl_seconds
+    if ttl is None:
+        raise unittest.SkipTest("lifetime check needs a store that declares ttl_seconds")
+    session = await _new_session(store)
+
+    async def elapse_most_of_ttl() -> None:
+        await elapse(store, session.session_id, ttl * 0.6)
+
+    return store, session, elapse_most_of_ttl
 
 
 def _is_uuid4(value: str) -> bool:
@@ -957,6 +988,47 @@ async def check_concurrent_subscription_changes_are_kept(harness: SessionStoreHa
     )
 
 
+async def check_peek_does_not_extend_lifetime(harness: SessionStoreHarness) -> None:
+    """Peek does not extend a session's lifetime.
+
+    Args:
+        harness: Supplies the store under test and ``elapse``.
+
+    Raises:
+        AssertionError: If peek loses a live session or the session outlives two idle periods of
+            60% of ttl_seconds that were read only by peek.
+        unittest.SkipTest: If the harness has no ``elapse`` or ttl_seconds is None.
+    """
+    store, session, elapse_most_of_ttl = await _lifetime_fixture(harness)
+    await elapse_most_of_ttl()
+    first = await store.peek(session.session_id)
+    _require(first is not None, "peek returns a session idle for 60% of its lifetime", first)
+    await elapse_most_of_ttl()
+    for name, reader in (("peek", store.peek), ("get", store.get)):
+        seen = await reader(session.session_id)
+        _require(seen is None, f"{name} finds no session that only peek read before it expired", seen)
+
+
+async def check_get_extends_lifetime(harness: SessionStoreHarness) -> None:
+    """Get extends a session's lifetime.
+
+    Args:
+        harness: Supplies the store under test and ``elapse``.
+
+    Raises:
+        AssertionError: If get loses a live session or the session expires after a get followed by
+            60% of ttl_seconds.
+        unittest.SkipTest: If the harness has no ``elapse`` or ttl_seconds is None.
+    """
+    store, session, elapse_most_of_ttl = await _lifetime_fixture(harness)
+    await elapse_most_of_ttl()
+    first = await store.get(session.session_id)
+    _require(first is not None, "get returns a session idle for 60% of its lifetime", first)
+    await elapse_most_of_ttl()
+    seen = await store.peek(session.session_id)
+    _require(seen is not None, "a session read by get is still live 60% of its lifetime later", seen)
+
+
 async def check_declared_limits_are_none_or_positive(harness: SessionStoreHarness) -> None:
     """The ttl_seconds and max_sessions attributes are each None or a positive int, never a bool.
 
@@ -988,6 +1060,8 @@ SESSION_STORE_CHECKS: tuple[Callable[[SessionStoreHarness], Awaitable[None]], ..
     check_add_subscription_outcomes_and_concurrency,
     check_concurrent_subscription_changes_are_kept,
     check_wait_for_messages_returns_queued_and_times_out,
+    check_peek_does_not_extend_lifetime,
+    check_get_extends_lifetime,
     check_declared_limits_are_none_or_positive,
 )
 

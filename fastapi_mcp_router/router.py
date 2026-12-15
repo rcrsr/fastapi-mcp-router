@@ -450,7 +450,14 @@ class MCPRouter(APIRouter):
         in the task store and their runners cancelled before this returns, so
         each handler receives ``CancelledError`` on its next event-loop turn;
         the resulting ``notifications/tasks`` updates are best-effort because
-        the streams are ending.
+        the streams are ending. In-flight SSE ``tools/call`` handlers are cancelled
+        and awaited, and their streams end with no response frame. shutdown()
+        does not wait for a client that has stopped reading; its stream ends once
+        the client reads the frames already queued. JSON-mode calls
+        are left to the ASGI server's connection drain. A
+        ``2026-07-28`` call is cancelled only once its first notification has committed
+        the response to SSE; one that has sent no notification yet runs to completion and
+        returns JSON, and a call that first commits after ``shutdown()`` returns is not cancelled.
 
         Typical usage inside a FastAPI lifespan handler::
 
@@ -460,6 +467,7 @@ class MCPRouter(APIRouter):
                 await mcp.shutdown()
         """
         self._shutdown_event.set()
+        await self._runtime.cancel_tool_calls()
         supervisor = self._runtime.task_supervisor
         if supervisor is not None:
             await supervisor.cancel_all()

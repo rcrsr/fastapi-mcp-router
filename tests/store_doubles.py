@@ -253,3 +253,18 @@ async def expire_redis_session(store: SessionStore, session_id: str) -> None:
     assert isinstance(store, RedisSessionStore)
     await store._redis.pexpire(store._session_key(session_id), 1)  # ty: ignore[missing-attribute]
     await asyncio.sleep(0.05)
+
+
+async def elapse_redis_session(store: SessionStore, session_id: str, seconds: float) -> None:
+    """Age a RedisSessionStore session by lowering its key's remaining life by ``seconds``.
+
+    Ends the session as expire_redis_session does when nothing is left.
+    """
+    assert isinstance(store, RedisSessionStore)
+    key = store._session_key(session_id)
+    remaining_ms = await store._redis.pttl(key)  # ty: ignore[missing-attribute]
+    left_ms = remaining_ms - int(seconds * 1000)
+    if left_ms <= 0:
+        await expire_redis_session(store, session_id)
+        return
+    await store._redis.pexpire(key, left_ms)  # ty: ignore[missing-attribute]

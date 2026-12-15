@@ -565,7 +565,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             excluded_tools,
         )
         run = asyncio.ensure_future(self._run_streamed_tools_call(call, stream))
-        self._hold_task(run)
+        self._hold_tool_call(run)
         self._clear_cancellation_when_done(run, active_session_id, request_id)
 
         def _close() -> None:
@@ -576,7 +576,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         return _CleanupStreamingResponse(stream.frames(), _close, self._sse_headers(session_id_to_return))
 
     async def _run_streamed_tools_call(self, call: _MethodCall, stream: _RequestStream) -> None:
-        """Run the call, put its final response on the stream, and close the stream.
+        """Run the call, put its final response on the stream, and end the stream on every exit.
 
         Args:
             call: The tools/call routed call.
@@ -586,21 +586,25 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         if self.session_store is not None and call.active_session_id is not None:
             keepalive = asyncio.ensure_future(_keep_session_alive(self.session_store, call.active_session_id))
         try:
-            final = await self._streamed_final_message(call, stream)
+            try:
+                final = await self._streamed_final_message(call, stream)
+            finally:
+                if keepalive is not None:
+                    keepalive.cancel()
+                    await asyncio.gather(keepalive, return_exceptions=True)
+            if final is not None and not await stream.send(final):
+                logger.warning(
+                    "Client disconnected; response for request %.80r dropped before delivery", call.request_id
+                )
         finally:
-            if keepalive is not None:
-                keepalive.cancel()
-                await asyncio.gather(keepalive, return_exceptions=True)
-        if final is not None and not await stream.send(final):
-            logger.warning("Client disconnected; response for request %.80r dropped before delivery", call.request_id)
-        await stream.send(None)
+            stream.end_nowait()
 
     async def _streamed_final_message(self, call: _MethodCall, stream: _RequestStream) -> dict | None:
         """Dispatch the call and build the final JSON-RPC message.
 
         Args:
             call: The tools/call routed call.
-            stream: The request stream; closed here when a server-side cancellation propagates.
+            stream: The request stream the call writes to; the runner ends it.
 
         Returns:
             The result or error message, or None when the call was cancelled by the client.
@@ -625,10 +629,9 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             logger.warning("MCP protocol error: %.80r (code: %s)", e.message, e.code)
             return _error_frame(request_id, e.code, e.message, e.data)
         except asyncio.CancelledError:
-            logger.info("tools/call %.80r cancelled; closing stream without a response", request_id)
+            logger.info("tools/call %.80r cancelled; ending stream without a response", request_id)
             current = asyncio.current_task()
             if current is not None and current.cancelling() > 0:
-                await stream.send(None)
                 raise
             return None
         except Exception as e:

@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import re
+import unittest
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -20,6 +21,7 @@ from fastapi_mcp_router import (
     Session,
     SessionStore,
     SessionStoreHarness,
+    SubscriptionResult,
     TaskRecord,
     TaskStore,
     TaskStoreHarness,
@@ -30,11 +32,14 @@ from fastapi_mcp_router.testing import (
     check_cap_counts_only_non_terminal_per_owner,
     check_create_round_trips_every_field,
     check_declared_limits_are_none_or_positive,
+    check_get_extends_lifetime,
+    check_peek_does_not_extend_lifetime,
 )
 from tests.store_doubles import (
     EarlyWaitSessionStore,
     JsonRoundTripTaskStore,
     YieldingRedis,
+    elapse_redis_session,
     expire_redis_session,
 )
 
@@ -404,6 +409,11 @@ async def _expire_in_memory(store: SessionStore, session_id: str) -> None:
     store._sessions[session_id].last_activity = datetime.now(UTC) - timedelta(seconds=store._ttl() + 1)
 
 
+async def _elapse_in_memory(store: SessionStore, session_id: str, seconds: float) -> None:
+    assert isinstance(store, InMemorySessionStore)
+    store._sessions[session_id].last_activity -= timedelta(seconds=seconds)
+
+
 def _redis_session_store() -> SessionStore:
     return RedisSessionStore(redis_client=YieldingRedis(), key_prefix=f"contract-{uuid.uuid4().hex}:")
 
@@ -494,11 +504,41 @@ class _CopyingSessionStore(InMemorySessionStore):
 
 
 class _LostAddSessionStore(_CopyingSessionStore):
-    add_subscription = SessionStore.add_subscription
+    """Adds a subscription with a non-atomic get-then-update."""
+
+    async def add_subscription(self, session_id: str, uri: str, max_subscriptions: int = 100) -> SubscriptionResult:
+        session = await self.get(session_id)
+        if session is None:
+            return SubscriptionResult.SESSION_NOT_FOUND
+        if uri in session.subscriptions:
+            return SubscriptionResult.ALREADY_SUBSCRIBED
+        if len(session.subscriptions) >= max_subscriptions:
+            return SubscriptionResult.LIMIT_REACHED
+        session.subscriptions.add(uri)
+        await self.update(session)
+        return SubscriptionResult.ADDED
 
 
 class _LostRemoveSessionStore(_CopyingSessionStore):
-    remove_subscription = SessionStore.remove_subscription
+    """Removes a subscription with a non-atomic get-then-update."""
+
+    async def remove_subscription(self, session_id: str, uri: str) -> bool:
+        session = await self.get(session_id)
+        if session is None:
+            return False
+        session.subscriptions.discard(uri)
+        await self.update(session)
+        return True
+
+
+class _PeekRefreshesSessionStore(InMemorySessionStore):
+    async def peek(self, session_id: str) -> Session | None:
+        return await self.get(session_id)
+
+
+class _GetKeepsLifetimeSessionStore(InMemorySessionStore):
+    async def get(self, session_id: str) -> Session | None:
+        return await self.peek(session_id)
 
 
 # Each mutant fails the check it is keyed by; some also break other guarantees. Nothing asserts that a
@@ -517,6 +557,8 @@ _SESSION_MUTANTS: dict[str, Callable[[], SessionStore]] = {
     "check_concurrent_subscription_changes_are_kept": _LostRemoveSessionStore,
     "check_wait_for_messages_returns_queued_and_times_out": EarlyWaitSessionStore,
     "check_declared_limits_are_none_or_positive": _ZeroTtlSessionStore,
+    "check_peek_does_not_extend_lifetime": _PeekRefreshesSessionStore,
+    "check_get_extends_lifetime": _GetKeepsLifetimeSessionStore,
 }
 
 
@@ -539,8 +581,12 @@ def session_harness_fixture(request: pytest.FixtureRequest) -> SessionStoreHarne
     async def make_store() -> SessionStore:
         return factory()
 
-    expire = _expire_in_memory if request.param == "memory" else expire_redis_session
-    return SessionStoreHarness(make_store=make_store, expire=expire)
+    memory = request.param == "memory"
+    return SessionStoreHarness(
+        make_store=make_store,
+        expire=_expire_in_memory if memory else expire_redis_session,
+        elapse=_elapse_in_memory if memory else elapse_redis_session,
+    )
 
 
 @pytest.mark.unit
@@ -564,6 +610,19 @@ async def test_run_session_store_check_fails_on_store_breaking_its_guarantee(
         return mutant()
 
     with pytest.raises(AssertionError, match=r"\w"):
+        await check(SessionStoreHarness(make_store=make_store, expire=_expire_in_memory, elapse=_elapse_in_memory))
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("check", [check_peek_does_not_extend_lifetime, check_get_extends_lifetime])
+async def test_lifetime_checks_skip_without_elapse(
+    check: Callable[[SessionStoreHarness], Awaitable[None]],
+) -> None:
+    async def make_store() -> SessionStore:
+        return InMemorySessionStore()
+
+    with pytest.raises(unittest.SkipTest, match="elapse"):
         await check(SessionStoreHarness(make_store=make_store, expire=_expire_in_memory))
 
 

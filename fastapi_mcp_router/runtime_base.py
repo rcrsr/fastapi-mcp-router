@@ -42,6 +42,7 @@ from fastapi_mcp_router.streams import _RequestStream
 from fastapi_mcp_router.tasks import (
     TASKS_EXTENSION,
     TaskConfig,
+    _call_on_owner_loop,
     _TaskSupervisor,
 )
 from fastapi_mcp_router.telemetry import CounterLike, TracerLike, log_tag
@@ -285,6 +286,7 @@ class _RuntimeBase:
     max_listen_streams_per_caller: int | None
     open_listen_streams: dict[str | None, int]
     _running_calls: set[asyncio.Task[object]]
+    _tool_calls: set[asyncio.Task[object]]
     task_feeds: dict[str, list[list[dict]]]
     _task_supervisor: _TaskSupervisor | None
     _tracer: TracerLike | None
@@ -423,6 +425,8 @@ class _RuntimeBase:
         self.open_listen_streams = {}
         # Strong references keep streaming tools/call tasks alive until they finish.
         self._running_calls = set()
+        # In-flight streamed tools/call tasks; shutdown cancels and awaits these.
+        self._tool_calls = set()
 
     def _bearer_challenge(
         self, *, error: str | None = None, scope: str | None = None, error_description: str | None = None
@@ -635,6 +639,42 @@ class _RuntimeBase:
         """
         self._running_calls.add(task)
         task.add_done_callback(self._running_calls.discard)
+
+    def _track_tool_call(self, task: asyncio.Task[object]) -> None:
+        """Track a tools/call task so shutdown can cancel it; does not hold a reference.
+
+        Args:
+            task: The asyncio task running the tools/call handler.
+        """
+        self._tool_calls.add(task)
+        task.add_done_callback(self._tool_calls.discard)
+
+    def _hold_tool_call(self, task: asyncio.Task[object]) -> None:
+        """Hold and track a task for committed-from-start (legacy SSE) calls.
+
+        Args:
+            task: The asyncio task running the tools/call handler.
+        """
+        self._track_tool_call(task)
+        self._hold_task(task)
+
+    async def cancel_tool_calls(self) -> None:
+        """Cancel in-flight tools/call tasks whose response committed to SSE and await those on the running loop.
+
+        Tasks owned by another event loop are cancelled there and not awaited, since
+        awaiting across loops can deadlock. Cleanup tasks held through ``_hold_task``
+        are left running. Safe to call repeatedly.
+        """
+        running = asyncio.get_running_loop()
+        local: list[asyncio.Task[object]] = []
+        # Done-callbacks on other loops mutate this set from their threads; set.copy() is atomic.
+        for task in [t for t in self._tool_calls.copy() if not t.done()]:
+            _call_on_owner_loop(task.get_loop(), task.cancel)
+            if task.get_loop() is running:
+                local.append(task)
+        for result in await asyncio.gather(*local, return_exceptions=True):
+            if isinstance(result, Exception):
+                logger.error("tools/call handler failed during shutdown", exc_info=result)
 
     def _format_response(
         self,

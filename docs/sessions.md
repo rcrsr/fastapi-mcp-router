@@ -69,7 +69,7 @@ Both built-in stores share the same expiry and limits. The defaults suit most se
 
 `max_sessions_per_caller` is a fairness control, not an abuse boundary. Without an `AuthConfig`, any non-empty `X-API-Key` or Bearer value is a new caller identity.
 
-**Subscribe races.** A `resources/subscribe` or `resources/unsubscribe` racing a `DELETE` or expiry returns `-32602` "Session not found" and never re-binds the session. Only a custom store using the default `SessionStore` subscription methods re-binds it through `update()`, and at the limit that request gets `-32000`.
+**Subscribe races.** A `resources/subscribe` or `resources/unsubscribe` racing a `DELETE` or expiry returns `-32602` "Session not found" and never re-binds the session. Only a custom store whose `add_subscription()` or `remove_subscription()` call `update()` re-binds it, and at the limit that request gets `-32000`.
 
 ### InMemorySessionStore
 
@@ -112,14 +112,14 @@ You need this section only to operate or debug the Redis data.
 
 ### Custom SessionStore
 
-Implement the `SessionStore` ABC with its 9 abstract async methods: `create`, `get`, `peek`, `update`, `delete`, `enqueue_message`, `dequeue_messages`, `list_sessions`, `find_subscribers`. A store whose `get()` or `update()` can suspend between the read and the write must override both with an atomic step; the defaults keep the guarantee only when `get()` and `update()` never suspend between the read and the write. See [SessionStore](reference.md#optional-methods). The `SessionStore` docstring lists the guarantees, and `SESSION_STORE_CHECKS` runs one check for each; see [Testing a custom store](testing.md#testing-a-custom-store).
+Implement the `SessionStore` ABC with its 11 abstract async methods: `create`, `get`, `peek`, `update`, `delete`, `enqueue_message`, `dequeue_messages`, `list_sessions`, `find_subscribers`, `add_subscription`, `remove_subscription`. See [SessionStore](reference.md#subscription-methods). The `SessionStore` docstring lists the guarantees, and `SESSION_STORE_CHECKS` runs one check for each; see [Testing a custom store](testing.md#testing-a-custom-store).
 
 - **`ttl_seconds` and `max_sessions`:** Optional class or instance attributes, both `None` by default (unknown or unlimited). Set them when the store knows its inactivity TTL or session cap: the router reads them directly. Each must be `None` or a positive `int`, never a `bool`; `check_declared_limits_are_none_or_positive` checks this.
-- **`peek()`:** Must return the session like `get()` (`None` when absent or expired) without refreshing its activity or TTL. The router uses it before the owner check, so a non-owner cannot keep another caller's session alive.
+- **`peek()`:** Must return the session like `get()` (`None` when absent or expired) without refreshing its activity or extending its lifetime. The router uses it before the owner check, so a non-owner cannot keep another caller's session alive.
 - **`update()`:** Must persist `Session.owner`. A store that drops it fails `initialize` with `-32603`.
 - **Size check:** `initialize` rejects `clientInfo` plus `capabilities` over 16,384 bytes of compact JSON with `-32602` before the store is called.
 - **`wait_for_messages()`:** Optional. The router calls it to wait for the next queued message on a stream. The default returns queued messages at once, then polls `dequeue_messages()` once a second until the timeout. Override it only if the backend can wake a waiter sooner. It must not return an empty list before the timeout, and a message enqueued during the wait must not be lost unless the call is cancelled after it has taken messages off the queue. The router cancels a pending wait only when the stream ends. If the store raises, an SSE stream logs the error and retries on the next tick, and five consecutive failures end the stream with an `event: error` frame; a `subscriptions/listen` stream ends with an error frame carrying an `MCPError`'s code and message, or `-32603` "Internal error" for any other exception.
-- **Subscriptions:** `add_subscription()` and `remove_subscription()` are optional. Their defaults use `get()` and `update()`, so a store whose `get()` or `update()` can suspend between the read and the write must override both with an atomic step; the defaults keep the guarantee only when `get()` and `update()` never suspend between the read and the write (an atomic step is a compare-and-set, Lua script, or transaction). Otherwise concurrent `resources/subscribe` calls can lose a uri and overshoot the 100-subscription limit. The contract suite checks that concurrent changes are kept.
+- **Subscriptions:** `add_subscription()` and `remove_subscription()` are abstract and must each be one atomic step (a compare-and-set, Lua script, or transaction), or concurrent `resources/subscribe` calls can lose a uri and overshoot the 100-subscription limit. The contract suite checks that concurrent changes are kept.
 
 **Task records** are not session data. The tasks extension keeps them in a separate `TaskStore`; see [Task stores](tasks.md#task-stores).
 
@@ -215,7 +215,7 @@ mcp = MCPRouter(
 )
 ```
 
-The SSE stream merges application events with protocol messages (progress, sampling, logs). The `Last-Event-ID` header enables stream resumption after disconnection.
+The SSE stream merges application events with protocol messages (progress, sampling, logs). Application events carry an `id:` line; queued protocol messages carry none and are not replayed. The `Last-Event-ID` header enables stream resumption after disconnection. An `event_subscriber` that raises ends a store-backed or callback stream with an `event: error` frame (JSON-RPC `-32603`, "Internal stream error") after logging the error.
 
 ## Per-Request Streams and Delivery Notes
 

@@ -37,7 +37,7 @@ from fastapi_mcp_router import (
 )
 from fastapi_mcp_router import tasks as tasks_module
 from fastapi_mcp_router.session_store import _QUEUE_MAX
-from tests.store_doubles import RecordingRedis, expire_redis_session
+from tests.store_doubles import RecordingRedis, elapse_redis_session, expire_redis_session
 
 pytestmark = pytest.mark.redis_live
 
@@ -170,6 +170,28 @@ async def test_session_get_refreshes_ttl_without_recreating_deleted_key(
     await client.delete(f"mcp:session:{session.session_id}")
     assert await session_store.get(session.session_id) is None
     assert await client.exists(f"mcp:session:{session.session_id}") == 0
+
+
+@pytest.mark.asyncio
+async def test_session_get_refreshes_queue_expiry(client: aioredis.Redis, session_store: RedisSessionStore) -> None:
+    session = await session_store.create("2025-11-25", {}, {})
+    await session_store.enqueue_message(session.session_id, {"method": "ping"})
+    await client.expire(f"mcp:queue:{session.session_id}", 5)
+
+    await session_store.get(session.session_id)
+
+    assert await client.ttl(f"mcp:queue:{session.session_id}") > 5
+
+
+@pytest.mark.asyncio
+async def test_session_get_without_queue_creates_no_queue_key(
+    client: aioredis.Redis, session_store: RedisSessionStore
+) -> None:
+    session = await session_store.create("2025-11-25", {}, {})
+
+    assert await session_store.get(session.session_id) is not None
+
+    assert await client.exists(f"mcp:queue:{session.session_id}") == 0
 
 
 @pytest.mark.asyncio
@@ -394,7 +416,7 @@ async def test_session_store_contract_holds_on_real_redis(
     async def make_store() -> SessionStore:
         return RedisSessionStore(redis_client=client, key_prefix=f"live-{uuid.uuid4().hex}:")
 
-    await check(SessionStoreHarness(make_store=make_store, expire=expire_redis_session))
+    await check(SessionStoreHarness(make_store=make_store, expire=expire_redis_session, elapse=elapse_redis_session))
 
 
 @pytest.mark.asyncio

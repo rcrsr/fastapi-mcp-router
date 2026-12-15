@@ -19,6 +19,7 @@ from fastapi_mcp_router import (
     MCPRouter,
     SessionCallbacks,
     SessionConfig,
+    SubscriptionResult,
 )
 from fastapi_mcp_router.session_store import (
     Session,
@@ -1677,6 +1678,12 @@ class _MinimalSessionStore(SessionStore):
 
     async def find_subscribers(self, uri: str) -> list[str]:
         return []
+
+    async def add_subscription(self, session_id: str, uri: str, max_subscriptions: int = 100) -> SubscriptionResult:
+        return SubscriptionResult.SESSION_NOT_FOUND
+
+    async def remove_subscription(self, session_id: str, uri: str) -> bool:
+        return False
 
 
 @pytest.mark.unit

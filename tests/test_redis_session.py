@@ -262,6 +262,53 @@ async def test_get_never_rewrites_session():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_get_refreshes_queue_expiry_in_touch_pipeline():
+    """get() queues the message queue's EXPIRE in the same single pipeline as the session EXPIRE."""
+    store, redis_mock = _make_store(max_sessions_per_caller=None)
+    session = _make_session()
+    redis_mock.get = AsyncMock(return_value=_serialize_session(store, session).encode())
+
+    await store.get(session.session_id)
+
+    pipe = _pipe(redis_mock)
+    assert pipe.expire.call_args_list[1].args == (f"mcp:queue:{session.session_id}", 7200)
+    assert pipe.execute.await_count == 1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_restores_shortened_queue_expiry_in_redis_semantics():
+    """get() lifts a queue that is about to expire back to the full lifetime."""
+    redis_client = fakeredis.FakeAsyncRedis(decode_responses=True)
+    with patch("fastapi_mcp_router.redis_session_store._aioredis_runtime", new=object()):
+        store = RedisSessionStore(redis_client=redis_client, ttl_seconds=7200)
+    session = await store.create("2025-11-25", {}, {})
+    await store.enqueue_message(session.session_id, {"method": "ping"})
+    queue_key = f"mcp:queue:{session.session_id}"
+    await redis_client.expire(queue_key, 5)
+
+    assert await store.get(session.session_id) is not None
+
+    assert await redis_client.ttl(queue_key) > 7000
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_without_queue_creates_no_queue_key():
+    """get() on a session that never queued a message returns it and leaves no queue key behind."""
+    redis_client = fakeredis.FakeAsyncRedis(decode_responses=True)
+    with patch("fastapi_mcp_router.redis_session_store._aioredis_runtime", new=object()):
+        store = RedisSessionStore(redis_client=redis_client, ttl_seconds=7200)
+    session = await store.create("2025-11-25", {}, {})
+
+    loaded = await store.get(session.session_id)
+
+    assert loaded is not None
+    assert await redis_client.exists(f"mcp:queue:{session.session_id}") == 0
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_get_after_concurrent_delete_returns_none_without_resurrecting():
     """When EXPIRE reports the key gone, get() removes index and owner entries and returns None."""
     store, redis_mock = _make_store()

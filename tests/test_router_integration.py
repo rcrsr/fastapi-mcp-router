@@ -661,7 +661,7 @@ def test_negotiate_protocol_version_below_all_supported_raises_mcp_error():
     assert exc_info.value.code == -32602
     assert "2024-01-01" in exc_info.value.message
     assert exc_info.value.data == {
-        "supported": ["2025-11-25", "2025-06-18", "2025-03-26"],
+        "supported": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"],
         "requested": "2024-01-01",
     }
 
@@ -675,7 +675,7 @@ def test_negotiate_protocol_version_malformed_shape_raises_mcp_error(requested: 
 
     assert exc_info.value.code == -32602
     assert exc_info.value.data == {
-        "supported": ["2025-11-25", "2025-06-18", "2025-03-26"],
+        "supported": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"],
         "requested": requested,
     }
 
@@ -731,6 +731,7 @@ def test_protocol_version_below_all_supported_returns_json_rpc_error(client: Tes
     assert "1.0.0" in data["error"]["message"]
     assert data["error"]["data"]["requested"] == "1.0.0"
     assert data["error"]["data"]["supported"] == [
+        "2026-07-28",
         "2025-11-25",
         "2025-06-18",
         "2025-03-26",
@@ -859,7 +860,10 @@ def test_non_object_params_stateless_returns_meta_required(client: TestClient, p
     assert response.status_code == 400
     data = response.json()
     assert data["error"]["code"] == -32602
-    assert data["error"]["message"] == "Invalid params: _meta is required"
+    assert data["error"]["message"] == (
+        "Invalid params: _meta is required on protocol version 2026-07-28 and must carry "
+        "io.modelcontextprotocol/protocolVersion and io.modelcontextprotocol/clientCapabilities"
+    )
 
 
 @pytest.mark.integration
