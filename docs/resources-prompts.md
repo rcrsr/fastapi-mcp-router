@@ -72,6 +72,8 @@ Templates are matched before providers and a placeholder never matches `/`, so a
 Implement the `ResourceProvider` ABC:
 
 ```python
+import json
+
 from fastapi_mcp_router import Resource, ResourceContents, ResourceProvider
 
 
@@ -126,6 +128,9 @@ A `ToolError` from a dependency, a resource or prompt handler, a resource provid
 Argument completion suggestions help clients auto-complete prompt or resource arguments. Provide a `completion_handler` callback. Its presence advertises the `completions` capability:
 
 ```python
+from fastapi_mcp_router import MCPRouter
+
+
 async def complete(ref: dict, argument: dict) -> dict:
     if argument["name"] == "language":
         prefix = argument["value"]

@@ -223,6 +223,9 @@ Errors from dependencies and teardown, by handler kind:
 For a database session, use a `yield` dependency:
 
 ```python
+from fastapi import Depends
+
+
 async def get_db():
     async with session_factory() as db:
         yield db
@@ -305,6 +308,7 @@ async def send(
 To declare the parameters as a model, pass a `BaseModel` subclass as `input_schema`. The advertised `inputSchema` is `Model.model_json_schema()`, plus `additionalProperties: false` when unknown arguments are rejected, and arguments are validated against the model:
 
 ```python
+from fastapi import Depends
 from pydantic import BaseModel, Field
 
 

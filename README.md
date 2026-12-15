@@ -14,9 +14,9 @@ Add MCP to the FastAPI app you already run. The MCP endpoint is an `APIRouter`: 
 - **It is an `APIRouter`, not a second app.** One `include_router()` call. No mounted sub-app, no lifespan wiring, no separate server process. Your middleware and route dependencies apply to MCP requests.
 - **FastAPI dependency injection works in tools.** Reuse the `Depends()` functions that already give your routes a database session or the current user. See [Dependencies](docs/tools.md#dependencies).
 - **Nothing new to install.** The only requirements are FastAPI and Pydantic, which your app already has. Redis and OpenTelemetry are opt-in extras.
-- **Current spec, verified.** Serves `2026-07-28` (stateless) down to `2025-03-26` from one endpoint. Passes every server scenario of the [official MCP conformance suite](https://github.com/modelcontextprotocol/conformance) for `2025-06-18`, `2025-11-25`, and `2026-07-28` with zero expected failures. Each run's job summary on the [Conformance workflow](https://github.com/rcrsr/fastapi-mcp-router/actions/workflows/conformance.yml) shows the per-version scenario and check counts. Reproduce it with `bash conformance/run.sh`.
+- **Current spec, verified.** Serves `2026-07-28` down to `2025-03-26`, and passes the [official MCP conformance suite](https://github.com/modelcontextprotocol/conformance) for `2025-06-18` and later with zero expected failures.
 - **Runs on AWS Lambda.** Stateless, so no sticky routing. Wrap the app with Mangum and pass an `AuthConfig` ([AWS Lambda](docs/operations.md#aws-lambda)).
-- **Safe defaults.** `Origin` validation is on by default, sessions and tasks are bound to the caller that created them, only loopback clients connect without an `AuthConfig`, POST bodies are capped at 4 MiB and sessions at 10,000, and unhandled exception text is logged instead of returned to clients.
+- **Safe defaults.** [Origin validation, caller-bound sessions and tasks, loopback-only access without `AuthConfig`, body and session caps, and no exception text to clients](docs/design-decisions.md#security-defaults).
 - **No lock-in.** Tools are regular async functions. Call them from tests, scripts, or other endpoints without MCP.
 
 ## Install
@@ -58,7 +58,7 @@ That's it. Your FastAPI app now speaks MCP over Streamable HTTP.
 
 ## What You Get
 
-- **Protocol versions** `2026-07-28`, `2025-11-25`, `2025-06-18`, and `2025-03-26`. Legacy `initialize` clamps down, and a legacy header must match a version exactly; see [Request modes](docs/router.md#request-modes). Lowest version `2025-03-26`; `2024-11-05` is not served ([details](docs/protocol.md#protocol-version-negotiation)).
+- **Protocol versions** `2026-07-28`, `2025-11-25`, `2025-06-18`, and `2025-03-26`; `2024-11-05` is not served. Legacy `initialize` clamps down and a legacy header must match exactly. See [Version negotiation](docs/protocol.md#protocol-version-negotiation).
 - **Stateless `2026-07-28` core** with no `initialize` or session, plus `server/discover`. See [Request modes](docs/router.md#request-modes).
 - **Multi round-trip input**: `ctx.elicit()`, `ctx.sample()`, and `ctx.list_roots()` work statelessly. See [Asking the client for input](docs/tool-context.md#asking-the-client-for-input-2026-07-28).
 - **`subscriptions/listen`** streams list-changed and resource-updated notifications. See [Listening](docs/sessions.md#listening-for-notifications-2026-07-28).
@@ -105,6 +105,8 @@ For a team adding MCP to an existing FastAPI app. Facts are from each project's 
 - [Router Setup and Request Modes](docs/router.md) — the three request modes
 - [Designing Tools](docs/tool-design.md) — why tools are not endpoints, with a worked example
 - [Testing Your Tools](docs/testing.md) — call a tool from a test with `tool_call_request()`
+- [Authentication and Access Control](docs/auth.md) — validate credentials, hide tools per request, and rate limit
+- [Deployment and Operations](docs/operations.md) — deploy to Lambda or several workers, shut down cleanly, and trace with OpenTelemetry
 - [API Reference](docs/reference.md) — every public export
 - [Stability](docs/stability.md) — what 1.0 promises and how deprecation works
 - [Protocol Reference](docs/protocol.md) — methods, validation, status and error codes

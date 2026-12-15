@@ -284,7 +284,8 @@ async def auth_validator(request: Request, api_key: str | None, bearer_token: st
     except OAuthError as e:
         raise HTTPException(e.status_code, headers=e.headers) from e
 ```
-- **Keep sessions across token refresh:** Set `request.state.connection_id` from the claims, for example `f"{claims['sub_type']}:{claims['sub']}"`. Otherwise the caller identity is the token digest (`_caller_identity` in `auth.py`), and a refreshed token loses its sessions and tasks.
+
+- **Keep sessions across token refresh:** Set `request.state.connection_id` from the claims, for example `f"{claims['sub_type']}:{claims['sub']}"`. Otherwise the caller identity is the SHA-256 digest of the token (see [Session Ownership](sessions.md#session-ownership)), and a refreshed token loses its sessions and tasks.
 
 ## Rate Limiting
 
