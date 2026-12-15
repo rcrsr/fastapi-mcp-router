@@ -45,9 +45,53 @@ A handler becomes a task only by calling `await ctx.start_task()`. A handler tha
   - An answer that fails validation for its request is rejected with `-32602`, for example an elicitation action that is not `accept`, `decline`, or `cancel`. Every request stays pending so the client can answer again.
   - Elicitation content is checked against the requested schema with the same rules as [Elicitation](tool-context.md#elicitation), before the answer is stored or reaches the handler.
 - **`tasks/cancel`** cancels the handler. On a finished task both calls succeed and change nothing. Both return `{"resultType": "complete"}`.
-- **Outcomes:** `MCPError` from the handler fails the task with that error. `ToolError`, invalid arguments, a result that is not strict JSON, or a returned `ToolResponse` with `is_error=True` complete the task with `result.isError` true. Any other exception is logged and fails the task with `-32603` "Internal error". The log line names the exception type and a short hash of the task id, and the exception is logged with its traceback. The first terminal write wins: whichever of completion, failure, or cancellation is recorded first is the final state.
+- **Outcomes:** `MCPError` from the handler fails the task with that error. `ToolError`, invalid arguments, a result that is not strict JSON, or a returned `ToolResponse` with `is_error=True` complete the task with `result.isError` true. Any other exception from the handler fails the task with `-32603` "Tool execution failed". The server log names the tool and the exception type, with the traceback. The first terminal write wins: whichever of completion, failure, or cancellation is recorded first is the final state.
 - **`tool_filter`:** The filter runs only at `tools/call`. Tasks stay bound to their creating caller, so `tasks/get`, `tasks/update`, and `tasks/cancel` still work for that caller after the filter starts hiding the tool. See [Tool Filtering](auth.md#tool-filtering).
 - **Headers:** `tasks/get`, `tasks/update`, and `tasks/cancel` need `Mcp-Name` equal to `taskId` (a `=?base64?…?=` value is decoded first), otherwise `-32020` (HTTP 400).
+
+### Polling Example
+
+Headers: `MCP-Protocol-Version: 2026-07-28`, `Mcp-Method: tasks/get`, `Mcp-Name: <taskId>`, plus the caller's auth header (`X-API-Key: demo` in `examples/tasks.py`).
+
+**Request:**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "tasks/get",
+  "params": {
+    "taskId": "16af146c-03b1-4407-a53b-d941e4e8ed2c",
+    "_meta": {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientCapabilities": {
+        "extensions": {"io.modelcontextprotocol/tasks": {}}
+      }
+    }
+  }
+}
+```
+
+**Response (completed):**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "result": {
+    "resultType": "complete",
+    "taskId": "16af146c-03b1-4407-a53b-d941e4e8ed2c",
+    "status": "completed",
+    "createdAt": "2026-12-15T07:06:01.820Z",
+    "lastUpdatedAt": "2026-12-15T07:06:02.821Z",
+    "ttlMs": 3600000,
+    "result": {
+      "content": [{"type": "text", "text": "Report on sales"}],
+      "resultType": "complete"
+    }
+  }
+}
+```
 
 ## Limits
 

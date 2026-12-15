@@ -247,7 +247,7 @@ Enabled only by passing `tasks=TaskConfig()`, and only on stateless versions. `s
 - **Misconfiguration:** `MCPRouter.tool` raises `ValueError` for a non-`"forbidden"` `task_support` without `tasks=TaskConfig()`.
 - **`tools/list`:** emits `execution: {"taskSupport": value}` only on stateless versions, with tasks enabled, for values other than `"forbidden"`. With tasks disabled the output is unchanged.
 - **`ToolContext.start_task()`:** `await ctx.start_task()` turns the call into a task and returns nothing. It is a no-op when unbound (tasks disabled, client did not declare, `"forbidden"` tool) or already called. The `tools/call` response is then `{resultType: "task", taskId, status: "working", createdAt, lastUpdatedAt, ttlMs}`. Code before the call re-runs on multi round-trip retries.
-- **`tasks/get`:** result `{resultType: "complete", taskId, status, createdAt, lastUpdatedAt, ttlMs}` plus `inputRequests` (`input_required`), `result` (`completed`), or `error` (`failed`: `code`, `message`, optional `data`). Timestamps are UTC ISO-8601 with milliseconds and a `Z` suffix.
+- **`tasks/get`** ([example](tasks.md#polling-example)): result `{resultType: "complete", taskId, status, createdAt, lastUpdatedAt, ttlMs}` plus `inputRequests` (`input_required`), `result` (`completed`), or `error` (`failed`: `code`, `message`, optional `data`). Timestamps are UTC ISO-8601 with milliseconds and a `Z` suffix.
 - **`tasks/update`:** `params.inputResponses` (object). Result `{resultType: "complete"}`. Unknown or answered keys are ignored; no-op on a finished task. An answer that fails validation for its request is rejected with `-32602` and the task stays `input_required`.
 - **`tasks/cancel`:** Result `{resultType: "complete"}`; no-op on a finished task.
 - **Lifetime:** `ttlMs` is `3600000` (not configurable). A store treats a task as absent once `now >= expires_at`. An expired running task has its handler cancelled, and no `cancelled` notification is sent.
@@ -266,7 +266,7 @@ Enabled only by passing `tasks=TaskConfig()`, and only on stateless versions. `s
 | `taskId` missing, not a string, or empty; `inputResponses` not an object | 200 | `-32602` |
 | Unknown, expired, or another caller's task | 200 | `-32602` "Unknown task" |
 
-A task failure appears inside `tasks/get` as `error`: `MCPError` from the handler keeps its code, message, and data; an unexpected exception becomes `-32603` "Internal error". `ToolError`, invalid arguments, non-strict-JSON results, and a returned `ToolResponse` with `is_error=True` complete the task with `result.isError` true.
+A task failure appears inside `tasks/get` as `error`: `MCPError` from the handler keeps its code, message, and data; any other exception from the handler becomes `-32603` "Tool execution failed". `ToolError`, invalid arguments, non-strict-JSON results, and a returned `ToolResponse` with `is_error=True` complete the task with `result.isError` true.
 
 ## Error Codes
 

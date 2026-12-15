@@ -2,8 +2,7 @@
 
 Executable contracts for ``TaskStore`` and ``SessionStore`` implementations.
 
-Provisional: ``TaskStoreHarness``, ``TASK_STORE_CHECKS``, ``SessionStoreHarness`` and
-``SESSION_STORE_CHECKS`` may change in a minor release.
+Provisional: ``TaskStoreHarness`` and ``TASK_STORE_CHECKS`` may change in a minor release.
 
 The module imports no test framework and no backend, so any runner can drive it. Run every
 check against a store; with pytest::
@@ -531,8 +530,6 @@ _CONCURRENCY = 6
 @dataclass(frozen=True, kw_only=True)
 class SessionStoreHarness:
     """How a contract check obtains the store under test and ages a session.
-
-    Provisional.
 
     Attributes:
         make_store: Coroutine function returning a ready ``SessionStore``. Called once per check;

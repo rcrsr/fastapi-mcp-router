@@ -1,9 +1,12 @@
 """
 FastAPI MCP Router - Lightweight FastAPI integration for Model Context Protocol.
 
-This package provides decorator-based tool registration and stateless HTTP
-transport, serving MCP protocol versions 2026-07-28 (statelessly), 2025-11-25,
-2025-06-18, and 2025-03-26.
+This package provides decorator-based tool, resource, and prompt registration
+over streamable HTTP. It is stateless by default; legacy stateful sessions are
+available when a session store or session callbacks are configured, with an SSE
+GET stream when ``SessionConfig(legacy_sse=True)``. A provisional tasks
+extension is opt-in. It serves MCP protocol versions 2026-07-28 (stateless),
+2025-11-25, 2025-06-18, and 2025-03-26.
 """
 
 from fastapi_mcp_router._version import __version__ as __version__

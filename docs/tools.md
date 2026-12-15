@@ -33,17 +33,39 @@ The generated input schema:
 {
   "type": "object",
   "properties": {
-    "title": {"type": "string"},
-    "priority": {"type": "integer", "default": 1},
+    "title": {
+      "title": "Title",
+      "type": "string"
+    },
+    "priority": {
+      "default": 1,
+      "title": "Priority",
+      "type": "integer"
+    },
     "tags": {
-      "anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}],
-      "default": null
+      "anyOf": [
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Tags"
     }
   },
-  "required": ["title"],
+  "required": [
+    "title"
+  ],
   "additionalProperties": false
 }
 ```
+
+Pydantic adds a `title` to each property; the generated root has no `title` or `$schema`.
 
 ## Supported Type Hints
 
@@ -65,6 +87,20 @@ from fastapi_mcp_router import ToolAnnotations
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def get_status() -> dict:
+    """Read-only status check."""
+    return {"healthy": True}
+```
+
+## Titles and Icons
+
+`title=` is a display label, separate from `name` and from `ToolAnnotations.title`; it is sent in `tools/list` on every protocol version. `icons=` takes a list of [`Icon`](reference.md#icon) and is sent only on `2025-11-25` and later; a dict raises `ValueError`. Only [`MCPRouter.tool()`](reference.md#tool) takes `title=`; `resource()` and `prompt()` take `icons=` only.
+
+```python
+from fastapi_mcp_router import Icon
+
+
+@mcp.tool(title="Server Status", icons=[Icon(src="https://example.com/status.png")])
 async def get_status() -> dict:
     """Read-only status check."""
     return {"healthy": True}
@@ -107,7 +143,7 @@ The router auto-injects several FastAPI and MCP types when they appear in a tool
 |------|--------|----------|
 | `Request` | FastAPI | Injected from the HTTP request object |
 | `BackgroundTasks` | FastAPI | Injected for post-response task scheduling |
-| `ProgressCallback` | MCP types | Injected for progress reporting (no-op in stateless) |
+| `ProgressCallback` | MCP types | Injected for progress reporting; see [ToolContext by mode](tool-context.md#toolcontext-by-mode) for when it does nothing |
 | `ToolContext` | MCP request | Injected handle for progress, logging, sampling, and elicitation |
 | `Depends(fn)` / `Annotated[T, Depends(fn)]` | FastAPI | Solved by FastAPI's dependency solver at call time (see [Dependencies](#dependencies)) |
 
@@ -203,8 +239,6 @@ async def get_order(order_id: int, db=Depends(get_db)) -> dict:
 
 Tools may return `TextContent`, `ImageContent`, `AudioContent`, `ResourceLinkContent`, or `EmbeddedResource` (inline `text` or `blob` resource contents), or a list mixing them. A dict whose `type` is `text`, `image`, `audio`, `resource_link`, or `resource` (or a list of only such dicts and content models) is also treated as content blocks; any other dict or list is serialized as JSON text. A `resource_link` block reaches a `2025-03-26` client as a text block (`name: uri`).
 
-A returned `ToolResponse` is the result: its blocks are built as above, and the result carries `isError: true` only when `is_error` is set. Use it to return content blocks with an error flag. It does not combine with `output_schema`.
-
 ```python
 from fastapi_mcp_router import EmbeddedResource
 
@@ -212,6 +246,20 @@ from fastapi_mcp_router import EmbeddedResource
 @mcp.tool()
 async def read_note() -> EmbeddedResource:
     return EmbeddedResource(resource={"uri": "note://1", "mimeType": "text/plain", "text": "hello"})
+```
+
+### Returning a ToolResponse
+
+A returned `ToolResponse` is the result: its blocks are built as above, and the result carries `isError: true` only when `is_error` is set. Use it to return content blocks with an error flag. It cannot be combined with `output_schema` (see [Output Schemas](#output-schemas)).
+
+```python
+from fastapi_mcp_router import TextContent, ToolResponse
+
+
+@mcp.tool()
+async def lookup(key: str) -> ToolResponse:
+    """Look up a key."""
+    return ToolResponse(content=[TextContent(text=f"{key} not found")], is_error=True)
 ```
 
 ## Generator Tools
@@ -323,6 +371,10 @@ The property needs a plain `string`, `integer`, `number` or `boolean` type; an o
 
 See the [reference](protocol.md#x-mcp-header-rules) for the full rules.
 
+## List-Change Notifications
+
+Call `notify_tools_list_changed()` when the set of tools changes after clients may have listed them, such as a tool registered at runtime. It does nothing without `SessionConfig(store=...)`. Legacy stateful sessions get the notification on the next queue drain; `2026-07-28` `subscriptions/listen` streams that enabled `toolsListChanged` get it through the store. Resource and prompt variants exist; see [Notification Triggers](reference.md#notification-triggers), [Resources and Prompts](resources-prompts.md), and [Listening for Notifications](sessions.md#listening-for-notifications-2026-07-28).
+
 ## Error Handling
 
 The library defines two exception types for different error scenarios.
@@ -346,7 +398,8 @@ Standard JSON-RPC error codes:
 | -32601 | Method not found |
 | -32602 | Invalid params |
 | -32603 | Internal error |
-| -32000 to -32099 | Server-defined errors |
+| -32000 to -32019 | Server-defined errors |
+| -32020 to -32099 | Reserved for protocol-defined errors |
 
 The codes this library defines are listed under [Error Codes](protocol.md#error-codes).
 
