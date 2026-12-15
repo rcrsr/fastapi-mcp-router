@@ -25,7 +25,9 @@ from fastapi_mcp_router.runtime_sse import _delete_session_quietly, _keep_sessio
 from fastapi_mcp_router.runtime_stateless import _StatelessRuntime
 from fastapi_mcp_router.session_store import SessionStore, _check_client_params_size
 from fastapi_mcp_router.stateless import (
+    _ALL_PROTOCOL_VERSIONS,
     _DATE_SHAPE,
+    _SUPPORTED_PROTOCOL_VERSIONS,
     _is_stateless_request,
     _negotiate_protocol_version,
 )
@@ -54,6 +56,17 @@ def _negotiate_initialize_version(requested: str) -> str:
     if _DATE_SHAPE.fullmatch(requested) and requested >= _LOWEST_LEGACY_VERSION:
         return _negotiate_protocol_version(requested)
     return _LOWEST_LEGACY_VERSION
+
+
+class _UnsupportedVersionHeader(MCPError):
+    """A legacy `MCP-Protocol-Version` header names no supported version; the request gets HTTP 400."""
+
+    def __init__(self, requested: str) -> None:
+        super().__init__(
+            code=INVALID_PARAMS,
+            message=f"Unsupported protocol version: {requested}",
+            data={"supported": list(_ALL_PROTOCOL_VERSIONS), "requested": requested},
+        )
 
 
 @dataclass
@@ -125,7 +138,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             Response on parse/validation failure or for a client response.
         """
         if not raw_body or raw_body.strip() == b"":
-            logger.info("Empty body received - returning server info")
+            logger.info("Empty body received - returning parse error (-32700)")
             return JSONResponse(
                 status_code=200,
                 content={
@@ -141,7 +154,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         try:
             body = json.loads(raw_body)
         except ValueError as e:
-            logger.error("JSON parse error: %s", type(e).__name__, exc_info=True)
+            logger.warning("JSON parse error: %s", type(e).__name__)
             return json_rpc_error(
                 request_id=None,
                 code=PARSE_ERROR,
@@ -256,13 +269,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         sid = request.headers.get("Mcp-Session-Id")
         if not sid:
             logger.warning("Missing Mcp-Session-Id header for %s (method: %.80r)", context, method)
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "error": "missing_session_id",
-                    "error_description": missing_description,
-                },
-            )
+            return self._missing_session_id_response(missing_description)
         sid_tag = log_tag(sid)
         logger.info("Validating session for %s: %s", context, sid_tag)
         data = await lookup(sid)
@@ -271,14 +278,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             data = None
         if data is None:
             logger.warning("Session not found or expired for %s: %s", context, sid_tag)
-            return JSONResponse(
-                status_code=404,
-                content={
-                    "error": "session_expired",
-                    "error_description": f"Session {sid} not found or expired",
-                    "action": "reconnect",
-                },
-            )
+            return self._session_not_found_response(sid)
         logger.info("Session validated for %s: %s", context, sid_tag)
         return sid, getattr(data, "protocol_version", None)
 
@@ -416,14 +416,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         active_session_id, session_protocol_version = result
         if await store.get(active_session_id) is None:
             logger.warning("Session expired before refresh: %s", log_tag(active_session_id))
-            return JSONResponse(
-                status_code=404,
-                content={
-                    "error": "session_expired",
-                    "error_description": f"Session {active_session_id} not found or expired",
-                    "action": "reconnect",
-                },
-            )
+            return self._session_not_found_response(active_session_id)
         return (active_session_id, None, session_protocol_version or protocol_version)
 
     async def _create_store_session(
@@ -675,8 +668,9 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         On `initialize`, a non-empty string `params.protocolVersion` wins over
         the header and never raises (see `_negotiate_initialize_version`).
         Otherwise a missing header defaults to "2025-03-26" for backward
-        compatibility, then the requested version is clamped to the highest
-        supported version at or below it via `_negotiate_protocol_version`.
+        compatibility, and a present header must name a supported legacy
+        version exactly: the transport spec requires 400 for an invalid or
+        unsupported header, so it is never clamped.
 
         Args:
             header_version: Raw header value, or None when header is absent.
@@ -684,11 +678,11 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             params: Parsed JSON-RPC params.
 
         Returns:
-            The negotiated (possibly clamped) protocol version string.
+            The negotiated protocol version string.
 
         Raises:
-            MCPError: -32602 if initialize `protocolVersion` is not a string,
-                or the header version is below all supported versions.
+            MCPError: -32602 if initialize `protocolVersion` is not a string.
+            _UnsupportedVersionHeader: -32602 if the header names no supported legacy version.
         """
         if method == "initialize" and isinstance(params, dict) and "protocolVersion" in params:
             requested = params["protocolVersion"]
@@ -700,15 +694,10 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         logger.debug("MCP-Protocol-Version header: %.80r", protocol_version)
         if not protocol_version:
             logger.info("Missing MCP-Protocol-Version header, assuming 2025-03-26 for backwards compatibility")
-            protocol_version = "2025-03-26"
-        negotiated = _negotiate_protocol_version(protocol_version)
-        if negotiated != protocol_version:
-            logger.info(
-                "Negotiated protocol version %s clamped from requested %.80r",
-                negotiated,
-                protocol_version,
-            )
-        return negotiated
+            return _LOWEST_LEGACY_VERSION
+        if protocol_version not in _SUPPORTED_PROTOCOL_VERSIONS:
+            raise _UnsupportedVersionHeader(protocol_version)
+        return protocol_version
 
     async def handle_mcp_request(
         self,
@@ -743,17 +732,17 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             StreamingResponse (text/event-stream) when the client sends
             ``Accept: text/event-stream``, or an empty 202 Response for a
             client reply, a notification, or a cancelled call. Success
-            responses return HTTP 200 with result field. Protocol errors,
-            including an unclampable protocol version, return HTTP 200 with
-            error field (JSON-RPC convention).
+            responses return HTTP 200 with result field. Protocol errors
+            return HTTP 200 with error field (JSON-RPC convention), except an
+            unsupported MCP-Protocol-Version header, which returns HTTP 400.
 
         Status Codes:
-            - 200: Successful JSON-RPC response or JSON-RPC error (including
-              unsupported protocol version, -32602), as JSON or an SSE stream
+            - 200: Successful JSON-RPC response or JSON-RPC error, as JSON or an SSE stream
             - 202: Accepted, empty body: a client JSON-RPC response or a
               notification (a message with a method and no id), or a
               JSON-mode call cancelled via notifications/cancelled
-            - 400: Invalid request (missing session ID when required)
+            - 400: Invalid request (missing session ID when required), or an
+              MCP-Protocol-Version header naming no supported version (-32602)
             - 401: Authentication required or identity not found
             - 403: Origin header not allowed (see allowed_origins)
             - 404: Session terminated, expired, or unknown (stateful mode)
@@ -798,15 +787,17 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             - API key connections remain stateless (no session requirement)
 
         Protocol Version Validation:
+            - The check runs only for requests (a body with `id` and `method`); a
+              client reply always gets 202 and is correlated, and a notification
+              whose header cannot be negotiated gets 202 and is not dispatched
             - On "initialize" a string `params.protocolVersion` is negotiated
               and wins over the header; a non-string value returns -32602
-            - Otherwise the MCP-Protocol-Version header is negotiated on every request
+            - Otherwise the MCP-Protocol-Version header is checked on every request
             - Missing header defaults to "2025-03-26" for backward compatibility
-            - The requested version is clamped to the highest version in the
-              supported whitelist ("2025-11-25", "2025-06-18", "2025-03-26")
-              that is less than or equal to the requested version
-            - A requested version below all supported versions cannot be
-              clamped and returns JSON-RPC error -32602 naming the version
+            - A present header must name a supported version exactly
+              ("2025-11-25", "2025-06-18", "2025-03-26"); any other value gets
+              HTTP 400 with JSON-RPC error -32602 naming the version, as the
+              transport spec requires for an invalid or unsupported header
             - For `session_store`-backed stateful sessions, methods after
               "initialize" use the protocol version stored on the session at
               initialize time (from `params.protocolVersion`, else the header)
@@ -880,11 +871,6 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         state = _PostState()
         try:
             return await self._process_post(request, background_tasks, state, api_key, bearer_token)
-        except ValueError as e:
-            # ValueError should not occur here since we already parsed the body
-            # This catch is for any other unexpected ValueError
-            logger.error("Unexpected ValueError: %s", type(e).__name__, exc_info=True)
-            return json_rpc_error(request_id=state.request_id, code=INTERNAL_ERROR, message="Internal error")
         except asyncio.CancelledError:
             # A cancelled call gets no JSON-RPC reply; a real server-task cancellation propagates.
             current = asyncio.current_task()
@@ -988,6 +974,10 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
     ) -> Response:
         """Parse an authenticated POST, then route it to the stateless or the session-based flow.
 
+        A legacy-version POST goes to _process_legacy_post, which runs the protocol version check
+        only for a request or notification: a client reply is always accepted, and a notification
+        with an unnegotiable header gets 202 without being dispatched.
+
         Args:
             request: FastAPI Request object.
             background_tasks: FastAPI BackgroundTasks injected into tool handlers.
@@ -1028,11 +1018,61 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                 message="Invalid params: params must be an object",
             )
 
-        # 3b. Protocol version
-        protocol_version = self._validate_protocol_version(request.headers.get("MCP-Protocol-Version"), method, params)
+        # 3b. Protocol version, then the reply or the session call
+        return await self._process_legacy_post(
+            request, background_tasks, body, method, request_id, params, api_key, bearer_token
+        )
 
+    async def _process_legacy_post(
+        self,
+        request: Request,
+        background_tasks: BackgroundTasks,
+        body: dict,
+        method: str | None,
+        request_id: object,
+        params: dict,
+        api_key: str | None,
+        bearer_token: str | None,
+    ) -> Response:
+        """Serve a legacy-version POST: a client reply, or a version-checked request or notification.
+
+        The protocol version check runs only for a request or notification. A client reply is
+        always accepted and correlated. A notification whose header cannot be negotiated gets 202
+        and is not dispatched; a request with an unsupported header gets HTTP 400 with -32602.
+
+        Args:
+            request: FastAPI Request object.
+            background_tasks: FastAPI BackgroundTasks injected into tool handlers.
+            body: Parsed JSON-RPC body.
+            method: JSON-RPC method, or None for a client reply.
+            request_id: JSON-RPC request ID.
+            params: Parsed params from the body.
+            api_key: Value from the X-API-Key header, or None.
+            bearer_token: Bearer token from the Authorization header, or None.
+
+        Returns:
+            The response for the reply, notification, or request.
+
+        Raises:
+            MCPError: -32602 for an initialize whose `params.protocolVersion` is not a string.
+        """
         if method is None:
             return await self._handle_client_reply(request, body, api_key, bearer_token)
+        try:
+            protocol_version = self._validate_protocol_version(
+                request.headers.get("MCP-Protocol-Version"), method, params
+            )
+        except _UnsupportedVersionHeader as e:
+            if "id" not in body:
+                logger.warning("Dropping notification %.80r: unsupported MCP-Protocol-Version header", method)
+                return self._accepted_response()
+            logger.warning("Rejected request: %.80r (code: %s)", e.message, e.code)
+            return json_rpc_error(request_id, e.code, e.message, e.data, status_code=400)
+        except MCPError:
+            if "id" in body:
+                raise
+            logger.warning("Dropping notification %.80r: invalid protocol version", method)
+            return self._accepted_response()
         return await self._handle_session_call(
             request, background_tasks, body, method, request_id, params, protocol_version, api_key, bearer_token
         )

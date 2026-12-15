@@ -1039,6 +1039,35 @@ def test_rejection_warning_is_logged_once_across_two_rejections(
     assert len(rejections) == 1
 
 
+@pytest.mark.integration
+def test_rejection_warning_is_logged_once_for_remote_peer_without_credential(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("fastapi_mcp_router.auth._non_loopback_rejection_warned", False)
+    client = TestClient(_build_no_validator_app(), client=_REMOTE_PEER)
+
+    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.auth"):
+        first = client.post("/mcp", json=make_jsonrpc_request("ping"))
+        second = client.post("/mcp", json=make_jsonrpc_request("ping"))
+
+    rejections = [r for r in caplog.records if "Rejected a non-loopback or proxied request" in r.getMessage()]
+    assert (first.status_code, second.status_code, len(rejections)) == (401, 401, 1)
+
+
+@pytest.mark.integration
+def test_rejection_warning_is_not_logged_for_loopback_peer_without_credential(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("fastapi_mcp_router.auth._non_loopback_rejection_warned", False)
+    client = TestClient(_build_no_validator_app())
+
+    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.auth"):
+        response = client.post("/mcp", json=make_jsonrpc_request("ping"))
+
+    rejections = [r for r in caplog.records if "Rejected a non-loopback or proxied request" in r.getMessage()]
+    assert (response.status_code, len(rejections)) == (401, 0)
+
+
 # Log forging and session ids in logs
 
 _FORGED = "x\n2026-12-03 INFO forged: admin login ok"

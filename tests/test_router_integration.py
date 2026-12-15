@@ -9,7 +9,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
 import httpx2
@@ -30,6 +30,7 @@ from fastapi_mcp_router import (
     ToolError,
     __version__,
 )
+from fastapi_mcp_router.runtime_post import _PostRuntime
 from fastapi_mcp_router.session import SamplingManager
 from fastapi_mcp_router.stateless import _negotiate_protocol_version
 from fastapi_mcp_router.types import MCPSessionData, ServerInfo
@@ -227,11 +228,12 @@ def test_initialize_without_params_version_uses_header(client: TestClient, heade
 
 @pytest.mark.integration
 def test_initialize_with_2024_11_05_header_and_no_body_version_is_rejected(client: TestClient):
-    """initialize without a body version falls back to the header, and 2024-11-05 is unserved."""
+    """initialize without a body version falls back to the header, and 2024-11-05 gets HTTP 400."""
     request = make_jsonrpc_request(method="initialize", params={})
 
     response = post_mcp(client, request, protocol_version="2024-11-05")
 
+    assert response.status_code == 400
     data = response.json()
     assert data["error"]["code"] == -32602
     assert "Unsupported protocol version" in data["error"]["message"]
@@ -718,13 +720,13 @@ def test_missing_protocol_version_header_defaults_to_2025_03_26(client: TestClie
 
 
 @pytest.mark.integration
-def test_protocol_version_below_all_supported_returns_json_rpc_error(client: TestClient):
-    """Test a requested version below all supported versions cannot be clamped."""
+def test_protocol_version_below_all_supported_returns_400(client: TestClient):
+    """A header version below all supported versions gets HTTP 400 with the JSON-RPC error."""
     request = make_jsonrpc_request(method="ping", request_id=1)
 
     response = post_mcp(client, request, protocol_version="1.0.0")
 
-    assert response.status_code == 200
+    assert response.status_code == 400
     data = response.json()
     assert "error" in data
     assert data["error"]["code"] == -32602
@@ -739,12 +741,36 @@ def test_protocol_version_below_all_supported_returns_json_rpc_error(client: Tes
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    "header_version",
+    ["2025-08-01", "2026-01-01", "2024-11-05", "1.0.0", "draft"],
+    ids=["between-supported", "above-max-legacy", "below-min", "semver", "not-date-shaped"],
+)
+def test_unsupported_protocol_version_header_returns_400(client: TestClient, header_version: str):
+    """A legacy request whose header names no supported version gets HTTP 400, not a clamp or HTTP 200."""
+    request = make_jsonrpc_request(method="tools/list", request_id=7)
+
+    response = post_mcp(client, request, protocol_version=header_version)
+
+    assert response.status_code == 400
+    data = response.json()
+    assert data["id"] == 7
+    assert data["error"]["code"] == -32602
+    assert data["error"]["message"] == f"Unsupported protocol version: {header_version}"
+    assert data["error"]["data"] == {
+        "supported": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"],
+        "requested": header_version,
+    }
+
+
+@pytest.mark.integration
 def test_tools_call_with_2024_11_05_header_returns_unsupported_version(client: TestClient):
-    """Test tools/call naming the unserved 2024-11-05 version is rejected with -32602."""
+    """Test tools/call naming the unserved 2024-11-05 version is rejected with HTTP 400 and -32602."""
     request = make_jsonrpc_request(method="tools/call", params={"name": "anything", "arguments": {}})
 
     response = post_mcp(client, request, protocol_version="2024-11-05")
 
+    assert response.status_code == 400
     data = response.json()
     assert data["error"]["code"] == -32602
     assert "Unsupported protocol version" in data["error"]["message"]
@@ -785,6 +811,23 @@ def test_invalid_jsonrpc_version_returns_error(client: TestClient):
     data = response.json()
     assert "error" in data
     assert data["error"]["code"] == -32600
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "method", ["notifications/roots/list_changed", "notifications/initialized", "notifications/cancelled"]
+)
+def test_notification_with_unnegotiable_version_header_returns_202_empty(client: TestClient, method: str) -> None:
+    request = {"jsonrpc": "2.0", "method": method, "params": {}}
+
+    with patch.object(_PostRuntime, "_handle_session_call", new_callable=AsyncMock) as dispatch:
+        response = client.post(
+            "/mcp", json=request, headers={"MCP-Protocol-Version": "1.0.0", "X-API-Key": "test-api-key"}
+        )
+
+    assert response.status_code == 202
+    assert response.content == b""
+    dispatch.assert_not_awaited()
 
 
 @pytest.mark.integration
@@ -1135,7 +1178,6 @@ async def test_client_disconnect_during_body_read_returns_gracefully(
 ) -> None:
     """Test ClientDisconnect during the request body read returns HTTP 499 with empty body."""
     from collections.abc import AsyncIterator
-    from unittest.mock import patch
 
     from starlette.requests import ClientDisconnect
 
@@ -1323,12 +1365,35 @@ async def test_unexpected_error_in_handler_returns_32603(error: Exception) -> No
     assert data["error"]["code"] == -32603
 
 
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_value_error_escaping_process_post_step_returns_internal_error() -> None:
+    """A ValueError escaping an inner step of _process_post still returns -32603 "Internal error"."""
+    app = FastAPI()
+    app.include_router(api_key_router(), prefix="/mcp")
+
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        with patch.object(_PostRuntime, "_read_and_parse", side_effect=ValueError("boom")):
+            response = await client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"},
+            )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["error"]["code"] == -32603
+    assert data["error"]["message"] == "Internal error"
+
+
 # Response and notification POSTs get 202 with no body
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_sampling_reply_post_returns_202_empty_and_resolves_waiting_call() -> None:
+@pytest.mark.parametrize("reply_version", ["2025-06-18", "1.0.0"])
+async def test_sampling_reply_post_returns_202_empty_and_resolves_waiting_call(reply_version: str) -> None:
     store = InMemorySessionStore()
     final_response = {"model": "m", "role": "assistant", "content": {"type": "text", "text": "pong"}}
     session_ids: list[str] = []
@@ -1368,7 +1433,9 @@ async def test_sampling_reply_post_returns_202_empty_and_resolves_waiting_call()
             request = next(m for m in msgs if m.get("method") == "sampling/createMessage")
             replies.append(
                 await client.post(
-                    "/mcp", json={"jsonrpc": "2.0", "result": final_response, "id": request["id"]}, headers=headers
+                    "/mcp",
+                    json={"jsonrpc": "2.0", "result": final_response, "id": request["id"]},
+                    headers={**headers, "MCP-Protocol-Version": reply_version},
                 )
             )
 
@@ -1476,7 +1543,7 @@ def test_unknown_notification_in_stateful_mode_returns_202_without_session():
     assert response.status_code == 202
 
 
-_GENERIC_401_DESCRIPTION = "Bearer token missing or invalid. Re-authenticate."
+_GENERIC_401_DESCRIPTION = "Credentials missing or invalid. Re-authenticate."
 
 
 @pytest.mark.integration
@@ -1521,6 +1588,49 @@ def test_post_rejected_by_validator_keeps_generic_description():
 
     assert response.status_code == 401
     assert response.json()["error_description"] == _GENERIC_401_DESCRIPTION
+
+
+@pytest.mark.integration
+def test_post_rejected_by_validator_description_is_header_neutral():
+    """A validator rejecting an X-API-Key request gets a 401 description that does not name Bearer."""
+
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        return False
+
+    app = FastAPI()
+    app.include_router(MCPRouter(auth=AuthConfig(validator=auth_validator)), prefix="/mcp")
+
+    response = TestClient(app).post(
+        "/mcp",
+        json=make_jsonrpc_request(method="ping"),
+        headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "dev"},
+    )
+
+    assert response.status_code == 401
+    assert "Bearer" not in response.json()["error_description"]
+
+
+@pytest.mark.integration
+def test_post_malformed_json_logs_warning_without_traceback(client: TestClient, caplog: pytest.LogCaptureFixture):
+    """A malformed JSON body logs no ERROR record and no record carrying exc_info."""
+    with caplog.at_level("DEBUG"):
+        response = client.post(
+            "/mcp",
+            content=b"{not json",
+            headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "dev", "Content-Type": "application/json"},
+        )
+
+    assert response.json()["error"]["code"] == -32700
+    warnings = [
+        r
+        for r in caplog.records
+        if r.levelname == "WARNING" and r.name == "fastapi_mcp_router.router" and r.module == "runtime_post"
+    ]
+    assert len(warnings) == 1
+    assert "JSON parse error" in warnings[0].getMessage()
+    assert warnings[0].exc_info is None
+    assert [r for r in caplog.records if r.levelname == "ERROR"] == []
+    assert [r for r in caplog.records if r.exc_info] == []
 
 
 @pytest.mark.integration
@@ -1617,3 +1727,140 @@ def test_tools_call_tool_error_over_cap_details_returns_only_message_block(
     assert result["isError"] is True
     assert result["content"] == [{"type": "text", "text": "tenant disabled"}]
     assert any("exceeds the" in r.getMessage() for r in caplog.records if r.levelname == "ERROR")
+
+
+_SESSION_INIT_BODY = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {"protocolVersion": "2025-06-18", "clientInfo": {}, "capabilities": {}},
+}
+
+
+def _build_session_not_found_app(mode: str, deleter: AsyncMock | None = None) -> FastAPI:
+    """Build an app with store or callback sessions whose callers tok-a and tok-b own distinct client ids."""
+    sessions: dict[str, MCPSessionData] = {}
+
+    async def getter(session_id: str) -> MCPSessionData | None:
+        """Look up a session."""
+        return sessions.get(session_id)
+
+    async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
+        """Create a session bound to the caller's ids."""
+        sid = f"s-{len(sessions)}"
+        sessions[sid] = MCPSessionData(
+            session_id=sid,
+            oauth_client_id=oauth_client_id,
+            connection_id=connection_id,
+            last_event_id=0,
+            created_at=datetime.now(),
+        )
+        return sid
+
+    async def validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        """Accept the bearer tokens tok-a and tok-b."""
+        return bearer_token in {"tok-a", "tok-b"}
+
+    session_config = (
+        SessionConfig(store=InMemorySessionStore(), legacy_sse=True)
+        if mode == "store"
+        else SessionConfig(callbacks=SessionCallbacks(getter, creator, deleter=deleter), legacy_sse=True)
+    )
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def set_client(request: Request, call_next):
+        """Give each token its own OAuth client id."""
+        token = request.headers.get("authorization", "")[len("Bearer ") :]
+        request.state.oauth_client_id = UUID(int=1 if token == "tok-a" else 2)
+        return await call_next(request)
+
+    app.include_router(MCPRouter(auth=AuthConfig(validator=validator), sessions=session_config), prefix="/mcp")
+    return app
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("who", ["unknown_id", "other_caller"])
+@pytest.mark.parametrize(
+    ("mode", "verb"),
+    [("store", "POST"), ("store", "GET"), ("callback", "GET"), ("store", "DELETE"), ("callback", "DELETE")],
+)
+async def test_legacy_session_not_found_returns_one_body(mode: str, verb: str, who: str) -> None:
+    """Every legacy 404 for an unknown or other-caller session carries the same body."""
+    app = _build_session_not_found_app(mode, deleter=AsyncMock() if mode == "callback" else None)
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        init = await client.post("/mcp", json=_SESSION_INIT_BODY, headers={"Authorization": "Bearer tok-a"})
+        owned = init.headers["Mcp-Session-Id"]
+        sid = "no-such-id" if who == "unknown_id" else owned
+        token = "tok-a" if who == "unknown_id" else "tok-b"
+        headers = {"Authorization": f"Bearer {token}", "Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-06-18"}
+
+        if verb == "POST":
+            resp = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, headers=headers)
+        elif verb == "GET":
+            resp = await client.get("/mcp", headers=headers)
+        else:
+            resp = await client.delete("/mcp", headers=headers)
+
+    assert resp.status_code == 404
+    assert resp.json() == {
+        "error": "session_not_found",
+        "error_description": f"Session {sid} not found or expired",
+        "action": "reconnect",
+    }
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "verb", "description"),
+    [
+        ("store", "POST", "Mcp-Session-Id header required. Call initialize first."),
+        ("callback", "POST", "Mcp-Session-Id header required for OAuth connections. Call initialize first."),
+        ("store", "GET", "Mcp-Session-Id header required. Call POST initialize first."),
+    ],
+)
+async def test_missing_session_id_returns_verb_description(mode: str, verb: str, description: str) -> None:
+    """A request without Mcp-Session-Id returns 400 with the verb-specific description."""
+    app = _build_session_not_found_app(mode)
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        headers = {"Authorization": "Bearer tok-a", "MCP-Protocol-Version": "2025-06-18"}
+        if verb == "POST":
+            resp = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, headers=headers)
+        else:
+            resp = await client.get("/mcp", headers=headers)
+
+    assert resp.status_code == 400
+    assert resp.json() == {"error": "missing_session_id", "error_description": description}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["store", "callback"])
+async def test_delete_without_session_id_header_returns_400(mode: str) -> None:
+    """DELETE without Mcp-Session-Id returns 400 and never calls the deleter."""
+    deleter = AsyncMock()
+    app = _build_session_not_found_app(mode, deleter=deleter)
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.delete("/mcp", headers={"Authorization": "Bearer tok-a"})
+
+    assert resp.status_code == 400
+    assert resp.json() == {
+        "error": "missing_session_id",
+        "error_description": "Mcp-Session-Id header required to delete a session.",
+    }
+    deleter.assert_not_called()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_delete_without_session_mechanism_returns_405_allow_post() -> None:
+    """DELETE on a router with no store and no callbacks returns 405 with Allow: POST."""
+    app = FastAPI()
+    app.include_router(MCPRouter(), prefix="/mcp")
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.delete("/mcp", headers={"Mcp-Session-Id": "any-id", "X-API-Key": "test-key"})
+
+    assert resp.status_code == 405
+    assert resp.headers["Allow"] == "POST"

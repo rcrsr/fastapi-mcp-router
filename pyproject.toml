@@ -105,9 +105,6 @@ convention = "google"
 [tool.ty.environment]
 python-version = "3.11"
 
-[tool.ty.src]
-exclude = ["tests/*"]
-
 [tool.coverage.run]
 source = ["fastapi_mcp_router"]
 omit = [

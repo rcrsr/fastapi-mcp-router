@@ -662,7 +662,7 @@ async def test_read_session_with_corrupt_record_raises_internal_error(method: st
 async def test_list_sessions_ignores_unrelated_keys_and_other_prefix():
     """Only indexed sessions of this prefix are listed; a stray session key and a neighbour are not."""
     store, redis = _indexed_store()
-    other = RedisSessionStore(redis_client=redis, key_prefix="other:")
+    other = RedisSessionStore(redis_client=redis, key_prefix="other:")  # ty: ignore[invalid-argument-type]  # recording double wraps a real client
     mine = await store.create("2025-06-18", {}, {})
     await other.create("2025-06-18", {}, {})
     await redis.client.set("t:session:ghost", store._serialize(_make_session("ghost")))
@@ -981,7 +981,7 @@ async def test_subscriber_entry_survives_add_between_remove_swap_and_unindex():
     """An add that lands after a remove's compare-and-set but before its un-index keeps the URI indexed."""
     uri = "file:///raced"
     redis = _HoldingRedis("zrem")
-    store = RedisSessionStore(redis_client=redis, ttl_seconds=_INDEX_TTL, key_prefix="t:")  # type: ignore[arg-type]
+    store = RedisSessionStore(redis_client=redis, ttl_seconds=_INDEX_TTL, key_prefix="t:")  # ty: ignore[invalid-argument-type]  # holding double wraps a real client
     session = await store.create("2025-06-18", {}, {})
     await store.add_subscription(session.session_id, uri)
     redis.rearm()
@@ -1004,7 +1004,7 @@ async def test_subscriber_entry_survives_remove_between_add_index_and_swap():
     """A remove that lands after an add's indexing but before its compare-and-set keeps the URI indexed."""
     uri = "file:///raced"
     redis = _HoldingRedis("eval")
-    store = RedisSessionStore(redis_client=redis, ttl_seconds=_INDEX_TTL, key_prefix="t:")  # type: ignore[arg-type]
+    store = RedisSessionStore(redis_client=redis, ttl_seconds=_INDEX_TTL, key_prefix="t:")  # ty: ignore[invalid-argument-type]  # holding double wraps a real client
     session = await store.create("2025-06-18", {}, {})
     session_key = f"t:session:{session.session_id}"
     original = json.loads(await redis.client.get(session_key) or b"")
@@ -1807,7 +1807,9 @@ async def test_get_ignores_unknown_field_in_stored_record() -> None:
         store = RedisSessionStore(redis_client=redis_client)
     created = await store.create("2025-11-25", {"name": "c"}, {})
     key = f"mcp:session:{created.session_id}"
-    stored = json.loads(await redis_client.get(key))
+    raw = await redis_client.get(key)
+    assert raw is not None
+    stored = json.loads(raw)
     stored["added_in_a_later_minor"] = {"x": 1}
     await redis_client.set(key, json.dumps(stored))
 
@@ -1896,14 +1898,14 @@ def test_init_rejects_invalid_key_prefix(bad: object) -> None:
 @pytest.mark.unit
 def test_redis_session_store_rejects_positional_client() -> None:
     with pytest.raises(TypeError):
-        RedisSessionStore(fakeredis.FakeAsyncRedis())  # type: ignore[misc]
+        RedisSessionStore(fakeredis.FakeAsyncRedis())  # ty: ignore[missing-argument, too-many-positional-arguments]  # positional client is rejected on purpose
 
 
 @pytest.mark.unit
 def test_redis_and_memory_stores_share_default_ttl() -> None:
     """Both stores default ttl_seconds to 3600."""
     with patch("fastapi_mcp_router.redis_session_store._aioredis_runtime", new=object()):
-        redis_store = RedisSessionStore(redis_client=_make_redis_mock())  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]
+        redis_store = RedisSessionStore(redis_client=_make_redis_mock())  # type: ignore[arg-type]
 
     assert redis_store.ttl_seconds == InMemorySessionStore().ttl_seconds == 3600
 

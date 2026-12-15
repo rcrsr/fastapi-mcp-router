@@ -262,6 +262,7 @@ async def _check_authentication(
             request.state.auth_context = auth_result
     else:
         # Default behavior: presence only (no validation), and only for direct loopback clients
-        auth_result = bool(api_key or has_bearer) and _accepts_header_presence_auth(request)
+        accepted = _accepts_header_presence_auth(request)
+        auth_result = bool(api_key or has_bearer) and accepted
 
     return api_key, bearer_token, auth_result

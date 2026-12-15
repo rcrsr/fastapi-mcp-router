@@ -1,7 +1,7 @@
 """Tests for FastAPI BackgroundTasks parameter injection in MCP tools."""
 
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from typing import Annotated
+from typing import Annotated, cast
 
 import pytest
 from fastapi import BackgroundTasks, Depends, FastAPI, Request
@@ -26,7 +26,7 @@ def test_tool_with_background_tasks_direct_type(mcp: MCPRouter, client: TestClie
         tasks_executed.append(task_id)
 
     @mcp.tool()
-    async def tool_with_bg_direct(message: str, background_tasks: BackgroundTasks) -> dict[str, str]:
+    async def tool_with_bg_direct(message: str, background_tasks: BackgroundTasks) -> dict[str, str | bool]:
         """Tool with direct BackgroundTasks type annotation."""
         background_tasks.add_task(background_task, "task-1")
         return {"message": message, "scheduled": True}
@@ -249,7 +249,7 @@ def test_yield_dependency_background_tasks_run_on_every_surface(
     # Arrange
     ran: list[str] = []
     seen: list[object] = []
-    real_solve: Callable[..., Awaitable[object]] = injection.solve_dependencies
+    real_solve = cast("Callable[..., Awaitable[object]]", injection.solve_dependencies)
 
     async def spy(**kwargs: object) -> object:
         seen.append(kwargs["background_tasks"])

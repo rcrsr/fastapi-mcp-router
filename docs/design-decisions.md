@@ -5,6 +5,7 @@ This page lists behavior that is deliberate, not a bug or a gap. Each entry give
 ## Request modes
 
 - **Stateless by default; `sessions=SessionConfig(store=...)` turns on stateful mode.** There is no `stateful` flag: passing a store is the switch, and every stateful feature (streams, notifications, subscriptions) needs one. `2026-07-28` requests are always stateless. Tool code is the same in every mode, so an app moves to or from Lambda without edits. See [Request Modes](router.md#request-modes).
+- **Only `initialize` negotiates the protocol version; the `MCP-Protocol-Version` header is checked.** On `initialize`, an unknown body `protocolVersion` is answered with the highest supported version at or below it, as the lifecycle spec allows. A legacy header must name `2025-11-25`, `2025-06-18`, or `2025-03-26` exactly. Any other header gets HTTP 400 with `-32602`, because the transport spec requires 400 for an invalid or unsupported header. A clamped header would serve a version the client never negotiated. A missing header still means `2025-03-26`, and a notification or client reply with a bad header gets 202. See [Legacy Negotiation](protocol.md#legacy-negotiation-2025-03-26-to-2025-11-25).
 
 ## Tools and dependencies
 
@@ -17,7 +18,7 @@ This page lists behavior that is deliberate, not a bug or a gap. Each entry give
 
 ## Errors and HTTP status
 
-- **JSON-RPC errors return HTTP 200.** The exceptions are a disallowed Origin (403), failed authentication (401), and an oversized body (413). On `2026-07-28`, failed request validation, a missing client capability, and failed `subscriptions/listen` checks return 400; an unroutable method returns 404; and a caller over the listen stream cap gets 429. Notifications and client responses return 202. See [Protocol Reference](protocol.md#stateless-request-validation-and-errors) and [subscriptions/listen](protocol.md#subscriptionslisten).
+- **JSON-RPC errors return HTTP 200.** The exceptions are a disallowed Origin (403), failed authentication (401), an oversized body (413), and a legacy `MCP-Protocol-Version` header naming no supported version (400). On `2026-07-28`, failed request validation, a missing client capability, and failed `subscriptions/listen` checks return 400; an unroutable method returns 404; and a caller over the listen stream cap gets 429. Notifications and client responses return 202. See [Protocol Reference](protocol.md#stateless-request-validation-and-errors) and [subscriptions/listen](protocol.md#subscriptionslisten).
 - **Invalid tool arguments are `-32602`.** On `2025-11-25` and later they are an `isError` result the model can read; on earlier versions a JSON-RPC error. See [Error Handling](tools.md#error-handling).
 - **Two exception types pick the error channel.** `ToolError` returns an `isError` result the model can read and act on; `MCPError` returns a JSON-RPC error. See [Error Handling](tools.md#error-handling).
 - **Internal error text stays on the server.** An unhandled exception reaches the client as `-32603` with a fixed message, and `tools/call` trace spans record only the exception class, never its text. The server log has the details. See [Error Flow](tools.md#error-flow) and [OpenTelemetry](operations.md#opentelemetry).

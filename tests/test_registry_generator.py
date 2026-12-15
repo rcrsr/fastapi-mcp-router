@@ -112,7 +112,7 @@ async def test_call_generator_non_dict_yield_raises_tool_error():
     @registry.tool()
     async def bad_yield() -> AsyncGenerator[dict]:
         """Yields a string instead of dict."""
-        yield "not a dict"  # type: ignore[misc]
+        yield "not a dict"  # ty: ignore[invalid-yield]  # deliberately wrong yield type
 
     with pytest.raises(ToolError) as exc_info:
         await registry._call_tool("bad_yield", {})

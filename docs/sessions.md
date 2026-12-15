@@ -30,7 +30,7 @@ Stateful mode adds HTTP endpoints at the mounted prefix:
 | Method | Path | Purpose |
 |--------|------|---------|
 | POST | `/mcp` | Streamable HTTP: JSON or SSE response based on `Accept` header |
-| DELETE | `/mcp` | Session termination (204 on success; requires authentication; 405 with callback sessions that have no `deleter`) |
+| DELETE | `/mcp` | Session termination (204 on success; requires authentication; 400 without the `Mcp-Session-Id` header; 404 for an unknown, expired, or other-caller session; 405 with callback sessions that have no `deleter` or on a router with no session store or callbacks) |
 | GET | `/mcp` | Legacy SSE stream (only when `SessionConfig.legacy_sse=True`; `SessionConfig` itself requires `store` or `callbacks`); counts toward `SessionConfig.max_listen_streams_per_caller` (HTTP 429 `too_many_streams` over the limit) |
 
 The `Mcp-Session-Id` header tracks sessions across requests. Clients requesting `Accept: text/event-stream` on POST receive a `StreamingResponse` with the JSON-RPC result as an SSE data event. Without that header (or with `Accept: application/json`), POST returns a standard `JSONResponse`.

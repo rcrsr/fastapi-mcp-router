@@ -203,6 +203,35 @@ async def test_delete_callback_session_without_deleter_api_key_caller_allows_pos
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_delete_callback_session_without_deleter_and_header_returns_405() -> None:
+    """Without a deleter, a DELETE that sends no Mcp-Session-Id header gets 405, not 400, and never calls the getter."""
+    getter = AsyncMock(return_value=None)
+
+    async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        """Accept the bearer token tok-a."""
+        return bearer_token == "tok-a"
+
+    app = FastAPI()
+    app.include_router(
+        MCPRouter(
+            auth=AuthConfig(validator=auth_validator),
+            sessions=SessionConfig(callbacks=SessionCallbacks(getter, _stub_creator)),
+        ),
+        prefix="/mcp",
+    )
+    headers = dict(_TOK_A)
+    assert "Mcp-Session-Id" not in headers
+
+    async with _client(app) as client:
+        resp = await client.delete("/mcp", headers=headers)
+
+    assert resp.status_code == 405
+    assert resp.headers["Allow"] == "POST"
+    getter.assert_not_called()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["post", "get"])
 async def test_create_callback_session_refused_calls_deleter(method: str) -> None:
     """A creator that stores no ids makes creation fail, and the created session is deleted once."""
@@ -351,24 +380,20 @@ async def test_delete_callback_session_with_deleter_returns_204() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["other_caller", "unknown_id", "missing_header"])
+@pytest.mark.parametrize("case", ["other_caller", "unknown_id"])
 async def test_delete_callback_session_by_other_caller_returns_404(case: str) -> None:
-    """DELETE by a non-owner, for an unknown id, or without a session id returns 404 and spares the session."""
+    """DELETE by a non-owner or for an unknown id returns 404 and spares the session."""
     deleter = AsyncMock()
 
     async with _client(_build_app({}, deleter=deleter)) as client:
         sid = await _init(client)
-        if case == "other_caller":
-            headers = {**_TOK_B, "Mcp-Session-Id": sid}
-        elif case == "unknown_id":
-            headers = {**_TOK_A, "Mcp-Session-Id": "s-unknown"}
-        else:
-            headers = dict(_TOK_A)
+        requested = sid if case == "other_caller" else "s-unknown"
+        headers = {**(_TOK_B if case == "other_caller" else _TOK_A), "Mcp-Session-Id": requested}
         resp = await client.delete("/mcp", headers=headers)
         owner = await _list(client, sid, _TOK_A)
 
     assert resp.status_code == 404
-    assert resp.json() == {"error": "session_not_found"}
+    assert resp.json()["error"] == "session_not_found"
     deleter.assert_not_called()
     assert owner.status_code == 200
 

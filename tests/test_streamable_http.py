@@ -19,7 +19,9 @@ SSE response reading strategy:
 
 import asyncio
 import json
+from collections.abc import MutableMapping
 from datetime import UTC, datetime, timedelta
+from typing import cast
 from uuid import UUID
 
 import httpx2
@@ -89,7 +91,7 @@ async def _post_initialize(
     if params:
         existing_params = body["params"]
         assert isinstance(existing_params, dict)
-        existing_params.update(params)
+        cast("dict[str, object]", existing_params).update(params)
 
     return await client.post("/mcp", json=body, headers=headers)
 
@@ -680,7 +682,7 @@ def _start_call(
         await call.disconnect.wait()
         return {"type": "http.disconnect"}
 
-    async def send(message: dict[str, object]) -> None:
+    async def send(message: MutableMapping[str, object]) -> None:
         nonlocal buffer
         if message["type"] != "http.response.body":
             return

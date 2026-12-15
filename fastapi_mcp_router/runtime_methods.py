@@ -709,9 +709,10 @@ class _MethodsRuntime(_TasksRuntime):
         """Add a resource uri to the session's subscriptions."""
         logger.info("Handling resources/subscribe request")
         store, session, uri = await self._subscription_session(call)
-        result = await store.add_subscription(session.session_id, uri, session_store_module._SUBSCRIPTIONS_MAX)
+        max_subscriptions = session_store_module._SUBSCRIPTIONS_MAX
+        result = await store.add_subscription(session.session_id, uri, max_subscriptions)
         if result is SubscriptionResult.LIMIT_REACHED:
-            raise MCPError(INVALID_PARAMS, "Subscription limit exceeded (max 100)")
+            raise MCPError(INVALID_PARAMS, f"Subscription limit exceeded (max {max_subscriptions})")
         if result is SubscriptionResult.SESSION_NOT_FOUND:
             raise MCPError(INVALID_PARAMS, "Session not found")
         return {}

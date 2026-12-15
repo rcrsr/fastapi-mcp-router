@@ -79,7 +79,7 @@ def test_prompt_decorator_registers_handler_with_auto_arguments() -> None:
     assert len(prompts) == 1
     assert prompts[0]["name"] == "greet_user"
 
-    args: list[dict[str, object]] = list(prompts[0]["arguments"])  # type: ignore[arg-type]
+    args: list[dict[str, object]] = list(cast("list[dict[str, object]]", prompts[0]["arguments"]))
     req_args = [a for a in args if a["required"] is True]
     opt_args = [a for a in args if a["required"] is not True]
 

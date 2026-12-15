@@ -219,7 +219,7 @@ async def _run_sse_capture(
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_sse_expired_session_returns_404(session_client: StatefulSession) -> None:
-    """GET with nonexistent Mcp-Session-Id returns HTTP 404 with session_expired error.
+    """GET with nonexistent Mcp-Session-Id returns HTTP 404 with session_not_found error.
 
     Args:
         session_client: Stateful fixture bundle with app and AsyncClient.
@@ -233,7 +233,7 @@ async def test_sse_expired_session_returns_404(session_client: StatefulSession) 
     )
     assert response.status_code == 404
     data = response.json()
-    assert data["error"] == "session_expired"
+    assert data["error"] == "session_not_found"
 
 
 # ---------------------------------------------------------------------------

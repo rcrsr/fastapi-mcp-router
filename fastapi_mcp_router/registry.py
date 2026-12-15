@@ -235,6 +235,21 @@ def _collect_mcp_headers(tool_name: str, schema: dict[str, object]) -> dict[str,
     return headers
 
 
+def _accepts_unknown_arguments(sig: Signature, model: type[BaseModel]) -> bool:
+    """Report whether unknown argument keys are accepted instead of rejected.
+
+    Args:
+        sig: Signature of the tool handler.
+        model: The tool's arguments model.
+
+    Returns:
+        True when the handler takes **kwargs and the model does not set
+        extra="forbid". The advertised schema and argument validation both use this.
+    """
+    has_var_keyword = any(p.kind is Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    return has_var_keyword and model.model_config.get("extra") != "forbid"
+
+
 def _require_model_class(tool_name: str, input_schema: object) -> type[BaseModel]:
     """Return input_schema when it is a plain BaseModel subclass.
 
@@ -553,7 +568,8 @@ class ToolRegistry:
             input_schema: Pydantic model class (BaseModel subclass) describing
                 the client-supplied parameters; generated from the handler
                 signature when not provided. The advertised inputSchema is
-                model.model_json_schema() and call arguments are validated
+                model.model_json_schema() plus additionalProperties: false when
+                unknown arguments are rejected, and call arguments are validated
                 against the model, so Field constraints are enforced. Keys the
                 model advertises through json_schema_extra alone (allOf, if/then)
                 are advertised, not enforced; enforce them with a
@@ -756,7 +772,7 @@ class ToolRegistry:
         """
         if input_schema is None:
             model = self._build_arguments_model(func)
-            return model, self._schema_from_model(model)
+            return model, self._schema_from_model(model, _accepts_unknown_arguments(_resolved_signature(func), model))
         model = _require_model_class(tool_name, input_schema)
         _check_model_matches_handler(tool_name, func, model)
         try:
@@ -765,6 +781,8 @@ class ToolRegistry:
             raise ValueError(f"Tool {tool_name!r}: input_schema model cannot produce a JSON schema: {e}") from e
         if schema.get("type") != "object":
             raise ValueError(f"Tool {tool_name!r}: input_schema model must produce a schema with type 'object'")
+        if not _accepts_unknown_arguments(_resolved_signature(func), model):
+            schema["additionalProperties"] = False
         return model, schema
 
     def _generate_schema(self, func: types.FunctionType) -> dict[str, object]:
@@ -790,26 +808,21 @@ class ToolRegistry:
             func: Function to generate schema for
 
         Returns:
-            JSON schema dict with exactly the root keys type, properties, and
+            JSON schema dict with the root keys type, properties, and
             required, plus "$defs" (copied unchanged from Pydantic) only when
-            Pydantic emits a non-empty "$defs". Refs in properties use
-            "#/$defs/..." and resolve against it; there is no root title or
-            "$schema", and refs are never inlined.
+            Pydantic emits a non-empty "$defs", plus additionalProperties:
+            false when the handler has no **kwargs (unknown arguments are
+            rejected). Refs in properties use "#/$defs/..." and resolve
+            against it; there is no root title or "$schema", and refs are
+            never inlined.
 
         Example:
             >>> async def simple(name: str, count: int = 1) -> dict:
             ...     return {"name": name, "count": count}
             >>>
             >>> schema = registry._generate_schema(simple)
-            >>> print(schema)
-            {
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string"},
-                    "count": {"type": "integer", "default": 1}
-                },
-                "required": ["name"]
-            }
+            >>> print(schema["required"])
+            ['name']
 
         Example with complex types:
             >>> from typing import Literal
@@ -837,7 +850,8 @@ class ToolRegistry:
             >>> print("user" in schema["properties"])
             False
         """
-        return self._schema_from_model(self._build_arguments_model(func))
+        model = self._build_arguments_model(func)
+        return self._schema_from_model(model, _accepts_unknown_arguments(_resolved_signature(func), model))
 
     def _build_arguments_model(self, func: types.FunctionType) -> type[BaseModel]:
         """Build the dynamic Pydantic model of a handler's client-supplied parameters.
@@ -894,18 +908,24 @@ class ToolRegistry:
         )
         return model
 
-    def _schema_from_model(self, model: type[BaseModel]) -> dict[str, object]:
+    def _schema_from_model(self, model: type[BaseModel], accepts_unknown: bool) -> dict[str, object]:
         """Convert a params model into the MCP input schema shape.
 
         Args:
             model: Model returned by _build_arguments_model.
+            accepts_unknown: Whether unknown argument keys are accepted; when
+                False the schema carries additionalProperties: false.
 
         Returns:
-            JSON schema dict with type, properties, required and optional $defs.
+            JSON schema dict with type, properties, required, optional $defs
+            and optional additionalProperties.
         """
         # No parameters case
         if not model.model_fields:
-            return {"type": "object", "properties": {}, "required": []}
+            empty: dict[str, object] = {"type": "object", "properties": {}, "required": []}
+            if not accepts_unknown:
+                empty["additionalProperties"] = False
+            return empty
 
         # Generate schema using TypeAdapter
         adapter: TypeAdapter = TypeAdapter(model)
@@ -920,6 +940,8 @@ class ToolRegistry:
         }
         if schema.get("$defs"):
             result["$defs"] = schema["$defs"]
+        if not accepts_unknown:
+            result["additionalProperties"] = False
         return result
 
     def list_tools(self, protocol_version: str | None = None) -> list[dict[str, object]]:
@@ -964,7 +986,8 @@ class ToolRegistry:
                         "properties": {
                             "name": {"type": "string"}
                         },
-                        "required": ["name"]
+                        "required": ["name"],
+                        "additionalProperties": False
                     }
                 }
             ]
@@ -1325,8 +1348,7 @@ class ToolRegistry:
         model = tool.arguments_model
         known = {key: value for key, value in arguments.items() if key in model.model_fields}
         unknown = sorted(key for key in arguments if key not in model.model_fields)
-        has_var_keyword = any(p.kind is Parameter.VAR_KEYWORD for p in sig.parameters.values())
-        accepts_unknown = has_var_keyword and model.model_config.get("extra") != "forbid"
+        accepts_unknown = _accepts_unknown_arguments(sig, model)
 
         entries: list[str] = []
         instance: BaseModel | None = None

@@ -264,7 +264,7 @@ async def test_session_owner_index_tracks_binding_and_delete(
 @pytest.mark.asyncio
 async def test_session_reads_and_writes_issue_no_scan_or_mget(client: aioredis.Redis) -> None:
     recording = RecordingRedis(client)
-    store = RedisSessionStore(redis_client=recording, key_prefix=f"live-{uuid.uuid4().hex}:", max_sessions=None)  # type: ignore[arg-type]
+    store = RedisSessionStore(redis_client=recording, key_prefix=f"live-{uuid.uuid4().hex}:", max_sessions=None)  # ty: ignore[invalid-argument-type]  # recording double wraps a real client
 
     session = await store.create("2025-11-25", {}, {})
     session.subscriptions.add("file:///a")

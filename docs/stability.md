@@ -27,7 +27,7 @@ A response that does not conform to the spec is a bug. The fix ships in a minor.
 
 - Adding a protocol version is a minor change.
 - Removing one is breaking. It is deprecated first and removed in a major.
-- Changing a negotiation rule is breaking and happens only in a major. The rules are legacy clamping, the default when the version header is missing, and rejecting unknown stateless versions.
+- Changing a negotiation rule is breaking and happens only in a major. The rules are clamping the `initialize` body version, rejecting an unsupported legacy version header with HTTP 400, the default when the version header is missing, and rejecting unknown stateless versions.
 
 ## Deprecation
 

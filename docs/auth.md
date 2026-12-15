@@ -61,7 +61,7 @@ When no `auth=` is configured, the router accepts a request only when three cond
 - **Credential header present:** The request carries a non-empty `X-API-Key` or `Authorization: Bearer` header. The value is not validated.
 - **No forwarded headers:** The request has none of `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, `X-Client-IP`, `Via`, `CF-Connecting-IP`, or `True-Client-IP`. A proxy that sets one makes the request count as remote.
 
-The router logs a warning once per process when it is built without `auth=`, and a second warning once per process on the first rejected remote or proxied request. A direct loopback client rejected for a missing header gets a 401 whose `error_description` names the headers to send and `auth=`. Remote and proxied clients get the generic description, so they learn nothing about the server's configuration.
+The router logs a warning once per process when it is built without `auth=`, and a second warning once per process on the first rejected remote or proxied request, with or without a credential. A direct loopback client rejected for a missing header gets a 401 whose `error_description` names the headers to send and `auth=`. Remote and proxied clients get the generic description, so they learn nothing about the server's configuration.
 
 **Same-host proxy caveat:** A reverse proxy on the same host connects from loopback. The router can reject it only when the proxy adds one of the forwarded headers listed above, so a proxy that strips them or never sets them makes every remote request look local. Do not rely on the loopback rule behind a proxy; pass `auth=AuthConfig(validator=...)`.
 

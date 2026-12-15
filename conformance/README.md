@@ -13,8 +13,8 @@ bash conformance/run.sh --suite all                # include pending scenarios
 ```
 
 Each spec revision pins the client to that `protocolVersion` and runs only
-the scenarios tagged for it, so the older run exercises the version-clamping
-path. `2025-03-26` is skipped on purpose: conformance 0.1.16 has no server
+the scenarios tagged for it, so the older run exercises the 2025-06-18
+negotiation path. `2025-03-26` is skipped on purpose: conformance 0.1.16 has no server
 scenarios for it and would exit 0 having tested nothing.
 
 The 2026-07-28 revision runs differently: it is a requirements suite

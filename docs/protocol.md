@@ -42,24 +42,25 @@ Anything else is legacy and runs the 2025 negotiation described below, unchanged
 
 ### Legacy Negotiation (2025-03-26 to 2025-11-25)
 
-Negotiation is driven by the `MCP-Protocol-Version` HTTP header on every request, and by `params.protocolVersion` first on `initialize` (`_validate_protocol_version`). The router does not reject unknown or future-looking values outright. It **clamps** the requested version to the highest version in its legacy whitelist that is `<=` the requested version, using ISO-date lexicographic comparison (`_negotiate_protocol_version`, whitelist in `_SUPPORTED_PROTOCOL_VERSIONS`).
+Negotiation is driven by the `MCP-Protocol-Version` HTTP header on every request, and by `params.protocolVersion` first on `initialize` (`_validate_protocol_version`). The two sources follow different spec rules. The `initialize` body version is a lifecycle negotiation: the server answers with a version it supports, so the router **clamps** it to the highest version in its legacy whitelist that is `<=` the requested version, using ISO-date lexicographic comparison (`_negotiate_protocol_version`, whitelist in `_SUPPORTED_PROTOCOL_VERSIONS`). The header is not negotiated: the transport spec requires HTTP 400 for an invalid or unsupported `MCP-Protocol-Version`, so a header that does not name a whitelisted version exactly is rejected with HTTP 400 and `-32602`, never clamped.
 
 On `initialize`, a non-empty string `params.protocolVersion` wins over the header. A date-shaped value `>= 2025-03-26` is clamped to the highest whitelist version `<=` it (`_negotiate_initialize_version`). Any other string (below `2025-03-26`, or not date-shaped such as `draft`) negotiates `2025-03-26` and never errors. A non-string value (number, null, object, list, bool) returns `-32602` "Invalid params: protocolVersion must be a string" at HTTP 200. An empty string or a missing key falls back to the header, then to `2025-03-26`. All other methods read the header only. The negotiated version is stored on a `SessionConfig(store=...)` session, so later requests without the header keep it; the `SessionCallbacks` path still derives later requests from the header.
 
 Legacy whitelist (highest to lowest): `2025-11-25`, `2025-06-18`, `2025-03-26`.
 
-The router does not serve `2024-11-05` or its HTTP+SSE transport (a GET stream that announces a separate POST endpoint). A header naming `2024-11-05` or older is rejected on every request, except an `initialize` with a non-empty body `params.protocolVersion`, which is negotiated from the body; a body `2024-11-05` negotiates up to `2025-03-26`. `SessionConfig(legacy_sse=True)` adds the Streamable HTTP GET stream, not that transport: the stream sends no `endpoint` event.
+The router does not serve `2024-11-05` or its HTTP+SSE transport (a GET stream that announces a separate POST endpoint). A header naming `2024-11-05` or older is rejected with HTTP 400 on every request (a notification or client reply with such a header gets 202 instead, and the notification is not dispatched), except an `initialize` with a non-empty body `params.protocolVersion`, which is negotiated from the body; a body `2024-11-05` negotiates up to `2025-03-26`. `SessionConfig(legacy_sse=True)` adds the Streamable HTTP GET stream, not that transport: the stream sends no `endpoint` event.
 
-Header negotiation applies to every request, and to `initialize` without a body version:
+The header check applies to every request, and to `initialize` without a body version. A notification or client reply never gets the 400; it gets 202, and the notification is not dispatched.
 
 | `MCP-Protocol-Version` header | Negotiated version | Why |
 |---|---|---|
 | *(absent/missing)* | `2025-03-26` | Missing header defaults to `2025-03-26` before negotiation |
 | `2025-11-25` | `2025-11-25` | Exact match |
 | `2025-06-18` | `2025-06-18` | Exact match |
-| `2025-08-01` (unknown, between supported versions) | `2025-06-18` | Highest supported version `<=` requested |
+| `2025-08-01` (unknown, between supported versions) | *(rejected)* | HTTP 400, `-32602`: not a supported version, and a header is never clamped |
+| `2026-01-01` (unknown, above the legacy whitelist, below `2026-07-28`) | *(rejected)* | HTTP 400, `-32602` |
 | `2025-03-26` | `2025-03-26` | Exact match, lowest supported version |
-| `2024-01-01` (below all supported versions) | *(rejected)* | Raises `MCPError(-32602, "Unsupported protocol version: ...")` with `data.supported` listing every version the server speaks |
+| `2024-01-01` (below all supported versions), `1.0.0`, `draft` | *(rejected)* | HTTP 400 with JSON-RPC `-32602` "Unsupported protocol version: ...", `data.supported` listing every version the server speaks and `data.requested` |
 
 For `initialize`, the body version is applied first:
 
@@ -86,7 +87,7 @@ There is no `initialize` handshake and no `Mcp-Session-Id`. The version, client 
 - **Not routable:** `initialize`, `ping`, `logging/setLevel`, `resources/subscribe`, and `resources/unsubscribe`. `subscriptions/listen` replaces the subscribe methods.
 - **Origin check:** The [Origin check](auth.md#origin-validation) runs first inside the handler, before everything below, and returns 403 for a disallowed Origin. A `rate_limit_dependency` and Starlette's 405 for an unregistered method run earlier.
 - **GET and DELETE:** With a stateless `MCP-Protocol-Version` header they return HTTP 405 with `Allow: POST`, without authenticating.
-- **Legacy DELETE:** It does authenticate. Missing or invalid credentials return 401, and a session owned by a different caller returns 404. With callback sessions and no `SessionCallbacks.deleter`, DELETE returns 405 after authentication, with `Allow: GET, POST` when `SessionConfig(legacy_sse=True)` and the caller sent a Bearer token, else `Allow: POST`.
+- **Legacy DELETE:** It does authenticate. Missing or invalid credentials return 401. See [HTTP Status Codes](router.md#http-status-codes) for the other DELETE statuses.
 - **POST:** Authentication runs after the Origin check, exactly as for legacy requests.
 
 ## Pagination

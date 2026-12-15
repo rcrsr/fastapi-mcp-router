@@ -13,11 +13,11 @@ Protocol behaviour lives in the runtime layers that `_McpRuntime` inherits:
 (runtime_stateless.py), joined with `_SseRuntime` (runtime_sse.py) in
 `_PostRuntime` (runtime_post.py).
 
-The router negotiates the protocol version against a three-entry whitelist —
-`2025-11-25`, `2025-06-18`, `2025-03-26` — clamping any requested version
-down to the highest whitelisted version that is less than or equal to it
-(rejecting with a protocol error if none qualifies), rather than accepting
-a single version strictly.
+The router negotiates the protocol version against a three-entry whitelist:
+`2025-11-25`, `2025-06-18`, `2025-03-26`. On `initialize`, a body
+`protocolVersion` is clamped down to the highest whitelisted version that is
+less than or equal to it. An `MCP-Protocol-Version` header must name a
+whitelisted version exactly; any other header gets HTTP 400 with -32602.
 
 Requests that name protocol version `2026-07-28` or later are served
 statelessly instead: the version, client capabilities, and routing headers
@@ -30,7 +30,7 @@ negotiation described above, unchanged.
 Key features:
 - JSON-RPC 2.0 request/response handling
 - MCP protocol version negotiation across 2025-11-25, 2025-06-18, and
-  2025-03-26, with clamping to the highest mutually supported version
+  2025-03-26; initialize clamps to the highest mutually supported version
 - Stateless 2026-07-28 serving with per-request validation and server/discover
 - subscriptions/listen on 2026-07-28 (requires SessionConfig(store=...)): a long-lived
   SSE stream delivering the subscribed list-changed and resource-updated
@@ -652,7 +652,8 @@ class MCPRouter(APIRouter):
             input_schema: Pydantic model class (BaseModel subclass) describing the
                 client-supplied parameters; generated from the handler signature
                 when not provided. The advertised inputSchema is
-                model.model_json_schema(), and call arguments are validated
+                model.model_json_schema() plus additionalProperties: false when
+                unknown arguments are rejected, and call arguments are validated
                 against the model. A dict raises ValueError; see
                 ToolRegistry.tool for the handler rules.
             annotations: MCP annotations as a ToolAnnotations model (e.g.,

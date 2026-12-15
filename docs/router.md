@@ -44,8 +44,9 @@ What a tool can send to the client in each mode is listed under [ToolContext by 
 ## Version Negotiation
 
 - **Legacy versions** (`2025-11-25`, `2025-06-18`, `2025-03-26`) use `initialize`.
-- A legacy request clamps down to the highest legacy version that is `<=` the requested one.
-- **Stateless versions** never clamp. An unsupported stateless version returns `-32022`.
+- On `initialize`, a body `protocolVersion` clamps down to the highest legacy version that is `<=` the requested one.
+- A legacy `MCP-Protocol-Version` header must name a legacy version exactly. Any other header gets HTTP 400 with `-32602`.
+- **Stateless versions** never clamp. An unsupported stateless version returns HTTP 400 with `-32022`.
 - See [Protocol Version Negotiation](protocol.md#protocol-version-negotiation) for the full rules.
 
 ## Server Info
@@ -85,10 +86,11 @@ Most JSON-RPC errors return HTTP 200 with an `error` body. These are the excepti
 | 401 | No `auth=` and the request is not a direct loopback peer with a credential header, or the validator rejects it; with callback sessions, a Bearer `initialize` or a Bearer GET without `Mcp-Session-Id` whose validator set neither `request.state.oauth_client_id` nor `request.state.connection_id` | Auth challenge; for the callback identity case `{"error": "unauthorized", ...}` (see [Callback Sessions](sessions.md#callback-sessions)) |
 | 413 | POST body over `max_body_bytes` | JSON-RPC `-32600`, `id` null |
 | 400 | `2026-07-28`: request validation fails, a client capability is missing (`-32021`), or a `subscriptions/listen` check fails | JSON-RPC error |
-| 400 | Legacy request with no `Mcp-Session-Id` header when it needs a session: a POST other than `initialize` with a session store, a Bearer POST other than `initialize` with `SessionConfig(callbacks=...)`, or a GET with a session store. With callback sessions, a Bearer GET without the header creates a session and opens its stream; the response carries `Mcp-Session-Id`. | `{"error": "missing_session_id", ...}` |
+| 400 | Legacy request whose `MCP-Protocol-Version` header names no supported legacy version (a notification or client reply gets 202 instead) | JSON-RPC `-32602` "Unsupported protocol version: ..." with `data.supported` and `data.requested` |
+| 400 | Legacy request with no `Mcp-Session-Id` header when it needs a session: a POST other than `initialize` with a session store, a Bearer POST other than `initialize` with `SessionConfig(callbacks=...)`, a GET with a session store, or a DELETE with a session store or with callbacks that have a `deleter`. With callback sessions, a Bearer GET without the header creates a session and opens its stream; the response carries `Mcp-Session-Id`. | `{"error": "missing_session_id", ...}` |
 | 404 | `2026-07-28`: the method cannot be routed | JSON-RPC `-32601` |
-| 404 | Legacy request naming a session that is unknown, expired, or owned by another caller (POST, GET, DELETE); also a DELETE without the header, or on a router with no session store or callbacks | `{"error": "session_expired" or "session_not_found", ...}` |
-| 405 | A GET or DELETE with a `2026-07-28` header, before authentication (`Allow: POST`); a DELETE with callback sessions and no `deleter` (`Allow: GET, POST` with `legacy_sse=True` and a Bearer token, else `Allow: POST`); a legacy GET with callback sessions from a caller without a Bearer token, such as an API-key caller (`Allow: POST`) | `{"error": "method_not_allowed", ...}` |
+| 404 | Legacy request naming a session that is unknown, expired, or owned by another caller (POST, GET, DELETE) | `{"error": "session_not_found", "error_description": "Session <id> not found or expired", "action": "reconnect"}` |
+| 405 | A GET or DELETE with a `2026-07-28` header, before authentication (`Allow: POST`); a DELETE on a router with no session store and no callbacks (`Allow: POST`); a DELETE with callback sessions and no `deleter` (`Allow: GET, POST` with `legacy_sse=True` and a Bearer token, else `Allow: POST`); a legacy GET with callback sessions from a caller without a Bearer token, such as an API-key caller (`Allow: POST`) | `{"error": "method_not_allowed", ...}` |
 | 204 | Legacy DELETE removed the session | Empty |
 | 500 | Callback sessions: the id the creator returned cannot be read back by the getter, or is not bound to the caller | `{"error": "internal_error", ...}` |
 | Validator's status, or 500 | `AuthConfig.validator` raises an `HTTPException` other than 401 (its status and headers are kept) or any other exception (500), on every verb; rendered by FastAPI, not JSON-RPC; see [When Authentication Fails](auth.md#when-authentication-fails) | FastAPI error response |

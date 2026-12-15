@@ -467,7 +467,7 @@ class _RuntimeBase:
             and carrying the scopes_supported scope when one is advertised.
         """
         if description is None:
-            description = "Bearer token missing or invalid. Re-authenticate."
+            description = "Credentials missing or invalid. Re-authenticate."
         content: dict[str, object] = {"error": "Authentication required", "error_description": description}
         if self.oauth is not None:
             content["resource_metadata"] = self.resource_metadata_url
@@ -523,7 +523,42 @@ class _RuntimeBase:
             A 413 JSON-RPC error response.
         """
         return json_rpc_error(
-            None, INVALID_REQUEST, f"Request body exceeds the {self._max_body_bytes}-byte limit", status_code=413
+            None,
+            INVALID_REQUEST,
+            f"Request body exceeds the {self._max_body_bytes}-byte limit; raise max_body_bytes to accept larger bodies",
+            status_code=413,
+        )
+
+    def _missing_session_id_response(self, description: str) -> JSONResponse:
+        """Build the 400 response for a request without an Mcp-Session-Id header.
+
+        Args:
+            description: The error_description text, naming the verb-specific recovery step.
+
+        Returns:
+            A 400 response with the missing_session_id body.
+        """
+        return JSONResponse(
+            status_code=400,
+            content={"error": "missing_session_id", "error_description": description},
+        )
+
+    def _session_not_found_response(self, session_id: str) -> JSONResponse:
+        """Build the 404 response for an unknown, expired, or other-caller session.
+
+        Args:
+            session_id: The Mcp-Session-Id the client sent.
+
+        Returns:
+            A 404 response with the session_not_found body telling the client to reconnect.
+        """
+        return JSONResponse(
+            status_code=404,
+            content={
+                "error": "session_not_found",
+                "error_description": f"Session {session_id} not found or expired",
+                "action": "reconnect",
+            },
         )
 
     def _accepted_response(self) -> Response:
