@@ -354,10 +354,6 @@ def handle_initialize(
     first request in the MCP protocol handshake, establishing the protocol
     version and server capabilities.
 
-    This implementation returns stateless server configuration without sessionId,
-    suitable for AWS Lambda and other stateless environments. If stateful sessions
-    are needed, uncomment the sessionId field and implement session management.
-
     Args:
         params: Initialize request parameters. This handler does not read
             them; the router negotiates the version before calling it.
@@ -365,8 +361,9 @@ def handle_initialize(
             MCP-Protocol-Version header and is clamped to the highest
             supported legacy version (2025-11-25, 2025-06-18, 2025-03-26;
             unsupported or non-date values answer 2025-03-26). A non-string
-            value is rejected with -32602. Otherwise the header decides,
-            and a missing header means 2025-03-26.
+            value is rejected with -32602. Otherwise the header must name a
+            supported version exactly (else HTTP 400), and a missing header
+            means 2025-03-26.
         protocol_version: The already-negotiated version, echoed back as
             protocolVersion.
         server_info: Optional custom server metadata to merge with defaults.
@@ -375,12 +372,9 @@ def handle_initialize(
 
     Returns:
         Dictionary containing:
-        - protocolVersion: The negotiated version passed in (already clamped)
+        - protocolVersion: The negotiated version passed in
         - capabilities: {"tools": {}} (tool support enabled)
         - serverInfo: Merged server info with defaults for name and version
-
-        Optional fields not included in stateless mode:
-        - sessionId: Would be included for stateful sessions
 
     Example:
         >>> result = handle_initialize({"protocolVersion": "2025-06-18"}, "2025-06-18")
@@ -403,8 +397,6 @@ def handle_initialize(
         "protocolVersion": protocol_version,
         "capabilities": {"tools": {}},
         "serverInfo": _merged_server_info(server_info),
-        # Optional: include sessionId for stateful sessions
-        # "sessionId": str(uuid.uuid4())
     }
 
 

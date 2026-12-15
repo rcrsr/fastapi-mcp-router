@@ -34,7 +34,7 @@ def test_json_rpc_response_string_id():
     assert response.status_code == 200
     assert response.headers["content-type"] == "application/json"
 
-    body = json.loads(response.body)
+    body = json.loads(bytes(response.body))
     assert body["jsonrpc"] == "2.0"
     assert body["id"] == "req-123"
     assert body["result"] == {"result": "success"}
@@ -45,7 +45,7 @@ def test_json_rpc_response_has_correct_structure():
     """Test response has correct structure with jsonrpc, id, and result fields."""
     response = json_rpc_response("test-id", {"data": "value"})
 
-    body = json.loads(response.body)
+    body = json.loads(bytes(response.body))
     assert set(body.keys()) == {"jsonrpc", "id", "result"}
     assert "error" not in body
 
@@ -63,7 +63,7 @@ def test_json_rpc_error_string_id():
     assert response.status_code == 200
     assert response.headers["content-type"] == "application/json"
 
-    body = json.loads(response.body)
+    body = json.loads(bytes(response.body))
     assert body["jsonrpc"] == "2.0"
     assert body["id"] == "req-456"
     assert body["error"]["code"] == -32601
@@ -75,7 +75,7 @@ def test_json_rpc_error_null_id():
     """Test error response with null request ID."""
     response = json_rpc_error(None, -32603, "Internal error")
 
-    body = json.loads(response.body)
+    body = json.loads(bytes(response.body))
     assert body["id"] is None
     assert body["error"]["code"] == -32603
 
@@ -85,7 +85,7 @@ def test_json_rpc_error_has_correct_structure():
     """Test error response has correct structure with jsonrpc, id, and error fields."""
     response = json_rpc_error("id", -32600, "Invalid Request")
 
-    body = json.loads(response.body)
+    body = json.loads(bytes(response.body))
     assert set(body.keys()) == {"jsonrpc", "id", "error"}
     assert "result" not in body
 
@@ -93,10 +93,10 @@ def test_json_rpc_error_has_correct_structure():
 @pytest.mark.unit
 def test_json_rpc_error_with_data_field():
     """Test error response includes data field when provided."""
-    error_data = {"expected": "string", "received": "number"}
+    error_data: dict[str, object] = {"expected": "string", "received": "number"}
     response = json_rpc_error("req", -32602, "Invalid params", data=error_data)
 
-    body = json.loads(response.body)
+    body = json.loads(bytes(response.body))
     assert "data" in body["error"]
     assert body["error"]["data"] == error_data
     assert body["error"]["data"]["expected"] == "string"
@@ -107,7 +107,7 @@ def test_json_rpc_error_without_data_field():
     """Test error response excludes data field when data is None."""
     response = json_rpc_error("req-789", -32601, "Method not found", data=None)
 
-    body = json.loads(response.body)
+    body = json.loads(bytes(response.body))
     assert "data" not in body["error"]
     assert set(body["error"].keys()) == {"code", "message"}
 
@@ -132,7 +132,7 @@ def test_json_rpc_response_various_id_types(request_id: object, result_data: dic
     """Test json_rpc_response with various request ID types."""
     response = json_rpc_response(request_id, result_data)
 
-    body = json.loads(response.body)
+    body = json.loads(bytes(response.body))
     assert body["id"] == request_id
     assert body["result"] == result_data
 
@@ -154,7 +154,7 @@ def test_json_rpc_error_standard_codes(code: int, message: str):
     """Test json_rpc_error with standard JSON-RPC error codes."""
     response = json_rpc_error("req", code, message)
 
-    body = json.loads(response.body)
+    body = json.loads(bytes(response.body))
     assert body["error"]["code"] == code
     assert body["error"]["message"] == message
 
@@ -323,7 +323,7 @@ def test_json_rpc_error_status_code_override_keeps_body_shape():
 
     assert response.status_code == 400
     assert default.status_code == 200
-    assert json.loads(response.body) == json.loads(default.body)
+    assert json.loads(bytes(response.body)) == json.loads(bytes(default.body))
 
 
 # ============================================================================
@@ -339,7 +339,7 @@ def _split(token: str) -> list[str]:
 
 @pytest.mark.unit
 def test_request_state_round_trip():
-    payload = {"v": 1, "answers": {"k": {"action": "accept"}}}
+    payload: dict[str, object] = {"v": 1, "answers": {"k": {"action": "accept"}}}
 
     token = encode_request_state(payload, _SECRET)
 

@@ -40,7 +40,8 @@ The generated input schema:
       "default": null
     }
   },
-  "required": ["title"]
+  "required": ["title"],
+  "additionalProperties": false
 }
 ```
 
@@ -253,7 +254,7 @@ async def send(
     return {"sent": True}
 ```
 
-To declare the parameters as a model, pass a `BaseModel` subclass as `input_schema`. The advertised `inputSchema` is `Model.model_json_schema()`, and arguments are validated against the model:
+To declare the parameters as a model, pass a `BaseModel` subclass as `input_schema`. The advertised `inputSchema` is `Model.model_json_schema()`, plus `additionalProperties: false` when unknown arguments are rejected, and arguments are validated against the model:
 
 ```python
 from pydantic import BaseModel, Field
@@ -288,7 +289,7 @@ async def forecast(**kwargs: object) -> dict:
 Rules:
 
 - **Handler gets validated values.** The handler receives validated types (`BaseModel` instances, `Enum` members) for the fields the client supplied or a `model_validator` set. An omitted field is absent, so the handler's own default applies; under `**kwargs`, use `kwargs.get`. Model defaults are advertised, never injected.
-- **Unknown arguments** are rejected with `-32602` unless the handler takes `**kwargs` and the model does not set `extra="forbid"`; then the raw value reaches `**kwargs`.
+- **Unknown arguments** are rejected with `-32602` unless the handler takes `**kwargs` and the model does not set `extra="forbid"`; then the raw value reaches `**kwargs`. The advertised schema carries `additionalProperties: false` exactly when they are rejected, at the root only; a model with `extra="allow"` and no `**kwargs` is advertised with `false`.
 - **Registration checks.** `ValueError` is raised when the model and handler disagree: a model field that is not a handler parameter (unless the handler takes `**kwargs`), a field named like an injected or `Depends` parameter, a handler parameter that is not a model field, a handler parameter without a default that is not a required field, a model that cannot produce a JSON schema, or a field with an alias different from its name. The root schema must have `"type": "object"`.
 - **Only a model class is accepted.** A `dict` raises `ValueError` naming this migration, as do a `RootModel` subclass, a model instance, and any other value.
 - **Advertised, not enforced.** Keys added only through `json_schema_extra` (`allOf`, `if`/`then`/`else`) appear in `tools/list` but are not checked. Enforce them with a `model_validator`.

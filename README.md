@@ -58,7 +58,7 @@ That's it. Your FastAPI app now speaks MCP over Streamable HTTP.
 
 ## What You Get
 
-- **Protocol versions** `2026-07-28`, `2025-11-25`, `2025-06-18`, and `2025-03-26`. Legacy requests clamp down; see [Request modes](docs/router.md#request-modes). Lowest version `2025-03-26`; `2024-11-05` is not served ([details](docs/protocol.md#protocol-version-negotiation)).
+- **Protocol versions** `2026-07-28`, `2025-11-25`, `2025-06-18`, and `2025-03-26`. Legacy `initialize` clamps down, and a legacy header must match a version exactly; see [Request modes](docs/router.md#request-modes). Lowest version `2025-03-26`; `2024-11-05` is not served ([details](docs/protocol.md#protocol-version-negotiation)).
 - **Stateless `2026-07-28` core** with no `initialize` or session, plus `server/discover`. See [Request modes](docs/router.md#request-modes).
 - **Multi round-trip input**: `ctx.elicit()`, `ctx.sample()`, and `ctx.list_roots()` work statelessly. See [Asking the client for input](docs/tool-context.md#asking-the-client-for-input-2026-07-28).
 - **`subscriptions/listen`** streams list-changed and resource-updated notifications. See [Listening](docs/sessions.md#listening-for-notifications-2026-07-28).

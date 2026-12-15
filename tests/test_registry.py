@@ -1807,7 +1807,7 @@ def test_scalar_tool_schema_has_only_root_keys():
         return name
 
     schema = _defined_tool(registry, "greet").input_schema
-    assert set(schema) == {"type", "properties", "required"}
+    assert set(schema) == {"type", "properties", "required", "additionalProperties"}
 
 
 @pytest.mark.unit
@@ -3920,7 +3920,7 @@ def test_get_tool_returns_model_as_arguments_model_and_advertises_its_schema() -
 
     tool = _defined_tool(registry, "slugger")
     assert tool.arguments_model is _Slug
-    assert tool.input_schema == _Slug.model_json_schema()
+    assert tool.input_schema == {**_Slug.model_json_schema(), "additionalProperties": False}
     assert cast(dict[str, dict[str, object]], tool.input_schema["properties"])["slug"]["pattern"] == r"^[a-z]+$"
 
 
@@ -4204,3 +4204,77 @@ def test_tool_rejects_positional_description() -> None:
 
     with pytest.raises(TypeError):
         registry.tool("n", "desc")  # ty: ignore[too-many-positional-arguments]
+
+
+class _IgnoreArgs(BaseModel):
+    a: int = 0
+
+
+class _AllowArgs(BaseModel, extra="allow"):
+    a: int = 0
+
+
+class _ForbidArgs(BaseModel, extra="forbid"):
+    a: int = 0
+
+
+def _register_for_unknown_keys(
+    registry: ToolRegistry, model: type[BaseModel] | None, with_kwargs: bool, with_param: bool = True
+) -> None:
+    """Register tool "t" with the given argument model and handler shape."""
+    if with_kwargs and with_param:
+
+        async def handler(a: int = 0, **kwargs: object) -> str:
+            return "ok"
+
+    elif with_kwargs:
+
+        async def handler(**kwargs: object) -> str:
+            return "ok"
+
+    elif with_param:
+
+        async def handler(a: int = 0) -> str:
+            return "ok"
+
+    else:
+
+        async def handler() -> str:
+            return "ok"
+
+    registry.tool(name="t", input_schema=model)(handler)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_kwargs", [False, True], ids=["no_kwargs", "kwargs"])
+@pytest.mark.parametrize(
+    ("model", "with_param"),
+    [
+        (None, True),
+        (None, False),
+        (_IgnoreArgs, True),
+        (_AllowArgs, True),
+        (_ForbidArgs, True),
+    ],
+    ids=["generated", "zero_params", "user_ignore", "user_allow", "user_forbid"],
+)
+async def test_advertise_additional_properties_false_iff_unknown_argument_rejected(
+    model: type[BaseModel] | None, with_param: bool, with_kwargs: bool
+):
+    registry = ToolRegistry()
+    _register_for_unknown_keys(registry, model, with_kwargs, with_param)
+    schema = cast(dict[str, object], registry.list_tools()[0]["inputSchema"])
+
+    try:
+        await registry._call_tool("t", {"bogus": 1})
+        rejected = False
+    except MCPError as e:
+        assert e.code == -32602
+        rejected = True
+
+    assert (schema.get("additionalProperties") is False) == rejected
+    if model is _ForbidArgs or not with_kwargs:
+        assert rejected is True
+    if model is _AllowArgs and with_kwargs:
+        assert schema.get("additionalProperties") is True

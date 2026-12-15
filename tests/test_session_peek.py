@@ -271,7 +271,7 @@ async def test_post_returns_404_when_session_expires_before_refresh() -> None:
             )
 
         assert response.status_code == 404
-        assert response.json()["error"] == "session_expired"
+        assert response.json()["error"] == "session_not_found"
 
 
 @pytest.mark.unit

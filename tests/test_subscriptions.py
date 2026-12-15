@@ -356,6 +356,33 @@ async def test_subscription_limit_100_enforced() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_subscription_limit_message_reports_configured_max(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The over-limit error message states the effective cap, not a hard-coded number."""
+    monkeypatch.setattr("fastapi_mcp_router.session_store._SUBSCRIPTIONS_MAX", 2)
+    store = InMemorySessionStore()
+    app = _make_stateful_app(store)
+
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        session_id = await _initialize_session(client)
+        session_headers = {**_HEADERS, "Mcp-Session-Id": session_id}
+
+        resp = None
+        for i in range(3):
+            resp = await client.post(
+                "/mcp",
+                json=_rpc("resources/subscribe", {"uri": f"file:///doc{i}.txt"}, rpc_id=i + 2),
+                headers=session_headers,
+            )
+
+    assert resp is not None
+    body = resp.json()
+    assert body["error"]["code"] == -32602
+    assert body["error"]["message"] == "Subscription limit exceeded (max 2)"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_resubscribe_existing_uri_at_cap_succeeds() -> None:
     store = InMemorySessionStore()
     app = _make_stateful_app(store)

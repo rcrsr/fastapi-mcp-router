@@ -135,8 +135,8 @@ async def test_delete_unknown_session_returns_404() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_delete_without_sessions_config_returns_404() -> None:
-    """DELETE /mcp without sessions configured returns 404."""
+async def test_delete_without_sessions_config_returns_405() -> None:
+    """DELETE /mcp without sessions configured returns 405."""
     router = MCPRouter()
     app = FastAPI()
     app.include_router(router, prefix="/mcp")
@@ -144,7 +144,7 @@ async def test_delete_without_sessions_config_returns_404() -> None:
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.delete("/mcp", headers={"Mcp-Session-Id": "any-id", "X-API-Key": "test-key"})
-        assert resp.status_code == 404
+        assert resp.status_code == 405
 
 
 # ---------------------------------------------------------------------------
@@ -217,7 +217,7 @@ async def test_post_after_delete_session_returns_404(accept: str) -> None:
             },
         )
         assert response.status_code == 404
-        assert response.json()["error"] == "session_expired"
+        assert response.json()["error"] == "session_not_found"
 
 
 @pytest.mark.integration
@@ -328,7 +328,7 @@ async def test_delete_by_other_caller_returns_unknown_body_and_keeps_session() -
         other = await client.delete("/mcp", headers={"X-API-Key": "key-b", "Mcp-Session-Id": sid})
         unknown = await client.delete("/mcp", headers={"X-API-Key": "key-b", "Mcp-Session-Id": "no-such-id"})
         assert other.status_code == 404
-        assert other.json() == unknown.json()
+        assert other.json() == {**unknown.json(), "error_description": f"Session {sid} not found or expired"}
 
         still_alive = await _list(client, sid, {"X-API-Key": "key-a"})
         assert still_alive.status_code == 200
@@ -375,7 +375,10 @@ async def test_sessions_of_tenants_sharing_an_oauth_client_are_isolated() -> Non
         assert foreign_post.status_code == 404
         assert foreign_get.status_code == 404
         assert foreign_delete.status_code == 404
-        assert foreign_delete.json() == unknown_delete.json()
+        assert foreign_delete.json() == {
+            **unknown_delete.json(),
+            "error_description": f"Session {sid} not found or expired",
+        }
 
         assert (await _list(client, sid, tenant_1)).status_code == 200
         session = await store.peek(sid)
@@ -422,14 +425,14 @@ async def test_initialize_anonymous_callers_share_one_count_without_blocking_aut
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_post_by_other_caller_returns_session_expired() -> None:
+async def test_post_by_other_caller_returns_session_not_found() -> None:
     """POST on another caller's session gets the standard not-found body."""
     async with _client(_build_owner_app(InMemorySessionStore())) as client:
         sid = await _init(client, {"X-API-Key": "key-a"})
         resp = await _list(client, sid, {"X-API-Key": "key-b"})
         assert resp.status_code == 404
         assert resp.json() == {
-            "error": "session_expired",
+            "error": "session_not_found",
             "error_description": f"Session {sid} not found or expired",
             "action": "reconnect",
         }
@@ -833,7 +836,7 @@ async def test_callback_session_rejects_other_caller_on_post_and_get() -> None:
 
     assert owner.status_code == 200
     assert other.status_code == 404
-    assert other.json()["error"] == "session_expired"
+    assert other.json()["error"] == "session_not_found"
     assert other_get.status_code == 404
 
 
@@ -945,7 +948,7 @@ async def test_unbound_callback_session_is_rejected_for_identified_caller() -> N
             answered = await client.post("/mcp", json=reply, headers=headers)
             handle.assert_not_called()
     assert post.status_code == 404
-    assert post.json()["error"] == "session_expired"
+    assert post.json()["error"] == "session_not_found"
     assert get.status_code == 404
     assert answered.status_code == 202
 
@@ -986,13 +989,13 @@ def test_session_data_owner_matches_caller_identity(oauth_id: UUID | None, conne
 def test_session_data_rejects_owner_argument() -> None:
     """Passing owner= to MCPSessionData raises TypeError."""
     with pytest.raises(TypeError):
-        MCPSessionData(  # type: ignore[call-arg]
+        MCPSessionData(
             session_id="s",
             oauth_client_id=None,
             connection_id=None,
             last_event_id=0,
             created_at=datetime.now(),
-            owner="x",
+            owner="x",  # ty: ignore[unknown-argument]  # owner was removed on purpose
         )
 
 
@@ -1159,7 +1162,7 @@ def test_init_rejects_invalid_ttl_seconds(bad: object) -> None:
 def test_init_rejects_invalid_max_sessions(bad: object) -> None:
     """A bool, non-int, or non-positive max_sessions fails loudly at construction."""
     with pytest.raises(ValueError, match="max_sessions"):
-        InMemorySessionStore(max_sessions=bad)  # type: ignore[arg-type]
+        InMemorySessionStore(max_sessions=bad)  # ty: ignore[invalid-argument-type]  # invalid value on purpose
 
 
 @pytest.mark.unit
@@ -1167,7 +1170,7 @@ def test_init_rejects_invalid_max_sessions(bad: object) -> None:
 def test_init_rejects_invalid_max_sessions_per_caller(bad: object) -> None:
     """A bool, non-int, or non-positive max_sessions_per_caller fails loudly at construction."""
     with pytest.raises(ValueError, match="max_sessions_per_caller"):
-        InMemorySessionStore(max_sessions_per_caller=bad)  # type: ignore[arg-type]
+        InMemorySessionStore(max_sessions_per_caller=bad)  # ty: ignore[invalid-argument-type]  # invalid value on purpose
 
 
 @pytest.mark.unit
@@ -1340,6 +1343,7 @@ async def _remove_by_peek(store: InMemorySessionStore, session: Session) -> None
 
 
 async def _remove_by_create_sweep(store: InMemorySessionStore, session: Session) -> None:
+    assert store.ttl_seconds is not None
     store._last_sweep -= timedelta(seconds=store.ttl_seconds + 1)
     await store.create("2025-06-18", {}, {})
 
@@ -1586,7 +1590,7 @@ def test_init_defaults_max_sessions_per_caller_to_tenth_of_default_max_sessions(
 )
 def test_init_resolves_max_sessions_per_caller_default(kwargs: dict[str, object], expected: int | None) -> None:
     """The per-caller limit derives from max_sessions unless passed explicitly, None included."""
-    store = InMemorySessionStore(**kwargs)  # type: ignore[arg-type]
+    store = InMemorySessionStore(**kwargs)  # ty: ignore[invalid-argument-type]  # kwargs values are heterogeneous
 
     assert store.max_sessions_per_caller == expected
 
@@ -1648,7 +1652,7 @@ async def test_initialize_rejects_third_anonymous_session_under_derived_per_call
 @pytest.mark.unit
 def test_in_memory_session_store_rejects_positional_arguments() -> None:
     with pytest.raises(TypeError):
-        InMemorySessionStore(3600)  # type: ignore[misc]
+        InMemorySessionStore(3600)  # ty: ignore[too-many-positional-arguments]  # positional args are rejected on purpose
 
 
 class _MinimalSessionStore(SessionStore):

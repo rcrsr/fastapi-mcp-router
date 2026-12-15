@@ -101,7 +101,7 @@ Decorator. Registers an async function as an MCP tool.
 |-----------|---------|-------------|
 | `name` | Function name | Tool identifier |
 | `description` | Docstring | Tool description |
-| `input_schema` | Auto-generated | `BaseModel` subclass describing the parameters; advertised as `model_json_schema()` and used to validate arguments. A `dict` raises `ValueError` (see [Explicit Schemas](tools.md#explicit-schemas)) |
+| `input_schema` | Auto-generated | `BaseModel` subclass describing the parameters; advertised as `model_json_schema()`, plus `additionalProperties: false` when unknown arguments are rejected, and used to validate arguments. A `dict` raises `ValueError` (see [Explicit Schemas](tools.md#explicit-schemas)) |
 | `annotations` | `None` | A `ToolAnnotations` model (e.g., `ToolAnnotations(readOnlyHint=True)`); a `dict` raises `ValueError` at registration. See [ToolAnnotations](#toolannotations). |
 | `output_schema` | `None` | Pydantic model class (`RootModel` subclasses allowed) for the structured result; enables `structuredContent`. `outputSchema` is `model_json_schema(mode="serialization")`; each result is validated and a failure is `-32603`. A dict or non-model raises `ValueError`. Neither `outputSchema` nor `structuredContent` is emitted on `2025-03-26` (including requests with no session and no version header); the tool still returns text |
 | `title` | `None` | Human-readable tool title |
@@ -425,9 +425,10 @@ Frozen positional dataclass grouping the callbacks for callback-based session pe
 **GET behavior** (with `legacy_sse=True`, after the Origin check, the stateless 405, and authentication): a caller without a Bearer token, such as an API-key caller, gets 405 with `Allow: POST`.
 
 **DELETE behavior** (after the Origin check, the stateless 405, and authentication):
-- With a `deleter`: the owner's DELETE calls `deleter(session_id)` and returns 204.
-- A missing `Mcp-Session-Id` header, an unknown session, or a session owned by another caller returns 404.
-- Without a `deleter`: 405 with `Allow: GET, POST` when `legacy_sse=True` and the caller sent a Bearer token, else `Allow: POST`.
+- Without a `deleter`: 405 with `Allow: GET, POST` when `legacy_sse=True` and the caller sent a Bearer token, else `Allow: POST`. This check comes before the `Mcp-Session-Id` header is read, so a DELETE without the header also gets 405.
+- With a `deleter`, a missing `Mcp-Session-Id` header returns 400 `{"error": "missing_session_id", "error_description": "Mcp-Session-Id header required to delete a session."}`; `deleter` is not called.
+- An unknown session, or a session owned by another caller, returns 404 `{"error": "session_not_found", ...}` (see [HTTP Status Codes](router.md#http-status-codes)); `deleter` is not called.
+- Otherwise the owner's DELETE calls `deleter(session_id)` and returns 204.
 - Exceptions from `getter` or `deleter` on DELETE propagate as HTTP 500.
 
 **Refusal cleanup:** when creation is refused because the session `getter` returns is not bound to the creating caller (HTTP 500, "Failed to create session"), the router calls `deleter` with the created ID and logs a deleter failure. `creator` must therefore return the ID of a newly created session: the router cannot tell whether the ID is new, so an existing session's ID returned by `creator` is deleted on refusal. A `getter` that raises after `creator` succeeded also triggers the deleter before the error propagates. A non-string ID from `creator` is never passed to the deleter. Without a `deleter` the refused session stays in your storage. A `getter` that returns `None` does not trigger the deleter.

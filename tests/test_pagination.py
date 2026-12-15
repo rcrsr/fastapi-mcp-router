@@ -20,7 +20,7 @@ Covers:
 
 import base64
 import json
-from collections.abc import Callable
+from types import FunctionType
 
 import httpx2
 import pytest
@@ -34,7 +34,7 @@ from tests.conftest import SseCapture, accept_any_credential, mount_mcp
 _ENTRY_COUNT = 105
 
 
-def _make_tool(index: int) -> Callable:
+def _make_tool(index: int) -> FunctionType:
     async def handler() -> str:
         """Test tool handler."""
         return str(index)

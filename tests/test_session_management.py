@@ -457,7 +457,7 @@ def test_oauth_tools_call_with_expired_session_returns_404(
     assert response.status_code == 404
     data = response.json()
     assert "error" in data
-    assert data["error"] == "session_expired"
+    assert data["error"] == "session_not_found"
     assert "expired_session_123" in data["error_description"]
 
 

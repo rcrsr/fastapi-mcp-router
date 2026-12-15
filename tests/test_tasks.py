@@ -2032,7 +2032,7 @@ def test_task_config_rejects_the_removed_max_per_caller_keyword():
 @pytest.mark.unit
 def test_redis_task_store_rejects_positional_client():
     with pytest.raises(TypeError):
-        RedisTaskStore(fakeredis.FakeAsyncRedis())  # type: ignore[misc]
+        RedisTaskStore(fakeredis.FakeAsyncRedis())  # ty: ignore[missing-argument, too-many-positional-arguments]  # positional client is rejected on purpose
 
 
 @pytest.mark.unit

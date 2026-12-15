@@ -177,7 +177,7 @@ async def test_update_with_forged_owner_writes_only_stored_owner_keys() -> None:
 @pytest.mark.asyncio
 async def test_update_issues_single_eval() -> None:
     client = RecordingRedis()
-    store = RedisTaskStore(redis_client=client)
+    store = RedisTaskStore(redis_client=client)  # ty: ignore[invalid-argument-type]  # recording double wraps a real client
     await store.create(make_record("t"), 5)
     base = await store.get("t")
     assert base is not None

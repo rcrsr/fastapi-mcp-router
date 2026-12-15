@@ -170,7 +170,7 @@ async def test_shutdown_stops_event_stream() -> None:
             last_event_id: Last-Event-ID value from header, or None.
         """
         await asyncio.Event().wait()
-        yield  # pragma: no cover  — makes this an async generator
+        yield 0, {}  # pragma: no cover  — makes this an async generator
 
     fastapi_app, mcp = _build_app(event_subscriber=blocking_subscriber)
     transport = httpx2.ASGITransport(app=fastapi_app)

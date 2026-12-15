@@ -41,6 +41,9 @@ _SSE_MAX_STORE_FAILURES = 5
 _STORE_WAIT_GRACE_SECONDS = 0.05
 """Most a tick waits past its length for a store wait started in that tick to finish."""
 
+# error_description for a DELETE without an Mcp-Session-Id header.
+_DELETE_MISSING_SESSION_ID = "Mcp-Session-Id header required to delete a session."
+
 
 async def _cancel_pending_next(pending: asyncio.Future[tuple[int, dict]] | None) -> None:
     """Cancel an outstanding subscriber ``__anext__`` and wait for it, so the generator can be closed.
@@ -496,13 +499,7 @@ class _SseRuntime(_RuntimeBase):
         session_id_hdr = request.headers.get("Mcp-Session-Id")
         if not session_id_hdr:
             logger.warning("Missing Mcp-Session-Id header for session_store GET")
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "error": "missing_session_id",
-                    "error_description": "Mcp-Session-Id header required. Call POST initialize first.",
-                },
-            )
+            return self._missing_session_id_response("Mcp-Session-Id header required. Call POST initialize first.")
         caller = _caller_identity(request, api_key, bearer_token)
         store_session = await store.peek(session_id_hdr)
         if store_session is not None and _session_owner_mismatch(store_session, caller):
@@ -531,14 +528,7 @@ class _SseRuntime(_RuntimeBase):
             if reserved:
                 self._release_listen_slot(caller)
             logger.warning("Session not found in store: %s", log_tag(session_id_hdr))
-            return JSONResponse(
-                status_code=404,
-                content={
-                    "error": "session_not_found",
-                    "error_description": f"Session {session_id_hdr} not found or expired",
-                    "action": "reconnect",
-                },
-            )
+            return self._session_not_found_response(session_id_hdr)
         store_sid = store_session.session_id
         last_event_id = _parse_last_event_id(request.headers.get("Last-Event-ID"))
         return _CleanupStreamingResponse(
@@ -705,14 +695,7 @@ class _SseRuntime(_RuntimeBase):
             session_data = None
         if session_data is None:
             logger.warning("Session not found or expired: %s", log_tag(session_id_header))
-            return JSONResponse(
-                status_code=404,
-                content={
-                    "error": "session_expired",
-                    "error_description": f"Session {session_id_header} expired or not found",
-                    "action": "reconnect",
-                },
-            )
+            return self._session_not_found_response(session_id_header)
         logger.info("Session resumed: %s", log_tag(session_id_header))
         return session_data
 
@@ -875,9 +858,11 @@ class _SseRuntime(_RuntimeBase):
 
         Returns:
             204 No Content on successful deletion.
-            404 Not Found when no session mechanism is configured or the session is not found.
-            405 Method Not Allowed on a stateless protocol version (Allow: POST), or when session_callbacks
-            has no deleter (Allow: GET, POST with legacy_sse and a Bearer token, else POST).
+            400 Bad Request when the Mcp-Session-Id header is missing.
+            404 Not Found when the session is unknown, expired, or owned by another caller.
+            405 Method Not Allowed on a stateless protocol version or when no session store or callbacks are
+            configured (Allow: POST), or when session_callbacks has no deleter (Allow: GET, POST with
+            legacy_sse and a Bearer token, else POST).
             403 Forbidden when the Origin header is not allowed (see allowed_origins).
             401 Unauthorized when authentication is missing or invalid.
         """
@@ -895,7 +880,7 @@ class _SseRuntime(_RuntimeBase):
             return await self._delete_store_session(self.session_store, request, caller)
         if self.session_callbacks is not None:
             return await self._delete_callback_session(self.session_callbacks, request, caller, bearer_token)
-        return JSONResponse(status_code=404, content={"error": "session_not_found"})
+        return self._method_not_allowed()
 
     async def _delete_store_session(self, store: SessionStore, request: Request, caller: str | None) -> Response:
         """Delete the caller's session from the session store.
@@ -906,17 +891,18 @@ class _SseRuntime(_RuntimeBase):
             caller: Caller identity checked against the session owner.
 
         Returns:
-            204 on deletion, 404 when the header is missing or the session is unknown or owned by another caller.
+            204 on deletion, 400 when the header is missing, 404 when the session is unknown or owned by
+            another caller.
         """
         session_id_hdr = request.headers.get("Mcp-Session-Id")
         if not session_id_hdr:
-            return JSONResponse(status_code=404, content={"error": "session_not_found"})
+            return self._missing_session_id_response(_DELETE_MISSING_SESSION_ID)
         found = await store.peek(session_id_hdr)
         if found is not None and _session_owner_mismatch(found, caller):
             logger.warning("Session owner mismatch on DELETE: %s", log_tag(session_id_hdr))
             found = None
         if found is None:
-            return JSONResponse(status_code=404, content={"error": "session_not_found"})
+            return self._session_not_found_response(session_id_hdr)
         await store.delete(session_id_hdr)
         if self._logging_handler is not None:
             self._logging_handler.forget(session_id_hdr)
@@ -936,20 +922,20 @@ class _SseRuntime(_RuntimeBase):
 
         Returns:
             204 on deletion, 405 when no deleter is set (Allow: GET, POST with legacy_sse and a Bearer token,
-            else POST), 404 when the header is missing or the session is
+            else POST), 400 when the header is missing, 404 when the session is
             unknown or owned by another caller. Getter and deleter errors propagate.
         """
         if callbacks.deleter is None:
             return self._method_not_allowed("GET, POST" if self.legacy_sse and bearer_token is not None else "POST")
         session_id_hdr = request.headers.get("Mcp-Session-Id")
         if not session_id_hdr:
-            return JSONResponse(status_code=404, content={"error": "session_not_found"})
+            return self._missing_session_id_response(_DELETE_MISSING_SESSION_ID)
         found = await callbacks.getter(session_id_hdr)
         if found is not None and _session_owner_mismatch(found, caller):
             logger.warning("Session owner mismatch on DELETE: %s", log_tag(session_id_hdr))
             found = None
         if found is None:
-            return JSONResponse(status_code=404, content={"error": "session_not_found"})
+            return self._session_not_found_response(session_id_hdr)
         await callbacks.deleter(session_id_hdr)
         logger.info("Session deleted: %s", log_tag(session_id_hdr))
         return Response(status_code=204)

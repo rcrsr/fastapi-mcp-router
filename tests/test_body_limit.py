@@ -76,6 +76,10 @@ async def test_post_over_limit_content_length_returns_413_without_calling_tool()
     assert response.status_code == 413
     assert response.json()["error"]["code"] == -32600
     assert response.json()["id"] is None
+    assert (
+        response.json()["error"]["message"]
+        == "Request body exceeds the 1024-byte limit; raise max_body_bytes to accept larger bodies"
+    )
     assert calls == []
 
 
