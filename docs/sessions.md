@@ -100,7 +100,7 @@ store = RedisSessionStore(redis_client=client)
 You need this section only to operate or debug the Redis data.
 
 - **Writes:** `create()` and `update()` write the session with `SET key value EX ttl`, so the key always carries its TTL.
-- **Reads:** `get()` sends no `SET`. One pipeline refreshes the TTL with `EXPIRE`, which does not create a missing key, so it does not overwrite a concurrent `update()` or recreate a deleted session. When `EXPIRE` finds the key gone, it removes the index and owner entries it just added and returns `None`.
+- **Reads:** `get()` sends no `SET`. One pipeline refreshes the session TTL and the queue TTL with `EXPIRE`, which does not create a missing key (so a session with no queue gets none), so it does not overwrite a concurrent `update()` or recreate a deleted session. When `EXPIRE` finds the key gone, it removes the index and owner entries it just added and returns `None`.
 - **`last_activity`:** The stored value is the time of the last `create()` or `update()`. `get()` returns a `Session` whose `last_activity` is the current time.
 - **Session index:** The store always keeps a sorted set at `{prefix}session-index`, scored by each key's expiry time, and `get()`, `update()`, and `add_subscription()` refresh the score. `list_sessions()` reads it, so it never scans the keyspace. `create()` prunes entries past a 60 second grace window and, with `max_sessions` set, counts the unexpired entries and rejects a new session at the cap.
 - **Subscriber index:** One sorted set per subscribed URI at `{prefix}session-subscribers:{sha256(uri)}`, scored the same way, backs `find_subscribers()`.

@@ -7,6 +7,7 @@ and yield a server-shutdown comment.
 import asyncio
 import contextlib
 import json
+import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, MutableMapping
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
@@ -21,6 +22,7 @@ from fastapi_mcp_router import (
     MCPRouter,
     SessionCallbacks,
     SessionConfig,
+    TaskConfig,
     ToolContext,
 )
 from fastapi_mcp_router import streams as streams_module
@@ -373,6 +375,81 @@ async def test_shutdown_cancels_and_awaits_streamed_tools_call() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_shutdown_returns_when_tools_call_swallows_cancellation(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """shutdown() returns after the bounded wait when a streamed handler swallows cancellation."""
+    monkeypatch.setattr("fastapi_mcp_router.runtime_base._SHUTDOWN_CANCEL_WAIT_SECONDS", 0.05)
+    caplog.set_level(logging.WARNING, logger="fastapi_mcp_router.router")
+    mcp = MCPRouter(auth=AuthConfig(validator=accept_test_key), sessions=SessionConfig(store=InMemorySessionStore()))
+    started, release = asyncio.Event(), asyncio.Event()
+
+    @mcp.tool()
+    async def stubborn() -> str:
+        """Swallow cancellation and keep running until released."""
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await release.wait()
+        return "late"
+
+    async with asgi_client(mount_mcp(mcp), headers=_KEY) as client:
+        init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+        opened = await client.post("/mcp", json=init)
+        headers = {
+            "Mcp-Session-Id": opened.headers["Mcp-Session-Id"],
+            "MCP-Protocol-Version": "2025-06-18",
+            "Accept": "text/event-stream",
+        }
+        body = {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "stubborn", "arguments": {}}}
+        post = asyncio.create_task(client.post("/mcp", json=body, headers=headers))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5.0)
+
+            await asyncio.wait_for(mcp.shutdown(), timeout=2.0)
+
+            assert len(mcp._runtime._tool_calls) == 1
+            warnings = [
+                r
+                for r in caplog.records
+                if r.name == "fastapi_mcp_router.router"
+                and r.levelno == logging.WARNING
+                and "still running" in r.getMessage()
+                and "seconds after shutdown cancellation" in r.getMessage()
+            ]
+            assert len(warnings) == 1
+        finally:
+            release.set()
+            await asyncio.wait_for(post, timeout=5.0)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_shutdown_cancels_tasks_when_tool_call_cancel_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """shutdown() still cancels task runners when cancelling tools/call handlers raises."""
+    mcp = MCPRouter(tasks=TaskConfig())
+    supervisor = mcp._runtime.task_supervisor
+    assert supervisor is not None
+    calls: list[str] = []
+
+    async def fail_cancel() -> None:
+        raise RuntimeError("cancel failed")
+
+    async def record_cancel_all() -> None:
+        calls.append("cancel_all")
+
+    monkeypatch.setattr(mcp._runtime, "cancel_tool_calls", fail_cancel)
+    monkeypatch.setattr(supervisor, "cancel_all", record_cancel_all)
+
+    with pytest.raises(RuntimeError, match="cancel failed"):
+        await mcp.shutdown()
+
+    assert calls == ["cancel_all"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_shutdown_ends_committed_stateless_tools_call_stream() -> None:
     """shutdown() cancels a stateless tools/call whose stream already committed and the stream ends."""
     mcp = MCPRouter()
@@ -509,17 +586,20 @@ async def test_cancel_tool_calls_leaves_cleanup_tasks_running() -> None:
     """cancel_tool_calls cancels held tools/call tasks but not tasks held through _hold_task."""
     runtime = MCPRouter()._runtime
     loop = asyncio.get_running_loop()
-    cleanup: asyncio.Future[None] = loop.create_future()
-    call: asyncio.Future[None] = loop.create_future()
-    runtime._hold_task(cleanup)  # ty: ignore[invalid-argument-type]
-    runtime._hold_tool_call(call)  # ty: ignore[invalid-argument-type]
+    cleanup = loop.create_task(asyncio.Event().wait())
+    call = loop.create_task(asyncio.Event().wait())
+    try:
+        runtime._hold_task(cleanup)
+        runtime._hold_tool_call(call)
 
-    await runtime.cancel_tool_calls()
+        await runtime.cancel_tool_calls()
 
-    assert not cleanup.cancelled()
-    assert call.done()
-    assert call.cancelled()
-    cleanup.cancel()
+        assert not cleanup.cancelled()
+        assert call.done()
+        assert call.cancelled()
+    finally:
+        cleanup.cancel()
+        call.cancel()
 
 
 class _NoIterSet(set):
@@ -534,13 +614,15 @@ class _NoIterSet(set):
 async def test_cancel_tool_calls_snapshots_set_once() -> None:
     """cancel_tool_calls copies the tool-call set instead of iterating it while other threads mutate it."""
     runtime = MCPRouter()._runtime
-    call: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-    live = _NoIterSet({call})
-    runtime._tool_calls = live
+    call = asyncio.get_running_loop().create_task(asyncio.Event().wait())
+    try:
+        runtime._tool_calls = _NoIterSet({call})
 
-    await runtime.cancel_tool_calls()
+        await runtime.cancel_tool_calls()
 
-    assert call.cancelled()
+        assert call.cancelled()
+    finally:
+        call.cancel()
 
 
 # ---------------------------------------------------------------------------

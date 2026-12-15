@@ -191,7 +191,7 @@ Registers a `ResourceProvider` for all URIs starting with `uri_prefix`.
 async MCPRouter.shutdown() -> None
 ```
 
-Sets the router's internal shutdown event, signaling active SSE generator loops to exit gracefully (each yields a `: server-shutdown` comment before closing). In-flight SSE `tools/call` handlers are cancelled and awaited, and their streams end with no response frame. `shutdown()` does not wait for a client that has stopped reading; its stream ends once the client reads the frames already queued. JSON-mode calls, including a `2026-07-28` call that has sent no notification yet, are left to the ASGI server's drain; a call that first commits to SSE after `shutdown()` returns is not cancelled. Call from a FastAPI lifespan handler:
+Sets the router's internal shutdown event, signaling active SSE generator loops to exit gracefully (each yields a `: server-shutdown` comment before closing). In-flight SSE `tools/call` handlers are cancelled and awaited for up to 5 s (a handler still running after that is left running and logged), and their streams end with no response frame. `shutdown()` does not wait for a client that has stopped reading; its stream ends once the client reads the frames already queued. JSON-mode calls, including a `2026-07-28` call that has sent no notification yet, are left to the ASGI server's drain; a streamed call that starts or commits after `shutdown()` begins is not cancelled. Call from a FastAPI lifespan handler:
 
 ```python
 from contextlib import asynccontextmanager

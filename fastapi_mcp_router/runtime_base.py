@@ -118,6 +118,8 @@ def _snapshot_extensions(extensions: dict[str, dict[str, object]] | None) -> dic
         raise ValueError(f"extensions must be JSON-serializable: {e}") from e
 
 
+# Longest shutdown() waits for cancelled tools/call handlers before leaving stragglers running.
+_SHUTDOWN_CANCEL_WAIT_SECONDS = 5.0
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
@@ -663,7 +665,9 @@ class _RuntimeBase:
 
         Tasks owned by another event loop are cancelled there and not awaited, since
         awaiting across loops can deadlock. Cleanup tasks held through ``_hold_task``
-        are left running. Safe to call repeatedly.
+        are left running. Waits at most ``_SHUTDOWN_CANCEL_WAIT_SECONDS`` for the local
+        handlers; a handler that swallows cancellation and keeps running is left running
+        and logged. Safe to call repeatedly.
         """
         running = asyncio.get_running_loop()
         local: list[asyncio.Task[object]] = []
@@ -672,9 +676,21 @@ class _RuntimeBase:
             _call_on_owner_loop(task.get_loop(), task.cancel)
             if task.get_loop() is running:
                 local.append(task)
-        for result in await asyncio.gather(*local, return_exceptions=True):
-            if isinstance(result, Exception):
-                logger.error("tools/call handler failed during shutdown", exc_info=result)
+        if not local:
+            return
+        done, pending = await asyncio.wait(local, timeout=_SHUTDOWN_CANCEL_WAIT_SECONDS)
+        for task in done:
+            if task.cancelled():
+                continue
+            exc = task.exception()
+            if isinstance(exc, Exception):
+                logger.error("tools/call handler failed during shutdown", exc_info=exc)
+        if pending:
+            logger.warning(
+                "%d tools/call handler(s) still running %s seconds after shutdown cancellation",
+                len(pending),
+                _SHUTDOWN_CANCEL_WAIT_SECONDS,
+            )
 
     def _format_response(
         self,
