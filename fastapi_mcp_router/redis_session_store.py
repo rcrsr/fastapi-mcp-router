@@ -152,6 +152,11 @@ def _stored_record_subscriptions(session_id: str, raw: str | bytes) -> list[str]
 class RedisSessionStore(SessionStore):
     """Redis-backed SessionStore with TTL-based expiration.
 
+    A reference implementation of the SessionStore guarantees, supported on
+    standalone Redis. It is not tested on Redis Cluster; use it there at your own risk.
+    To run on Redis Cluster or another backend, implement your own SessionStore and
+    verify it with fastapi_mcp_router.testing (SESSION_STORE_CHECKS).
+
     Every key name starts with ``key_prefix`` (default ``mcp:``). Stores session
     data as a JSON string at key ``{key_prefix}session:{session_id}`` and the message
     queue as a Redis list at ``{key_prefix}queue:{session_id}``.
@@ -213,9 +218,7 @@ class RedisSessionStore(SessionStore):
     ZCARD run in one MULTI/EXEC transaction, so concurrent bindings cannot
     overshoot: a binding never succeeds past the limit. The refused entry counts
     until it is removed (one more round trip), so a concurrent binding in that
-    window can be refused even though it would have fit. On Redis Cluster the
-    pipelines are not transactional, so the per-owner limit is soft there and
-    concurrent bindings can overshoot slightly.
+    window can be refused even though it would have fit.
 
     Attributes:
         ttl_seconds: Seconds until a session key expires in Redis.
@@ -830,13 +833,13 @@ class RedisSessionStore(SessionStore):
         """Return the ids of all live sessions.
 
         Reads the ``{key_prefix}session-index`` sorted set, then checks that each
-        candidate's session key still exists with one pipelined ``EXISTS`` per key
-        (single-key commands, so it is Cluster-safe). Never scans the keyspace. Workers
-        on 0.9.0 and earlier write the session index only when max_sessions is set (the
-        default; 0.5.0 and earlier never), so during a rolling upgrade a session that
-        only old workers running with max_sessions=None created or refreshed is missing
-        until an upgraded worker's get() or update() of that session, at most one session
-        TTL after the last old worker stops.
+        candidate's session key still exists with one pipelined ``EXISTS`` per key.
+        Never scans the keyspace. Workers on 0.9.0 and earlier write the session index
+        only when max_sessions is set (the default; 0.5.0 and earlier never), so during
+        a rolling upgrade a session that only old workers running with
+        max_sessions=None created or refreshed is missing until an upgraded worker's
+        get() or update() of that session, at most one session TTL after the last old
+        worker stops.
 
         Returns:
             List of session_id strings for sessions currently present in Redis.

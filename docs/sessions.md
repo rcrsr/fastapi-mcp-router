@@ -80,7 +80,7 @@ Stores sessions in a dict guarded by an `asyncio.Lock`. State is not shared betw
 
 ### RedisSessionStore
 
-Shares sessions across workers and containers. Requires the `redis` package.
+Shares sessions across workers and containers. Requires the `redis` package. It is a reference implementation of the `SessionStore` guarantees, supported on standalone Redis. It is not tested on Redis Cluster: use it there at your own risk. To run on Redis Cluster or another backend with guarantees you control, implement your own store; see [Custom SessionStore](#custom-sessionstore) and [Testing a custom store](testing.md#testing-a-custom-store).
 
 ```python
 import redis.asyncio as redis
@@ -92,7 +92,7 @@ store = RedisSessionStore(redis_client=client)
 
 - **Keys:** `{prefix}session:{id}` (JSON) and `{prefix}queue:{id}` (list), plus the index sets described below. Every key starts with `key_prefix` (default `mcp:`); give each app or environment that shares a Redis database its own prefix, and no prefix may be a prefix of another.
 - **`max_sessions` is soft:** The count and the insert are not atomic, so concurrent creates on several workers can overshoot slightly.
-- **`max_sessions_per_caller` is strict on standalone Redis:** A binding never succeeds past the limit, though a concurrent binding can be refused even when it would have fit. On Redis Cluster the limit is soft, and concurrent bindings can overshoot slightly.
+- **`max_sessions_per_caller` is strict on standalone Redis:** A binding never succeeds past the limit, though a concurrent binding can be refused even when it would have fit.
 - **ACL:** A command the Redis ACL denies fails with `-32603`. The store always sends `ZADD`, `ZRANGEBYSCORE`, `ZREM`, and `ZREMRANGEBYSCORE`, plus `ZCOUNT` only with `max_sessions` set and `ZCARD` only with a per-caller limit; allow all six whatever the limits. Keys and commands are listed in [Redis ACL](operations.md#redis-acl).
 
 #### How RedisSessionStore Keeps Sessions
@@ -106,7 +106,7 @@ You need this section only to operate or debug the Redis data.
 - **Subscriber index:** One sorted set per subscribed URI at `{prefix}session-subscribers:{sha256(uri)}`, scored the same way, backs `find_subscribers()`.
 - **Supersets:** The index sets are checked against the session records. `list_sessions()` and `find_subscribers()` return only sessions whose key still exists (and, for `find_subscribers()`, whose record lists the URI), so a stale entry is never returned. Workers on 0.9.0 and earlier never write the subscriber sets, and write the session index only when `max_sessions` is set (the default; 0.5.0 and earlier never). During a rolling upgrade, `find_subscribers()` can omit a session whose subscriptions only old workers changed, and `list_sessions()` can omit a session that only old workers running with `max_sessions=None` created or refreshed. Both last until an upgraded worker's `get()` or `update()` of that session, at most one session TTL after the last old worker stops.
 - **Owner index:** `max_sessions_per_caller` keeps one sorted set per owner at `mcp:session-owner:{sha256(owner)}` (`mcp:session-owner:anonymous` for an anonymous caller), scored by key expiry. The first `update()` of a session binds it, and a new binding past the limit removes the session and fails with `-32000`.
-- **Atomic binding:** On standalone Redis the prune, `ZADD`, and `ZCARD` run in one `MULTI`/`EXEC` transaction. A binding that takes the owner past the limit is removed and refused. The refused entry counts until it is removed. On Redis Cluster the pipelines are not transactional.
+- **Atomic binding:** On standalone Redis the prune, `ZADD`, and `ZCARD` run in one `MULTI`/`EXEC` transaction. A binding that takes the owner past the limit is removed and refused. The refused entry counts until it is removed.
 - **Older sessions:** `get()` adds a session to its owner set, so sessions created before the limit existed are counted on first read. A `get()` before a session's first `update()` therefore binds it without the limit check, and that `update()` is not refused. The router always calls `update()` right after `create()`, so its own flows are not affected.
 - **Deletes:** `delete()` always reads the session first to find its subscribed URIs and, with a per-caller limit, its owner; then deletes the session and queue keys and removes the owner, URI-set and session-index entries in one pipeline (one `MULTI`/`EXEC` transaction on standalone Redis), so a failure leaves the session and its entries together. A record whose owner cannot be read is still deleted.
 
