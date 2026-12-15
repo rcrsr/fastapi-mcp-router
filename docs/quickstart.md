@@ -104,6 +104,8 @@ curl -X POST http://localhost:8000/mcp \
 
 ## Add a Resource
 
+Add this to `server.py` from [Minimal Server](#minimal-server), after the `greet` tool and before `app.include_router(...)`; `--reload` picks it up.
+
 ```python
 @mcp.resource("config://{key}")
 async def get_config(key: str) -> str:
@@ -114,6 +116,8 @@ async def get_config(key: str) -> str:
 
 ## Add a Prompt
 
+Add this to `server.py` from [Minimal Server](#minimal-server), after the `greet` tool and before `app.include_router(...)`; `--reload` picks it up.
+
 ```python
 @mcp.prompt()
 async def review_code(language: str, style: str = "concise") -> list[dict]:
@@ -123,7 +127,9 @@ async def review_code(language: str, style: str = "concise") -> list[dict]:
 
 ## Enable Stateful Mode
 
-You need stateful mode only when the server pushes notifications to clients or asks a `2025-*` client for input mid-call. It adds sessions and progress notifications, and it rules out AWS Lambda:
+You need stateful mode only when the server pushes notifications to clients or asks a `2025-*` client for input mid-call. It adds sessions and progress notifications, and it rules out AWS Lambda.
+
+In `server.py` from [Minimal Server](#minimal-server), this replaces `mcp = MCPRouter()` and its import line.
 
 ```python
 from fastapi_mcp_router import InMemorySessionStore, MCPRouter, SessionConfig

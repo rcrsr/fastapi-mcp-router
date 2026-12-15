@@ -52,9 +52,9 @@ mcp = MCPRouter(
 )
 ```
 
-The store holds owner identity, task inputs, and tool results in plaintext until `expires_at` plus 60 s, so Redis needs TLS (`rediss://`) and authentication or ACLs.
+Redis needs TLS (`rediss://`) and authentication or ACLs because the store keeps task data in plaintext; see [Task stores](tasks.md#task-stores).
 
-A Redis store shares task state; it does not keep handlers running. A task handler runs only while its container is handling a request. If the container is reclaimed, its tasks stay `working` until a client cancels them or they expire after one hour. This describes Lambda freezing containers between invocations and is not verified against AWS documentation.
+A Redis store shares task state but does not keep handlers running in a reclaimed container; see [Limits](tasks.md#limits).
 
 ## Multiple Workers
 
@@ -82,7 +82,7 @@ Both session stores cap live sessions; size the caps for your traffic. The full 
 
 - **`max_sessions`:** 10,000 by default. `RedisSessionStore` enforces it with sorted-set commands, and sends those commands even when both limits are `None`; see [Redis ACL](#redis-acl) for the commands to allow.
 - **`max_sessions_per_caller`:** `max(1, max_sessions // 10)` by default, so 1,000. `None` opts out. An explicit value that is not below `max_sessions` raises `ValueError` at construction in both stores.
-- **Rolling deploy:** While old and new workers share one Redis, workers on 0.5.0 and earlier do not write owner sets, so the new workers may over-count or under-count a caller for at most one TTL. Workers on 0.9.0 and earlier never write the subscriber sets, and write the session index only when `max_sessions` is set (the default; 0.5.0 and earlier never). During a rolling upgrade, `find_subscribers()` can omit a session whose subscriptions only old workers changed, and `list_sessions()` can omit a session that only old workers running with `max_sessions=None` created or refreshed. Both last until an upgraded worker's `get()` or `update()` of that session, at most one session TTL after the last old worker stops. A `notify_*` call can miss that session during the window. Downgrading to 0.9.0 orphans only the subscriber sets, which expire within one TTL plus 60 seconds.
+- **Rolling deploy:** Mixed old and new workers can briefly over-count a caller or omit a session from `find_subscribers()` and `list_sessions()`; see [How RedisSessionStore Keeps Sessions](sessions.md#how-redissessionstore-keeps-sessions).
 
 ## Redis ACL
 
@@ -120,7 +120,7 @@ Example: with `key_prefix="billing:mcp:"` on a Redis shared with other apps, thi
 ACL SETUSER billing-mcp on >change-me ~billing:mcp:* +get +set +expire +pexpire +del +exists +lrange +llen +lpush +lpop +lrem +rpush +zadd +zcard +zcount +zrangebyscore +zrevrange +zrem +zremrangebyscore +hget +hmget +hset +hgetall +multi +exec +eval
 ```
 
-`RedisTaskStore` stores JSON: `NaN` and infinity in a task `result` or `error` raise `ValueError` from `update`, unlike `InMemoryTaskStore`. With `max_tasks_per_caller=None` nothing bounds retention except the TTL, and each `create` purges all of the owner's expired records in one uncapped script run, so its cost grows with the number of expired records the owner still holds. The purge is not capped because the cap accounting relies on it being complete.
+`RedisTaskStore` has JSON-strictness and retention-purge behaviours that affect sizing; see [Task stores](tasks.md#task-stores).
 
 ## Graceful Shutdown
 

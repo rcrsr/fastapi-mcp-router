@@ -42,9 +42,9 @@ Anything else is legacy and runs the 2025 negotiation described below, unchanged
 
 ### Legacy Negotiation (2025-03-26 to 2025-11-25)
 
-Negotiation is driven by the `MCP-Protocol-Version` HTTP header on every legacy POST request, and by `params.protocolVersion` first on `initialize` (`_validate_protocol_version`). The two sources follow different spec rules. The `initialize` body version is a lifecycle negotiation: the server answers with a version it supports, so the router **clamps** it to the highest version in its legacy whitelist that is `<=` the requested version, using ISO-date lexicographic comparison (`_negotiate_protocol_version`, whitelist in `_SUPPORTED_PROTOCOL_VERSIONS`). The header is not negotiated: the transport spec requires HTTP 400 for an invalid or unsupported `MCP-Protocol-Version`, so a header that does not name a whitelisted version exactly is rejected with HTTP 400 and `-32602`, never clamped.
+Negotiation is driven by the `MCP-Protocol-Version` HTTP header on every legacy POST request, and by `params.protocolVersion` first on `initialize`. The two sources follow different spec rules. The `initialize` body version is a lifecycle negotiation: the server answers with a version it supports, so the router **clamps** it to the highest version in its legacy whitelist that is `<=` the requested version, using ISO-date lexicographic comparison. The header is not negotiated: the transport spec requires HTTP 400 for an invalid or unsupported `MCP-Protocol-Version`, so a header that does not name a whitelisted version exactly is rejected with HTTP 400 and `-32602`, never clamped.
 
-On `initialize`, a non-empty string `params.protocolVersion` wins over the header. A date-shaped value `>= 2025-03-26` is clamped to the highest whitelist version `<=` it (`_negotiate_initialize_version`). Any other string (below `2025-03-26`, or not date-shaped such as `draft`) negotiates `2025-03-26` and never errors. A non-string value (number, null, object, list, bool) returns `-32602` "Invalid params: protocolVersion must be a string" at HTTP 200. An empty string or a missing key falls back to the header, then to `2025-03-26`. All other methods read the header only. The negotiated version is stored on a `SessionConfig(store=...)` session, so later requests without the header keep it; the `SessionCallbacks` path still derives later requests from the header.
+On `initialize`, a non-empty string `params.protocolVersion` wins over the header. A date-shaped value `>= 2025-03-26` is clamped to the highest whitelist version `<=` it. Any other string (below `2025-03-26`, or not date-shaped such as `draft`) negotiates `2025-03-26` and never errors. A non-string value (number, null, object, list, bool) returns `-32602` "Invalid params: protocolVersion must be a string" at HTTP 200. An empty string or a missing key falls back to the header, then to `2025-03-26`. All other methods read the header only. The negotiated version is stored on a `SessionConfig(store=...)` session, so later requests without the header keep it; the `SessionCallbacks` path still derives later requests from the header.
 
 Legacy whitelist (highest to lowest): `2025-11-25`, `2025-06-18`, `2025-03-26`.
 
@@ -92,7 +92,7 @@ There is no `initialize` handshake and no `Mcp-Session-Id`. The version, client 
 
 ## Pagination
 
-`tools/list`, `resources/list`, `resources/templates/list`, and `prompts/list` all accept an optional `cursor` param and return an opaque `nextCursor` when more items remain. Cursors are base64-encoded offsets (`fastapi_mcp_router.protocol.encode_cursor`/`paginate`) and are not stable across list mutations. Page size defaults to 100 items.
+`tools/list`, `resources/list`, `resources/templates/list`, and `prompts/list` all accept an optional `cursor` param and return an opaque `nextCursor` when more items remain. Cursors are base64-encoded offsets ([`encode_cursor()`](reference.md#encode_cursor), [`paginate()`](reference.md#paginate)) and are not stable across list mutations. Page size defaults to 100 items.
 
 `resources/list` returns only `resources`; templates are served by `resources/templates/list`.
 
@@ -241,21 +241,10 @@ Any rejection is HTTP 400 with `-32020`.
 
 ## Tasks Extension (io.modelcontextprotocol/tasks)
 
-Enabled only by passing `tasks=TaskConfig()`, and only on stateless versions. `server/discover` lists `TASKS_EXTENSION` (`"io.modelcontextprotocol/tasks"`) under `capabilities.extensions` with value `{}`. It is never advertised as `capabilities.tasks`, and `initialize` never lists it. Listing the key in `extensions` raises `ValueError`. A client declares it with `_meta` `clientCapabilities.extensions` containing the key.
+Enabled by `tasks=TaskConfig()`, on stateless versions only, and advertised as `TASKS_EXTENSION` under `server/discover` `capabilities.extensions`. Behavior, limits, and stores are in [Tasks](tasks.md).
 
-- **`task_support`:** see `MCPRouter.tool()`. `"required"` is enforced only by the client-declaration check (`-32021`). It does not force the handler to call `start_task()`; a handler that never calls it returns a plain result. On a legacy version the tool runs synchronously.
-- **Misconfiguration:** `MCPRouter.tool` raises `ValueError` for a non-`"forbidden"` `task_support` without `tasks=TaskConfig()`.
-- **`tools/list`:** emits `execution: {"taskSupport": value}` only on stateless versions, with tasks enabled, for values other than `"forbidden"`. With tasks disabled the output is unchanged.
-- **`ToolContext.start_task()`:** `await ctx.start_task()` turns the call into a task and returns nothing. It is a no-op when unbound (tasks disabled, client did not declare, `"forbidden"` tool) or already called. The `tools/call` response is then `{resultType: "task", taskId, status: "working", createdAt, lastUpdatedAt, ttlMs}`. Code before the call re-runs on multi round-trip retries.
-- **`tasks/get`** ([example](tasks.md#polling-example)): result `{resultType: "complete", taskId, status, createdAt, lastUpdatedAt, ttlMs}` plus `inputRequests` (`input_required`), `result` (`completed`), or `error` (`failed`: `code`, `message`, optional `data`). Timestamps are UTC ISO-8601 with milliseconds and a `Z` suffix.
-- **`tasks/update`:** `params.inputResponses` (object). Result `{resultType: "complete"}`. Unknown or answered keys are ignored; no-op on a finished task. An answer that fails validation for its request is rejected with `-32602` and the task stays `input_required`.
-- **`tasks/cancel`:** Result `{resultType: "complete"}`; no-op on a finished task.
-- **Lifetime:** `ttlMs` is `3600000` (not configurable). A store treats a task as absent once `now >= expires_at`. An expired running task has its handler cancelled, and no `cancelled` notification is sent.
-- **Storage:** Task records live in a `TaskStore` (default `InMemoryTaskStore`: process memory, lost on restart) and are bound to the creating caller.
-- **Retention:** Each caller retains at most twice `TaskConfig.max_tasks_per_caller` records in total. A new task past that evicts the caller's oldest finished records first.
-- **Shared store:** Only task state is in the store. With a shared custom store any worker can serve `tasks/get`, `tasks/update`, and `tasks/cancel`. The worker running the handler picks up a cancellation or stored answer within about 1 s. The running handler and pending input stay in that worker.
-- **`notifications/tasks`:** A `subscriptions/listen` stream that agreed `taskIds` receives frames whose `params` equal the `tasks/get` result without `resultType`. It gets one per status change, including `input_required` and terminal states. Pushes need `SessionConfig(store=...)` and are best effort at shutdown.
-- **Push delivery:** The worker running the handler pushes the changes it writes, plus the remote cancels and answers its watcher picks up (within about 1 s). A worker that serves `tasks/update` or `tasks/cancel` also pushes its own writes to its own streams. Frame order, not `lastUpdatedAt`, is authoritative.
+- Timestamps are UTC ISO-8601 with milliseconds and a `Z` suffix.
+- `notifications/tasks` frame `params` equal the `tasks/get` result without `resultType`; one frame is sent per status change, including `input_required` and terminal states.
 
 | Condition | HTTP | Code |
 |---|---|---|
@@ -265,8 +254,6 @@ Enabled only by passing `tasks=TaskConfig()`, and only on stateless versions. `s
 | Client did not declare the extension (any `tasks/*`, or `tools/call` of a `"required"` tool) | 400 | `-32021`, `data.requiredCapabilities` is `{"extensions": {"io.modelcontextprotocol/tasks": {}}}` |
 | `taskId` missing, not a string, or empty; `inputResponses` not an object | 200 | `-32602` |
 | Unknown, expired, or another caller's task | 200 | `-32602` "Unknown task" |
-
-A task failure appears inside `tasks/get` as `error`: `MCPError` from the handler keeps its code, message, and data; any other exception from the handler becomes `-32603` "Tool execution failed". `ToolError`, invalid arguments, non-strict-JSON results, and a returned `ToolResponse` with `is_error=True` complete the task with `result.isError` true.
 
 ## Error Codes
 
