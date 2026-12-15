@@ -51,7 +51,7 @@ A handler becomes a task only by calling `await ctx.start_task()`. A handler tha
 
 ### Polling Example
 
-Headers: `MCP-Protocol-Version: 2026-07-28`, `Mcp-Method: tasks/get`, `Mcp-Name: <taskId>`, plus the caller's auth header (`X-API-Key: demo` in `examples/tasks.py`).
+Headers: `MCP-Protocol-Version: 2026-07-28`, `Mcp-Method: tasks/get`, `Mcp-Name: <taskId>`, plus a credential header (`X-API-Key: demo` in the `examples/README.md` curl commands; without `auth=`, a loopback peer passes with any non-empty value).
 
 **Request:**
 
