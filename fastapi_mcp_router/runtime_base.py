@@ -547,7 +547,7 @@ class _RuntimeBase:
         """Build the 404 response for an unknown, expired, or other-caller session.
 
         Args:
-            session_id: The Mcp-Session-Id the client sent.
+            session_id: The Mcp-Session-Id the client sent; echoed truncated to 80 characters.
 
         Returns:
             A 404 response with the session_not_found body telling the client to reconnect.
@@ -556,7 +556,7 @@ class _RuntimeBase:
             status_code=404,
             content={
                 "error": "session_not_found",
-                "error_description": f"Session {session_id} not found or expired",
+                "error_description": f"Session {session_id[:80]} not found or expired",
                 "action": "reconnect",
             },
         )

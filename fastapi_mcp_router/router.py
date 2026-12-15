@@ -17,7 +17,9 @@ The router negotiates the protocol version against a three-entry whitelist:
 `2025-11-25`, `2025-06-18`, `2025-03-26`. On `initialize`, a body
 `protocolVersion` is clamped down to the highest whitelisted version that is
 less than or equal to it. An `MCP-Protocol-Version` header must name a
-whitelisted version exactly; any other header gets HTTP 400 with -32602.
+whitelisted version exactly; any other header gets HTTP 400 with -32602,
+except on a notification or client reply, which gets 202 (the notification is
+not dispatched).
 
 Requests that name protocol version `2026-07-28` or later are served
 statelessly instead: the version, client capabilities, and routing headers

@@ -831,6 +831,16 @@ def test_notification_with_unnegotiable_version_header_returns_202_empty(client:
 
 
 @pytest.mark.integration
+def test_notification_shaped_initialize_with_numeric_protocol_version_returns_202_empty(client: TestClient) -> None:
+    request = {"jsonrpc": "2.0", "method": "initialize", "params": {"protocolVersion": 20250618}}
+
+    response = client.post("/mcp", json=request, headers={"X-API-Key": "test-api-key"})
+
+    assert response.status_code == 202
+    assert response.content == b""
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("protocol_version", "accept"),
     [
@@ -1781,10 +1791,34 @@ def _build_session_not_found_app(mode: str, deleter: AsyncMock | None = None) ->
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_legacy_session_not_found_truncates_long_session_id() -> None:
+    """A long client-supplied session id is echoed truncated to 80 characters."""
+    app = _build_session_not_found_app("store")
+    long_id = "x" * 200
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            headers={"Authorization": "Bearer tok-a", "Mcp-Session-Id": long_id, "MCP-Protocol-Version": "2025-06-18"},
+        )
+
+    assert resp.status_code == 404
+    assert resp.json()["error_description"] == f"Session {'x' * 80} not found or expired"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 @pytest.mark.parametrize("who", ["unknown_id", "other_caller"])
 @pytest.mark.parametrize(
     ("mode", "verb"),
-    [("store", "POST"), ("store", "GET"), ("callback", "GET"), ("store", "DELETE"), ("callback", "DELETE")],
+    [
+        ("store", "POST"),
+        ("callback", "POST"),
+        ("store", "GET"),
+        ("callback", "GET"),
+        ("store", "DELETE"),
+        ("callback", "DELETE"),
+    ],
 )
 async def test_legacy_session_not_found_returns_one_body(mode: str, verb: str, who: str) -> None:
     """Every legacy 404 for an unknown or other-caller session carries the same body."""
