@@ -291,7 +291,9 @@ class _StatelessRuntime(_MethodsRuntime):
         response commits to SSE and before the final frame, the task is
         cancelled and nothing is flushed. A disconnect before the first
         notification is not observed; the call runs to completion and its
-        result is discarded.
+        result is discarded. ``shutdown()`` cancels the task only after the
+        first notification commits the response to SSE; an uncommitted call
+        runs to completion and returns JSON.
 
         Args:
             request: FastAPI Request object.
@@ -319,27 +321,13 @@ class _StatelessRuntime(_MethodsRuntime):
 
         stream = _CommitStream()
 
-        async def _call() -> Response:
-            outcome = await self._stateless_call_outcome(
-                request,
-                background_tasks,
-                params,
-                request_id,
-                protocol_version,
-                stream,
-                excluded_tools,
-                caller,
+        task = asyncio.ensure_future(
+            self._run_committing_call(
+                request, background_tasks, params, request_id, protocol_version, stream, excluded_tools, caller
             )
-            if stream.committed:
-                if not await stream.send(json.loads(self._response_text(outcome))):
-                    logger.warning(
-                        "Client disconnected; response for request %.80r dropped before delivery", request_id
-                    )
-                await stream.send(None)
-            return outcome
-
-        task = asyncio.ensure_future(_call())
+        )
         self._hold_task(task)
+        stream.on_commit = lambda: self._track_tool_call(task)
 
         committed = asyncio.ensure_future(stream.first_message.wait())
         try:
@@ -358,6 +346,47 @@ class _StatelessRuntime(_MethodsRuntime):
                 task.cancel()
 
         return _CleanupStreamingResponse(stream.frames(), _close, self._sse_headers(None))
+
+    async def _run_committing_call(
+        self,
+        request: Request,
+        background_tasks: BackgroundTasks,
+        params: dict,
+        request_id: object,
+        protocol_version: str,
+        stream: _CommitStream,
+        excluded_tools: Collection[str] | None,
+        caller: str | None,
+    ) -> Response:
+        """Run a stateless tools/call and finish its stream if the call committed it.
+
+        A committed stream gets the final response frame and an end marker on every
+        exit. When the task is cancelled (shutdown or disconnect) it gets only the
+        end marker, queued without waiting, and the cancellation propagates.
+
+        Args:
+            request: FastAPI Request object.
+            background_tasks: FastAPI BackgroundTasks for async operations.
+            params: Validated tools/call params.
+            request_id: JSON-RPC request ID.
+            protocol_version: Requested stateless protocol version.
+            stream: The commit-on-first-message stream the call writes to.
+            excluded_tools: Tool names ``tool_filter`` hid for this request.
+            caller: Identity from ``_caller_identity``, or None for anonymous.
+
+        Returns:
+            The call's outcome response.
+        """
+        try:
+            outcome = await self._stateless_call_outcome(
+                request, background_tasks, params, request_id, protocol_version, stream, excluded_tools, caller
+            )
+            if stream.committed and not await stream.send(json.loads(self._response_text(outcome))):
+                logger.warning("Client disconnected; response for request %.80r dropped before delivery", request_id)
+        finally:
+            if stream.committed:
+                stream.end_nowait()
+        return outcome
 
     async def _serve_subscriptions_listen(
         self,

@@ -6,7 +6,9 @@ and yield a server-shutdown comment.
 
 import asyncio
 import contextlib
-from collections.abc import AsyncGenerator, Awaitable, Callable
+import json
+import logging
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, MutableMapping
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
@@ -14,9 +16,18 @@ import httpx2
 import pytest
 from fastapi import FastAPI, Request
 
-from fastapi_mcp_router import AuthConfig, MCPRouter, SessionCallbacks, SessionConfig
+from fastapi_mcp_router import (
+    AuthConfig,
+    InMemorySessionStore,
+    MCPRouter,
+    SessionCallbacks,
+    SessionConfig,
+    TaskConfig,
+    ToolContext,
+)
+from fastapi_mcp_router import streams as streams_module
 from fastapi_mcp_router.types import EventSubscriber, MCPSessionData
-from tests.conftest import SseCapture, bearer_identity
+from tests.conftest import SseCapture, accept_test_key, asgi_client, bearer_identity, mount_mcp
 
 # ---------------------------------------------------------------------------
 # Shared helpers
@@ -314,3 +325,452 @@ def test_keepalive_only_stream_honours_shutdown_across_event_loops(monkeypatch: 
 
     assert response.status_code == 200
     assert ": server-shutdown" in "".join(capture.chunks)
+
+
+# ---------------------------------------------------------------------------
+# In-flight streamed tools/call handlers
+# ---------------------------------------------------------------------------
+
+_KEY = {"X-API-Key": "test-key"}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_shutdown_cancels_and_awaits_streamed_tools_call() -> None:
+    """shutdown() cancels a streamed legacy tools/call handler and ends its stream without a result."""
+    mcp = MCPRouter(auth=AuthConfig(validator=accept_test_key), sessions=SessionConfig(store=InMemorySessionStore()))
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    @mcp.tool()
+    async def block() -> str:
+        """Block until cancelled."""
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return "unreachable"
+
+    async with asgi_client(mount_mcp(mcp), headers=_KEY) as client:
+        init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+        opened = await client.post("/mcp", json=init)
+        headers = {
+            "Mcp-Session-Id": opened.headers["Mcp-Session-Id"],
+            "MCP-Protocol-Version": "2025-06-18",
+            "Accept": "text/event-stream",
+        }
+        body = {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "block", "arguments": {}}}
+        post = asyncio.create_task(client.post("/mcp", json=body, headers=headers))
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+
+        await mcp.shutdown()
+        was_cancelled = cancelled.is_set()
+        response = await asyncio.wait_for(post, timeout=5.0)
+
+    assert was_cancelled
+    assert '"result"' not in response.text
+    assert mcp._runtime._tool_calls == set()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_shutdown_returns_when_tools_call_swallows_cancellation(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """shutdown() returns after the bounded wait when a streamed handler swallows cancellation."""
+    monkeypatch.setattr("fastapi_mcp_router.runtime_base._SHUTDOWN_CANCEL_WAIT_SECONDS", 0.05)
+    caplog.set_level(logging.WARNING, logger="fastapi_mcp_router.router")
+    mcp = MCPRouter(auth=AuthConfig(validator=accept_test_key), sessions=SessionConfig(store=InMemorySessionStore()))
+    started, release = asyncio.Event(), asyncio.Event()
+
+    @mcp.tool()
+    async def stubborn() -> str:
+        """Swallow cancellation and keep running until released."""
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await release.wait()
+        return "late"
+
+    async with asgi_client(mount_mcp(mcp), headers=_KEY) as client:
+        init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+        opened = await client.post("/mcp", json=init)
+        headers = {
+            "Mcp-Session-Id": opened.headers["Mcp-Session-Id"],
+            "MCP-Protocol-Version": "2025-06-18",
+            "Accept": "text/event-stream",
+        }
+        body = {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "stubborn", "arguments": {}}}
+        post = asyncio.create_task(client.post("/mcp", json=body, headers=headers))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5.0)
+
+            await asyncio.wait_for(mcp.shutdown(), timeout=2.0)
+
+            assert len(mcp._runtime._tool_calls) == 1
+            warnings = [
+                r
+                for r in caplog.records
+                if r.name == "fastapi_mcp_router.router"
+                and r.levelno == logging.WARNING
+                and "still running" in r.getMessage()
+                and "seconds after shutdown cancellation" in r.getMessage()
+            ]
+            assert len(warnings) == 1
+        finally:
+            release.set()
+            await asyncio.wait_for(post, timeout=5.0)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_shutdown_cancels_tasks_when_tool_call_cancel_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """shutdown() still cancels task runners when cancelling tools/call handlers raises."""
+    mcp = MCPRouter(tasks=TaskConfig())
+    supervisor = mcp._runtime.task_supervisor
+    assert supervisor is not None
+    calls: list[str] = []
+
+    async def fail_cancel() -> None:
+        raise RuntimeError("cancel failed")
+
+    async def record_cancel_all() -> None:
+        calls.append("cancel_all")
+
+    monkeypatch.setattr(mcp._runtime, "cancel_tool_calls", fail_cancel)
+    monkeypatch.setattr(supervisor, "cancel_all", record_cancel_all)
+
+    with pytest.raises(RuntimeError, match="cancel failed"):
+        await mcp.shutdown()
+
+    assert calls == ["cancel_all"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_shutdown_ends_committed_stateless_tools_call_stream() -> None:
+    """shutdown() cancels a stateless tools/call whose stream already committed and the stream ends."""
+    mcp = MCPRouter()
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    @mcp.tool()
+    async def block(ctx: ToolContext) -> str:
+        """Report progress to commit the stream, then block."""
+        await ctx.report_progress(1, 2, "half")
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return "unreachable"
+
+    version = "2026-07-28"
+    meta = {
+        "io.modelcontextprotocol/protocolVersion": version,
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "progressToken": "tok",
+    }
+    body = {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {"name": "block", "arguments": {}, "_meta": meta},
+    }
+    headers = {
+        "MCP-Protocol-Version": version,
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": "block",
+        "Accept": "application/json, text/event-stream",
+    }
+    async with asgi_client(mount_mcp(mcp), headers=_KEY) as client:
+        post = asyncio.create_task(client.post("/mcp", json=body, headers=headers))
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+
+        await mcp.shutdown()
+        response = await asyncio.wait_for(post, timeout=5.0)
+
+    assert cancelled.is_set()
+    assert "progressToken" in response.text
+    assert '"result"' not in response.text
+    assert mcp._runtime._tool_calls == set()
+
+
+_STATELESS_VERSION = "2026-07-28"
+
+
+def _stateless_call(name: str) -> tuple[dict, dict]:
+    """Build a 2026-07-28 tools/call body and SSE-accepting headers for ``name``."""
+    meta = {
+        "io.modelcontextprotocol/protocolVersion": _STATELESS_VERSION,
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "progressToken": "tok",
+    }
+    body = {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": {}, "_meta": meta},
+    }
+    headers = {
+        "MCP-Protocol-Version": _STATELESS_VERSION,
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": name,
+        "Accept": "application/json, text/event-stream",
+    }
+    return body, headers
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_shutdown_leaves_uncommitted_stateless_tools_call_running() -> None:
+    """shutdown() does not cancel a stateless tools/call that has not committed to SSE."""
+    mcp = MCPRouter()
+    started, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    @mcp.tool()
+    async def slow() -> str:
+        """Run without sending progress until released."""
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return "done"
+
+    body, headers = _stateless_call("slow")
+    async with asgi_client(mount_mcp(mcp), headers=_KEY) as client:
+        post = asyncio.create_task(client.post("/mcp", json=body, headers=headers))
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+        tracked_before = set(mcp._runtime._tool_calls)
+
+        await mcp.shutdown()
+        release.set()
+        response = await asyncio.wait_for(post, timeout=5.0)
+
+    assert tracked_before == set()
+    assert not cancelled.is_set()
+    assert response.headers["content-type"].startswith("application/json")
+    result = response.json()["result"]
+    assert {"type": "text", "text": "done"} in result["content"]
+    assert not result.get("isError")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_commit_tracks_stateless_tools_call_before_handler_resumes() -> None:
+    """The call is tracked for shutdown by the time the tool resumes after its first notification."""
+    mcp = MCPRouter()
+    tracked: list[int] = []
+
+    @mcp.tool()
+    async def notify(ctx: ToolContext) -> str:
+        """Report progress, then record how many calls are tracked."""
+        await ctx.report_progress(1, 2, "half")
+        tracked.append(len(mcp._runtime._tool_calls))
+        return "done"
+
+    body, headers = _stateless_call("notify")
+    async with asgi_client(mount_mcp(mcp), headers=_KEY) as client:
+        await asyncio.wait_for(client.post("/mcp", json=body, headers=headers), timeout=5.0)
+
+    assert tracked == [1]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_cancel_tool_calls_leaves_cleanup_tasks_running() -> None:
+    """cancel_tool_calls cancels held tools/call tasks but not tasks held through _hold_task."""
+    runtime = MCPRouter()._runtime
+    loop = asyncio.get_running_loop()
+    cleanup = loop.create_task(asyncio.Event().wait())
+    call = loop.create_task(asyncio.Event().wait())
+    try:
+        runtime._hold_task(cleanup)
+        runtime._hold_tool_call(call)
+
+        await runtime.cancel_tool_calls()
+
+        assert not cleanup.cancelled()
+        assert call.done()
+        assert call.cancelled()
+    finally:
+        cleanup.cancel()
+        call.cancel()
+
+
+class _NoIterSet(set):
+    """Set whose iteration raises, while copy() still works (C-level copy)."""
+
+    def __iter__(self):
+        raise AssertionError("cancel_tool_calls iterated the live set")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_cancel_tool_calls_snapshots_set_once() -> None:
+    """cancel_tool_calls copies the tool-call set instead of iterating it while other threads mutate it."""
+    runtime = MCPRouter()._runtime
+    call = asyncio.get_running_loop().create_task(asyncio.Event().wait())
+    try:
+        runtime._tool_calls = _NoIterSet({call})
+
+        await runtime.cancel_tool_calls()
+
+        assert call.cancelled()
+    finally:
+        call.cancel()
+
+
+# ---------------------------------------------------------------------------
+# Shutdown with a client that stopped reading a full request stream
+# ---------------------------------------------------------------------------
+
+
+class _StalledExchange:
+    """A raw ASGI POST whose first non-empty body write blocks until ``release`` is set."""
+
+    def __init__(self, app: FastAPI, headers: dict[str, str], body: Mapping[str, object]) -> None:
+        self.status = 0
+        self.body = b""
+        self.release = asyncio.Event()
+        self.disconnect = asyncio.Event()
+        payload = json.dumps(body).encode()
+        header_map = {**headers, "content-type": "application/json"}
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/mcp",
+            "raw_path": b"/mcp",
+            "root_path": "",
+            "query_string": b"",
+            "headers": [(k.lower().encode(), v.encode()) for k, v in header_map.items()],
+            "server": ("test", 80),
+            "client": ("127.0.0.1", 1234),
+        }
+        sent = False
+        stalled = False
+
+        async def receive() -> dict[str, object]:
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": payload, "more_body": False}
+            await self.disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message: MutableMapping[str, object]) -> None:
+            nonlocal stalled
+            if message["type"] == "http.response.start":
+                status = message["status"]
+                assert isinstance(status, int)
+                self.status = status
+            chunk = message.get("body", b"")
+            if message["type"] == "http.response.body" and isinstance(chunk, bytes) and chunk:
+                if not stalled:
+                    stalled = True
+                    await self.release.wait()
+                self.body += chunk
+
+        self.task = asyncio.ensure_future(app(scope, receive, send))
+
+
+def _add_flooding_tool(mcp: MCPRouter, *, tool_returns: bool) -> tuple[asyncio.Event, asyncio.Event]:
+    """Register a tool that overfills the request stream, then blocks or returns.
+
+    Returns:
+        Events set when the tool finished sending and when it saw cancellation.
+    """
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    @mcp.tool()
+    async def flood(ctx: ToolContext) -> str:
+        """Send more progress notifications than the stream queue holds."""
+        for n in range(streams_module._QUEUE_MAX + 1):
+            await ctx.report_progress(n + 1, 10, "step")
+        started.set()
+        if tool_returns:
+            return "done"
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return "unreachable"
+
+    return started, cancelled
+
+
+async def _assert_shutdown_with_stalled_client(
+    mcp: MCPRouter, exchange: _StalledExchange, started: asyncio.Event, cancelled: asyncio.Event, tool_returns: bool
+) -> None:
+    await asyncio.wait_for(started.wait(), timeout=5.0)
+    await asyncio.sleep(0.05)
+
+    await asyncio.wait_for(mcp.shutdown(), timeout=5.0)
+
+    assert mcp._runtime._tool_calls == set()
+    if not tool_returns:
+        assert cancelled.is_set()
+    exchange.release.set()
+    await asyncio.wait_for(exchange.task, timeout=5.0)
+    assert exchange.status == 200
+    text = exchange.body.decode()
+    assert text.count("notifications/progress") == streams_module._QUEUE_MAX + 1
+    if not tool_returns:
+        assert '"result"' not in text
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_returns", [False, True])
+async def test_shutdown_returns_when_legacy_stream_client_stops_reading(
+    monkeypatch: pytest.MonkeyPatch, tool_returns: bool
+) -> None:
+    """shutdown() returns and the stream ends when a legacy client stopped reading a full stream."""
+    monkeypatch.setattr(streams_module, "_QUEUE_MAX", 2)
+    mcp = MCPRouter(auth=AuthConfig(validator=accept_test_key), sessions=SessionConfig(store=InMemorySessionStore()))
+    started, cancelled = _add_flooding_tool(mcp, tool_returns=tool_returns)
+    app = mount_mcp(mcp)
+
+    async with asgi_client(app, headers=_KEY) as client:
+        init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+        opened = await client.post("/mcp", json=init)
+    meta = {"progressToken": "tok"}
+    body = {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {"name": "flood", "arguments": {}, "_meta": meta},
+    }
+    headers = {
+        **_KEY,
+        "Mcp-Session-Id": opened.headers["Mcp-Session-Id"],
+        "MCP-Protocol-Version": "2025-06-18",
+        "Accept": "text/event-stream",
+    }
+    exchange = _StalledExchange(app, headers, body)
+
+    await _assert_shutdown_with_stalled_client(mcp, exchange, started, cancelled, tool_returns)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_returns", [False, True])
+async def test_shutdown_returns_when_stateless_stream_client_stops_reading(
+    monkeypatch: pytest.MonkeyPatch, tool_returns: bool
+) -> None:
+    """shutdown() returns and the stream ends when a stateless client stopped reading a full stream."""
+    monkeypatch.setattr(streams_module, "_QUEUE_MAX", 2)
+    mcp = MCPRouter()
+    started, cancelled = _add_flooding_tool(mcp, tool_returns=tool_returns)
+    body, headers = _stateless_call("flood")
+    exchange = _StalledExchange(mount_mcp(mcp), {**headers, **_KEY}, body)
+
+    await _assert_shutdown_with_stalled_client(mcp, exchange, started, cancelled, tool_returns)

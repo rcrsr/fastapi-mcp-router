@@ -59,7 +59,7 @@ Header negotiation applies to every request, and to `initialize` without a body 
 | `2025-06-18` | `2025-06-18` | Exact match |
 | `2025-08-01` (unknown, between supported versions) | `2025-06-18` | Highest supported version `<=` requested |
 | `2025-03-26` | `2025-03-26` | Exact match, lowest supported version |
-| `2024-01-01` (below all supported versions) | *(rejected)* | Raises `MCPError(-32602, "Unsupported protocol version: ...")` with `data.supported` listing the whitelist |
+| `2024-01-01` (below all supported versions) | *(rejected)* | Raises `MCPError(-32602, "Unsupported protocol version: ...")` with `data.supported` listing every version the server speaks |
 
 For `initialize`, the body version is applied first:
 
@@ -139,11 +139,11 @@ The [Origin check](auth.md#origin-validation) runs first inside the handler (a `
 | # | Check | HTTP | Code |
 |---|---|---|---|
 | 1 | `MCP-Protocol-Version` header missing | 400 | `-32020` (HeaderMismatch) |
-| 2 | `params._meta` missing or not an object | 400 | `-32602` |
-| 3 | `_meta["io.modelcontextprotocol/protocolVersion"]` missing or not a non-empty string | 400 | `-32602` |
-| 4 | `_meta["io.modelcontextprotocol/clientCapabilities"]` missing or not an object | 400 | `-32602` |
-| 5 | Header version differs from `_meta` version | 400 | `-32020` |
-| 6 | Version not supported | 400 | `-32022`, `data.supported` and `data.requested` |
+| 2 | Version not supported | 400 | `-32022`, `data.supported` (every version the server speaks) and `data.requested` |
+| 3 | `params._meta` missing or not an object | 400 | `-32602` |
+| 4 | `_meta["io.modelcontextprotocol/protocolVersion"]` missing or not a non-empty string | 400 | `-32602` |
+| 5 | `_meta["io.modelcontextprotocol/clientCapabilities"]` missing or not an object | 400 | `-32602` |
+| 6 | Header version differs from `_meta` version | 400 | `-32020` |
 | 7 | `Mcp-Method` header missing or different from the body `method` | 400 | `-32020` |
 | 8 | `Mcp-Name` header missing or different from the target: `params.name` (`tools/call`, `prompts/get`), `params.uri` (`resources/read`), or `params.taskId` (`tasks/get`, `tasks/update`, `tasks/cancel`; tasks extension enabled only). A value wrapped as `=?base64?<data>?=` is decoded first, and a malformed wrapper is rejected; see [x-mcp-header Rules](#x-mcp-header-rules) | 400 | `-32020` |
 | 9 | `Mcp-Param-*` header disagrees with its `x-mcp-header` argument (`tools/call` only; skipped for tools excluded by `tool_filter`, which fall through to step 13) | 400 | `-32020` |

@@ -165,8 +165,8 @@ def _stateless_rejection(
 ) -> _Rejection | None:
     """Validate a stateless request, in the order the protocol defines.
 
-    Checks, first failure wins: protocol version header present; params._meta
-    well formed; header matches _meta version; version supported; Mcp-Method
+    Checks, first failure wins: protocol version header present; version
+    supported; params._meta well formed; header matches _meta version; Mcp-Method
     matches the body; Mcp-Name matches the body (task methods only when the
     router was built with ``tasks=``); Mcp-Param-* match the
     arguments; _meta log level valid. Header names are case-insensitive and
@@ -192,42 +192,75 @@ def _stateless_rejection(
     if not header_version:
         return HEADER_MISMATCH, "Missing MCP-Protocol-Version header", None
     return (
-        _meta_rejection(params)
-        or _version_rejection(header_version, cast(dict, params))
+        _unsupported_version_rejection(header_version)
+        or _meta_rejection(params, header_version)
+        or _version_mismatch_rejection(header_version, cast(dict, params))
         or _routing_rejection(headers, method, cast(dict, params), tasks_enabled)
         or _argument_rejection(headers, method, cast(dict, params), registry, excluded_tools)
     )
 
 
-def _meta_rejection(params: object) -> _Rejection | None:
+def _unsupported_version_rejection(header_version: str) -> _Rejection | None:
+    """Reject a header version that the stateless path does not serve.
+
+    Args:
+        header_version: Trimmed MCP-Protocol-Version header value.
+
+    Returns:
+        None when supported, otherwise (error code, message, error data) listing every version the server speaks.
+    """
+    if header_version in _STATELESS_PROTOCOL_VERSIONS:
+        return None
+    return (
+        UNSUPPORTED_PROTOCOL_VERSION,
+        f"Unsupported protocol version: {header_version}",
+        {"supported": list(_ALL_PROTOCOL_VERSIONS), "requested": header_version},
+    )
+
+
+def _meta_rejection(params: object, header_version: str) -> _Rejection | None:
     """Check that params carries a well formed _meta with a protocol version and client capabilities.
 
     Args:
         params: Parsed JSON-RPC params (any JSON value).
+        header_version: Trimmed MCP-Protocol-Version header value, named in the messages.
 
     Returns:
         None when well formed, otherwise (error code, message, error data).
     """
     if not isinstance(params, dict) or not isinstance(params.get("_meta"), dict):
-        return INVALID_PARAMS, "Invalid params: _meta is required", None
+        return (
+            INVALID_PARAMS,
+            f"Invalid params: _meta is required on protocol version {header_version} and must carry "
+            f"{_META_PROTOCOL_VERSION} and {_META_CLIENT_CAPABILITIES}",
+            None,
+        )
     meta = params["_meta"]
     meta_version = meta.get(_META_PROTOCOL_VERSION)
     if not isinstance(meta_version, str) or not meta_version:
-        return INVALID_PARAMS, f"Invalid params: _meta {_META_PROTOCOL_VERSION} is required", None
+        return (
+            INVALID_PARAMS,
+            f"Invalid params: _meta {_META_PROTOCOL_VERSION} is required on protocol version {header_version}",
+            None,
+        )
     if not isinstance(meta.get(_META_CLIENT_CAPABILITIES), dict):
-        return INVALID_PARAMS, f"Invalid params: _meta {_META_CLIENT_CAPABILITIES} is required", None
+        return (
+            INVALID_PARAMS,
+            f"Invalid params: _meta {_META_CLIENT_CAPABILITIES} is required on protocol version {header_version}",
+            None,
+        )
     return None
 
 
-def _version_rejection(header_version: str, params: dict) -> _Rejection | None:
-    """Check the header version against the _meta version and the supported stateless versions.
+def _version_mismatch_rejection(header_version: str, params: dict) -> _Rejection | None:
+    """Check the header version against the _meta version.
 
     Args:
         header_version: Trimmed MCP-Protocol-Version header value.
         params: Params whose _meta passed `_meta_rejection`.
 
     Returns:
-        None when the versions agree and are supported, otherwise (error code, message, error data).
+        None when the versions agree, otherwise (error code, message, error data).
     """
     meta_version = params["_meta"][_META_PROTOCOL_VERSION]
     if header_version != meta_version:
@@ -235,12 +268,6 @@ def _version_rejection(header_version: str, params: dict) -> _Rejection | None:
             HEADER_MISMATCH,
             f"MCP-Protocol-Version header {header_version!r} does not match _meta protocolVersion {meta_version!r}",
             None,
-        )
-    if header_version not in _STATELESS_PROTOCOL_VERSIONS:
-        return (
-            UNSUPPORTED_PROTOCOL_VERSION,
-            f"Unsupported protocol version: {header_version}",
-            {"supported": list(_ALL_PROTOCOL_VERSIONS), "requested": header_version},
         )
     return None
 
@@ -386,7 +413,7 @@ def _negotiate_protocol_version(requested: str) -> str:
             code=INVALID_PARAMS,
             message=f"Unsupported protocol version: {requested}",
             data={
-                "supported": list(_SUPPORTED_PROTOCOL_VERSIONS),
+                "supported": list(_ALL_PROTOCOL_VERSIONS),
                 "requested": requested,
             },
         )
@@ -396,7 +423,7 @@ def _negotiate_protocol_version(requested: str) -> str:
             code=INVALID_PARAMS,
             message=f"Unsupported protocol version: {requested}",
             data={
-                "supported": list(_SUPPORTED_PROTOCOL_VERSIONS),
+                "supported": list(_ALL_PROTOCOL_VERSIONS),
                 "requested": requested,
             },
         )

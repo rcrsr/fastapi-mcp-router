@@ -152,7 +152,7 @@ For a tool with an `x-mcp-header` argument, add the `Mcp-Param-<Name>` header to
 
 A custom `SessionStore` or `TaskStore` is checked against the guarantees its base class states, not against a particular backend. The contract suite has one check per guarantee: `SESSION_STORE_CHECKS` and `TASK_STORE_CHECKS`. A check takes a harness, builds a store through it, creates only records of its own, so it needs no empty database, and raises `AssertionError` naming the guarantee and the observed value. The suite imports no test framework, so any runner can drive it, and the checks are listed in the [API Reference](reference.md#session_store_checks).
 
-`SessionStoreHarness` takes `make_store`, a coroutine function that returns a ready store, and `expire`, a coroutine function that ends one session's lifetime the way your backend's own expiry would. `TaskStoreHarness` takes only `make_store`. The block below runs every session check against `InMemorySessionStore`, which expires a session `ttl_seconds` after its last use. Its `expire` sleeps past that TTL:
+`SessionStoreHarness` takes `make_store`, a coroutine function that returns a ready store, and `expire`, a coroutine function that ends one session's lifetime the way your backend's own expiry would. It also takes an optional `elapse(store, session_id, seconds)`, a coroutine function that lets `seconds` of that session's inactivity pass the way your backend's clock would; without it, the two lifetime checks (`check_peek_does_not_extend_lifetime`, `check_get_extends_lifetime`) raise `unittest.SkipTest`, which pytest reports as a skip, and so do they for a store whose `ttl_seconds` is `None`. `TaskStoreHarness` takes only `make_store`. The block below runs every session check against `InMemorySessionStore`, which expires a session `ttl_seconds` after its last use. Its `expire` and `elapse` sleep in real time:
 
 ```python
 import asyncio
@@ -173,12 +173,16 @@ async def expire(store: SessionStore, session_id: str) -> None:
     await asyncio.sleep(1.1)
 
 
+async def elapse(store: SessionStore, session_id: str, seconds: float) -> None:
+    await asyncio.sleep(seconds)
+
+
 def test_session_store_contract() -> None:
-    harness = SessionStoreHarness(make_store=make_store, expire=expire)
+    harness = SessionStoreHarness(make_store=make_store, expire=expire, elapse=elapse)
     for check in SESSION_STORE_CHECKS:
         asyncio.run(check(harness))
 ```
 
-Only the expiry check calls `expire`, and it waits in real time, so keep checks that need it few. In your own suite, run each check as its own test, so a failure names the guarantee. With pytest, decorate one async test with `@pytest.mark.asyncio` and `@pytest.mark.parametrize("check", SESSION_STORE_CHECKS, ids=lambda c: c.__name__)`, and have it await `check(SessionStoreHarness(...))`. The check name becomes the test id.
+Only the expiry and lifetime checks call `expire` and `elapse`, and here they wait in real time, so keep checks that need them few. In your own suite, run each check as its own test, so a failure names the guarantee. With pytest, decorate one async test with `@pytest.mark.asyncio` and `@pytest.mark.parametrize("check", SESSION_STORE_CHECKS, ids=lambda c: c.__name__)`, and have it await `check(SessionStoreHarness(...))`. The check name becomes the test id.
 
 The task checks work the same way with `TASK_STORE_CHECKS` and `TaskStoreHarness(make_store=make_my_store)`. Each check uses fresh ids, so it does not need an empty database. Task checks finish their anonymous records; other records, anonymously bound sessions included, stay until they expire and count toward a shared backend's limits until then. Run the suite under its own namespace (for the Redis stores, a dedicated `key_prefix`). Both suites are Provisional; see [Stability](stability.md#provisional-features).

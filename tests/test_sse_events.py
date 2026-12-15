@@ -10,6 +10,7 @@ without blocking on the infinite keepalive loop.
 import asyncio
 import contextlib
 import json
+import logging
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from typing import Any
@@ -514,3 +515,39 @@ async def test_sse_empty_generator_closes_cleanly() -> None:
 
     assert response.status_code == 200
     assert response.text == ": SSE stream established\n\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_callback_stream_subscriber_error_ends_with_error_event(caplog: pytest.LogCaptureFixture) -> None:
+    """A subscriber that raises after one event ends the callback stream with an error frame."""
+    payload = {"jsonrpc": "2.0", "method": "notifications/first"}
+    closed: list[bool] = []
+
+    async def event_subscriber(session_id: str, last_event_id: int | None) -> AsyncGenerator[tuple[int, dict]]:
+        try:
+            yield (1, payload)
+            raise RuntimeError("subscriber down")
+        finally:
+            closed.append(True)
+
+    fastapi_app, _ = _build_stateful_app(event_subscriber=event_subscriber)
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=fastapi_app), base_url="http://test") as client:
+        session_id = await _create_session(client)
+
+    with caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.runtime_sse"):
+        capture = await _run_sse_capture(
+            fastapi_app,
+            headers={"Authorization": "Bearer test-token", "Mcp-Session-Id": session_id},
+            settle_seconds=0.3,
+        )
+
+    body = "".join(capture.chunks)
+    error_payload = json.dumps(
+        {"jsonrpc": "2.0", "id": None, "error": {"code": -32603, "message": "Internal stream error"}}
+    )
+    assert capture.status_code == 200
+    assert f"id: 1\nevent: message\ndata: {json.dumps(payload)}\n\n" in body, body
+    assert body.endswith(f"event: error\ndata: {error_payload}\n\n"), body
+    assert "SSE stream fatal error" in caplog.text
+    assert closed == [True]

@@ -212,6 +212,55 @@ async def test_unsupported_version_error_data_lists_supported_and_requested(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_unsupported_version_without_meta_is_unsupported_version(
+    stateless_client: httpx2.AsyncClient,
+) -> None:
+    headers = _headers("tools/list", **{"MCP-Protocol-Version": "2027-01-01"})
+
+    response = await stateless_client.post("/mcp", json=_body("tools/list", {}), headers=headers)
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == -32022
+    assert error["data"]["requested"] == "2027-01-01"
+    assert error["data"]["supported"] == [VERSION, "2025-11-25", "2025-06-18", "2025-03-26"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        pytest.param(
+            {},
+            "Invalid params: _meta is required on protocol version 2026-07-28 and must carry "
+            f"{META_VERSION} and {META_CAPS}",
+            id="meta-missing",
+        ),
+        pytest.param(
+            {"_meta": {META_CAPS: {}}},
+            f"Invalid params: _meta {META_VERSION} is required on protocol version 2026-07-28",
+            id="version-missing",
+        ),
+        pytest.param(
+            {"_meta": {META_VERSION: VERSION}},
+            f"Invalid params: _meta {META_CAPS} is required on protocol version 2026-07-28",
+            id="capabilities-missing",
+        ),
+    ],
+)
+async def test_missing_meta_message_names_header_version_and_keys(
+    stateless_client: httpx2.AsyncClient, params: dict[str, object], expected: str
+) -> None:
+    response = await stateless_client.post("/mcp", json=_body("tools/list", params), headers=_headers("tools/list"))
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == -32602
+    assert response.json()["error"]["message"] == expected
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("method", "params", "header_name"),
     [

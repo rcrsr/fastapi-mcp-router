@@ -112,20 +112,20 @@ class SessionStore(ABC):
           sessions subscribed to the uri, by exact match and not by prefix.
         - ``check_add_subscription_outcomes_and_concurrency``: add_subscription returns the right
           outcome, enforces the cap against stored state, and under concurrency loses no uri and
-          never exceeds max_subscriptions. The default add_subscription keeps this guarantee only
-          on a store whose get() and update() never suspend between the read and the write; any
-          other store must override both subscription methods with an atomic step.
+          never exceeds max_subscriptions.
         - ``check_concurrent_subscription_changes_are_kept``: concurrent add_subscription and
-          remove_subscription on one session keep each other's changes. The default
-          remove_subscription keeps this guarantee only on a store whose get() and update() never
-          suspend between the read and the write; any other store must override both
-          subscription methods with an atomic step.
+          remove_subscription on one session keep each other's changes.
         - ``check_wait_for_messages_returns_queued_and_times_out``: wait_for_messages returns
           already-queued messages promptly; with nothing queued it returns [] no earlier than the
           timeout and not long after; a message enqueued during a wait is returned by that call or
           by the next wait or dequeue, and is never lost unless the call is cancelled after it has
           taken messages off the queue; a timeout of zero or less checks once without
           blocking.
+        - ``check_peek_does_not_extend_lifetime``: peek does not extend a session's lifetime: a
+          session read only by peek is gone after two idle periods of 60% of ttl_seconds each.
+          Skipped when the harness has no ``elapse`` or ttl_seconds is None.
+        - ``check_get_extends_lifetime``: get extends a session's lifetime: a session read by get
+          after 60% of ttl_seconds is still present after another 60%. Skipped like the check above.
         - ``check_declared_limits_are_none_or_positive``: the ttl_seconds and max_sessions attributes
           are each None (unknown or unlimited) or a positive int, and never a bool.
 
@@ -173,7 +173,8 @@ class SessionStore(ABC):
     async def get(self, session_id: str) -> Session | None:
         """Retrieve a session by ID, returning None if expired or absent.
 
-        Updates last_activity on the session when found and not expired.
+        Updates last_activity on the session when found and not expired, and extends its
+        lifetime (``check_get_extends_lifetime``).
 
         Args:
             session_id: UUID4 string identifying the session.
@@ -189,8 +190,8 @@ class SessionStore(ABC):
 
         The router calls ``peek()`` before checking the session owner so a non-owner
         cannot keep another caller's session alive. A store must not extend a session's
-        lifetime on ``peek()``; the contract checks cannot observe this, so it is a
-        requirement on implementations rather than a guarantee.
+        lifetime on ``peek()``; ``check_peek_does_not_extend_lifetime`` verifies this when the
+        harness supplies ``elapse``.
 
         Args:
             session_id: UUID4 string identifying the session.
@@ -303,16 +304,14 @@ class SessionStore(ABC):
         """
         ...
 
+    @abstractmethod
     async def add_subscription(
         self, session_id: str, uri: str, max_subscriptions: int = _SUBSCRIPTIONS_MAX
     ) -> SubscriptionResult:
         """Add a resource URI to a session's subscriptions without losing concurrent changes.
 
-        Not abstract: the default reads the session with ``get()``, adds the uri, and
-        writes it back with ``update()``. That read-modify-write loses a concurrent
-        change on a store whose ``update()`` replaces the whole record; a store whose
-        ``get()`` or ``update()`` suspends between the read and the write must override it
-        with an atomic step.
+        Must be one atomic step: a get-then-update loses a concurrent change on a store whose
+        ``update()`` replaces the whole record.
 
         Args:
             session_id: UUID4 string identifying the session.
@@ -322,23 +321,13 @@ class SessionStore(ABC):
         Returns:
             ADDED, ALREADY_SUBSCRIBED, LIMIT_REACHED, or SESSION_NOT_FOUND.
         """
-        session = await self.get(session_id)
-        if session is None:
-            return SubscriptionResult.SESSION_NOT_FOUND
-        if uri in session.subscriptions:
-            return SubscriptionResult.ALREADY_SUBSCRIBED
-        if len(session.subscriptions) >= max_subscriptions:
-            return SubscriptionResult.LIMIT_REACHED
-        session.subscriptions.add(uri)
-        await self.update(session)
-        return SubscriptionResult.ADDED
+        ...
 
+    @abstractmethod
     async def remove_subscription(self, session_id: str, uri: str) -> bool:
         """Remove a resource URI from a session's subscriptions without losing concurrent changes.
 
-        Not abstract: the default reads with ``get()`` and writes back with ``update()``.
-        A store whose ``get()`` or ``update()`` suspends between the read and the write
-        must override it with an atomic step.
+        Must be one atomic step, like ``add_subscription()``.
 
         Args:
             session_id: UUID4 string identifying the session.
@@ -348,12 +337,7 @@ class SessionStore(ABC):
             False when the session is absent or expired, True otherwise (including when
             the uri was not subscribed).
         """
-        session = await self.get(session_id)
-        if session is None:
-            return False
-        session.subscriptions.discard(uri)
-        await self.update(session)
-        return True
+        ...
 
 
 def _session_refresh_seconds(store: SessionStore, ceiling: float) -> float:

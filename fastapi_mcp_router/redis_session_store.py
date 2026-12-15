@@ -161,7 +161,8 @@ class RedisSessionStore(SessionStore):
     deleted session; when ``EXPIRE`` finds the key gone, it removes the index and
     owner entries it just added and returns None. The stored ``last_activity`` is
     the time of the last create() or update() (informational); get() returns a
-    Session whose last_activity is the current time. enqueue_message runs one
+    Session whose last_activity is the current time. get() also refreshes the queue's
+    ``EXPIRE`` so a queue lives as long as the session read; update() does not. enqueue_message runs one
     ``EVAL`` script on ``{key_prefix}queue:{id}``: below 1,000 messages it runs ``LPUSH``
     and ``EXPIRE`` and returns 1; otherwise it pushes nothing, returns 0, and the
     store logs the drop.
@@ -441,7 +442,8 @@ class RedisSessionStore(SessionStore):
         """Retrieve a session from Redis, returning None if absent or expired.
 
         Never rewrites the stored value: one pipeline refreshes the key TTL with
-        EXPIRE and the session's index and URI-set scores. With a
+        EXPIRE, the message queue's TTL with EXPIRE (a no-op when no queue exists), and the
+        session's index and URI-set scores. With a
         per-caller limit it also adds the session to its owner set. The returned
         Session carries last_activity set to now; the stored value keeps the time of
         the last create() or update(). If EXPIRE finds the key gone (concurrent
@@ -476,7 +478,7 @@ class RedisSessionStore(SessionStore):
         return session
 
     async def _touch_session(self, session: Session) -> bool:
-        """Refresh the key TTL, index score and owner entry without writing the session value.
+        """Refresh the key TTL, queue TTL, index score and owner entry without writing the session value.
 
         Returns:
             False when the key was gone, after removing the index and owner entries just added.
@@ -487,6 +489,7 @@ class RedisSessionStore(SessionStore):
         track = self.max_sessions_per_caller is not None
         pipe = self._redis.pipeline()
         pipe.expire(session_key, self._ttl())
+        pipe.expire(self._queue_key(session.session_id), self._ttl())
         self._index_session(pipe, session.session_id, session.subscriptions, expires_at)
         if track:
             pipe.zadd(owner_key, {session.session_id: expires_at})

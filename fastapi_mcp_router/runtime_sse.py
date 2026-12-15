@@ -257,17 +257,37 @@ class _StoreFeed:
         await self.feed.close()
 
 
-def _message_frame(event_id: int, msg: dict) -> str:
-    """Format a store message as an SSE ``message`` frame.
+def _message_frame(msg: dict) -> str:
+    """Format a queued store message as an SSE ``message`` frame with no ``id:``.
+
+    Queue messages are not replayed on resume, so they carry no event id.
 
     Args:
-        event_id: The frame's SSE id.
         msg: The JSON-RPC message.
 
     Returns:
         The SSE-formatted frame.
     """
-    return f"id: {event_id}\nevent: message\ndata: {json.dumps(msg)}\n\n"
+    return f"event: message\ndata: {json.dumps(msg)}\n\n"
+
+
+async def _stream_failed(close: Callable[[], Awaitable[None]], session_id: str, exc: Exception) -> str:
+    """Log a fatal stream error, close the feed, and build the closing error frame.
+
+    Args:
+        close: Coroutine function that closes the stream's feed.
+        session_id: Id of the session the stream belongs to.
+        exc: The exception that ended the stream.
+
+    Returns:
+        The SSE ``error`` frame to send as the stream's last event.
+    """
+    logger.error("SSE stream fatal error for session %s", log_tag(session_id), exc_info=exc)
+    await close()
+    error_payload = json.dumps(
+        {"jsonrpc": "2.0", "id": None, "error": {"code": INTERNAL_ERROR, "message": "Internal stream error"}}
+    )
+    return f"event: error\ndata: {error_payload}\n\n"
 
 
 def _parse_last_event_id(header: str | None, *, log: bool = False) -> int | None:
@@ -548,8 +568,12 @@ class _SseRuntime(_RuntimeBase):
             last_event_id: Last-Event-ID the client resumes from, or None.
 
         Yields:
-            SSE-formatted strings: events as ``id: N\nevent: message\n
-            data: ...\n\n``, keepalives as ``: keepalive\n\n``.
+            SSE-formatted strings: subscriber events as ``id: N\nevent: message\n
+            data: ...\n\n``, queued messages as ``event: message\ndata: ...\n\n``
+            (no id), keepalives as ``: keepalive\n\n``. When event_subscriber raises, the
+            last event is ``event: error\ndata: ...\n\n`` carrying JSON-RPC error -32603
+            "Internal stream error" with id null. On shutdown, ``: server-shutdown\n\n``
+            is sent before the stream closes.
         """
         logger.info("SSE stream established for session_store session: %s", log_tag(store_sid))
         yield ": SSE stream established\n\n"
@@ -559,7 +583,6 @@ class _SseRuntime(_RuntimeBase):
             store_sid,
             _EventFeed(self.event_subscriber(store_sid, last_event_id) if self.event_subscriber is not None else None),
         )
-        event_counter = 0
         keepalive_ticks = 0  # 1 tick = _SSE_POLL_SECONDS; keepalive every _SSE_KEEPALIVE_TICKS
         refresh_seconds = _session_refresh_seconds(store, _SSE_POLL_SECONDS * _SSE_KEEPALIVE_TICKS)
         last_refresh = time.monotonic()
@@ -575,8 +598,7 @@ class _SseRuntime(_RuntimeBase):
                     keepalive_ticks = 0
 
                 for msg in messages:
-                    event_counter += 1
-                    yield _message_frame(event_counter, msg)
+                    yield _message_frame(msg)
                 keepalive_ticks = 0 if messages else keepalive_ticks
 
                 # Refresh the session so an idle-but-connected stream is not expired
@@ -593,24 +615,14 @@ class _SseRuntime(_RuntimeBase):
 
             # Shutdown requested — notify client and close stream.
             for msg in await feed.cancel_pending():
-                event_counter += 1
-                yield _message_frame(event_counter, msg)
+                yield _message_frame(msg)
             yield ": server-shutdown\n\n"
 
         except asyncio.CancelledError:
             logger.info("SSE stream cancelled for session_store session: %s", log_tag(store_sid))
             raise
-        except Exception:
-            logger.exception("SSE stream fatal error for session %s", log_tag(store_sid))
-            await feed.close()
-            error_payload = json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": None,
-                    "error": {"code": INTERNAL_ERROR, "message": "Internal stream error"},
-                }
-            )
-            yield f"event: error\ndata: {error_payload}\n\n"
+        except Exception as e:
+            yield await _stream_failed(feed.close, store_sid, e)
         finally:
             # Also runs on GeneratorExit when the stream is closed at a yield.
             await feed.close()
@@ -812,7 +824,10 @@ class _SseRuntime(_RuntimeBase):
         Yields:
             SSE-formatted strings: application events as
             ``id: N\nevent: message\ndata: ...\n\n``, or keepalive
-            comments as ``: keepalive\n\n``.
+            comments as ``: keepalive\n\n``. When event_subscriber raises, the last
+            event is ``event: error\ndata: ...\n\n`` carrying JSON-RPC error -32603
+            "Internal stream error" with id null. On shutdown, ``: server-shutdown\n\n``
+            is sent before the stream closes.
         """
         logger.info("SSE stream established for session: %s", log_tag(session_id))
         yield ": SSE stream established\n\n"
@@ -845,6 +860,8 @@ class _SseRuntime(_RuntimeBase):
             # client disconnected — log session ID, do not crash.
             logger.info("SSE stream cancelled for session: %s", log_tag(session_id))
             raise
+        except Exception as e:
+            yield await _stream_failed(feed.close, session_id, e)
         finally:
             # Also runs on GeneratorExit when the stream is closed at a yield.
             await feed.close()

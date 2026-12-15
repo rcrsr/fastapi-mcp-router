@@ -1244,7 +1244,38 @@ async def test_request_stream_blocked_send_times_out_and_returns_false(monkeypat
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_request_stream_final_and_terminator_wait_past_notification_timeout(
+async def test_request_stream_end_nowait_on_full_queue_ends_after_queued_frames(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(streams_module, "_QUEUE_MAX", 1)
+    stream = streams_module._RequestStream()
+    assert await stream.send({"method": "first"}) is True
+
+    stream.end_nowait()
+    frames = await asyncio.wait_for(_collect_frames(stream), timeout=_FRAME_TIMEOUT)
+
+    assert [json.loads(f[len("data: ") :]) for f in frames] == [{"method": "first"}]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_request_stream_end_nowait_on_closed_stream_is_a_noop() -> None:
+    stream = streams_module._RequestStream()
+    assert await stream.send({"method": "first"}) is True
+    stream.close()
+
+    stream.end_nowait()
+
+    assert stream.drain() == [{"method": "first"}]
+
+
+async def _collect_frames(stream: streams_module._RequestStream) -> list[str]:
+    return [frame async for frame in stream.frames()]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_request_stream_final_send_waits_past_notification_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(streams_module, "_QUEUE_MAX", 1)
@@ -1259,7 +1290,7 @@ async def test_request_stream_final_and_terminator_wait_past_notification_timeou
 
     async def _finish() -> None:
         assert await stream.send(final) is True
-        assert await stream.send(None) is True
+        stream.end_nowait()
 
     producer = asyncio.ensure_future(_finish())
     await asyncio.sleep(0.1)  # well beyond the notification timeout

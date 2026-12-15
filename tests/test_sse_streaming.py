@@ -1448,7 +1448,36 @@ async def test_store_stream_delivers_taken_messages_before_server_shutdown(monke
     body = "".join(capture.chunks)
     assert "notifications/taken" in body, body
     assert body.index("notifications/taken") < body.index(": server-shutdown"), body
-    assert "id: 1\nevent: message" in body
+    assert "id: 1\nevent: message" not in body
+    assert "id:" not in body
+    taken_frame = "event: message\ndata: " + json.dumps({"jsonrpc": "2.0", "method": "notifications/taken"}) + "\n\n"
+    assert taken_frame in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_store_stream_queue_messages_carry_no_event_id() -> None:
+    """Subscriber events keep their id; queued messages are sent with no id line."""
+    event = {"jsonrpc": "2.0", "method": "notifications/app"}
+    queued = {"jsonrpc": "2.0", "method": "notifications/queued"}
+
+    async def subscriber(session_id: str, last_event_id: int | None) -> AsyncGenerator[tuple[int, dict]]:
+        yield (7, event)
+
+    app, store = _build_store_app(event_subscriber=subscriber)
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        session_id = await _init_store_session(client)
+    await store.enqueue_message(session_id, queued)
+
+    capture = await _run_sse_capture(
+        app, {"Authorization": "Bearer test-token", "Mcp-Session-Id": session_id}, settle_seconds=0.5
+    )
+
+    body = "".join(capture.chunks)
+    assert f"id: 7\nevent: message\ndata: {json.dumps(event)}\n\n" in body, body
+    queued_frame = f"event: message\ndata: {json.dumps(queued)}\n\n"
+    assert queued_frame in body, body
+    assert body.count("id:") == 1, body
 
 
 class _AlwaysFailingWaitStore(InMemorySessionStore):

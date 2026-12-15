@@ -143,6 +143,7 @@ app = FastAPI(lifespan=lifespan)
 
 - **SSE streams:** Active streams exit; `subscriptions/listen` streams end with a `complete` result.
 - **Tasks:** Running task handlers are cancelled.
+- **Streamed `tools/call`:** In-flight SSE `tools/call` handlers are cancelled and awaited for up to 5 s before `shutdown()` returns (a handler still running after that is left running and logged), and their streams end without a response frame. `shutdown()` does not wait for a client that has stopped reading; its stream ends once the client reads the frames already queued. JSON-mode calls, including a `2026-07-28` call that has sent no notification yet, are left to the ASGI server's drain; a streamed call that starts or commits after `shutdown()` begins is not cancelled.
 - **uvicorn:** Lifespan shutdown runs after connections drain. Set `--timeout-graceful-shutdown` so long-lived streams close promptly.
 
 ## Logging

@@ -22,7 +22,7 @@ class _RequestStream:
 
     Messages sent while the stream is open are framed onto the POST's own SSE
     response. A bounded queue makes a producer wait when the client reads
-    slowly. ``None`` is the end-of-stream marker.
+    slowly. ``None`` is the end-of-stream marker, queued by ``end_nowait``.
     """
 
     def __init__(self) -> None:
@@ -30,6 +30,7 @@ class _RequestStream:
         self._queue: asyncio.Queue[tuple[dict, str] | None] = asyncio.Queue(maxsize=_QUEUE_MAX)
         self._closed = asyncio.Event()
         self._in_flight: dict | None = None
+        self._end_pending = False
         self.flush: asyncio.Task[None] | None = None
 
     @property
@@ -37,17 +38,18 @@ class _RequestStream:
         """Whether the stream can still accept messages."""
         return not self._closed.is_set()
 
-    async def send(self, message: dict | None, *, timeout: float | None = None) -> bool:
+    async def send(self, message: dict, *, timeout: float | None = None) -> bool:
         """Queue a message for the stream, waiting while the queue is full.
 
         The message is serialized here so an unserializable payload raises in
         the producing tool rather than inside the response body generator.
 
         Args:
-            message: JSON-RPC message, or None to end the stream.
+            message: JSON-RPC message.
             timeout: Seconds to wait on a full queue before giving up; None
                 waits until the message is queued or the stream closes. The
-                final response and end marker must not use a timeout.
+                final response must not use a timeout; end the stream with
+                ``end_nowait``.
 
         Returns:
             True if queued, False if the stream closed or the queue stayed
@@ -63,7 +65,7 @@ class _RequestStream:
         """
         if self._closed.is_set():
             return False
-        item = None if message is None else (message, f"data: {json.dumps(message, allow_nan=False)}\n\n")
+        item = (message, f"data: {json.dumps(message, allow_nan=False)}\n\n")
         try:
             self._queue.put_nowait(item)
         except asyncio.QueueFull:
@@ -83,8 +85,22 @@ class _RequestStream:
         """Stop accepting messages and release producers waiting on a full queue."""
         self._closed.set()
 
+    def end_nowait(self) -> None:
+        """End the stream without waiting; a no-op on a closed stream.
+
+        Queues the end-of-stream marker. If the queue is full, ``frames`` ends
+        once it has yielded every already-queued message. Call it on the
+        stream's own loop.
+        """
+        if self._closed.is_set():
+            return
+        try:
+            self._queue.put_nowait(None)
+        except asyncio.QueueFull:
+            self._end_pending = True
+
     async def frames(self) -> AsyncGenerator[str]:
-        r"""Yield SSE data frames until the end-of-stream marker.
+        r"""Yield SSE data frames until the end-of-stream marker or a pending end.
 
         The message behind the last yielded frame stays recorded as in flight
         until the consumer asks for the next one, so a frame whose send failed
@@ -95,6 +111,8 @@ class _RequestStream:
         """
         while True:
             self._in_flight = None
+            if self._end_pending and self._queue.empty():
+                return
             item = await self._queue.get()
             if item is None:
                 return
@@ -129,30 +147,41 @@ class _CommitStream(_RequestStream):
 
     A stateless tools/call stays undecided between JSON and SSE until a
     notification exists; the first one commits the response to SSE.
+
+    ``on_commit`` is an optional synchronous hook that ``send`` calls at most
+    once, in the step that commits the stream and before the message is
+    queued. It never fires for the final response, and it must not raise.
     """
 
     def __init__(self) -> None:
         """Create an open stream that has not yet committed to SSE."""
         super().__init__()
         self.first_message = asyncio.Event()
+        self.on_commit: Callable[[], None] | None = None
 
     @property
     def committed(self) -> bool:
         """Whether a notification has been queued."""
         return self.first_message.is_set()
 
-    async def send(self, message: dict | None, *, timeout: float | None = None) -> bool:
+    async def send(self, message: dict, *, timeout: float | None = None) -> bool:
         """Queue a message, marking the stream committed when it is a notification.
 
+        The first notification sets ``first_message`` and runs ``on_commit``
+        synchronously, before awaiting the queue, so the hook has run by the
+        time any waiter resumes.
+
         Args:
-            message: JSON-RPC message, or None to end the stream.
+            message: JSON-RPC message.
             timeout: Seconds to wait on a full queue; see ``_RequestStream.send``.
 
         Returns:
             True if queued, False if the stream closed or the wait timed out.
         """
-        if message is not None and "method" in message:
+        if "method" in message and not self.first_message.is_set():
             self.first_message.set()
+            if self.on_commit is not None:
+                self.on_commit()
         return await super().send(message, timeout=timeout)
 
 

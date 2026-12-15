@@ -1,7 +1,6 @@
 """Tests for the atomic SessionStore subscription methods.
 
-Covers the default get/update implementation on a minimal custom store, the
-in-memory store, and RedisSessionStore under concurrent subscribes.
+Covers the abstract subscription methods, the in-memory store, and RedisSessionStore under concurrent subscribes.
 """
 
 import asyncio
@@ -20,43 +19,6 @@ from fastapi_mcp_router.session_store import Session
 from tests.store_doubles import YieldingRedis
 
 
-class _MinimalStore(SessionStore):
-    """Implements only the abstract methods, over a plain dict."""
-
-    def __init__(self) -> None:
-        self.sessions: dict[str, Session] = {}
-
-    async def create(self, protocol_version: str, client_info: dict, capabilities: dict) -> Session:
-        now = datetime.now(UTC)
-        session = Session("s1", now, now, protocol_version, client_info, capabilities)
-        self.sessions[session.session_id] = session
-        return session
-
-    async def get(self, session_id: str) -> Session | None:
-        return self.sessions.get(session_id)
-
-    async def peek(self, session_id: str) -> Session | None:
-        return self.sessions.get(session_id)
-
-    async def update(self, session: Session) -> None:
-        self.sessions[session.session_id] = session
-
-    async def delete(self, session_id: str) -> None:
-        self.sessions.pop(session_id, None)
-
-    async def enqueue_message(self, session_id: str, message: dict) -> None:
-        return None
-
-    async def dequeue_messages(self, session_id: str) -> list[dict]:
-        return []
-
-    async def list_sessions(self) -> list[str]:
-        return list(self.sessions)
-
-    async def find_subscribers(self, uri: str) -> list[str]:
-        return [sid for sid, s in self.sessions.items() if uri in s.subscriptions]
-
-
 @pytest.fixture(name="redis_client")
 def redis_client_fixture() -> YieldingRedis:
     return YieldingRedis(decode_responses=True)
@@ -69,39 +31,37 @@ def redis_store_fixture(redis_client: YieldingRedis) -> Iterator[RedisSessionSto
 
 
 @pytest.mark.unit
-@pytest.mark.asyncio
-async def test_add_subscription_default_implementation_on_custom_store():
-    store = _MinimalStore()
-    await store.create("2025-11-25", {}, {})
+def test_session_store_subclass_without_subscription_methods_raises_type_error():
+    class _NoSubscriptionStore(SessionStore):
+        async def create(self, protocol_version: str, client_info: dict, capabilities: dict) -> Session:
+            raise NotImplementedError
 
-    first = await store.add_subscription("s1", "file:///a", 2)
-    again = await store.add_subscription("s1", "file:///a", 2)
-    await store.add_subscription("s1", "file:///b", 2)
-    capped = await store.add_subscription("s1", "file:///c", 2)
-    missing = await store.add_subscription("nope", "file:///a", 2)
+        async def get(self, session_id: str) -> Session | None:
+            return None
 
-    assert first is SubscriptionResult.ADDED
-    assert again is SubscriptionResult.ALREADY_SUBSCRIBED
-    assert capped is SubscriptionResult.LIMIT_REACHED
-    assert missing is SubscriptionResult.SESSION_NOT_FOUND
-    assert store.sessions["s1"].subscriptions == {"file:///a", "file:///b"}
+        async def peek(self, session_id: str) -> Session | None:
+            return None
 
+        async def update(self, session: Session) -> None:
+            return None
 
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_remove_subscription_default_implementation_on_custom_store():
-    store = _MinimalStore()
-    await store.create("2025-11-25", {}, {})
-    await store.add_subscription("s1", "file:///a", 5)
+        async def delete(self, session_id: str) -> None:
+            return None
 
-    removed = await store.remove_subscription("s1", "file:///a")
-    absent_uri = await store.remove_subscription("s1", "file:///a")
-    missing = await store.remove_subscription("nope", "file:///a")
+        async def enqueue_message(self, session_id: str, message: dict) -> None:
+            return None
 
-    assert removed is True
-    assert absent_uri is True
-    assert missing is False
-    assert store.sessions["s1"].subscriptions == set()
+        async def dequeue_messages(self, session_id: str) -> list[dict]:
+            return []
+
+        async def list_sessions(self) -> list[str]:
+            return []
+
+        async def find_subscribers(self, uri: str) -> list[str]:
+            return []
+
+    with pytest.raises(TypeError, match=r"add_subscription.*remove_subscription|remove_subscription.*add_subscription"):
+        _NoSubscriptionStore()  # ty: ignore[abstract-class-instantiation]
 
 
 @pytest.mark.unit
@@ -214,20 +174,6 @@ async def test_remove_subscription_in_memory_store_removes_uri_and_tolerates_abs
     assert removed is True
     assert absent_uri is True
     assert session.subscriptions == set()
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_default_add_subscription_loses_concurrent_update_on_redis(redis_store: RedisSessionStore):
-    """Documents why the Redis store overrides the default: get + update overwrites the whole record."""
-    session = await redis_store.create("2025-11-25", {}, {})
-    uris = [f"file:///{n}" for n in range(5)]
-
-    await asyncio.gather(*(SessionStore.add_subscription(redis_store, session.session_id, u, 100) for u in uris))
-
-    stored = await redis_store.peek(session.session_id)
-    assert stored is not None
-    assert len(stored.subscriptions) < len(uris)
 
 
 @pytest.mark.unit
