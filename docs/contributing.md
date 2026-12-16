@@ -29,7 +29,7 @@ Skip the hooks for one commit with `LEFTHOOK=0 git commit ...`. CI runs the same
 ## Running Checks
 
 ```bash
-# Tests with the coverage floor (80%)
+# Tests with the coverage floor (97%)
 uv run pytest
 
 # Tests without coverage, for faster iteration
@@ -41,6 +41,9 @@ uv run ruff check . && uv run ruff format --check . && uv run ty check . \
 
 # Redis store tests against a real Redis (DB 15 is flushed)
 REDIS_URL=redis://localhost:6379/15 uv run pytest -m redis_live --no-cov
+
+# Randomized concurrency stress tests (deselected by default)
+uv run pytest -m stress --no-cov
 
 # MCP conformance suite (needs Node.js; CI runs it on every pull request)
 bash conformance/run.sh

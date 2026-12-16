@@ -14,6 +14,9 @@ uv run pytest --no-cov
 # Redis store contract tests against a real Redis (DB 15 is flushed)
 REDIS_URL=redis://localhost:6379/15 uv run pytest -m redis_live --no-cov
 
+# Randomized concurrency stress tests (deselected by default)
+uv run pytest -m stress --no-cov
+
 # Lint, format, type check, import boundaries, module length (same commands CI runs)
 uv run ruff check . && uv run ruff format --check . && uv run ty check . \
   && uv run tach check --exact && bash scripts/check-module-length.sh
@@ -34,7 +37,7 @@ uv run lefthook install
 
 - New opt-in features take one argument, derive other settings, raise `ValueError` on bad config, export typed identifier strings as constants, and leave the quickstart unchanged.
 - Spec-mandated security checks default on, e.g. Origin validation (see docs/auth.md#origin-validation).
-- JSON-RPC errors return HTTP 200, except the Origin 403, the 403 `insufficient_scope` for a scoped tool (after `tool_filter`), the body 413, a legacy POST `MCP-Protocol-Version` header naming no supported version (400 `-32602`, never clamped), and `2026-07-28` request validation, missing capability, and `subscriptions/listen` checks (400), unroutable methods (404), and the listen stream cap (429) (see docs/protocol.md#stateless-request-validation-and-errors); client responses and notifications return 202; `AuthConfig.validator` exceptions are rendered by FastAPI (401 `HTTPException` becomes the challenge), not returned as JSON-RPC.
+- JSON-RPC errors return HTTP 200; a non-200 status is used only where the transport spec or a guard that runs before dispatch requires it. Every status and when it applies is listed in docs/router.md#http-status-codes; add a row there with any new status.
 - Invalid tool arguments are `-32602`: an `isError` result on 2025-11-25+, a JSON-RPC error earlier.
 - Sessions and tasks are bound to the creating caller; another caller gets 404 for a session and `-32602` "Unknown task" for a task; legacy DELETE without auth gets 401; callback-mode DELETE without a `SessionCallbacks.deleter`, and DELETE on a router with no session store or callbacks, get 405.
 - Without `auth=AuthConfig(...)`, only direct loopback peers with no proxy-forwarding header and a credential header are accepted; others get 401.

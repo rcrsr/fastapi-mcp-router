@@ -38,57 +38,26 @@ from fastapi_mcp_router.tasks import _create_task_result, _task_detail, _TaskSup
 from fastapi_mcp_router.telemetry import log_tag
 from fastapi_mcp_router.types import _format_owner
 from tests.conftest import asgi_client, mount_mcp
+from tests.store_doubles import ROOTS_REQUEST, new_supervisor, roots_answer, start_task
 
 _WIRE_TIMESTAMP = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z"
 _BASE_KEYS = {"resultType", "taskId", "status", "createdAt", "lastUpdatedAt", "ttlMs"}
-_REQUEST: dict[str, object] = {"method": "roots/list", "params": {}}
 _FORM_REQUEST: dict[str, object] = {
     "method": "elicitation/create",
     "params": {"message": "m", "requestedSchema": {"type": "object"}},
 }
 _SAMPLING_REQUEST: dict[str, object] = {"method": "sampling/createMessage", "params": {"messages": []}}
-_Event = tuple[str, datetime, dict[str, object], object, object]
-
-
-def _roots(name: str) -> dict[str, object]:
-    return {"roots": [{"uri": f"file:///{name}"}]}
-
-
-def _new_supervisor(
-    *, max_tasks_per_caller: int | None = None, store: InMemoryTaskStore | None = None
-) -> tuple[_TaskSupervisor, list[_Event]]:
-    events: list[_Event] = []
-
-    def record_event(record: TaskRecord) -> None:
-        events.append((record.status, record.last_updated_at, dict(record.input_requests), record.result, record.error))
-
-    supervisor = _TaskSupervisor(
-        store if store is not None else InMemoryTaskStore(),
-        max_tasks_per_caller=max_tasks_per_caller,
-        shutdown_event=None,
-        on_change=record_event,
-    )
-    return supervisor, events
 
 
 @pytest.fixture(name="supervisor")
 def supervisor_fixture() -> _TaskSupervisor:
-    return _new_supervisor()[0]
-
-
-async def _start(supervisor: _TaskSupervisor, owner: str = "a") -> tuple[TaskRecord, asyncio.Task[dict[str, object]]]:
-    async def run() -> dict[str, object]:
-        await asyncio.sleep(60)
-        return {}
-
-    runner = asyncio.ensure_future(run())
-    return await supervisor.start(owner, runner), runner
+    return new_supervisor()[0]
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_start_then_get_returns_the_stored_record(supervisor):
-    record, runner = await _start(supervisor, "alice")
+    record, runner = await start_task(supervisor, "alice")
 
     fetched = await supervisor.get(record.task_id, "alice")
 
@@ -100,7 +69,7 @@ async def test_start_then_get_returns_the_stored_record(supervisor):
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_create_task_result_has_exact_keys_and_integer_ttl(supervisor):
-    record, runner = await _start(supervisor, "alice")
+    record, runner = await start_task(supervisor, "alice")
 
     result = _create_task_result(record)
 
@@ -116,7 +85,7 @@ async def test_create_task_result_has_exact_keys_and_integer_ttl(supervisor):
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_foreign_owner_and_unknown_id_give_same_error(supervisor):
-    record, runner = await _start(supervisor, "alice")
+    record, runner = await start_task(supervisor, "alice")
 
     with pytest.raises(MCPError) as foreign:
         await supervisor.get(record.task_id, "bob")
@@ -131,10 +100,10 @@ async def test_foreign_owner_and_unknown_id_give_same_error(supervisor):
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_task_detail_key_sets_per_status(supervisor):
-    working, runners = await _start(supervisor)
-    completed, _ = await _start(supervisor)
-    failed, _ = await _start(supervisor)
-    cancelled, _ = await _start(supervisor)
+    working, runners = await start_task(supervisor)
+    completed, _ = await start_task(supervisor)
+    failed, _ = await start_task(supervisor)
+    cancelled, _ = await start_task(supervisor)
     await supervisor.finish(completed.task_id, "completed", result={"content": []})
     await supervisor.finish(
         failed.task_id, "failed", error={"code": -32603, "message": "Internal error", "data": {"x": 1}}
@@ -156,7 +125,7 @@ async def test_task_detail_key_sets_per_status(supervisor):
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_await_input_parks_then_partial_answer_keeps_input_required(supervisor):
-    record, runner = await _start(supervisor)
+    record, runner = await start_task(supervisor)
     first = asyncio.create_task(supervisor.await_input(record.task_id, "k1", _FORM_REQUEST))
     second = asyncio.create_task(supervisor.await_input(record.task_id, "k2", _SAMPLING_REQUEST))
     await asyncio.sleep(0)
@@ -185,8 +154,8 @@ async def test_await_input_parks_then_partial_answer_keeps_input_required(superv
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_answer_for_unknown_key_is_a_noop_and_replayed_answer_is_ignored(supervisor):
-    record, runner = await _start(supervisor)
-    waiter = asyncio.create_task(supervisor.await_input(record.task_id, "k", _REQUEST))
+    record, runner = await start_task(supervisor)
+    waiter = asyncio.create_task(supervisor.await_input(record.task_id, "k", ROOTS_REQUEST))
     await asyncio.sleep(0)
     before = await supervisor.get(record.task_id, "a")
 
@@ -195,21 +164,21 @@ async def test_answer_for_unknown_key_is_a_noop_and_replayed_answer_is_ignored(s
     assert await supervisor.get(record.task_id, "a") == before
     assert not waiter.done()
 
-    await supervisor.answer(record.task_id, "a", {"k": _roots("first")})
-    assert await waiter == _roots("first")
+    await supervisor.answer(record.task_id, "a", {"k": roots_answer("first")})
+    assert await waiter == roots_answer("first")
     answered = await supervisor.get(record.task_id, "a")
-    await supervisor.answer(record.task_id, "a", {"k": _roots("second")})
+    await supervisor.answer(record.task_id, "a", {"k": roots_answer("second")})
 
     assert await supervisor.get(record.task_id, "a") == answered
     assert answered.status == "working"
-    assert answered.input_responses == {"k": _roots("first")}
+    assert answered.input_responses == {"k": roots_answer("first")}
     runner.cancel()
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_answer_on_terminal_task_is_a_noop(supervisor):
-    record, runner = await _start(supervisor)
+    record, runner = await start_task(supervisor)
     await supervisor.finish(record.task_id, "completed", result={"content": []})
     before = await supervisor.get(record.task_id, "a")
 
@@ -222,11 +191,11 @@ async def test_answer_on_terminal_task_is_a_noop(supervisor):
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_await_input_on_terminal_record_does_not_revive(supervisor):
-    record, runner = await _start(supervisor)
+    record, runner = await start_task(supervisor)
     await supervisor.finish(record.task_id, "cancelled")
 
     with pytest.raises(asyncio.CancelledError):
-        await supervisor.await_input(record.task_id, "k", _REQUEST)
+        await supervisor.await_input(record.task_id, "k", ROOTS_REQUEST)
 
     stored = await supervisor.get(record.task_id, "a")
     assert stored.status == "cancelled"
@@ -237,7 +206,7 @@ async def test_await_input_on_terminal_record_does_not_revive(supervisor):
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_cancel_after_complete_stays_completed(supervisor):
-    record, runner = await _start(supervisor)
+    record, runner = await start_task(supervisor)
     await supervisor.finish(record.task_id, "completed", result={"content": []})
 
     await supervisor.cancel(record.task_id, "a")
@@ -250,7 +219,7 @@ async def test_cancel_after_complete_stays_completed(supervisor):
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_first_terminal_write_wins(supervisor):
-    record, runner = await _start(supervisor)
+    record, runner = await start_task(supervisor)
 
     assert await supervisor.finish(record.task_id, "cancelled") is True
     assert await supervisor.finish(record.task_id, "completed", result={}) is False
@@ -264,7 +233,7 @@ async def test_first_terminal_write_wins(supervisor):
 @pytest.mark.asyncio
 async def test_cancel_marks_cancelled_then_cancels_runner():
     store = InMemoryTaskStore()
-    supervisor, _ = _new_supervisor(store=store)
+    supervisor, _ = new_supervisor(store=store)
     status_seen_by_runner: list[str] = []
     task_ids: list[str] = []
 
@@ -295,8 +264,8 @@ async def test_cancel_marks_cancelled_then_cancels_runner():
 @pytest.mark.asyncio
 async def test_cancel_stops_the_local_runner_when_another_process_already_cancelled_the_task():
     store = InMemoryTaskStore()
-    supervisor, _ = _new_supervisor(store=store)
-    record, runner = await _start(supervisor)
+    supervisor, _ = new_supervisor(store=store)
+    record, runner = await start_task(supervisor)
     stored = await store.get(record.task_id)
     assert stored is not None
     await store.update(replace(stored, status="cancelled"))
@@ -326,17 +295,17 @@ class _ConflictingTaskStore(InMemoryTaskStore):
 @pytest.mark.asyncio
 async def test_non_terminal_writes_retry_after_a_lost_compare_and_set():
     store = _ConflictingTaskStore(conflicts=0)
-    supervisor, _ = _new_supervisor(store=store)
-    record, runner = await _start(supervisor)
-    waiter = asyncio.ensure_future(supervisor.await_input(record.task_id, "k", _REQUEST))
+    supervisor, _ = new_supervisor(store=store)
+    record, runner = await start_task(supervisor)
+    waiter = asyncio.ensure_future(supervisor.await_input(record.task_id, "k", ROOTS_REQUEST))
     await asyncio.sleep(0)
     store.conflicts = 3
     store.refused = 0
 
-    await supervisor.answer(record.task_id, "a", {"k": _roots("x")})
+    await supervisor.answer(record.task_id, "a", {"k": roots_answer("x")})
     answer = await asyncio.wait_for(waiter, timeout=1)
 
-    assert answer == _roots("x")
+    assert answer == roots_answer("x")
     assert store.refused == 3
     assert (await supervisor.get(record.task_id, "a")).status == "working"
     runner.cancel()
@@ -346,14 +315,14 @@ async def test_non_terminal_writes_retry_after_a_lost_compare_and_set():
 @pytest.mark.asyncio
 async def test_await_input_request_write_retries_after_a_lost_compare_and_set():
     store = _ConflictingTaskStore(conflicts=2)
-    supervisor, _ = _new_supervisor(store=store)
-    record, runner = await _start(supervisor)
+    supervisor, _ = new_supervisor(store=store)
+    record, runner = await start_task(supervisor)
 
-    waiter = asyncio.ensure_future(supervisor.await_input(record.task_id, "k", _REQUEST))
+    waiter = asyncio.ensure_future(supervisor.await_input(record.task_id, "k", ROOTS_REQUEST))
     await asyncio.sleep(0.01)
 
     assert store.refused == 2
-    assert (await supervisor.get(record.task_id, "a")).input_requests == {"k": _REQUEST}
+    assert (await supervisor.get(record.task_id, "a")).input_requests == {"k": ROOTS_REQUEST}
     waiter.cancel()
     runner.cancel()
 
@@ -362,11 +331,11 @@ async def test_await_input_request_write_retries_after_a_lost_compare_and_set():
 @pytest.mark.asyncio
 async def test_write_that_never_wins_the_compare_and_set_fails_loudly_instead_of_spinning():
     store = _ConflictingTaskStore(conflicts=10**6)
-    supervisor, _ = _new_supervisor(store=store)
-    record, runner = await _start(supervisor)
+    supervisor, _ = new_supervisor(store=store)
+    record, runner = await start_task(supervisor)
 
     with pytest.raises(RuntimeError, match="compare-and-set"):
-        await supervisor.await_input(record.task_id, "k", _REQUEST)
+        await supervisor.await_input(record.task_id, "k", ROOTS_REQUEST)
     runner.cancel()
 
 
@@ -374,8 +343,8 @@ async def test_write_that_never_wins_the_compare_and_set_fails_loudly_instead_of
 @pytest.mark.asyncio
 async def test_expired_task_is_unknown_and_its_runner_is_cancelled_without_a_notification(monkeypatch):
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
-    supervisor, events = _new_supervisor()
-    record, runner = await _start(supervisor)
+    supervisor, events = new_supervisor()
+    record, runner = await start_task(supervisor)
     monkeypatch.setattr(tasks_module, "_utc_now", lambda: record.expires_at)
 
     with pytest.raises(asyncio.CancelledError):
@@ -390,15 +359,15 @@ async def test_expired_task_is_unknown_and_its_runner_is_cancelled_without_a_not
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_start_rejects_past_the_per_caller_cap_and_frees_slots_when_terminal():
-    supervisor, _ = _new_supervisor(max_tasks_per_caller=2)
-    first, _ = await _start(supervisor)
-    await _start(supervisor)
+    supervisor, _ = new_supervisor(max_tasks_per_caller=2)
+    first, _ = await start_task(supervisor)
+    await start_task(supervisor)
 
     with pytest.raises(MCPError) as exc:
-        await _start(supervisor)
-    await _start(supervisor, "b")
+        await start_task(supervisor)
+    await start_task(supervisor, "b")
     await supervisor.finish(first.task_id, "cancelled")
-    await _start(supervisor)
+    await start_task(supervisor)
 
     assert exc.value.code == -32000
     assert exc.value.message == "Too many active tasks"
@@ -407,13 +376,13 @@ async def test_start_rejects_past_the_per_caller_cap_and_frees_slots_when_termin
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_start_rejects_when_active_tasks_hit_the_cap_even_with_finished_records():
-    supervisor, _ = _new_supervisor(max_tasks_per_caller=1)
-    done, _ = await _start(supervisor)
+    supervisor, _ = new_supervisor(max_tasks_per_caller=1)
+    done, _ = await start_task(supervisor)
     await supervisor.finish(done.task_id, "completed", result={})
-    await _start(supervisor)
+    await start_task(supervisor)
 
     with pytest.raises(MCPError) as exc:
-        await _start(supervisor)
+        await start_task(supervisor)
 
     assert exc.value.code == -32000
 
@@ -421,39 +390,39 @@ async def test_start_rejects_when_active_tasks_hit_the_cap_even_with_finished_re
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_duplicate_pending_key_is_rejected_and_first_waiter_survives(supervisor):
-    record, runner = await _start(supervisor)
-    waiter = asyncio.create_task(supervisor.await_input(record.task_id, "k", _REQUEST))
+    record, runner = await start_task(supervisor)
+    waiter = asyncio.create_task(supervisor.await_input(record.task_id, "k", ROOTS_REQUEST))
     await asyncio.sleep(0)
 
     with pytest.raises(MCPError) as exc:
         await supervisor.await_input(record.task_id, "k", {"method": "m", "params": {}})
-    await supervisor.answer(record.task_id, "a", {"k": _roots("a")})
+    await supervisor.answer(record.task_id, "a", {"k": roots_answer("a")})
 
     assert exc.value.code == -32602
     assert exc.value.message == "Input request key 'k' is already pending"
-    assert await waiter == _roots("a")
+    assert await waiter == roots_answer("a")
     runner.cancel()
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_answer_rejects_invalid_answer_and_leaves_every_request_pending(supervisor):
-    record, runner = await _start(supervisor)
-    first = asyncio.create_task(supervisor.await_input(record.task_id, "k1", _REQUEST))
-    second = asyncio.create_task(supervisor.await_input(record.task_id, "k2", _REQUEST))
+    record, runner = await start_task(supervisor)
+    first = asyncio.create_task(supervisor.await_input(record.task_id, "k1", ROOTS_REQUEST))
+    second = asyncio.create_task(supervisor.await_input(record.task_id, "k2", ROOTS_REQUEST))
     await asyncio.sleep(0)
 
     with pytest.raises(MCPError) as exc:
-        await supervisor.answer(record.task_id, "a", {"k1": _roots("fine"), "k2": 5})
+        await supervisor.answer(record.task_id, "a", {"k1": roots_answer("fine"), "k2": 5})
     stored = await supervisor.get(record.task_id, "a")
     assert exc.value.code == -32602
     assert stored.status == "input_required"
     assert set(stored.input_requests) == {"k1", "k2"}
     assert not first.done()
 
-    await supervisor.answer(record.task_id, "a", {"k1": _roots("fine"), "k2": {"roots": []}})
+    await supervisor.answer(record.task_id, "a", {"k1": roots_answer("fine"), "k2": {"roots": []}})
 
-    assert await first == _roots("fine")
+    assert await first == roots_answer("fine")
     assert await second == {"roots": []}
     assert (await supervisor.get(record.task_id, "a")).status == "working"
     runner.cancel()
@@ -462,27 +431,27 @@ async def test_answer_rejects_invalid_answer_and_leaves_every_request_pending(su
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_cancelled_waiter_releases_its_key_so_a_retry_can_park(supervisor):
-    record, runner = await _start(supervisor)
+    record, runner = await start_task(supervisor)
 
     with pytest.raises(asyncio.TimeoutError):
-        await asyncio.wait_for(supervisor.await_input(record.task_id, "k", _REQUEST), timeout=0.01)
+        await asyncio.wait_for(supervisor.await_input(record.task_id, "k", ROOTS_REQUEST), timeout=0.01)
     stored = await supervisor.get(record.task_id, "a")
     assert stored.status == "working"
     assert not stored.input_requests
-    retry = asyncio.create_task(supervisor.await_input(record.task_id, "k", _REQUEST))
+    retry = asyncio.create_task(supervisor.await_input(record.task_id, "k", ROOTS_REQUEST))
     await asyncio.sleep(0)
-    await supervisor.answer(record.task_id, "a", {"k": _roots("again")})
+    await supervisor.answer(record.task_id, "a", {"k": roots_answer("again")})
 
-    assert await retry == _roots("again")
+    assert await retry == roots_answer("again")
     runner.cancel()
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_on_change_is_not_called_on_start():
-    supervisor, events = _new_supervisor()
+    supervisor, events = new_supervisor()
 
-    _, runner = await _start(supervisor)
+    _, runner = await start_task(supervisor)
 
     assert events == []
     runner.cancel()
@@ -491,41 +460,41 @@ async def test_on_change_is_not_called_on_start():
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_on_change_fires_once_per_input_request_and_answer():
-    supervisor, events = _new_supervisor()
-    record, runner = await _start(supervisor)
+    supervisor, events = new_supervisor()
+    record, runner = await start_task(supervisor)
 
-    first = asyncio.create_task(supervisor.await_input(record.task_id, "k1", _REQUEST))
+    first = asyncio.create_task(supervisor.await_input(record.task_id, "k1", ROOTS_REQUEST))
     await asyncio.sleep(0)
     assert [(e[0], set(e[2])) for e in events] == [("input_required", {"k1"})]
 
-    second = asyncio.create_task(supervisor.await_input(record.task_id, "k2", _REQUEST))
+    second = asyncio.create_task(supervisor.await_input(record.task_id, "k2", ROOTS_REQUEST))
     await asyncio.sleep(0)
     assert len(events) == 2
     assert events[1][0] == "input_required"
     assert set(events[1][2]) == {"k1", "k2"}
 
-    await supervisor.answer(record.task_id, "a", {"k1": _roots("x")})
+    await supervisor.answer(record.task_id, "a", {"k1": roots_answer("x")})
     assert len(events) == 3
     assert events[2][0] == "input_required"
     assert set(events[2][2]) == {"k2"}
 
-    await supervisor.answer(record.task_id, "a", {"k2": _roots("y")})
+    await supervisor.answer(record.task_id, "a", {"k2": roots_answer("y")})
     assert len(events) == 4
     assert events[3][0] == "working"
     assert events[3][2] == {}
-    assert await first == _roots("x")
-    assert await second == _roots("y")
+    assert await first == roots_answer("x")
+    assert await second == roots_answer("y")
     runner.cancel()
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_on_change_fires_working_once_when_a_parked_waiter_is_cancelled():
-    supervisor, events = _new_supervisor()
-    record, runner = await _start(supervisor)
+    supervisor, events = new_supervisor()
+    record, runner = await start_task(supervisor)
 
     with pytest.raises(asyncio.TimeoutError):
-        await asyncio.wait_for(supervisor.await_input(record.task_id, "k", _REQUEST), timeout=0.01)
+        await asyncio.wait_for(supervisor.await_input(record.task_id, "k", ROOTS_REQUEST), timeout=0.01)
 
     assert len(events) == 2
     assert events[0][0] == "input_required"
@@ -538,10 +507,10 @@ async def test_on_change_fires_working_once_when_a_parked_waiter_is_cancelled():
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_on_change_fires_one_terminal_event_for_complete_fail_and_cancel():
-    supervisor, events = _new_supervisor()
-    completed, _ = await _start(supervisor)
-    failed, _ = await _start(supervisor)
-    cancelled, _ = await _start(supervisor)
+    supervisor, events = new_supervisor()
+    completed, _ = await start_task(supervisor)
+    failed, _ = await start_task(supervisor)
+    cancelled, _ = await start_task(supervisor)
 
     await supervisor.finish(completed.task_id, "completed", result={"content": []})
     await supervisor.finish(failed.task_id, "failed", error={"code": -32603, "message": "Internal error"})
@@ -559,8 +528,8 @@ async def test_on_change_fires_one_terminal_event_for_complete_fail_and_cancel()
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_on_change_is_not_called_on_no_op_terminal_paths():
-    supervisor, events = _new_supervisor()
-    record, _ = await _start(supervisor)
+    supervisor, events = new_supervisor()
+    record, _ = await start_task(supervisor)
     await supervisor.finish(record.task_id, "completed", result={"content": []})
     assert len(events) == 1
 
@@ -576,9 +545,9 @@ async def test_on_change_is_not_called_on_no_op_terminal_paths():
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_on_change_is_not_called_when_answer_answers_nothing():
-    supervisor, events = _new_supervisor()
-    record, runner = await _start(supervisor)
-    waiter = asyncio.create_task(supervisor.await_input(record.task_id, "k", _REQUEST))
+    supervisor, events = new_supervisor()
+    record, runner = await start_task(supervisor)
+    waiter = asyncio.create_task(supervisor.await_input(record.task_id, "k", ROOTS_REQUEST))
     await asyncio.sleep(0)
 
     await supervisor.answer(record.task_id, "a", {"other": 1})
@@ -591,10 +560,10 @@ async def test_on_change_is_not_called_when_answer_answers_nothing():
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_on_change_fires_per_non_terminal_task_on_cancel_all_and_cancel_all_repeats():
-    supervisor, events = _new_supervisor()
-    _, first_runner = await _start(supervisor)
-    _, second_runner = await _start(supervisor, "b")
-    done, _ = await _start(supervisor)
+    supervisor, events = new_supervisor()
+    _, first_runner = await start_task(supervisor)
+    _, second_runner = await start_task(supervisor, "b")
+    done, _ = await start_task(supervisor)
     await supervisor.finish(done.task_id, "completed", result={"content": []})
     events.clear()
 
@@ -615,12 +584,12 @@ async def test_on_change_sees_the_last_updated_at_the_record_holds_at_call_time(
     monkeypatch.setattr(
         tasks_module, "_utc_now", lambda: datetime(2026, 1, 1, tzinfo=UTC) + timedelta(seconds=next(counter))
     )
-    supervisor, events = _new_supervisor()
-    record, runner = await _start(supervisor)
+    supervisor, events = new_supervisor()
+    record, runner = await start_task(supervisor)
 
-    waiter = asyncio.create_task(supervisor.await_input(record.task_id, "k", _REQUEST))
+    waiter = asyncio.create_task(supervisor.await_input(record.task_id, "k", ROOTS_REQUEST))
     await asyncio.sleep(0)
-    await supervisor.answer(record.task_id, "a", {"k": _roots("x")})
+    await supervisor.answer(record.task_id, "a", {"k": roots_answer("x")})
     await waiter
     await supervisor.finish(record.task_id, "completed", result={"content": []})
 
@@ -1891,7 +1860,7 @@ def _idle_runner() -> asyncio.Task[dict[str, object]]:
 
 
 def _supervisor_over(store: InMemoryTaskStore, **kwargs: Any) -> _TaskSupervisor:
-    return _new_supervisor(store=store, **kwargs)[0]
+    return new_supervisor(store=store, **kwargs)[0]
 
 
 @pytest.mark.unit
@@ -2132,7 +2101,7 @@ async def test_start_cancels_the_orphan_record_on_a_non_duplicate_value_error():
             raise ValueError("backend rejected the write")
 
     store = _FailingStore()
-    supervisor, _ = _new_supervisor(store=store)
+    supervisor, _ = new_supervisor(store=store)
 
     async def run() -> dict[str, object]:
         await asyncio.sleep(60)
@@ -2203,7 +2172,7 @@ async def test_start_cancels_the_orphan_record_and_raises_type_error_when_create
             return cast("None", wrong)
 
     store = _ReturningStore()
-    supervisor, _ = _new_supervisor(store=store)
+    supervisor, _ = new_supervisor(store=store)
 
     async def run() -> dict[str, object]:
         await asyncio.sleep(60)
@@ -2326,9 +2295,9 @@ async def _wait_until_stored(store: InMemoryTaskStore, task_id: str, predicate: 
 async def test_cancel_from_another_supervisor_cancels_the_runner_and_is_reported(monkeypatch):
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
     shared = InMemoryTaskStore()
-    first, first_events = _new_supervisor(store=shared)
-    second, second_events = _new_supervisor(store=shared)
-    record, runner = await _start(first)
+    first, first_events = new_supervisor(store=shared)
+    second, second_events = new_supervisor(store=shared)
+    record, runner = await start_task(first)
 
     await second.cancel(record.task_id, "a")
 
@@ -2347,15 +2316,15 @@ async def test_cancel_from_another_supervisor_cancels_the_runner_and_is_reported
 async def test_stale_answer_for_a_reasked_key_never_wakes_the_new_wait(monkeypatch):
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
     store = _PausedSecondAskTaskStore()
-    first, _ = _new_supervisor(store=store)
-    second, _ = _new_supervisor(store=store)
-    record, runner = await _start(first)
-    initial = asyncio.create_task(first.await_input(record.task_id, "k", _REQUEST))
+    first, _ = new_supervisor(store=store)
+    second, _ = new_supervisor(store=store)
+    record, runner = await start_task(first)
+    initial = asyncio.create_task(first.await_input(record.task_id, "k", ROOTS_REQUEST))
     await _wait_until_stored(store, record.task_id, lambda r: "k" in r.input_requests)
-    await second.answer(record.task_id, "a", {"k": _roots("old")})
-    assert await asyncio.wait_for(initial, 2) == _roots("old")
+    await second.answer(record.task_id, "a", {"k": roots_answer("old")})
+    assert await asyncio.wait_for(initial, 2) == roots_answer("old")
 
-    reasked = asyncio.create_task(first.await_input(record.task_id, "k", _REQUEST))
+    reasked = asyncio.create_task(first.await_input(record.task_id, "k", ROOTS_REQUEST))
     await asyncio.wait_for(store.paused.wait(), 2)
     await asyncio.sleep(0.1)
 
@@ -2363,8 +2332,8 @@ async def test_stale_answer_for_a_reasked_key_never_wakes_the_new_wait(monkeypat
     assert not runner.done()
     store.release.set()
     await _wait_until_stored(store, record.task_id, lambda r: "k" in r.input_requests)
-    await second.answer(record.task_id, "a", {"k": _roots("new")})
-    assert await asyncio.wait_for(reasked, 2) == _roots("new")
+    await second.answer(record.task_id, "a", {"k": roots_answer("new")})
+    assert await asyncio.wait_for(reasked, 2) == roots_answer("new")
     runner.cancel()
 
 
@@ -2372,13 +2341,13 @@ async def test_stale_answer_for_a_reasked_key_never_wakes_the_new_wait(monkeypat
 @pytest.mark.asyncio
 async def test_wake_answered_ignores_an_answer_older_than_the_request_revision():
     store = InMemoryTaskStore()
-    supervisor, _ = _new_supervisor(store=store)
-    record, runner = await _start(supervisor)
+    supervisor, _ = new_supervisor(store=store)
+    record, runner = await start_task(supervisor)
     runtime = supervisor._runtimes[record.task_id]
     future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
     runtime.pending["k"] = future
     runtime.request_revisions["k"] = record.revision + 5
-    stale = replace(record, input_responses={"k": _roots("old")}, input_requests={})
+    stale = replace(record, input_responses={"k": roots_answer("old")}, input_requests={})
 
     woke = _TaskSupervisor._wake_answered(runtime, stale)
 
@@ -2393,8 +2362,8 @@ async def test_wake_answered_ignores_an_answer_older_than_the_request_revision()
 async def test_watcher_cancels_the_runner_when_the_stored_record_disappears(monkeypatch):
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
     store = InMemoryTaskStore()
-    supervisor, _ = _new_supervisor(store=store)
-    record, runner = await _start(supervisor)
+    supervisor, _ = new_supervisor(store=store)
+    record, runner = await start_task(supervisor)
 
     del store._records[record.task_id]
 
@@ -2407,14 +2376,14 @@ async def test_watcher_cancels_the_runner_when_the_stored_record_disappears(monk
 async def test_answer_from_another_supervisor_wakes_the_handler_and_is_reported(monkeypatch):
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
     shared = InMemoryTaskStore()
-    first, first_events = _new_supervisor(store=shared)
-    second, second_events = _new_supervisor(store=shared)
-    record, runner = await _start(first)
-    waiter = asyncio.create_task(first.await_input(record.task_id, "k", _REQUEST))
+    first, first_events = new_supervisor(store=shared)
+    second, second_events = new_supervisor(store=shared)
+    record, runner = await start_task(first)
+    waiter = asyncio.create_task(first.await_input(record.task_id, "k", ROOTS_REQUEST))
     await _wait_until_stored(shared, record.task_id, lambda r: "k" in r.input_requests)
 
-    await second.answer(record.task_id, "a", {"k": _roots("x")})
-    assert await asyncio.wait_for(waiter, 2) == _roots("x")
+    await second.answer(record.task_id, "a", {"k": roots_answer("x")})
+    assert await asyncio.wait_for(waiter, 2) == roots_answer("x")
     await asyncio.sleep(0.1)
 
     stored = await shared.get(record.task_id)
@@ -2449,8 +2418,8 @@ class _HeldReadTaskStore(InMemoryTaskStore):
 async def test_local_cancel_is_reported_once_when_a_watcher_read_sees_it(monkeypatch):
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
     store = _HeldReadTaskStore()
-    supervisor, events = _new_supervisor(store=store)
-    record, runner = await _start(supervisor)
+    supervisor, events = new_supervisor(store=store)
+    record, runner = await start_task(supervisor)
     store.hold_next_read()
     await asyncio.wait_for(store.blocked.wait(), 2)
 
@@ -2468,15 +2437,15 @@ async def test_local_cancel_is_reported_once_when_a_watcher_read_sees_it(monkeyp
 async def test_local_answer_is_reported_once_while_a_wait_stays_unwoken(monkeypatch):
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
     store = InMemoryTaskStore()
-    supervisor, events = _new_supervisor(store=store)
-    record, runner = await _start(supervisor)
-    waiter = asyncio.create_task(supervisor.await_input(record.task_id, "k", _REQUEST))
+    supervisor, events = new_supervisor(store=store)
+    record, runner = await start_task(supervisor)
+    waiter = asyncio.create_task(supervisor.await_input(record.task_id, "k", ROOTS_REQUEST))
     await _wait_until_stored(store, record.task_id, lambda r: "k" in r.input_requests)
     # A wait owned by a loop that is not running: waking it is scheduled, never completed here.
     other_loop = asyncio.new_event_loop()
     supervisor._runtimes[record.task_id].pending["k"] = other_loop.create_future()
 
-    await supervisor.answer(record.task_id, "a", {"k": _roots("x")})
+    await supervisor.answer(record.task_id, "a", {"k": roots_answer("x")})
     await asyncio.sleep(0.1)
 
     assert [event[0] for event in events] == ["input_required", "working"]
@@ -2490,8 +2459,8 @@ async def test_local_answer_is_reported_once_while_a_wait_stays_unwoken(monkeypa
 async def test_watcher_leaves_a_runner_whose_record_is_completed_running(monkeypatch):
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
     store = InMemoryTaskStore()
-    supervisor, _ = _new_supervisor(store=store)
-    record, runner = await _start(supervisor)
+    supervisor, _ = new_supervisor(store=store)
+    record, runner = await start_task(supervisor)
     current = await store.get(record.task_id)
     assert current is not None
 
@@ -2507,8 +2476,8 @@ async def test_watcher_leaves_a_runner_whose_record_is_completed_running(monkeyp
 async def test_watcher_survives_a_store_read_error(monkeypatch, caplog: pytest.LogCaptureFixture):
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
     store = _GetFailsTaskStore()
-    supervisor, _ = _new_supervisor(store=store)
-    record, runner = await _start(supervisor)
+    supervisor, _ = new_supervisor(store=store)
+    record, runner = await start_task(supervisor)
     tag = log_tag(record.task_id)
 
     with caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.tasks"):
@@ -2625,9 +2594,9 @@ async def test_tasks_cancel_through_another_router_cancels_the_handler(
 @pytest.mark.asyncio
 async def test_remote_cancel_is_reported_when_the_runner_finishes_before_a_watcher_tick():
     shared = InMemoryTaskStore()
-    first, first_events = _new_supervisor(store=shared)
-    second, _ = _new_supervisor(store=shared)
-    record, runner = await _start(first)
+    first, first_events = new_supervisor(store=shared)
+    second, _ = new_supervisor(store=shared)
+    record, runner = await start_task(first)
 
     await second.cancel(record.task_id, "a")
     await first.finish(record.task_id, "cancelled")
@@ -2655,8 +2624,8 @@ class _OneMissedReadTaskStore(InMemoryTaskStore):
 async def test_watcher_keeps_the_runner_after_a_single_missed_read(monkeypatch):
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
     store = _OneMissedReadTaskStore()
-    supervisor, _ = _new_supervisor(store=store)
-    _, runner = await _start(supervisor)
+    supervisor, _ = new_supervisor(store=store)
+    _, runner = await start_task(supervisor)
 
     store.missing = True
     await asyncio.sleep(0.1)
@@ -2686,9 +2655,9 @@ class _HungReadTaskStore(InMemoryTaskStore):
 async def test_watcher_abandons_a_hung_read_and_keeps_watching(monkeypatch):
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
     store = _HungReadTaskStore()
-    first, _ = _new_supervisor(store=store)
-    second, _ = _new_supervisor(store=store)
-    record, runner = await _start(first)
+    first, _ = new_supervisor(store=store)
+    second, _ = new_supervisor(store=store)
+    record, runner = await start_task(first)
     store.hanging = True
     await asyncio.wait_for(store.hung.wait(), 2)
 
@@ -2721,8 +2690,8 @@ class _SuspendAfterUpdateTaskStore(InMemoryTaskStore):
 async def test_write_does_not_repeat_a_revision_a_watcher_tick_already_reported(monkeypatch):
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
     store = _SuspendAfterUpdateTaskStore()
-    supervisor, events = _new_supervisor(store=store)
-    record, runner = await _start(supervisor)
+    supervisor, events = new_supervisor(store=store)
+    record, runner = await start_task(supervisor)
     store.suspending = True
 
     canceller = asyncio.create_task(supervisor.cancel(record.task_id, "a"))
@@ -2756,8 +2725,8 @@ class _ScriptedReadTaskStore(InMemoryTaskStore):
 async def test_watcher_keeps_the_runner_when_a_failed_read_separates_two_missed_reads(monkeypatch):
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
     store = _ScriptedReadTaskStore()
-    supervisor, _ = _new_supervisor(store=store)
-    _, runner = await _start(supervisor)
+    supervisor, _ = new_supervisor(store=store)
+    _, runner = await start_task(supervisor)
 
     store.script = ["missing", "error", "missing"]
     await asyncio.sleep(0.2)
@@ -2772,8 +2741,8 @@ async def test_watcher_keeps_the_runner_when_a_failed_read_separates_two_missed_
 async def test_watcher_cancels_the_runner_after_two_consecutive_missed_reads(monkeypatch):
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
     store = _ScriptedReadTaskStore()
-    supervisor, _ = _new_supervisor(store=store)
-    _, runner = await _start(supervisor)
+    supervisor, _ = new_supervisor(store=store)
+    _, runner = await start_task(supervisor)
 
     store.script = ["missing", "missing"]
 
@@ -2785,10 +2754,10 @@ async def test_watcher_cancels_the_runner_after_two_consecutive_missed_reads(mon
 @pytest.mark.asyncio
 async def test_finish_still_cancels_pending_waits_when_the_remote_change_read_fails():
     store = _ScriptedReadTaskStore()
-    first, _ = _new_supervisor(store=store)
-    second, _ = _new_supervisor(store=store)
-    record, runner = await _start(first)
-    waiter = asyncio.create_task(first.await_input(record.task_id, "k", _REQUEST))
+    first, _ = new_supervisor(store=store)
+    second, _ = new_supervisor(store=store)
+    record, runner = await start_task(first)
+    waiter = asyncio.create_task(first.await_input(record.task_id, "k", ROOTS_REQUEST))
     await _wait_until_stored(store, record.task_id, lambda r: "k" in r.input_requests)
     await second.cancel(record.task_id, "a")
 
@@ -2805,14 +2774,14 @@ async def test_finish_still_cancels_pending_waits_when_the_remote_change_read_fa
 async def test_remote_answer_is_reported_when_it_wakes_no_local_wait(monkeypatch):
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
     shared = InMemoryTaskStore()
-    first, first_events = _new_supervisor(store=shared)
-    second, _ = _new_supervisor(store=shared)
-    record, runner = await _start(first)
-    waiter = asyncio.create_task(first.await_input(record.task_id, "k", _REQUEST))
+    first, first_events = new_supervisor(store=shared)
+    second, _ = new_supervisor(store=shared)
+    record, runner = await start_task(first)
+    waiter = asyncio.create_task(first.await_input(record.task_id, "k", ROOTS_REQUEST))
     await _wait_until_stored(shared, record.task_id, lambda r: "k" in r.input_requests)
     del first._runtimes[record.task_id].pending["k"]
 
-    await second.answer(record.task_id, "a", {"k": _roots("x")})
+    await second.answer(record.task_id, "a", {"k": roots_answer("x")})
     await asyncio.sleep(0.1)
 
     assert [event[0] for event in first_events] == ["input_required", "working"]
@@ -2862,7 +2831,7 @@ def test_validate_input_returns_elicitation_content_without_undeclared_keys():
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_answer_stores_and_delivers_stripped_elicitation_content(supervisor):
-    record, runner = await _start(supervisor)
+    record, runner = await start_task(supervisor)
     waiter = asyncio.create_task(supervisor.await_input(record.task_id, "k", _STRIP_REQUEST))
     await asyncio.sleep(0)
 

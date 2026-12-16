@@ -212,7 +212,7 @@ Without the tasks extension, `taskIds` is ignored like any unknown key.
 - **Task frames:** After the acknowledgement, the stream sends one `notifications/tasks` snapshot per agreed task, then one per later status change.
 - **Tagging:** Every frame carries `_meta["io.modelcontextprotocol/subscriptionId"]` equal to the request id.
 - **Keepalive:** The stream sends `: keepalive` comments every 30 seconds, or every half store TTL when that is shorter. They also refresh the session TTL.
-- **Store error:** A store error mid-stream ends it with a JSON-RPC error frame: the `MCPError`'s code and message, or `-32603` "Internal error" for any other exception (the exception text is logged, never sent).
+- **Store error:** A store error mid-stream is logged and retried on the next tick (a keepalive refresh error, at the next keepalive). Five consecutive failures of the same operation end the stream with a JSON-RPC error frame: the `MCPError`'s code and message, or `-32603` "Internal error" for any other exception (the exception text is logged, never sent).
 - **Normal end:** The stream ends with a `complete` result when the router's shutdown event is set or the session expires.
 - **Disconnect:** When the client disconnects, the stream just ends (no frame is sent) and the session is deleted.
 

@@ -32,7 +32,7 @@ from fastapi_mcp_router import tasks as tasks_module
 from fastapi_mcp_router.session_store import Session
 from fastapi_mcp_router.tasks import _TASK_TTL_MS
 from tests.conftest import asgi_client
-from tests.store_doubles import EarlyWaitSessionStore, PushSessionStore
+from tests.store_doubles import EarlyWaitSessionStore, PushSessionStore, ScriptedWaitSessionStore
 
 AUTH = {"X-API-Key": "test-key"}
 VERSION = "2026-07-28"
@@ -1586,13 +1586,117 @@ async def test_listen_stream_waits_about_once_per_tick_when_wait_returns_early(
 async def test_listen_stream_ends_with_error_frame_when_wait_raises(
     monkeypatch: pytest.MonkeyPatch, error: Exception, expected: dict[str, object]
 ) -> None:
+    cap = 4
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_MAX_STORE_FAILURES", cap)
     monkeypatch.setattr("fastapi_mcp_router.runtime_stateless._LISTEN_POLL_SECONDS", 0.05)
     store = EarlyWaitSessionStore(error)
+    _mcp, app, _ = _build(custom_store=store)
+    started = time.monotonic()
+    stream = _start_stream(app, _listen_body({"toolsListChanged": True}))
+
+    await stream.wait_done()
+
+    elapsed = time.monotonic() - started
+    assert store.waits == cap
+    assert elapsed >= (cap - 2) * 0.05
+    assert stream.frames[-1]["error"] == expected
+    assert "secret-host" not in json.dumps(stream.frames)
+
+
+class _ScriptedGetStore(InMemorySessionStore):
+    """A store whose get raises while armed: a number of times, or always when `forever`; `ok_gets` counts successes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.get_failures = 0
+        self.forever = False
+        self.ok_gets = 0
+
+    async def get(self, session_id: str) -> Session | None:
+        if self.forever or self.get_failures > 0:
+            self.get_failures -= 1
+            raise ConnectionError("get down")
+        self.ok_gets += 1
+        return await super().get(session_id)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_listen_stream_survives_one_wait_failure_and_delivers_later(caplog: pytest.LogCaptureFixture) -> None:
+    store = ScriptedWaitSessionStore([True])
+    mcp, app, _ = _build(custom_store=store)
+
+    with caplog.at_level("WARNING", logger="fastapi_mcp_router.router"):
+        async with _listening(mcp, app, {"toolsListChanged": True}) as stream:
+            await _eventually(lambda: store.waits >= 2)
+            await mcp.notify_tools_list_changed()
+            await stream.wait_frames(2)
+
+    assert "error" not in stream.frames[1]
+    assert stream.frames[1]["method"] == "notifications/tools/list_changed"
+    assert len([r for r in caplog.records if "wait_for_messages failed" in r.getMessage()]) == 1
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_listen_stream_resets_wait_failure_count_after_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    cap = 4
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_MAX_STORE_FAILURES", cap)
+    store = ScriptedWaitSessionStore([True] * (cap - 1) + [False] + [True] * (cap - 1))
+    mcp, app, _ = _build(custom_store=store)
+
+    async with _listening(mcp, app, {"toolsListChanged": True}) as stream:
+        await _eventually(lambda: store.waits >= 2 * cap)
+        await mcp.notify_tools_list_changed()
+        await stream.wait_frames(2)
+
+    assert stream.frames[1]["method"] == "notifications/tools/list_changed"
+    assert all("error" not in frame for frame in stream.frames)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_listen_stream_wait_failure_cap_reuses_store_failure_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_MAX_STORE_FAILURES", 2)
+    store = EarlyWaitSessionStore(ConnectionError("wait down"))
     _mcp, app, _ = _build(custom_store=store)
     stream = _start_stream(app, _listen_body({"toolsListChanged": True}))
 
     await stream.wait_done()
 
-    assert store.waits == 1
-    assert stream.frames[-1]["error"] == expected
-    assert "secret-host" not in json.dumps(stream.frames)
+    assert store.waits == 2
+    assert stream.frames[-1]["error"] == {"code": -32603, "message": "Internal error"}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_listen_keepalive_survives_one_refresh_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("fastapi_mcp_router.runtime_stateless._LISTEN_KEEPALIVE_SECONDS", 0.05)
+    store = _ScriptedGetStore()
+    mcp, app, _ = _build(custom_store=store)
+
+    async with _listening(mcp, app, {"toolsListChanged": True}) as stream:
+        store.get_failures = 1
+        await _eventually(lambda: store.get_failures == 0)
+        ok = store.ok_gets
+        await _eventually(lambda: store.ok_gets > ok)
+
+    assert all("error" not in frame for frame in stream.frames)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_listen_keepalive_ends_stream_with_error_frame_when_refresh_always_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_MAX_STORE_FAILURES", 2)
+    monkeypatch.setattr("fastapi_mcp_router.runtime_stateless._LISTEN_KEEPALIVE_SECONDS", 0.05)
+    store = _ScriptedGetStore()
+    _mcp, app, _ = _build(custom_store=store)
+    stream = _start_stream(app, _listen_body({"toolsListChanged": True}))
+    await stream.wait_frames(1)
+    store.forever = True
+
+    await stream.wait_done()
+
+    assert stream.frames[-1]["error"] == {"code": -32603, "message": "Internal error"}

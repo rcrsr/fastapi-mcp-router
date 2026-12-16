@@ -29,6 +29,7 @@ class _RequestStream:
         """Create an open stream with a queue bounded at the session queue size."""
         self._queue: asyncio.Queue[tuple[dict, str] | None] = asyncio.Queue(maxsize=_QUEUE_MAX)
         self._closed = asyncio.Event()
+        self._space = asyncio.Event()
         self._in_flight: dict | None = None
         self._end_pending = False
         self.flush: asyncio.Task[None] | None = None
@@ -53,10 +54,9 @@ class _RequestStream:
 
         Returns:
             True if queued, False if the stream closed or the queue stayed
-            full for ``timeout`` seconds before it could be.
-            A producer blocked on a full queue can, in rare cases, still have
-            its put complete after ``drain`` freed a slot; that message then
-            sits in the closed, never-read queue.
+            full for ``timeout`` seconds before it could be. A message is only
+            ever queued while the stream is open, so after ``close`` nothing
+            lands behind ``drain``; the caller of a False return still owns it.
 
         Raises:
             TypeError: If ``message`` is not JSON serializable.
@@ -66,20 +66,29 @@ class _RequestStream:
         if self._closed.is_set():
             return False
         item = (message, f"data: {json.dumps(message, allow_nan=False)}\n\n")
-        try:
-            self._queue.put_nowait(item)
-        except asyncio.QueueFull:
-            pass
-        else:
-            return True
-        put = asyncio.ensure_future(self._queue.put(item))
-        closed = asyncio.ensure_future(self._closed.wait())
-        try:
-            await asyncio.wait({put, closed}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
-            return put.done() and not put.cancelled()
-        finally:
-            put.cancel()
-            closed.cancel()
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+        while True:
+            try:
+                self._queue.put_nowait(item)
+            except asyncio.QueueFull:
+                pass
+            else:
+                return True
+            remaining = None if deadline is None else deadline - loop.time()
+            if remaining is not None and remaining <= 0:
+                return False
+            # No await between the full check and the clear, so a slot freed later still sets the event.
+            self._space.clear()
+            space = asyncio.ensure_future(self._space.wait())
+            closed = asyncio.ensure_future(self._closed.wait())
+            try:
+                await asyncio.wait({space, closed}, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                space.cancel()
+                closed.cancel()
+            if self._closed.is_set():
+                return False
 
     def close(self) -> None:
         """Stop accepting messages and release producers waiting on a full queue."""
@@ -114,6 +123,7 @@ class _RequestStream:
             if self._end_pending and self._queue.empty():
                 return
             item = await self._queue.get()
+            self._space.set()
             if item is None:
                 return
             message, frame = item

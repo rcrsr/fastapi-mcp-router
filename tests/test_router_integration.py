@@ -1054,6 +1054,34 @@ def test_invalid_json_returns_parse_error(client: TestClient, raw_body: bytes):
     assert data.get("id") is None  # No request_id available
 
 
+@pytest.mark.integration
+def test_empty_body_parse_error_response_bytes(client: TestClient):
+    """Test an empty body returns the parse error with the envelope key order jsonrpc, id, error."""
+    response = client.post(
+        "/mcp",
+        content=b"",
+        headers={
+            "Content-Type": "application/json",
+            "MCP-Protocol-Version": "2025-06-18",
+            "X-API-Key": "test-key",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "jsonrpc": "2.0",
+        "error": {
+            "code": -32700,
+            "message": "Parse error: Empty request body. Send JSON-RPC 2.0 formatted requests.",
+        },
+        "id": None,
+    }
+    assert response.content == (
+        b'{"jsonrpc":"2.0","id":null,"error":{"code":-32700,'
+        b'"message":"Parse error: Empty request body. Send JSON-RPC 2.0 formatted requests."}}'
+    )
+
+
 # POST endpoint authentication tests
 
 

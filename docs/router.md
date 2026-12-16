@@ -96,5 +96,6 @@ Most JSON-RPC errors return HTTP 200 with an `error` body. These are the excepti
 | Validator's status, or 500 | `AuthConfig.validator` raises an `HTTPException` other than 401 (its status and headers are kept) or any other exception (500), on every verb; rendered by FastAPI, not JSON-RPC; see [When Authentication Fails](auth.md#when-authentication-fails) | FastAPI error response |
 | 429 | Too many open listen or legacy GET streams for one caller | `subscriptions/listen`: JSON-RPC `-32000` with the request `id`; legacy GET: `{"error": "too_many_streams", ...}` |
 | 202 | Notifications and client responses | Empty |
+| 499 | The client disconnected while the request body was being read | An empty `{}` that the client never reads |
 
 **Check order:** Origin 403, then 401, then 413. The Origin check runs first inside the handler, before the handler's 405 and authentication. A `rate_limit_dependency` and Starlette's 405 for an unregistered method run earlier. All codes are in [Error Codes](protocol.md#error-codes).

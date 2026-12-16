@@ -539,46 +539,34 @@ async def test_dequeue_messages_deserializes_messages():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_dequeue_messages_retries_on_transient_failure():
-    """dequeue_messages() retries once on transient error and returns messages on success."""
+async def test_dequeue_messages_does_not_retry_after_transient_failure():
+    """dequeue_messages() raises MCPError -32603 on the first failure; a retry could lose drained messages."""
     store, redis_mock = _make_store()
     pipe = redis_mock.pipeline.return_value
     pipe.execute = AsyncMock(
-        side_effect=[
-            ConnectionError("transient"),
-            [
-                [json.dumps({"method": "ping"}).encode()],
-                1,
-                1,
-            ],
-        ]
+        side_effect=[ConnectionError("transient"), [[json.dumps({"method": "ping"}).encode()], 1, 1]]
     )
 
-    with patch("fastapi_mcp_router.redis_session_store.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-        result = await store.dequeue_messages("sess-1")
+    with pytest.raises(MCPError) as exc_info:
+        await store.dequeue_messages("sess-1")
 
-    assert result == [{"method": "ping"}]
-    assert pipe.execute.call_count == 2
-    mock_sleep.assert_awaited_once_with(0.5)
+    assert exc_info.value.code == -32603
+    assert pipe.execute.call_count == 1
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_dequeue_messages_redis_failure_raises_mcp_error():
-    """dequeue_messages() raises MCPError -32603 after retry exhaustion (AC-84/EC-27)."""
+    """dequeue_messages() raises MCPError -32603 when Redis is unavailable."""
     store, redis_mock = _make_store()
     pipe = redis_mock.pipeline.return_value
     pipe.execute = AsyncMock(side_effect=ConnectionError("Redis unavailable"))
 
-    with (
-        patch("fastapi_mcp_router.redis_session_store.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
-        pytest.raises(MCPError) as exc_info,
-    ):
+    with pytest.raises(MCPError) as exc_info:
         await store.dequeue_messages("sess-1")
 
     assert exc_info.value.code == -32603
-    assert pipe.execute.call_count == 2
-    mock_sleep.assert_awaited_once_with(0.5)
+    assert pipe.execute.call_count == 1
 
 
 # ---------------------------------------------------------------------------

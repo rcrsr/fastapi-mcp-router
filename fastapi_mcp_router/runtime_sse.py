@@ -21,7 +21,7 @@ from fastapi_mcp_router.exceptions import INTERNAL_ERROR, MCPError
 from fastapi_mcp_router.runtime_base import _RuntimeBase
 from fastapi_mcp_router.session_store import SessionStore, _session_refresh_seconds
 from fastapi_mcp_router.stateless import _is_stateless_request
-from fastapi_mcp_router.streams import _CleanupStreamingResponse
+from fastapi_mcp_router.streams import _CleanupStreamingResponse, _error_frame
 from fastapi_mcp_router.telemetry import log_tag
 from fastapi_mcp_router.types import MCPSessionData, SessionCallbacks, SessionGetter, _format_owner
 
@@ -36,7 +36,7 @@ _SSE_KEEPALIVE_TICKS = 30
 
 
 _SSE_MAX_STORE_FAILURES = 5
-"""Consecutive store failures a legacy SSE stream retries before it ends with an error event."""
+"""Consecutive store failures a legacy SSE or subscriptions/listen stream retries before it ends with an error event."""
 
 _STORE_WAIT_GRACE_SECONDS = 0.05
 """Most a tick waits past its length for a store wait started in that tick to finish."""
@@ -287,9 +287,7 @@ async def _stream_failed(close: Callable[[], Awaitable[None]], session_id: str, 
     """
     logger.error("SSE stream fatal error for session %s", log_tag(session_id), exc_info=exc)
     await close()
-    error_payload = json.dumps(
-        {"jsonrpc": "2.0", "id": None, "error": {"code": INTERNAL_ERROR, "message": "Internal stream error"}}
-    )
+    error_payload = json.dumps(_error_frame(None, INTERNAL_ERROR, "Internal stream error"))
     return f"event: error\ndata: {error_payload}\n\n"
 
 
