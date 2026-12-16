@@ -515,6 +515,21 @@ def test_import_redis_session_store_only_from_root_and_owner() -> None:
     assert fastapi_mcp_router.RedisSessionStore is redis_session_store_module.RedisSessionStore
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("cls", [SessionStore, InMemorySessionStore, redis_session_store_module.RedisSessionStore])
+def test_wait_for_messages_names_timeout_seconds(cls: type[SessionStore]) -> None:
+    assert list(inspect.signature(cls.wait_for_messages).parameters) == ["self", "session_id", "timeout_seconds"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.unit
+async def test_wait_for_messages_accepts_timeout_seconds_keyword() -> None:
+    store = _make_store()
+    session = await _create_session(store)
+
+    assert await store.wait_for_messages(session.session_id, timeout_seconds=0) == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.unit
 async def test_wait_for_messages_leaves_final_window_message_for_next_call() -> None:

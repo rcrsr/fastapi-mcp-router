@@ -37,6 +37,8 @@ What a method does depends on the [request mode](router.md#request-modes). Code 
 - **`2026-07-28` progress / log:** Sent on the POST's SSE stream only with a `progressToken` / `logLevel`. See [Rules on 2026-07-28 requests](#rules-on-2026-07-28-requests).
 - **`2026-07-28` client input:** `-32021` when the client did not declare the capability.
 - **`2026-07-28` start_task:** Bound only when tasks are enabled, the tool is not `forbidden`, and the client declared the extension.
+- **Callback sessions:** With `SessionConfig(callbacks=...)` there is no session store, so a Bearer caller's session gets the Legacy stateless behaviour: progress and log do nothing, and sample and elicit raise `-32601`.
+- **Router `notify_*` helpers:** `notify_tools_list_changed()`, `notify_resources_list_changed()`, `notify_prompts_list_changed()`, and `notify_resource_updated()` enqueue onto session-store queues. Without `SessionConfig(store=...)`, including with `SessionConfig(callbacks=...)`, they do nothing and raise nothing. With a store they reach legacy stateful sessions and `2026-07-28` `subscriptions/listen` streams. See [Notification Triggers](reference.md#notification-triggers).
 
 **How many times the handler runs:**
 

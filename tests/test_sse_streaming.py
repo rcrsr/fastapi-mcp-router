@@ -1370,7 +1370,7 @@ class _GatedWaitStore(InMemorySessionStore):
         self.armed = False
         self.on_armed_get: Callable[[], Awaitable[None]] | None = None
 
-    async def wait_for_messages(self, session_id: str, timeout: float) -> list[dict]:
+    async def wait_for_messages(self, session_id: str, timeout_seconds: float) -> list[dict]:
         await self.release.wait()
         return [{"jsonrpc": "2.0", "method": "notifications/taken"}]
 
@@ -1483,7 +1483,7 @@ async def test_store_stream_queue_messages_carry_no_event_id() -> None:
 class _AlwaysFailingWaitStore(InMemorySessionStore):
     """Store whose wait and get always raise."""
 
-    async def wait_for_messages(self, session_id: str, timeout: float) -> list[dict]:
+    async def wait_for_messages(self, session_id: str, timeout_seconds: float) -> list[dict]:
         raise ConnectionError("down")
 
     async def get(self, session_id: str) -> Session | None:

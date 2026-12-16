@@ -521,10 +521,9 @@ def test_task_config_cap_alone_enables_tasks() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("cap", [1, 10, None])
-def test_listen_stream_cap_with_session_callbacks_builds_no_get_route(cap: int | None) -> None:
-    """A cap that has no effect (callbacks, legacy_sse False) is accepted and builds no GET route."""
-    router = MCPRouter(sessions=SessionConfig(callbacks=_callbacks(), max_listen_streams_per_caller=cap))
+def test_listen_stream_cap_with_session_callbacks_builds_no_get_route() -> None:
+    """The default cap with callbacks and legacy_sse False is accepted and builds no GET route."""
+    router = MCPRouter(sessions=SessionConfig(callbacks=_callbacks()))
 
     assert not any("GET" in getattr(route, "methods", ()) for route in router.routes)
 

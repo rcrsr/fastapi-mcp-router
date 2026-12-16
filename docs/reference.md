@@ -332,12 +332,13 @@ Frozen keyword-only dataclass grouping OpenTelemetry settings. Pass it as `telem
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | `bool` | `True` | Emit OTel spans and counters when `opentelemetry-api` is installed |
-| `extract_trace_context` | `bool` | `False` | Use `traceparent` and `tracestate` from `tools/call` `params._meta` as the parent of the tool span. These values are client-controlled, so extraction is opt-in; set `True` for trusted clients |
+| `extract_trace_context` | `bool` | `False` | Use `traceparent` and `tracestate` from `tools/call` `params._meta` as the parent of the tool span. These values are client-controlled, so extraction is opt-in; set `True` for trusted clients; requires `enabled` |
 | `extract_baggage` | `bool` | `False` | Also extract `baggage` from `params._meta` (it propagates to downstream services, so it is opt-in); requires `extract_trace_context` and `enabled` |
 
 **Raises** at construction:
 - `ValueError` if `enabled`, `extract_trace_context`, or `extract_baggage` is not a `bool`
 - `ValueError` if `extract_baggage` is true while `extract_trace_context` or `enabled` is false
+- `ValueError` ("TelemetryConfig.extract_trace_context=True requires enabled=True.") if `extract_trace_context` is true while `enabled` is false
 
 ## AuthConfig
 
@@ -397,7 +398,7 @@ Frozen keyword-only dataclass grouping session settings. Pass it as `sessions=` 
 | `sampling_enabled` | `bool` | `False` | Enable server-to-client sampling on legacy sessions; requires `store` |
 | `max_listen_streams_per_caller` | `int \| None` | `10` | Maximum open `subscriptions/listen` streams and legacy `GET /mcp` streams (store-backed and callback-mode) per caller, counted together (anonymous callers share one count); `None` is unlimited. Over the limit a listen request fails with `-32000` at HTTP 429, and a legacy GET returns HTTP 429 with `{"error": "too_many_streams"}`. Counted per process (per worker), not across workers |
 
-The cap is accepted but has no effect only with `callbacks` and `legacy_sse=False`: there is no `subscriptions/listen` without a store and no GET stream without `legacy_sse`.
+A cap other than the default 10, including `None`, with `callbacks` and `legacy_sse=False` raises `ValueError`: there is no `subscriptions/listen` without a store and no GET stream without `legacy_sse`. Passing 10 explicitly is accepted.
 
 **Raises** at construction:
 - `ValueError` ("SessionConfig requires store or callbacks; pass exactly one.") if both are `None`
@@ -408,6 +409,7 @@ The cap is accepted but has no effect only with `callbacks` and `legacy_sse=Fals
 - `ValueError` ("SessionConfig.event_subscriber requires legacy_sse=True; its events are delivered only on the legacy GET stream.") if `event_subscriber` is set with `legacy_sse=False`
 - `ValueError` ("SessionConfig.sampling_enabled=True requires store; callback-managed sessions cannot carry sampling requests.") if `sampling_enabled=True` with `callbacks`
 - `ValueError` ("SessionConfig.max_listen_streams_per_caller must be a positive int or None.") if the cap is a `bool`, not an `int`, or not positive
+- `ValueError` ("SessionConfig.max_listen_streams_per_caller requires store or legacy_sse=True; callback-managed sessions without legacy_sse open no streams to cap.") if the cap differs from the default 10 (including `None`) with `callbacks` and `legacy_sse=False`
 
 ## SessionCallbacks
 
@@ -1050,10 +1052,10 @@ async SessionStore.find_subscribers(uri: str) -> list[str]
 ### Optional Methods
 
 ```python
-async SessionStore.wait_for_messages(session_id: str, timeout: float) -> list[dict]
+async SessionStore.wait_for_messages(session_id: str, timeout_seconds: float) -> list[dict]
 ```
 
-`wait_for_messages` returns the queued messages, waiting up to `timeout` seconds for one to arrive. The router calls it on every stream tick in place of `dequeue_messages`. The default dequeues at once, then polls `dequeue_messages` once a second until the deadline; both bundled stores use it, so delivery can lag a `notify_*` call by about a second. A store with a push channel may override it to wake sooner. It must not return `[]` before the timeout, a message enqueued during the wait is returned by that call or the next wait or dequeue and is never lost unless the call is cancelled after it has taken messages off the queue, and a `timeout` of zero or less checks once without blocking. The router cancels a pending wait only when the stream ends. If the store raises, an SSE stream logs a warning, with the traceback for any exception other than `MCPError`, and retries on the next tick, and five consecutive failures end the stream with an `event: error` frame; a `subscriptions/listen` stream ends with an error frame carrying an `MCPError`'s code and message, and its data when set, or `-32603` "Internal error" for any other exception.
+`wait_for_messages` returns the queued messages, waiting up to `timeout_seconds` seconds for one to arrive. The router calls it on every stream tick in place of `dequeue_messages`. The default dequeues at once, then polls `dequeue_messages` once a second until the deadline; both bundled stores use it, so delivery can lag a `notify_*` call by about a second. A store with a push channel may override it to wake sooner. It must not return `[]` before `timeout_seconds` elapses, a message enqueued during the wait is returned by that call or the next wait or dequeue and is never lost unless the call is cancelled after it has taken messages off the queue, and a `timeout_seconds` of zero or less checks once without blocking. The router cancels a pending wait only when the stream ends. If the store raises, an SSE stream logs a warning, with the traceback for any exception other than `MCPError`, and retries on the next tick, and five consecutive failures end the stream with an `event: error` frame; a `subscriptions/listen` stream ends with an error frame carrying an `MCPError`'s code and message, and its data when set, or `-32603` "Internal error" for any other exception.
 
 ### Subscription Methods
 

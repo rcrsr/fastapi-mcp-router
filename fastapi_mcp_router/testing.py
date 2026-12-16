@@ -783,7 +783,7 @@ async def check_wait_for_messages_returns_queued_and_times_out(harness: SessionS
 
     Raises:
         AssertionError: If queued messages are delayed, an empty wait returns before or long after
-            the timeout, a message enqueued during a wait is lost, or a timeout of zero blocks.
+            timeout_seconds elapses, a message enqueued during a wait is lost, or a timeout_seconds of zero blocks.
     """
     store = await harness.make_store()
     session = await _new_session(store)
@@ -802,7 +802,7 @@ async def check_wait_for_messages_returns_queued_and_times_out(harness: SessionS
     _require(empty == [], "wait_for_messages returns [] when nothing is queued", empty)
     _require(
         _WAIT_TIMEOUT_SECONDS - _WAIT_CLOCK_SLACK_SECONDS <= elapsed < _WAIT_TIMEOUT_SECONDS + _WAIT_LATE_SECONDS,
-        "wait_for_messages with nothing queued returns after the timeout and not long after",
+        "wait_for_messages with nothing queued returns once timeout_seconds has elapsed and not long after",
         elapsed,
     )
     await _check_wait_keeps_message_enqueued_during_wait(store, sid)
@@ -828,12 +828,12 @@ async def _check_wait_without_timeout_does_not_block(store: SessionStore, sid: s
     elapsed = time.monotonic() - started
     _require(
         nothing == [] and elapsed < _WAIT_ZERO_TIMEOUT_LIMIT_SECONDS,
-        "a timeout of zero checks once without blocking",
+        "a timeout_seconds of zero checks once without blocking",
         elapsed,
     )
     await store.enqueue_message(sid, {"n": "now"})
     got = await store.wait_for_messages(sid, -1)
-    _require(got == [{"n": "now"}], "a timeout below zero still returns queued messages", got)
+    _require(got == [{"n": "now"}], "a timeout_seconds below zero still returns queued messages", got)
 
 
 async def check_queue_drops_past_cap(harness: SessionStoreHarness) -> None:

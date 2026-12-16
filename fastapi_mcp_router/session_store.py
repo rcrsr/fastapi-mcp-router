@@ -116,10 +116,10 @@ class SessionStore(ABC):
         - ``check_concurrent_subscription_changes_are_kept``: concurrent add_subscription and
           remove_subscription on one session keep each other's changes.
         - ``check_wait_for_messages_returns_queued_and_times_out``: wait_for_messages returns
-          already-queued messages promptly; with nothing queued it returns [] no earlier than the
-          timeout and not long after; a message enqueued during a wait is returned by that call or
+          already-queued messages promptly; with nothing queued it returns [] only once timeout_seconds
+          has elapsed, and not long after; a message enqueued during a wait is returned by that call or
           by the next wait or dequeue, and is never lost unless the call is cancelled after it has
-          taken messages off the queue; a timeout of zero or less checks once without
+          taken messages off the queue; a timeout_seconds of zero or less checks once without
           blocking.
         - ``check_peek_does_not_extend_lifetime``: peek does not extend a session's lifetime: a
           session read only by peek is gone after two idle periods of 60% of ttl_seconds each.
@@ -251,29 +251,29 @@ class SessionStore(ABC):
         """
         ...
 
-    async def wait_for_messages(self, session_id: str, timeout: float) -> list[dict]:
-        """Return queued messages, waiting up to ``timeout`` seconds for one to arrive.
+    async def wait_for_messages(self, session_id: str, timeout_seconds: float) -> list[dict]:
+        """Return queued messages, waiting up to ``timeout_seconds`` seconds for one to arrive.
 
         The default dequeues at once, then polls ``dequeue_messages`` every
         ``_WAIT_POLL_SECONDS`` until the deadline. The final window (the last poll
         interval before the deadline) is not polled: a message arriving then stays queued
         and is returned by the next call, never lost. A store with a push channel may
         override it to wake sooner. Store errors propagate. A conforming store must
-        not return [] before the timeout; the router tolerates early returns
+        not return [] before ``timeout_seconds`` elapses; the router tolerates early returns
         defensively but relies on this guarantee. A message enqueued during the wait is
         never lost unless the call is cancelled after it has taken messages off the queue.
 
         Args:
             session_id: UUID4 string identifying the target session.
-            timeout: Maximum seconds to wait; zero or less checks once without blocking.
+            timeout_seconds: Maximum seconds to wait; zero or less checks once without blocking.
 
         Returns:
             The queued messages, or an empty list when none arrived by the deadline.
         """
         messages = await self.dequeue_messages(session_id)
-        if messages or timeout <= 0:
+        if messages or timeout_seconds <= 0:
             return messages
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + timeout_seconds
         while (remaining := deadline - time.monotonic()) > 0:
             step = min(_WAIT_POLL_SECONDS, remaining)
             await asyncio.sleep(step)
@@ -365,6 +365,7 @@ _FULL_STORE_SWEEP_SECONDS = 1.0
 # Most compact-JSON UTF-8 bytes clientInfo and capabilities may add up to at session creation.
 _MAX_CLIENT_PARAMS_BYTES = 16_384
 _DEFAULT_MAX_SESSIONS = 10_000
+_DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER = 10
 _DEFAULT_SESSION_TTL_SECONDS = 3600
 
 
@@ -409,6 +410,21 @@ def _validate_positive_limit(class_name: str, name: str, value: object, *, allow
         raise ValueError(f"{class_name}.{name} must be a positive int{suffix}.")
 
 
+def _check_listen_stream_cap(cap: int | None, *, has_store: bool, legacy_sse: bool) -> None:
+    """Validate the listen-stream cap and reject one that no stream could ever use.
+
+    Raises:
+        ValueError: If the cap is not a positive int or None, or if it differs from the default
+            while callbacks are set and legacy_sse is False.
+    """
+    _validate_positive_limit("SessionConfig", "max_listen_streams_per_caller", cap)
+    if not has_store and not legacy_sse and cap != _DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER:
+        raise ValueError(
+            "SessionConfig.max_listen_streams_per_caller requires store or legacy_sse=True; "
+            "callback-managed sessions without legacy_sse open no streams to cap."
+        )
+
+
 @dataclass(frozen=True, kw_only=True)
 class SessionConfig:
     """Session settings: where sessions live, plus the legacy stream and sampling options.
@@ -421,14 +437,15 @@ class SessionConfig:
         sampling_enabled: Allow sampling requests on sessions (default False); requires store.
         max_listen_streams_per_caller: Maximum concurrently open subscriptions/listen streams and
             legacy GET streams per caller, counted together (default 10); None means unlimited.
-            The count is per process. The cap has no effect only when callbacks is set and
-            legacy_sse is False, because a listen stream needs a store and a legacy GET stream
-            needs legacy_sse. The value is still accepted.
+            The count is per process. A cap other than the default 10 (including None) raises
+            ValueError when callbacks is set and legacy_sse is False, because a listen stream
+            needs a store and a legacy GET stream needs legacy_sse; 10, passed or defaulted, is accepted.
 
     Raises:
         ValueError: If neither or both of store and callbacks are set, a field has the wrong
             type, event_subscriber is set without legacy_sse, sampling_enabled is set with
-            callbacks, or the stream cap is not a positive int or None.
+            callbacks, the stream cap is not a positive int or None, or the stream cap is set to a
+            non-default value (including None) with callbacks and legacy_sse False.
     """
 
     store: SessionStore | None = None
@@ -436,7 +453,7 @@ class SessionConfig:
     legacy_sse: bool = False
     event_subscriber: EventSubscriber | None = None
     sampling_enabled: bool = False
-    max_listen_streams_per_caller: int | None = 10
+    max_listen_streams_per_caller: int | None = _DEFAULT_MAX_LISTEN_STREAMS_PER_CALLER
 
     def __post_init__(self) -> None:
         """Validate fields, raising ValueError on bad configuration."""
@@ -470,7 +487,9 @@ class SessionConfig:
                 "SessionConfig.sampling_enabled=True requires store; "
                 "callback-managed sessions cannot carry sampling requests."
             )
-        _validate_positive_limit("SessionConfig", "max_listen_streams_per_caller", self.max_listen_streams_per_caller)
+        _check_listen_stream_cap(
+            self.max_listen_streams_per_caller, has_store=store is not None, legacy_sse=self.legacy_sse
+        )
 
 
 class _Unset(Enum):

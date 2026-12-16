@@ -216,7 +216,7 @@ class PushSessionStore(InMemorySessionStore):
         self.dequeues += 1
         return await super().dequeue_messages(session_id)
 
-    async def wait_for_messages(self, session_id: str, timeout: float) -> list[dict]:
+    async def wait_for_messages(self, session_id: str, timeout_seconds: float) -> list[dict]:
         self.waits += 1
         queued = await super().dequeue_messages(session_id)
         if queued:
@@ -224,7 +224,7 @@ class PushSessionStore(InMemorySessionStore):
         wake = self.wake(session_id)
         wake.clear()
         with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(wake.wait(), timeout)
+            await asyncio.wait_for(wake.wait(), timeout_seconds)
         return await super().dequeue_messages(session_id)
 
 
@@ -236,7 +236,7 @@ class EarlyWaitSessionStore(InMemorySessionStore):
         self.error = error
         self.waits = 0
 
-    async def wait_for_messages(self, session_id: str, timeout: float) -> list[dict]:
+    async def wait_for_messages(self, session_id: str, timeout_seconds: float) -> list[dict]:
         self.waits += 1
         if self.error is not None:
             raise self.error

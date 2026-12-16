@@ -31,7 +31,7 @@ MCP versions are dates. The router serves two generations from the same endpoint
 
 ## Stateless and Stateful Servers
 
-A legacy request runs stateless unless you pass `sessions=SessionConfig(store=...)`:
+A legacy request runs stateless unless you pass `sessions=SessionConfig(...)`:
 
 - **Stateless (the default):** Every request stands alone. This runs on AWS Lambda and behind any load balancer.
 - **Stateful:** `sessions=SessionConfig(store=...)` keeps a session per client. The server can then push notifications and ask the client questions mid-call. See [Sessions](sessions.md).
