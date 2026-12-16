@@ -33,6 +33,7 @@ from fastapi_mcp_router import (
     ToolError,
 )
 from fastapi_mcp_router import __all__ as package_all
+from fastapi_mcp_router import streams as streams_module
 from fastapi_mcp_router import tasks as tasks_module
 from fastapi_mcp_router.tasks import _create_task_result, _task_detail, _TaskSupervisor
 from fastapi_mcp_router.telemetry import log_tag
@@ -802,6 +803,13 @@ async def _call(client: httpx2.AsyncClient, tool: str, **kwargs: Any) -> httpx2.
     return await _rpc(client, "tools/call", {"name": tool, "arguments": arguments}, name=tool, **kwargs)
 
 
+async def _call_with_progress(client: httpx2.AsyncClient, tool: str) -> list[dict[str, Any]]:
+    """Call a tool over SSE with a progress token and return every message on the POST stream."""
+    params: dict[str, object] = {"name": tool, "arguments": {}, "_meta": {"progressToken": "p"}}
+    response = await _rpc(client, "tools/call", params, name=tool, accept="text/event-stream")
+    return [json.loads(line[len("data:") :]) for line in response.text.splitlines() if line.startswith("data:")]
+
+
 async def _get_task(client: httpx2.AsyncClient, task_id: str, **kwargs: Any) -> dict[str, Any]:
     response = await _rpc(client, "tasks/get", {"taskId": task_id}, name=task_id, **kwargs)
     return response.json()["result"]
@@ -1295,6 +1303,109 @@ async def test_handler_survives_an_sse_committed_post_ending():
     assert response.headers["content-type"].startswith("text/event-stream")
     assert running["status"] == "working"
     assert done["result"]["content"][0]["text"] == "done"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_progress_after_escalation_is_not_sent_on_the_post_stream():
+    mcp = MCPRouter(tasks=TaskConfig())
+
+    @mcp.tool(task_support="optional")
+    async def work(ctx: ToolContext) -> str:
+        await ctx.report_progress(1, 2)
+        await ctx.start_task()
+        await ctx.report_progress(2, 2)
+        return "done"
+
+    async with asgi_client(mount_mcp(mcp)) as client:
+        messages = await _call_with_progress(client, "work")
+
+    assert [m["params"]["progress"] for m in messages[:-1]] == [1]
+    assert messages[-1]["result"]["resultType"] == "task"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_progress_on_a_full_post_stream_is_dropped_with_a_warning_and_the_call_completes(monkeypatch, caplog):
+    monkeypatch.setattr(streams_module, "_QUEUE_MAX", 1)
+    monkeypatch.setattr(streams_module, "_STREAM_SEND_TIMEOUT", 0)
+    mcp = MCPRouter()
+
+    @mcp.tool()
+    async def work(ctx: ToolContext) -> str:
+        await ctx.report_progress(1, 2)
+        await ctx.report_progress(2, 2)
+        return "done"
+
+    with caplog.at_level("WARNING", logger="fastapi_mcp_router.router"):
+        async with asgi_client(mount_mcp(mcp)) as client:
+            messages = await _call_with_progress(client, "work")
+
+    assert [m["params"]["progress"] for m in messages[:-1]] == [1]
+    assert messages[-1]["result"]["content"][0]["text"] == "done"
+    assert [r.getMessage() for r in caplog.records if "dropped" in r.getMessage()] == [
+        "Stream closed or full; dropped notifications/progress for tools/call 'work'"
+    ]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_concurrent_start_task_calls_create_one_task():
+    store = _RecordingTaskStore()
+    mcp = MCPRouter(tasks=TaskConfig(store=store))
+
+    @mcp.tool(task_support="optional")
+    async def work(ctx: ToolContext) -> str:
+        await asyncio.gather(ctx.start_task(), ctx.start_task())
+        return "done"
+
+    async with asgi_client(mount_mcp(mcp)) as client:
+        created = (await _call(client, "work")).json()["result"]
+        await _wait_for_status(client, created["taskId"], "completed")
+
+    assert [record.task_id for record in store.created] == [created["taskId"]]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caps", "escalate"), [(_DECLARED, False), ({}, True)], ids=["never-escalates", "client-without-tasks"]
+)
+async def test_optional_task_tool_answers_directly_without_creating_a_task(caps, escalate):
+    store = _RecordingTaskStore()
+    mcp = MCPRouter(tasks=TaskConfig(store=store))
+
+    @mcp.tool(task_support="optional")
+    async def work(ctx: ToolContext) -> str:
+        if escalate:
+            await ctx.start_task()
+        return "done"
+
+    async with asgi_client(mount_mcp(mcp)) as client:
+        result = (await _call(client, "work", caps=caps)).json()["result"]
+
+    assert result["resultType"] == "complete"
+    assert result["content"][0]["text"] == "done"
+    assert store.created == []
+
+
+class _UnreadableTaskStore(_RecordingTaskStore):
+    """Creates and updates records, but every read raises."""
+
+    async def get(self, task_id: str) -> TaskRecord | None:
+        raise ConnectionError("store down")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_escalation_answers_with_the_created_task_when_the_store_cannot_be_read():
+    gate = asyncio.Event()
+    store = _UnreadableTaskStore()
+    async with asgi_client(mount_mcp(_escalating_router(gate, tasks=TaskConfig(store=store)))) as client:
+        result = (await _call(client, "work")).json()["result"]
+        gate.set()
+
+    assert result == _create_task_result(store.created[0])
 
 
 @pytest.mark.integration
