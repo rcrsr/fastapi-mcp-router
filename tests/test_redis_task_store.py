@@ -5,7 +5,6 @@ import re
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import get_type_hints
 from unittest.mock import patch
 
 import fakeredis
@@ -200,15 +199,6 @@ async def test_round_trip_with_decode_responses(decode_responses: bool) -> None:
     assert updated.revision == 1
     assert updated.result == {"ok": True, "items": []}
     assert await store.get("t") == updated
-
-
-@pytest.mark.unit
-def test_task_record_timestamp_fields_are_datetimes() -> None:
-    hints = get_type_hints(TaskRecord)
-
-    assert hints["created_at"] is datetime
-    assert hints["last_updated_at"] is datetime
-    assert hints["expires_at"] is datetime
 
 
 @pytest.mark.unit

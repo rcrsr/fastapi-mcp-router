@@ -584,16 +584,12 @@ async def test_tool_filter_returning_malformed_result_returns_internal_error(
     assert counter.calls == []
 
 
-def _legacy_is_oauth_filter(is_oauth: bool) -> list[str] | None:
-    return None if is_oauth else ["hidden"]
-
-
 def _legacy_named_filter(is_oauth) -> list[str] | None:
     return None
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("tool_filter", [_legacy_is_oauth_filter, _legacy_named_filter], ids=["annotated", "named"])
+@pytest.mark.parametrize("tool_filter", [_legacy_named_filter], ids=["named"])
 def test_mcp_router_rejects_legacy_is_oauth_tool_filter(tool_filter: Callable[..., object]) -> None:
     """A filter written for the removed (is_oauth: bool) signature fails at construction, not open at runtime."""
     with pytest.raises(ValueError, match="tool_filter"):

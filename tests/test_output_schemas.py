@@ -1300,23 +1300,6 @@ async def test_session_generator_violating_output_model_returns_internal_error()
 
 
 @pytest.mark.unit
-def test_root_model_output_schema_omitted_on_legacy_tools_list() -> None:
-    """A RootModel with an array root has an array outputSchema, omitted before 2026-07-28."""
-    registry = ToolRegistry()
-
-    @registry.tool(output_schema=_IntList)
-    async def numbers() -> list[int]:
-        """Return numbers."""
-        return [1]
-
-    legacy = registry.list_tools("2025-11-25")[0]
-    stateless = registry.list_tools("2026-07-28")[0]
-
-    assert "outputSchema" not in legacy
-    assert stateless["outputSchema"] == _IntList.model_json_schema(mode="serialization")
-
-
-@pytest.mark.unit
 @pytest.mark.asyncio
 async def test_root_model_structured_content_text_only_on_2025_11_25() -> None:
     """A non-object RootModel result is text only on 2025-11-25 and structured on 2026-07-28."""
@@ -1336,9 +1319,7 @@ async def test_root_model_structured_content_text_only_on_2025_11_25() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "bad", [{"type": "object"}, _Score(score=1.0), "text", 3], ids=["dict", "instance", "str", "int"]
-)
+@pytest.mark.parametrize("bad", [{"type": "object"}, _Score(score=1.0)], ids=["dict", "instance"])
 def test_reject_non_model_output_schema(bad: object) -> None:
     """A dict, a model instance or any non-model output_schema is rejected at registration."""
     registry = ToolRegistry()

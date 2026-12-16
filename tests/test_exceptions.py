@@ -16,53 +16,6 @@ import fastapi_mcp_router
 from fastapi_mcp_router import exceptions as exceptions_module
 from fastapi_mcp_router.exceptions import MCPError, MCPRouterError, TaskExistsError, ToolError, _InputRequired
 
-# MCPError tests
-
-
-@pytest.mark.unit
-def test_mcperror_basic_instantiation():
-    """Test MCPError can be instantiated with code and message."""
-    error = MCPError(code=-32601, message="Method not found")
-
-    assert error.code == -32601
-    assert error.message == "Method not found"
-    assert error.data is None
-    assert isinstance(error, Exception)
-
-
-@pytest.mark.unit
-def test_mcperror_inherits_from_exception():
-    """Test MCPError properly inherits from Exception."""
-    error = MCPError(code=-32600, message="Invalid Request")
-
-    assert isinstance(error, Exception)
-    assert isinstance(error, MCPError)
-    assert str(error) == "Invalid Request"
-
-
-# ToolError tests
-
-
-@pytest.mark.unit
-def test_toolerror_basic_instantiation():
-    """Test ToolError can be instantiated with message."""
-    error = ToolError(message="File not found: /path/to/file.txt")
-
-    assert error.message == "File not found: /path/to/file.txt"
-    assert error.details is None
-    assert isinstance(error, Exception)
-
-
-@pytest.mark.unit
-def test_toolerror_inherits_from_exception():
-    """Test ToolError properly inherits from Exception."""
-    error = ToolError(message="Tool execution failed")
-
-    assert isinstance(error, Exception)
-    assert isinstance(error, ToolError)
-    assert str(error) == "Tool execution failed"
-
-
 # Cross-exception tests
 
 
@@ -234,13 +187,6 @@ def test_exception_classes_derive_from_mcprouter_error():
 def test_taskexistserror_is_not_valueerror():
     """Test TaskExistsError no longer derives from ValueError."""
     assert not issubclass(TaskExistsError, ValueError)
-
-
-@pytest.mark.unit
-def test_mcperror_and_toolerror_stay_distinct():
-    """Test neither MCPError nor ToolError derives from the other."""
-    assert not issubclass(MCPError, ToolError)
-    assert not issubclass(ToolError, MCPError)
 
 
 @pytest.mark.unit

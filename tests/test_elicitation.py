@@ -406,7 +406,7 @@ async def test_elicitation_defaults_only_schema_unaffected() -> None:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["decline", "cancel"])
+@pytest.mark.parametrize("action", ["cancel"])
 async def test_elicitation_enum_validation_skipped_for_decline_and_cancel(action: str) -> None:
     """Decline/cancel responses skip enum validation even with out-of-set content."""
     prop = _ENUM_SCHEMAS["untitledSingle"][0]

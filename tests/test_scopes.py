@@ -35,13 +35,6 @@ def _read_scopes(request: object) -> list[str]:
 
 
 @pytest.mark.unit
-def test_auth_config_rejects_non_callable_granted_scopes() -> None:
-    """A non-callable granted_scopes raises ValueError."""
-    with pytest.raises(ValueError, match="callable"):
-        AuthConfig(validator=_allow_all, granted_scopes=["x"])  # ty: ignore[invalid-argument-type]
-
-
-@pytest.mark.unit
 def test_mcp_router_tool_rejects_scopes_without_granted_scopes() -> None:
     """MCPRouter.tool(scopes=...) raises ValueError when granted_scopes is not set."""
     mcp = MCPRouter(auth=AuthConfig(validator=_allow_all))

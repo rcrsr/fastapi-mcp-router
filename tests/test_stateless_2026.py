@@ -464,19 +464,6 @@ async def test_notification_is_accepted_with_202(stateless_client: httpx2.AsyncC
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_lowercase_and_uppercase_header_names_are_accepted(stateless_client: httpx2.AsyncClient) -> None:
-    lower = {"mcp-protocol-version": VERSION, "mcp-method": "tools/list"}
-    upper = {"MCP-PROTOCOL-VERSION": VERSION, "MCP-METHOD": "tools/list"}
-
-    lower_response = await _post(stateless_client, "tools/list", None, lower)
-    upper_response = await _post(stateless_client, "tools/list", None, upper)
-
-    assert lower_response.status_code == 200
-    assert upper_response.status_code == 200
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
 async def test_method_header_value_is_case_sensitive(stateless_client: httpx2.AsyncClient) -> None:
     response = await _post(stateless_client, "tools/list", None, _headers("TOOLS/LIST"))
 

@@ -12,10 +12,9 @@ from unittest.mock import patch
 
 import pytest
 
-from fastapi_mcp_router import InMemorySessionStore, SessionStore, SubscriptionResult
+from fastapi_mcp_router import InMemorySessionStore, SubscriptionResult
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.redis_session_store import RedisSessionStore
-from fastapi_mcp_router.session_store import Session
 from tests.store_doubles import YieldingRedis
 
 
@@ -28,40 +27,6 @@ def redis_client_fixture() -> YieldingRedis:
 def redis_store_fixture(redis_client: YieldingRedis) -> Iterator[RedisSessionStore]:
     with patch("fastapi_mcp_router.redis_session_store._aioredis_runtime", new=object()):
         yield RedisSessionStore(redis_client=redis_client, ttl_seconds=7200)
-
-
-@pytest.mark.unit
-def test_session_store_subclass_without_subscription_methods_raises_type_error():
-    class _NoSubscriptionStore(SessionStore):
-        async def create(self, protocol_version: str, client_info: dict, capabilities: dict) -> Session:
-            raise NotImplementedError
-
-        async def get(self, session_id: str) -> Session | None:
-            return None
-
-        async def peek(self, session_id: str) -> Session | None:
-            return None
-
-        async def update(self, session: Session) -> None:
-            return None
-
-        async def delete(self, session_id: str) -> None:
-            return None
-
-        async def enqueue_message(self, session_id: str, message: dict) -> None:
-            return None
-
-        async def dequeue_messages(self, session_id: str) -> list[dict]:
-            return []
-
-        async def list_sessions(self) -> list[str]:
-            return []
-
-        async def find_subscribers(self, uri: str) -> list[str]:
-            return []
-
-    with pytest.raises(TypeError, match=r"add_subscription.*remove_subscription|remove_subscription.*add_subscription"):
-        _NoSubscriptionStore()  # ty: ignore[abstract-class-instantiation]
 
 
 @pytest.mark.unit

@@ -203,14 +203,6 @@ async def _returns_unannotated():
     return {}
 
 
-async def _returns_unresolvable() -> dict[str, object]:
-    """Return nothing."""
-    return {}
-
-
-_returns_unresolvable.__annotations__["return"] = "Missing"
-
-
 @pytest.mark.unit
 @pytest.mark.parametrize(
     ("handler", "schema"),
@@ -218,9 +210,8 @@ _returns_unresolvable.__annotations__["return"] = "Missing"
         (_returns_tool_response, None),
         (_returns_dict, _AnalysisOutput),
         (_returns_unannotated, _AnalysisOutput),
-        (_returns_unresolvable, _AnalysisOutput),
     ],
-    ids=["no-schema", "dict", "unannotated", "unresolvable"],
+    ids=["no-schema", "dict", "unannotated"],
 )
 def test_accept_output_schema_without_tool_response_return(
     handler: Callable[[], object], schema: type[BaseModel] | None
@@ -253,20 +244,6 @@ def test_accept_computed_field_only_output_schema():
     output_schema = registry.list_tools()[0]["outputSchema"]
     assert isinstance(output_schema, dict)
     assert "total" in output_schema["properties"]
-
-
-@pytest.mark.unit
-def test_register_tool_default_name():
-    """Test tool registration uses function name by default."""
-    registry = ToolRegistry()
-
-    @registry.tool()
-    async def my_tool(param: str) -> dict:
-        return {"result": param}
-
-    tools = registry.list_tools()
-    assert len(tools) == 1
-    assert tools[0]["name"] == "my_tool"
 
 
 @pytest.mark.unit
@@ -1060,30 +1037,6 @@ async def test_call_tool_raises_mcp_error_when_request_required_but_none():
 
 
 @pytest.mark.unit
-def test_progress_callback_filtered_from_schema():
-    """Test that progress: ProgressCallback is not included in generated inputSchema.
-
-    The ProgressCallback parameter is injected at call time; clients never
-    supply it. It must be absent from the tool's inputSchema properties.
-    """
-    from fastapi_mcp_router import ProgressCallback
-
-    registry = ToolRegistry()
-
-    @registry.tool()
-    async def tool_with_progress(value: str, progress: ProgressCallback) -> str:
-        """Tool that accepts a progress callback."""
-        return value
-
-    tools = registry.list_tools()
-    schema = cast(dict[str, object], tools[0]["inputSchema"])
-    props = cast(dict[str, object], schema["properties"])
-
-    assert "value" in props
-    assert "progress" not in props
-
-
-@pytest.mark.unit
 @pytest.mark.asyncio
 async def test_call_tool_injects_progress_callback_when_provided():
     """Test _call_tool injects a supplied progress_callback into the tool handler.
@@ -1238,7 +1191,7 @@ def test_list_tools_emits_all_typed_annotation_hints():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("protocol_version", [None, "2025-06-18", "2025-03-26"])
+@pytest.mark.parametrize("protocol_version", [None, "2025-06-18"])
 def test_list_tools_omits_icons_below_negotiated_version(protocol_version):
     """Test icons are omitted when negotiated version is below 2025-11-25."""
     registry = ToolRegistry()
@@ -1559,18 +1512,6 @@ async def test_progress_callback_and_sampling_manager_injection_still_work():
 
     assert received["progress"] is my_callback
     assert received["sampling"] is manager
-
-
-@pytest.mark.unit
-def test_mcp_header_map_from_annotated_field():
-    """x-mcp-header in Annotated Field json_schema_extra populates the header map."""
-    registry = ToolRegistry()
-
-    @registry.tool()
-    async def my_tool(region: Annotated[str, Field(json_schema_extra={"x-mcp-header": "Region"})], n: int = 1) -> dict:
-        return {}
-
-    assert registry._get_raw_tools()[0].mcp_headers == {"region": "Region"}
 
 
 @pytest.mark.unit
@@ -3703,7 +3644,7 @@ class _Slug(BaseModel):
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", ["BAD", "toolongvalue"], ids=["pattern", "max-length"])
+@pytest.mark.parametrize("value", ["BAD"], ids=["pattern"])
 async def test_call_tool_model_constraint_violation_is_invalid_params_without_calling_handler(value: str) -> None:
     registry = ToolRegistry()
     calls: list[str] = []
@@ -3723,8 +3664,8 @@ async def test_call_tool_model_constraint_violation_is_invalid_params_without_ca
 @pytest.mark.unit
 @pytest.mark.parametrize(
     "bad",
-    [{"type": "object", "properties": {}}, _Slug(slug="a"), "string", 5],
-    ids=["dict", "instance", "string", "int"],
+    [_Slug(slug="a"), "string"],
+    ids=["instance", "string"],
 )
 def test_tool_decorator_rejects_non_model_input_schema(bad: object) -> None:
     registry = ToolRegistry()

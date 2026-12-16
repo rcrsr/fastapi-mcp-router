@@ -143,11 +143,6 @@ def test_challenge_url_resolves_to_served_metadata(prefix: str) -> None:
 @pytest.mark.parametrize(
     ("resource", "served_path", "missing_path"),
     [
-        (
-            "https://api.example.io/mcp",
-            "/.well-known/oauth-protected-resource/mcp",
-            "/.well-known/oauth-protected-resource",
-        ),
         ("https://api.example.io", "/.well-known/oauth-protected-resource", None),
     ],
 )

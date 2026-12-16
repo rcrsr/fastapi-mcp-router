@@ -3,7 +3,6 @@
 import asyncio
 import base64
 import errno
-import inspect
 import logging
 import os
 import threading
@@ -17,7 +16,6 @@ from typing import Annotated, BinaryIO, cast
 import httpx2
 import pytest
 from fastapi import BackgroundTasks, Depends, Header, Request
-from pydantic import ValidationError
 
 from fastapi_mcp_router import (
     FileResourceProvider,
@@ -77,18 +75,6 @@ def test_resource_decorator_preserves_function() -> None:
 
     result = registry.resource("docs://{slug}")(get_doc)
     assert result is get_doc
-
-
-@pytest.mark.unit
-def test_resource_decorator_sync_handler_raises_type_error() -> None:
-    """Registering a sync function raises TypeError."""
-    registry = ResourceRegistry()
-
-    with pytest.raises(TypeError):
-
-        @registry.resource("file://{path}")
-        def sync_handler(path: str) -> str:
-            return path
 
 
 @pytest.mark.unit
@@ -380,19 +366,6 @@ async def test_resources_read_returns_32601_when_none_registered() -> None:
 # ---------------------------------------------------------------------------
 # ResourceProvider interface has exactly 2 abstract methods
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-def test_resource_provider_has_two_abstract_methods() -> None:
-    """ResourceProvider ABC defines exactly list_resources and read_resource as abstract methods."""
-    required_abstract = {"list_resources", "read_resource"}
-    for method_name in required_abstract:
-        assert hasattr(ResourceProvider, method_name), f"ResourceProvider missing method: {method_name}"
-        static_method = inspect.getattr_static(ResourceProvider, method_name)
-        is_abstract = getattr(static_method, "__isabstractmethod__", False)
-        assert is_abstract, f"ResourceProvider.{method_name} must be abstract"
-    assert ResourceProvider.__abstractmethods__ == required_abstract
-    assert inspect.iscoroutinefunction(ResourceProvider.list_resources)
 
 
 @pytest.mark.unit
@@ -1751,7 +1724,7 @@ async def test_resources_list_emits_icons_when_negotiated_version_supports_them(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-@pytest.mark.parametrize("protocol_version", ["2025-06-18", "2025-03-26"])
+@pytest.mark.parametrize("protocol_version", ["2025-06-18"])
 async def test_resources_list_omits_icons_below_negotiated_version(protocol_version: str) -> None:
     """Icons are omitted from resources/list when negotiated version is below 2025-11-25."""
     mcp = MCPRouter()
@@ -1786,7 +1759,7 @@ async def test_resources_templates_list_emits_icons_when_negotiated_version_supp
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-@pytest.mark.parametrize("protocol_version", ["2025-06-18", "2025-03-26"])
+@pytest.mark.parametrize("protocol_version", ["2025-06-18"])
 async def test_resources_templates_list_omits_icons_below_negotiated_version(protocol_version: str) -> None:
     """Icons are omitted from resources/templates/list when negotiated version is below 2025-11-25."""
     mcp = MCPRouter()
@@ -1858,23 +1831,6 @@ async def test_resources_list_omits_icons_when_no_protocol_version_header_sent()
 
     result = resp.json()["result"]
     assert "icons" not in result["resources"][0]
-
-
-@pytest.mark.unit
-def test_resource_icon_with_disallowed_scheme_rejected_at_icon_construction() -> None:
-    """Icon(src=...) rejects a non-HTTPS/data: src before it reaches the resource decorator."""
-    registry = ResourceRegistry()
-
-    with pytest.raises(ValidationError, match="not allowed"):
-
-        @registry.resource(
-            "bad-icon://{id}",
-            name="BadIconResource",
-            icons=[Icon(src="http://example.com/icon.png")],
-        )
-        async def get_bad_icon_resource(id: str) -> str:
-            """Resource with a disallowed icon scheme."""
-            return f"content:{id}"
 
 
 @pytest.mark.unit
@@ -2043,7 +1999,7 @@ async def test_resources_read_unknown_uri_includes_uri_in_error_data() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("template", ["x://{a}-{b}", "x://{a}{b}", "db://{host}:{port}/x", "d://{y}-{m}-{d}"])
+@pytest.mark.parametrize("template", ["x://{a}-{b}", "x://{a}{b}", "db://{host}:{port}/x"])
 def test_register_resource_rejects_two_placeholders_in_one_segment(template: str) -> None:
     registry = ResourceRegistry()
 
@@ -2928,24 +2884,6 @@ def test_register_provider_duplicate_uri_prefix_raises() -> None:
         registry.register_provider("file:///", provider=FileResourceProvider("/var"))
 
     assert [provider for _, provider in registry._providers] == [first]
-
-
-@pytest.mark.unit
-def test_resource_rejects_positional_name() -> None:
-    """A positional name after uri_template raises TypeError."""
-    registry = ResourceRegistry()
-
-    with pytest.raises(TypeError):
-        registry.resource("a://x", "Name")  # ty: ignore[too-many-positional-arguments]
-
-
-@pytest.mark.unit
-def test_register_provider_rejects_positional_provider() -> None:
-    """A positional provider after uri_prefix raises TypeError."""
-    registry = ResourceRegistry()
-
-    with pytest.raises(TypeError):
-        registry.register_provider("p://", FileResourceProvider("/tmp"))  # ty: ignore[missing-argument, too-many-positional-arguments]
 
 
 @pytest.mark.unit

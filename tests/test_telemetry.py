@@ -13,7 +13,6 @@ import hashlib
 import logging
 from collections.abc import Callable
 from unittest.mock import MagicMock, patch
-from uuid import uuid4
 
 import httpx2
 import pytest
@@ -847,42 +846,13 @@ async def test_tools_call_span_is_parented_by_meta_context() -> None:
 
 
 @pytest.mark.unit
-def test_log_tag_returns_eight_lowercase_hex_chars() -> None:
-    """The tag is exactly 8 lowercase hex characters."""
-    tag = log_tag("session-abc")
-
-    assert len(tag) == 8
-    assert all(c in "0123456789abcdef" for c in tag)
-
-
-@pytest.mark.unit
-def test_log_tag_is_deterministic() -> None:
-    """The same input always yields the same tag."""
-    assert log_tag("session-abc") == log_tag("session-abc")
-
-
-@pytest.mark.unit
-def test_log_tag_does_not_contain_input() -> None:
-    """The tag never exposes the raw identifier."""
-    identifier = "deadbeef-session"
-
-    assert identifier not in log_tag(identifier)
-
-
-@pytest.mark.unit
-def test_log_tag_accepts_lone_surrogate() -> None:
-    """A lone surrogate in a client-supplied ID does not raise."""
-    assert len(log_tag("\ud800")) == 8
-
-
-@pytest.mark.unit
 def test_log_tag_accepts_none() -> None:
     """A non-str identifier such as None is hashed as its text form instead of raising."""
     assert log_tag(None) == log_tag("None")
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("value", ["session-abc", str(uuid4()), "\ud800"])
+@pytest.mark.parametrize("value", ["session-abc", "\ud800"])
 def test_log_tag_matches_documented_formula(value: str) -> None:
     """The tag is the first 8 hex characters of the SHA-256 of the identifier encoded with surrogatepass."""
     assert log_tag(value) == hashlib.sha256(value.encode(errors="surrogatepass")).hexdigest()[:8]

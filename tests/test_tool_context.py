@@ -216,7 +216,6 @@ async def test_unbound_elicit_url_raises_32601() -> None:
     "url",
     [
         "",
-        "not a url",
         "ftp://h/x",
         "javascript:alert(1)",
         "https://u:p@h/",

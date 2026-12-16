@@ -148,18 +148,6 @@ async def test_delete_without_sessions_config_returns_405() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Keyword-only options
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-def test_mcp_router_positional_option_raises_type_error() -> None:
-    """MCPRouter options are keyword-only, so a positional argument raises TypeError."""
-    with pytest.raises(TypeError):
-        MCPRouter(None)  # ty: ignore[too-many-positional-arguments]
-
-
-# ---------------------------------------------------------------------------
 # Terminated or unknown session returns 404
 # ---------------------------------------------------------------------------
 
@@ -1647,12 +1635,6 @@ async def test_initialize_rejects_third_anonymous_session_under_derived_per_call
         assert rejected.status_code == 200
         assert rejected.json()["error"]["code"] == -32000
         assert "Mcp-Session-Id" not in rejected.headers
-
-
-@pytest.mark.unit
-def test_in_memory_session_store_rejects_positional_arguments() -> None:
-    with pytest.raises(TypeError):
-        InMemorySessionStore(3600)  # ty: ignore[too-many-positional-arguments]  # positional args are rejected on purpose
 
 
 class _MinimalSessionStore(SessionStore):

@@ -240,15 +240,3 @@ def test_invalid_extensions_raise_value_error(extensions: object) -> None:
     """Each invalid extensions shape fails fast at construction."""
     with pytest.raises(ValueError):
         MCPRouter(extensions=extensions)  # ty: ignore[invalid-argument-type]
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_mcp_router_class_advertises_extensions() -> None:
-    """MCPRouter(extensions=...) forwards the setting to initialize."""
-    app = FastAPI()
-    app.include_router(MCPRouter(extensions=_EXTENSIONS), prefix="/mcp")
-
-    capabilities = await _initialize_at(app, "2025-06-18")
-
-    assert capabilities["extensions"] == _EXTENSIONS

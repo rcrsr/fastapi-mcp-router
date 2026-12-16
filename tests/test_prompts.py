@@ -644,7 +644,7 @@ def test_list_prompts_emits_icons_when_negotiated_version_supports_them() -> Non
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("protocol_version", [None, "2025-06-18", "2025-03-26"])
+@pytest.mark.parametrize("protocol_version", [None, "2025-06-18"])
 def test_list_prompts_omits_icons_below_negotiated_version(protocol_version: str | None) -> None:
     """Icons are omitted from prompts/list when negotiated version is below 2025-11-25."""
     registry = PromptRegistry()

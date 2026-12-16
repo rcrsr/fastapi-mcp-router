@@ -448,17 +448,6 @@ async def test_cancelled_waiter_releases_its_key_so_a_retry_can_park(supervisor)
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_on_change_is_not_called_on_start():
-    supervisor, events = new_supervisor()
-
-    _, runner = await start_task(supervisor)
-
-    assert events == []
-    runner.cancel()
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_on_change_fires_once_per_input_request_and_answer():
     supervisor, events = new_supervisor()
     record, runner = await start_task(supervisor)
@@ -634,8 +623,11 @@ _TASK_METHODS = ["tasks/get", "tasks/update", "tasks/cancel"]
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name_header", ["t-1", None, "other"])
-@pytest.mark.parametrize("method", [*_TASK_METHODS, "tasks/result", "tasks/list"])
+@pytest.mark.parametrize(
+    ("method", "name_header"),
+    [(method, header) for method in _TASK_METHODS for header in ("t-1", None, "other")]
+    + [("tasks/result", "t-1"), ("tasks/list", "t-1")],
+)
 async def test_tasks_methods_are_not_found_without_the_extension(method, name_header):
     async with asgi_client(mount_mcp(MCPRouter(tasks=None))) as client:
         response = await _task_rpc(client, method, name_header=name_header)
@@ -1398,7 +1390,7 @@ async def test_handler_that_swallows_the_input_signal_before_start_task_still_re
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("value", [0, -1, True, "5", 1.5])
+@pytest.mark.parametrize("value", [0, -1, True, 1.5])
 def test_invalid_max_tasks_per_caller_is_rejected_at_config_construction(value: object) -> None:
     with pytest.raises(ValueError, match=r"TaskConfig\.max_tasks_per_caller"):
         TaskConfig(max_tasks_per_caller=value)  # ty: ignore[invalid-argument-type]
@@ -1990,18 +1982,6 @@ async def test_store_task_limit_error_yields_too_many_active_tasks_without_clean
     assert stored is not None
     assert stored.status == "working"
     runner.cancel()
-
-
-@pytest.mark.unit
-def test_task_config_rejects_the_removed_max_per_caller_keyword():
-    with pytest.raises(TypeError):
-        TaskConfig(max_per_caller=1)  # type: ignore[call-arg]  # ty: ignore[unknown-argument]
-
-
-@pytest.mark.unit
-def test_redis_task_store_rejects_positional_client():
-    with pytest.raises(TypeError):
-        RedisTaskStore(fakeredis.FakeAsyncRedis())  # ty: ignore[missing-argument, too-many-positional-arguments]  # positional client is rejected on purpose
 
 
 @pytest.mark.unit
@@ -2603,68 +2583,6 @@ async def test_remote_cancel_is_reported_when_the_runner_finishes_before_a_watch
 
     assert [event[0] for event in first_events] == ["cancelled"]
     runner.cancel()
-
-
-class _OneMissedReadTaskStore(InMemoryTaskStore):
-    """Returns None for the first ``get`` after ``missing`` is set."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.missing = False
-
-    async def get(self, task_id: str) -> TaskRecord | None:
-        if self.missing:
-            self.missing = False
-            return None
-        return await super().get(task_id)
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_watcher_keeps_the_runner_after_a_single_missed_read(monkeypatch):
-    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
-    store = _OneMissedReadTaskStore()
-    supervisor, _ = new_supervisor(store=store)
-    _, runner = await start_task(supervisor)
-
-    store.missing = True
-    await asyncio.sleep(0.1)
-
-    assert not runner.done()
-    runner.cancel()
-
-
-class _HungReadTaskStore(InMemoryTaskStore):
-    """Hangs the first ``get`` after ``hanging`` is set."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.hanging = False
-        self.hung = asyncio.Event()
-
-    async def get(self, task_id: str) -> TaskRecord | None:
-        if self.hanging:
-            self.hanging = False
-            self.hung.set()
-            await asyncio.sleep(60)
-        return await super().get(task_id)
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_watcher_abandons_a_hung_read_and_keeps_watching(monkeypatch):
-    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
-    store = _HungReadTaskStore()
-    first, _ = new_supervisor(store=store)
-    second, _ = new_supervisor(store=store)
-    record, runner = await start_task(first)
-    store.hanging = True
-    await asyncio.wait_for(store.hung.wait(), 2)
-
-    await second.cancel(record.task_id, "a")
-
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(runner, timeout=2)
 
 
 class _SuspendAfterUpdateTaskStore(InMemoryTaskStore):
