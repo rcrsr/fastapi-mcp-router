@@ -11,7 +11,7 @@ import pytest
 
 from fastapi_mcp_router import InMemoryTaskStore, MCPError, TaskRecord, TaskStore
 from fastapi_mcp_router import tasks as tasks_module
-from tests.test_tasks import _REQUEST, _new_supervisor, _roots, _start
+from tests.store_doubles import ROOTS_REQUEST, new_supervisor, roots_answer, start_task
 
 _TASKS_LOGGER = "fastapi_mcp_router.tasks"
 _WAIT_POLLS = 40
@@ -105,10 +105,18 @@ async def _stored(store: TaskStore, task_id: str) -> TaskRecord:
     return record
 
 
+async def _teardown(*tasks: asyncio.Task[dict[str, object]] | asyncio.Task[None] | None) -> None:
+    """Cancel every given runner or watcher and wait until each has finished."""
+    live = [task for task in tasks if task is not None]
+    for task in live:
+        task.cancel()
+    await asyncio.gather(*live, return_exceptions=True)
+
+
 async def scenario_remote_cancel_stops_the_runner_of_the_other_worker(store: TaskStore) -> None:
-    worker_a, events_a = _new_supervisor(store=store)
-    worker_b, _ = _new_supervisor(store=store)
-    record, runner = await _start(worker_a, "owner")
+    worker_a, events_a = new_supervisor(store=store)
+    worker_b, _ = new_supervisor(store=store)
+    record, runner = await start_task(worker_a, "owner")
     watcher = worker_a._runtimes[record.task_id].watcher
     assert watcher is not None
 
@@ -119,6 +127,12 @@ async def scenario_remote_cancel_stops_the_runner_of_the_other_worker(store: Tas
     assert await _stored(store, record.task_id) == record
     assert not runner.done()
 
+    with pytest.raises(MCPError) as foreign_answer:
+        await worker_b.answer(record.task_id, "intruder", {"k": roots_answer("intruder")})
+    assert foreign_answer.value.code == -32602
+    assert "Unknown task" in foreign_answer.value.message
+    assert await _stored(store, record.task_id) == record
+
     await worker_b.cancel(record.task_id, "owner")
     done, _ = await asyncio.wait({runner}, timeout=_WAIT_POLLS * _poll())
     assert done, "the runner of worker A was not cancelled"
@@ -128,35 +142,40 @@ async def scenario_remote_cancel_stops_the_runner_of_the_other_worker(store: Tas
 
     assert [event[0] for event in events_a] == ["cancelled"]
     assert (await _stored(store, record.task_id)).status == "cancelled"
+    await _teardown(runner, watcher)
 
 
 async def scenario_remote_answer_wakes_the_wait_of_the_other_worker(store: TaskStore) -> None:
-    worker_a, events_a = _new_supervisor(store=store)
-    worker_b, _ = _new_supervisor(store=store)
-    record, runner = await _start(worker_a, "owner")
-    wait = asyncio.ensure_future(worker_a.await_input(record.task_id, "k", _REQUEST))
+    worker_a, events_a = new_supervisor(store=store)
+    worker_b, _ = new_supervisor(store=store)
+    record, runner = await start_task(worker_a, "owner")
+    watcher = worker_a._runtimes[record.task_id].watcher
+    wait = asyncio.ensure_future(worker_a.await_input(record.task_id, "k", ROOTS_REQUEST))
     await _until(lambda: _is_input_required(store, record.task_id), "the input request to be stored")
 
-    await worker_b.answer(record.task_id, "owner", {"k": _roots("remote")})
+    await worker_b.answer(record.task_id, "owner", {"k": roots_answer("remote")})
 
-    assert await asyncio.wait_for(wait, timeout=_WAIT_POLLS * _poll()) == _roots("remote")
+    assert await asyncio.wait_for(wait, timeout=_WAIT_POLLS * _poll()) == roots_answer("remote")
     await asyncio.sleep(3 * _poll())
     stored = await _stored(store, record.task_id)
     assert stored.status == "working"
     assert stored.input_requests == {}
     assert [event[0] for event in events_a] == ["input_required", "working"]
-    runner.cancel()
+    await _teardown(runner, watcher)
 
 
 async def _is_input_required(store: TaskStore, task_id: str) -> bool:
     return (await _stored(store, task_id)).status == "input_required"
 
 
-async def scenario_cancel_racing_completion_writes_one_terminal_state(store: TaskStore) -> None:
-    for lead in range(-3, 4):
-        worker_a, events_a = _new_supervisor(store=store)
-        worker_b, _ = _new_supervisor(store=store)
-        record, runner = await _start(worker_a, "owner")
+async def _race_cancel_against_completion(store: TaskStore) -> set[str]:
+    """Race a cancel against a finish at every lead and return the terminal statuses seen."""
+    statuses: set[str] = set()
+    for lead in range(-3, 8):
+        worker_a, events_a = new_supervisor(store=store)
+        worker_b, _ = new_supervisor(store=store)
+        record, runner = await start_task(worker_a, "owner")
+        watcher = worker_a._runtimes[record.task_id].watcher
 
         async def finish_after(yields: int, worker=worker_a, task_id=record.task_id) -> bool:
             for _ in range(yields):
@@ -177,15 +196,20 @@ async def scenario_cancel_racing_completion_writes_one_terminal_state(store: Tas
         assert finished is (stored.status == "completed"), f"lead={lead}"
         terminal = [event for event in events_a if event[0] in {"completed", "failed", "cancelled"}]
         assert terminal == [(stored.status, stored.last_updated_at, {}, stored.result, stored.error)], f"lead={lead}"
-        runner.cancel()
-        await asyncio.sleep(0)
+        statuses.add(stored.status)
+        await _teardown(runner, watcher)
+    return statuses
+
+
+async def scenario_cancel_racing_completion_writes_one_terminal_state(store: TaskStore) -> None:
+    await _race_cancel_against_completion(store)
 
 
 async def _watcher_failure_mid_cancel(store: TaskStore, mode: str) -> None:
     view = _FaultyView(store, mode)
-    worker_a, _ = _new_supervisor(store=view)
-    worker_b, _ = _new_supervisor(store=store)
-    record, runner = await _start(worker_a, "owner")
+    worker_a, _ = new_supervisor(store=view)
+    worker_b, _ = new_supervisor(store=store)
+    record, runner = await start_task(worker_a, "owner")
     view.runner = runner
     logger = logging.getLogger(_TASKS_LOGGER)
     captured = _Captured()
@@ -237,3 +261,13 @@ async def test_cross_worker_task_scenario_holds_in_memory(
     monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
 
     await scenario(_YieldingTaskStore(InMemoryTaskStore()))
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_cancel_racing_completion_reaches_both_outcomes_in_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
+
+    statuses = await _race_cancel_against_completion(_YieldingTaskStore(InMemoryTaskStore()))
+
+    assert statuses == {"completed", "cancelled"}

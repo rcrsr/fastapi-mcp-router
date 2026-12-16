@@ -19,6 +19,7 @@ import fakeredis
 
 from fastapi_mcp_router import (
     InMemorySessionStore,
+    InMemoryTaskStore,
     RedisSessionStore,
     SessionStore,
     TaskRecord,
@@ -26,6 +27,7 @@ from fastapi_mcp_router import (
 )
 from fastapi_mcp_router import tasks as tasks_module
 from fastapi_mcp_router.exceptions import TaskExistsError, TaskLimitError
+from fastapi_mcp_router.tasks import _TaskSupervisor
 
 
 class JsonRoundTripTaskStore(TaskStore):
@@ -313,6 +315,57 @@ class EarlyWaitSessionStore(InMemorySessionStore):
         if self.error is not None:
             raise self.error
         return []
+
+
+class ScriptedWaitSessionStore(InMemorySessionStore):
+    """A store whose wait raises per a script of booleans (True raises), then delegates."""
+
+    def __init__(self, script: list[bool]) -> None:
+        super().__init__()
+        self.script = script
+        self.waits = 0
+
+    async def wait_for_messages(self, session_id: str, timeout_seconds: float) -> list[dict[str, object]]:
+        self.waits += 1
+        if self.script and self.script.pop(0):
+            raise ConnectionError("wait down")
+        return await super().wait_for_messages(session_id, timeout_seconds)
+
+
+ROOTS_REQUEST: dict[str, object] = {"method": "roots/list", "params": {}}
+TaskEvent = tuple[str, datetime, dict[str, object], object, object]
+
+
+def roots_answer(name: str) -> dict[str, object]:
+    return {"roots": [{"uri": f"file:///{name}"}]}
+
+
+def new_supervisor(
+    *, max_tasks_per_caller: int | None = None, store: TaskStore | None = None
+) -> tuple[_TaskSupervisor, list[TaskEvent]]:
+    events: list[TaskEvent] = []
+
+    def record_event(record: TaskRecord) -> None:
+        events.append((record.status, record.last_updated_at, dict(record.input_requests), record.result, record.error))
+
+    supervisor = _TaskSupervisor(
+        store if store is not None else InMemoryTaskStore(),
+        max_tasks_per_caller=max_tasks_per_caller,
+        shutdown_event=None,
+        on_change=record_event,
+    )
+    return supervisor, events
+
+
+async def start_task(
+    supervisor: _TaskSupervisor, owner: str = "a"
+) -> tuple[TaskRecord, asyncio.Task[dict[str, object]]]:
+    async def run() -> dict[str, object]:
+        await asyncio.sleep(60)
+        return {}
+
+    runner = asyncio.ensure_future(run())
+    return await supervisor.start(owner, runner), runner
 
 
 async def all_keys(client: fakeredis.FakeAsyncRedis) -> set[str]:

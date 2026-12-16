@@ -32,7 +32,7 @@ from fastapi_mcp_router import tasks as tasks_module
 from fastapi_mcp_router.session_store import Session
 from fastapi_mcp_router.tasks import _TASK_TTL_MS
 from tests.conftest import asgi_client
-from tests.store_doubles import EarlyWaitSessionStore, PushSessionStore
+from tests.store_doubles import EarlyWaitSessionStore, PushSessionStore, ScriptedWaitSessionStore
 
 AUTH = {"X-API-Key": "test-key"}
 VERSION = "2026-07-28"
@@ -1603,21 +1603,6 @@ async def test_listen_stream_ends_with_error_frame_when_wait_raises(
     assert "secret-host" not in json.dumps(stream.frames)
 
 
-class _ScriptedWaitStore(InMemorySessionStore):
-    """A store whose wait raises per a script of booleans (True raises), then delegates."""
-
-    def __init__(self, script: list[bool]) -> None:
-        super().__init__()
-        self.script = script
-        self.waits = 0
-
-    async def wait_for_messages(self, session_id: str, timeout_seconds: float) -> list[dict[str, object]]:
-        self.waits += 1
-        if self.script and self.script.pop(0):
-            raise ConnectionError("wait down")
-        return await super().wait_for_messages(session_id, timeout_seconds)
-
-
 class _ScriptedGetStore(InMemorySessionStore):
     """A store whose get raises while armed: a number of times, or always when `forever`; `ok_gets` counts successes."""
 
@@ -1638,7 +1623,7 @@ class _ScriptedGetStore(InMemorySessionStore):
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_listen_stream_survives_one_wait_failure_and_delivers_later(caplog: pytest.LogCaptureFixture) -> None:
-    store = _ScriptedWaitStore([True])
+    store = ScriptedWaitSessionStore([True])
     mcp, app, _ = _build(custom_store=store)
 
     with caplog.at_level("WARNING", logger="fastapi_mcp_router.router"):
@@ -1657,7 +1642,7 @@ async def test_listen_stream_survives_one_wait_failure_and_delivers_later(caplog
 async def test_listen_stream_resets_wait_failure_count_after_success(monkeypatch: pytest.MonkeyPatch) -> None:
     cap = 4
     monkeypatch.setattr("fastapi_mcp_router.runtime_sse._SSE_MAX_STORE_FAILURES", cap)
-    store = _ScriptedWaitStore([True] * (cap - 1) + [False] + [True] * (cap - 1))
+    store = ScriptedWaitSessionStore([True] * (cap - 1) + [False] + [True] * (cap - 1))
     mcp, app, _ = _build(custom_store=store)
 
     async with _listening(mcp, app, {"toolsListChanged": True}) as stream:

@@ -605,3 +605,47 @@ async def test_listen_stream_releases_slot_when_session_delete_fails(
 
     assert mcp._runtime.open_listen_streams == {}
     assert any("Failed to delete listen session" in r.getMessage() for r in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# Scenario 6: blocked producers woken by close
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", _SEEDS)
+async def test_request_stream_queues_nothing_after_drain_when_blocked_producers_wake_at_close(
+    rng: random.Random, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A producer blocked on a full queue never lands a message behind ``drain`` once ``close`` ran."""
+    monkeypatch.setattr(streams_module, "_QUEUE_MAX", rng.randint(1, 3))
+    stream = streams_module._RequestStream()
+    delivered: list[int] = []
+    accepted: list[int] = []
+
+    async def consume() -> None:
+        async for frame in stream.frames():
+            delivered.append(json.loads(frame.removeprefix("data: "))["n"])
+            await _yield_n(rng.randint(1, 6))
+
+    async def produce(producer: int) -> None:
+        for index in range(rng.randint(2, 6)):
+            number = producer * 100 + index
+            await _yield_n(rng.randint(0, 3))
+            if await stream.send({"n": number}):
+                accepted.append(number)
+
+    consumer = asyncio.ensure_future(consume())
+    producers = [asyncio.ensure_future(produce(producer)) for producer in range(rng.randint(3, 6))]
+    await _yield_n(rng.randint(0, 40))
+
+    stream.close()
+    drained = [message["n"] for message in stream.drain()]
+    await _bounded(asyncio.gather(*producers))
+    await _yield_n(5)
+    consumer.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await consumer
+
+    assert stream.drain() == []
+    assert set(accepted) <= set(delivered) | set(drained)

@@ -90,6 +90,9 @@ async def _assert_no_dangling_session_members(client: FaultyRedis) -> None:
 async def _sweep(build: Build, phase: str, surfaced_as: SurfacedAs, *, session_store: bool) -> int:
     """Run the operation clean, then with every fault of ``phase``, and assert the all-or-nothing contract.
 
+    A drained queue counts as applied, so a destructive read that loses its batch to an after-apply fault passes
+    here; the dedicated regression tests below pin that case.
+
     Returns:
         The number of faulted runs, so a caller can see the sweep was not empty.
     """
@@ -459,6 +462,21 @@ async def test_dequeue_messages_raises_when_connection_fails_after_the_drain_app
 
     with pytest.raises(MCPError) as raised:
         await store.dequeue_messages(_sid(1))
+
+    assert raised.value.code == -32603
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [ConnectionError, TimeoutError])
+async def test_wait_for_messages_raises_when_connection_fails_after_the_drain_applied(error: type[Exception]):
+    client = _fresh_redis()
+    store = RedisSessionStore(redis_client=client)
+    await _seed_queue(store, 2)
+    client.arm(RedisFault(at=0, when="after", error=error))
+
+    with pytest.raises(MCPError) as raised:
+        await store.wait_for_messages(_sid(1), 0)
 
     assert raised.value.code == -32603
 

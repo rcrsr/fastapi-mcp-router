@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 import fastapi_mcp_router
+from fastapi_mcp_router.runtime_post import _LOWEST_LEGACY_VERSION
 from fastapi_mcp_router.stateless import _ALL_PROTOCOL_VERSIONS, _SUPPORTED_PROTOCOL_VERSIONS
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -168,3 +169,9 @@ def test_list_supported_versions_in_doc_line(page: str, anchor: str, expected: t
 def test_order_supported_versions_newest_first(versions: tuple[str, ...]) -> None:
     """Each version tuple is sorted newest first."""
     assert versions == tuple(sorted(versions, reverse=True))
+
+
+@pytest.mark.unit
+def test_lowest_legacy_version_is_first_legacy_release() -> None:
+    """The version assumed for a missing header is the oldest legacy release."""
+    assert _LOWEST_LEGACY_VERSION == "2025-03-26"

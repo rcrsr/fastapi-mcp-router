@@ -121,11 +121,11 @@ def _flag_jsonrpc_error_literal(tree: ast.AST) -> list[int]:
 
 @pytest.mark.unit
 def test_source_modules_build_jsonrpc_errors_through_helpers():
-    """Test no module except protocol.py and streams.py spells a JSON-RPC error envelope inline."""
+    """Test no module except protocol.py spells a JSON-RPC error envelope inline."""
     offenders = [
         f"{path.name}:{line}"
         for path in sorted(_PACKAGE_DIR.glob("*.py"))
-        if path.name not in {"protocol.py", "streams.py"}
+        if path.name != "protocol.py"
         for line in _flag_jsonrpc_error_literal(ast.parse(path.read_text(encoding="utf-8")))
     ]
 
