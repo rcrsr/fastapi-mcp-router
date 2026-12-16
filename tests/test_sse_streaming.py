@@ -38,6 +38,7 @@ from fastapi_mcp_router import (
     SessionCallbacks,
     SessionConfig,
 )
+from fastapi_mcp_router import streams as streams_module
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.runtime_sse import (
     _EventFeed,
@@ -47,7 +48,7 @@ from fastapi_mcp_router.runtime_sse import (
     _StoreFeed,
 )
 from fastapi_mcp_router.session_store import Session
-from fastapi_mcp_router.streams import _CleanupStreamingResponse
+from fastapi_mcp_router.streams import _CleanupStreamingResponse, _RequestStream
 from fastapi_mcp_router.telemetry import log_tag
 from fastapi_mcp_router.types import EventSubscriber, MCPSessionData
 from tests.conftest import SseCapture, bearer_identity
@@ -1587,3 +1588,33 @@ async def test_sse_stream_ends_with_error_event_after_persistent_store_failure(
         )
 
     assert "event: error" in "".join(capture.chunks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.unit
+async def test_request_stream_send_blocked_at_close_is_not_queued_after_drain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A producer blocked on a full stream whose slot frees as the stream closes never lands in the drained queue."""
+    monkeypatch.setattr(streams_module, "_QUEUE_MAX", 1)
+    stream = _RequestStream()
+    first, blocked = {"n": 1}, {"n": 2}
+    assert await stream.send(first)
+    producer = asyncio.ensure_future(stream.send(blocked))
+    await asyncio.sleep(0)
+    consumer = asyncio.ensure_future(stream.frames().__anext__())
+    stream.close()
+    drained: list[dict] = []
+
+    async def drain_after_close() -> None:
+        drained.extend(stream.drain())
+
+    flush = asyncio.ensure_future(drain_after_close())
+
+    queued = await producer
+    await flush
+    await consumer
+    late = stream.drain()
+
+    assert late == []
+    assert drained.count(blocked) == (1 if queued else 0)

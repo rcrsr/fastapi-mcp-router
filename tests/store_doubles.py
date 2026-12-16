@@ -10,9 +10,10 @@ they answer any attribute dynamically, so ty cannot match their signatures to th
 import asyncio
 import contextlib
 import json
-from dataclasses import fields, replace
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, fields, replace
 from datetime import datetime
-from typing import cast
+from typing import Literal, cast
 
 import fakeredis
 
@@ -137,6 +138,77 @@ class YieldingRedis(fakeredis.FakeAsyncRedis):
 
     def pipeline(self, *args, **kwargs):
         return _YieldingPipeline(super().pipeline(*args, **kwargs))
+
+
+@dataclass(frozen=True)
+class RedisFault:
+    """One injected failure: the round trip that fails, whether the server applied it, and the error raised.
+
+    Attributes:
+        at: Zero-based index of the round trip to fail; a pipeline execute is one round trip.
+        when: ``"before"`` raises without applying the command; ``"after"`` applies it, then raises.
+        error: Exception type to raise.
+    """
+
+    at: int
+    when: Literal["before", "after"]
+    error: type[Exception]
+
+
+class _FaultyPipeline:
+    """Pipeline wrapper whose execute is one fault-injectable round trip."""
+
+    def __init__(self, pipeline: object, client: "FaultyRedis") -> None:
+        self._pipeline = pipeline
+        self._client = client
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._pipeline, name)
+
+    async def execute(self, *args: object, **kwargs: object) -> list[object]:
+        run = cast("Callable[..., Awaitable[list[object]]]", self._pipeline.execute)  # ty: ignore[missing-attribute]
+        return cast("list[object]", await self._client.round_trip(lambda: run(*args, **kwargs)))
+
+
+class FaultyRedis(fakeredis.FakeAsyncRedis):
+    """FakeAsyncRedis that counts round trips and fails the one named by an armed ``RedisFault``.
+
+    Every client command and every pipeline execute is one round trip. A pipeline's queued commands
+    are not trips of their own, so ``"after"`` on a transactional pipeline leaves it applied whole.
+    ``pipeline_transactions`` records whether each pipeline created was a MULTI/EXEC transaction.
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.fault: RedisFault | None = None
+        self.round_trips = 0
+        self.pipeline_transactions: list[bool] = []
+
+    def arm(self, fault: RedisFault | None) -> None:
+        """Count round trips from zero and fail the one ``fault`` names; None only counts."""
+        self.fault = fault
+        self.round_trips = 0
+
+    async def round_trip(self, run: Callable[[], Awaitable[object]]) -> object:
+        """Run one round trip, failing before or after it when the armed fault names this index."""
+        index = self.round_trips
+        self.round_trips += 1
+        fault = self.fault if self.fault is not None and self.fault.at == index else None
+        if fault is not None and fault.when == "before":
+            raise fault.error(f"injected before round trip {index}")
+        result = await run()
+        if fault is not None:
+            raise fault.error(f"injected after round trip {index}")
+        return result
+
+    async def execute_command(self, *args, **options):
+        command = super().execute_command
+        return await self.round_trip(lambda: command(*args, **options))
+
+    def pipeline(self, *args, **kwargs):
+        pipe = super().pipeline(*args, **kwargs)
+        self.pipeline_transactions.append(bool(pipe.is_transaction))
+        return _FaultyPipeline(pipe, self)
 
 
 class _RecordingPipeline:

@@ -65,18 +65,19 @@ addopts = """
     -v
     --strict-markers
     --strict-config
-    -m "not redis_live"
+    -m "not redis_live and not stress"
     --cov=fastapi_mcp_router
     --cov-report=term-missing
     --cov-report=html:coverage/html
     --cov-report=xml:coverage/coverage.xml
-    --cov-fail-under=80
+    --cov-fail-under=97
     --junitxml=reports/junit.xml
 """
 markers = [
     "unit: Unit tests",
     "integration: Integration tests",
     "redis_live: Needs a real Redis server at REDIS_URL; deselected by default, run with -m redis_live",
+    "stress: Randomized concurrency stress; deselected by default, run with -m stress --no-cov",
 ]
 
 [tool.ruff]

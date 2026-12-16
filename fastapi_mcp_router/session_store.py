@@ -118,7 +118,7 @@ class SessionStore(ABC):
         - ``check_wait_for_messages_returns_queued_and_times_out``: wait_for_messages returns
           already-queued messages promptly; with nothing queued it returns [] only once timeout_seconds
           has elapsed, and not long after; a message enqueued during a wait is returned by that call or
-          by the next wait or dequeue, and is never lost unless the call is cancelled after it has
+          by the next wait or dequeue, and is never lost unless the call is cancelled, or raises, after it has
           taken messages off the queue; a timeout_seconds of zero or less checks once without
           blocking.
         - ``check_peek_does_not_extend_lifetime``: peek does not extend a session's lifetime: a
@@ -248,6 +248,9 @@ class SessionStore(ABC):
         Returns:
             List of queued message dicts; empty list if nothing is queued or the session is
             absent or expired.
+
+        Raises:
+            Exception: An error raised after messages were removed may lose them.
         """
         ...
 
@@ -261,7 +264,7 @@ class SessionStore(ABC):
         override it to wake sooner. Store errors propagate. A conforming store must
         not return [] before ``timeout_seconds`` elapses; the router tolerates early returns
         defensively but relies on this guarantee. A message enqueued during the wait is
-        never lost unless the call is cancelled after it has taken messages off the queue.
+        never lost unless the call is cancelled, or raises, after it has taken messages off the queue.
 
         Args:
             session_id: UUID4 string identifying the target session.

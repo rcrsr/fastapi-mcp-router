@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 import fastapi_mcp_router
+from fastapi_mcp_router.stateless import _ALL_PROTOCOL_VERSIONS, _SUPPORTED_PROTOCOL_VERSIONS
 
 ROOT = Path(__file__).resolve().parent.parent
 PAGES = sorted(
@@ -92,3 +93,78 @@ def test_run_python_blocks_in_testing_page(source: str) -> None:
         test()
     has_assert = any(isinstance(node, ast.Assert) for node in ast.parse(source).body)
     assert tests or has_assert
+
+
+def _literal_status_codes(tree: ast.AST) -> set[int]:
+    """Return every integer literal passed as a ``status_code=`` keyword in a parsed module."""
+    return {
+        node.value.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.keyword)
+        and node.arg == "status_code"
+        and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, int)
+    }
+
+
+def _status_table_text() -> str:
+    text = (ROOT / "docs" / "router.md").read_text(encoding="utf-8")
+    section = text.split("### HTTP Status Codes", 1)[1]
+    return re.split(r"^#+ ", section, maxsplit=1, flags=re.MULTILINE)[0]
+
+
+@pytest.mark.unit
+def test_document_every_response_status_in_router_table() -> None:
+    """Every literal ``status_code=`` in the package appears as a token in the router status table.
+
+    Computed statuses (a variable or expression) are not checked.
+    """
+    table = _status_table_text()
+    documented = set(re.findall(r"(?<!\d)\d{3}(?!\d)", table))
+    used = {
+        code
+        for path in sorted((ROOT / "fastapi_mcp_router").glob("*.py"))
+        for code in _literal_status_codes(ast.parse(path.read_text(encoding="utf-8")))
+    }
+
+    assert sorted(str(code) for code in used if str(code) not in documented) == []
+
+
+@pytest.mark.unit
+def test_collect_literal_status_codes_detects_integer_literals_only() -> None:
+    """The AST check collects integer literals and ignores computed statuses."""
+    tree = ast.parse("JSONResponse(status_code=499)\nJSONResponse(status_code=code)\nJSONResponse(status_code=a + 1)")
+
+    assert _literal_status_codes(tree) == {499}
+
+
+_VERSION = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("page", "anchor", "expected"),
+    [
+        ("protocol.md", "Legacy whitelist (highest to lowest):", _SUPPORTED_PROTOCOL_VERSIONS),
+        ("protocol.md", "newest first:", _ALL_PROTOCOL_VERSIONS),
+        ("protocol.md", '"supportedVersions": [', _ALL_PROTOCOL_VERSIONS),
+        ("concepts.md", "| **Legacy** |", tuple(reversed(_SUPPORTED_PROTOCOL_VERSIONS))),
+        ("design-decisions.md", "**Four protocol versions, one endpoint.**", tuple(reversed(_ALL_PROTOCOL_VERSIONS))),
+        ("router.md", "**Legacy** means the session-based protocol versions", tuple(reversed(_ALL_PROTOCOL_VERSIONS))),
+        ("router.md", "**Legacy versions** (", _SUPPORTED_PROTOCOL_VERSIONS),
+    ],
+)
+def test_list_supported_versions_in_doc_line(page: str, anchor: str, expected: tuple[str, ...]) -> None:
+    """The versions listed after an anchor phrase, to the end of its line, match the code constants."""
+    text = (ROOT / "docs" / page).read_text(encoding="utf-8")
+    assert text.count(anchor) == 1
+    after = text.split(anchor, 1)[1].split("\n", 1)[0]
+
+    assert tuple(_VERSION.findall(after)) == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("versions", [_SUPPORTED_PROTOCOL_VERSIONS, _ALL_PROTOCOL_VERSIONS])
+def test_order_supported_versions_newest_first(versions: tuple[str, ...]) -> None:
+    """Each version tuple is sorted newest first."""
+    assert versions == tuple(sorted(versions, reverse=True))

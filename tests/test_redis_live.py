@@ -38,6 +38,7 @@ from fastapi_mcp_router import (
 from fastapi_mcp_router import tasks as tasks_module
 from fastapi_mcp_router.session_store import _QUEUE_MAX
 from tests.store_doubles import RecordingRedis, elapse_redis_session, expire_redis_session
+from tests.test_tasks_cross_worker import CROSS_WORKER_SCENARIOS
 
 pytestmark = pytest.mark.redis_live
 
@@ -428,6 +429,16 @@ async def test_task_store_contract_holds_on_real_redis(
         return RedisTaskStore(redis_client=client, key_prefix=f"live-{uuid.uuid4().hex}:")
 
     await check(TaskStoreHarness(make_store=make_store))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", CROSS_WORKER_SCENARIOS, ids=lambda s: s.__name__)
+async def test_cross_worker_task_scenario_holds_on_real_redis(
+    scenario: Callable[[TaskStore], Awaitable[None]], client: aioredis.Redis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.05)
+
+    await scenario(RedisTaskStore(redis_client=client, key_prefix=f"live-{uuid.uuid4().hex}:"))
 
 
 # RedisTaskStore

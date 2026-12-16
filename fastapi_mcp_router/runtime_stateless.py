@@ -29,6 +29,7 @@ from fastapi_mcp_router.protocol import (
 )
 from fastapi_mcp_router.resources import _check_uri_length
 from fastapi_mcp_router.runtime_methods import _MethodsRuntime
+from fastapi_mcp_router.runtime_sse import _refresh_session, _StoreFailures
 from fastapi_mcp_router.runtime_tasks import _TASKS_NOTIFICATION_METHOD
 from fastapi_mcp_router.session_store import SessionStore, _check_client_params_size, _session_refresh_seconds
 from fastapi_mcp_router.stateless import (
@@ -197,20 +198,30 @@ async def _discard_listen_session(store: SessionStore, session_id: str) -> None:
         logger.exception("Failed to delete listen session")
 
 
-async def _wait_for_tick(store: SessionStore, session_id: str) -> list[dict]:
-    """Wait up to one listen tick for queued messages; an early empty return sleeps out the tick.
+async def _wait_for_tick(store: SessionStore, session_id: str, failures: _StoreFailures) -> list[dict]:
+    """Wait up to one listen tick for queued messages; an early return or failed wait sleeps out the tick.
 
-    The sleep keeps a store whose wait returns at once from spinning the stream.
+    The sleep keeps a store whose wait returns at once, or keeps failing, from spinning the stream.
+    As on the legacy GET stream, a failed wait is logged and retried next tick, and
+    ``_SSE_MAX_STORE_FAILURES`` consecutive failures re-raise the last one.
 
     Args:
         store: The session store.
         session_id: Listen session to wait on.
+        failures: Consecutive-failure counter, reset on success.
 
     Returns:
-        The queued messages, or an empty list when the tick passed without any.
+        The queued messages, or an empty list when the tick passed without any or the wait failed.
     """
     started = time.monotonic()
-    messages = await store.wait_for_messages(session_id, _LISTEN_POLL_SECONDS)
+    try:
+        messages = await store.wait_for_messages(session_id, _LISTEN_POLL_SECONDS)
+    except Exception as e:
+        if failures.record(e, "wait_for_messages", "next tick", session_id):
+            raise
+        messages = []
+    else:
+        failures.reset()
     if not messages:
         await asyncio.sleep(max(0.0, _LISTEN_POLL_SECONDS - (time.monotonic() - started)))
     return messages
@@ -665,6 +676,8 @@ class _StatelessRuntime(_MethodsRuntime):
             )
         )
         last_keepalive = time.monotonic()
+        wait_failures = _StoreFailures()
+        refresh_failures = _StoreFailures()
         refresh_seconds = _session_refresh_seconds(state.store, _LISTEN_KEEPALIVE_SECONDS)
         try:
             while not self.shutdown_event.is_set():
@@ -672,11 +685,11 @@ class _StatelessRuntime(_MethodsRuntime):
                 del state.task_feed[:]
                 for frame in state.frames_for(pending_tasks):
                     yield frame
-                for frame in state.frames_for(await _wait_for_tick(state.store, state.listen_id)):
+                for frame in state.frames_for(await _wait_for_tick(state.store, state.listen_id, wait_failures)):
                     yield frame
                 if time.monotonic() - last_keepalive >= refresh_seconds:
                     last_keepalive = time.monotonic()
-                    if await state.store.get(state.listen_id) is None:
+                    if not await _refresh_session(state.store, state.listen_id, refresh_failures):
                         break
                     yield ": keepalive\n\n"
         except MCPError as e:
@@ -685,9 +698,7 @@ class _StatelessRuntime(_MethodsRuntime):
             return
         except Exception:
             logger.exception("Listen stream ended by unexpected store error")
-            yield state.frame(
-                {"jsonrpc": "2.0", "id": request_id, "error": {"code": INTERNAL_ERROR, "message": "Internal error"}}
-            )
+            yield state.frame(_error_frame(request_id, INTERNAL_ERROR, "Internal error"))
             return
         yield state.frame(
             {

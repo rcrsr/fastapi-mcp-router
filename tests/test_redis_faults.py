@@ -1,0 +1,475 @@
+"""Fault-injection sweep over every public Redis store operation.
+
+Each operation runs once cleanly to record its round-trip count and its before and expected states, then
+again with a failure injected at every round trip, before and after the server applies it, for each error
+type. A failed operation must leave the state it started in or the state it was meant to produce, never a mix,
+and no run may leave an orphaned key.
+"""
+
+import asyncio
+import itertools
+from collections.abc import Awaitable, Callable
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from uuid import UUID
+
+import fakeredis
+import pytest
+import redis.exceptions
+
+from fastapi_mcp_router import (
+    MCPError,
+    RedisSessionStore,
+    RedisTaskStore,
+    Session,
+    SubscriptionResult,
+    TaskRecord,
+)
+from fastapi_mcp_router import redis_session_store as session_store_module
+from fastapi_mcp_router import tasks as tasks_module
+from fastapi_mcp_router.tasks import _TaskSupervisor
+from tests.store_doubles import FaultyRedis, RedisFault
+
+_ERRORS: tuple[type[Exception], ...] = (
+    redis.exceptions.ConnectionError,
+    redis.exceptions.TimeoutError,
+    ConnectionError,
+    TimeoutError,
+)
+_BEFORE_FIRST = "Connection drop before the first command"
+_BETWEEN = "Connection drop between read and write"
+_AFTER = "timeout after server applied a write"
+_PHASES = (_BEFORE_FIRST, _BETWEEN, _AFTER)
+_PREFIX = "mcp:"
+_NOW = datetime(2026, 1, 1, tzinfo=UTC)
+_URIS = ("file:///a", "file:///b")
+
+
+@dataclass
+class Scenario:
+    """A rebuilt store state with the operation under test and a view of its public reads."""
+
+    operation: Callable[[], Awaitable[object]]
+    view: Callable[[], Awaitable[object]]
+
+
+Build = Callable[[FaultyRedis], Awaitable[Scenario]]
+SurfacedAs = Callable[[Exception, type[Exception]], bool]
+
+
+def _fresh_redis() -> FaultyRedis:
+    return FaultyRedis(server=fakeredis.FakeServer(), decode_responses=True)
+
+
+def _faults(phase: str, trips: int) -> list[RedisFault]:
+    """Return the faults of ``phase`` for an operation of ``trips`` round trips, over every error type."""
+    if phase == _BEFORE_FIRST:
+        indexes, when = range(min(trips, 1)), "before"
+    elif phase == _BETWEEN:
+        indexes, when = range(1, trips), "before"
+    else:
+        indexes, when = range(trips), "after"
+    return [RedisFault(at=k, when=when, error=error) for k in indexes for error in _ERRORS]
+
+
+async def _assert_every_key_has_ttl(client: FaultyRedis) -> None:
+    for key in await client.keys(f"{_PREFIX}*"):
+        assert await client.ttl(key) != -1, f"{key} has no TTL"
+
+
+async def _assert_no_dangling_session_members(client: FaultyRedis) -> None:
+    """Fail when the session index or an owner set names a session whose key is gone."""
+    session_keys = set(await client.keys(f"{_PREFIX}session:*"))
+    sets = [f"{_PREFIX}session-index", *await client.keys(f"{_PREFIX}session-owner:*")]
+    for key in sets:
+        for member in await client.zrange(key, 0, -1):
+            assert f"{_PREFIX}session:{member}" in session_keys, f"{key} names missing session {member}"
+
+
+async def _sweep(build: Build, phase: str, surfaced_as: SurfacedAs, *, session_store: bool) -> int:
+    """Run the operation clean, then with every fault of ``phase``, and assert the all-or-nothing contract.
+
+    Returns:
+        The number of faulted runs, so a caller can see the sweep was not empty.
+    """
+    redis_client = _fresh_redis()
+    scenario = await build(redis_client)
+    before = await scenario.view()
+    redis_client.arm(None)
+    expected_value = await scenario.operation()
+    trips = redis_client.round_trips
+    expected = await scenario.view()
+    assert all(redis_client.pipeline_transactions), "every pipeline must be a MULTI/EXEC transaction"
+
+    failures: list[str] = []
+    faults = _faults(phase, trips)
+    for fault in faults:
+        redis_client = _fresh_redis()
+        scenario = await build(redis_client)
+        redis_client.arm(fault)
+        label = f"{fault.when} trip {fault.at} {fault.error.__module__}.{fault.error.__name__}"
+        try:
+            value = await scenario.operation()
+        except Exception as e:
+            redis_client.arm(None)
+            after = await scenario.view()
+            if not surfaced_as(e, fault.error):
+                failures.append(f"{label}: surfaced as {type(e).__name__}({e}) cause={type(e.__cause__).__name__}")
+            if after not in (before, expected):
+                failures.append(f"{label}: mixed state {after!r} (before {before!r}, expected {expected!r})")
+        else:
+            redis_client.arm(None)
+            after = await scenario.view()
+            if after != expected or value != expected_value:
+                failures.append(f"{label}: returned {value!r} with state {after!r}; expected {expected_value!r}")
+        await _assert_every_key_has_ttl(redis_client)
+        if session_store:
+            await _assert_no_dangling_session_members(redis_client)
+    assert not failures, "\n".join(failures)
+    return len(faults)
+
+
+# --- session store -------------------------------------------------------------------------------------------
+
+
+class _SequentialIds:
+    """Deterministic uuid4 stand-in: UUID(int=1), UUID(int=2), ... until reset."""
+
+    def __init__(self) -> None:
+        self._counter = itertools.count(1)
+
+    def reset(self) -> None:
+        self._counter = itertools.count(1)
+
+    def uuid4(self) -> UUID:
+        return UUID(int=next(self._counter))
+
+
+class _FrozenDatetime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return _NOW
+
+
+_IDS = _SequentialIds()
+
+
+@pytest.fixture(name="deterministic_session_store", autouse=True)
+def deterministic_session_store_fixture(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(session_store_module, "uuid", SimpleNamespace(uuid4=_IDS.uuid4))
+    monkeypatch.setattr(session_store_module, "datetime", _FrozenDatetime)
+    monkeypatch.setattr(tasks_module, "_utc_now", lambda: _NOW)
+
+
+def _sid(number: int) -> str:
+    return str(UUID(int=number))
+
+
+def _session(owner: str | None, subscriptions: set[str]) -> Session:
+    return Session(
+        session_id=_sid(1),
+        created_at=_NOW,
+        last_activity=_NOW,
+        protocol_version="2025-11-25",
+        client_info={"name": "c"},
+        capabilities={},
+        subscriptions=subscriptions,
+        owner=owner,
+    )
+
+
+async def _seed(store: RedisSessionStore, *, owner: str | None = "alice", subscriptions: tuple[str, ...] = ()) -> None:
+    await store.update(_session(owner, set(subscriptions)))
+
+
+async def _seed_queue(store: RedisSessionStore, count: int) -> None:
+    await _seed(store)
+    for number in range(count):
+        await store.enqueue_message(_sid(1), {"n": number})
+
+
+async def _session_view(store: RedisSessionStore, client: FaultyRedis) -> object:
+    """Read the state through public reads: peek (last_activity dropped), list, subscribers, queue contents."""
+    sessions = {}
+    queues = {}
+    for number in (1, 2):
+        found = await store.peek(_sid(number))
+        sessions[number] = None if found is None else {**asdict(found), "last_activity": None}
+        queues[number] = await client.lrange(f"{_PREFIX}queue:{_sid(number)}", 0, -1)
+    return {
+        "sessions": sessions,
+        "listed": sorted(await store.list_sessions()),
+        "subscribers": {uri: sorted(await store.find_subscribers(uri)) for uri in _URIS},
+        "queues": queues,
+    }
+
+
+def _session_scenario(
+    seed: Callable[[RedisSessionStore], Awaitable[None]],
+    operation: Callable[[RedisSessionStore], Awaitable[object]],
+) -> Build:
+    async def build(client: FaultyRedis) -> Scenario:
+        _IDS.reset()
+        store = RedisSessionStore(redis_client=client)
+        await seed(store)
+        return Scenario(operation=lambda: operation(store), view=lambda: _session_view(store, client))
+
+    return build
+
+
+async def _seed_nothing(store: RedisSessionStore) -> None:
+    return None
+
+
+async def _seed_subscribed(store: RedisSessionStore) -> None:
+    await _seed(store, subscriptions=(_URIS[0],))
+
+
+async def _seed_unowned(store: RedisSessionStore) -> None:
+    await _seed(store, owner=None)
+
+
+async def _seed_two_messages(store: RedisSessionStore) -> None:
+    await _seed_queue(store, 2)
+
+
+async def _op_create(store: RedisSessionStore) -> object:
+    return await store.create("2025-11-25", {"name": "c"}, {})
+
+
+async def _op_get(store: RedisSessionStore) -> object:
+    return await store.get(_sid(1))
+
+
+async def _op_peek(store: RedisSessionStore) -> object:
+    return await store.peek(_sid(1))
+
+
+async def _op_update_binds_owner(store: RedisSessionStore) -> object:
+    return await store.update(_session("alice", {_URIS[0]}))
+
+
+async def _op_add_subscription(store: RedisSessionStore) -> object:
+    result = await store.add_subscription(_sid(1), _URIS[1])
+    assert result is SubscriptionResult.ADDED
+    return result
+
+
+async def _op_add_subscription_again(store: RedisSessionStore) -> object:
+    result = await store.add_subscription(_sid(1), _URIS[0])
+    assert result is SubscriptionResult.ALREADY_SUBSCRIBED
+    return result
+
+
+async def _op_remove_subscription(store: RedisSessionStore) -> object:
+    return await store.remove_subscription(_sid(1), _URIS[0])
+
+
+async def _op_delete(store: RedisSessionStore) -> object:
+    return await store.delete(_sid(1))
+
+
+async def _op_enqueue(store: RedisSessionStore) -> object:
+    return await store.enqueue_message(_sid(1), {"n": 9})
+
+
+async def _op_dequeue(store: RedisSessionStore) -> object:
+    return await store.dequeue_messages(_sid(1))
+
+
+async def _op_wait_without_blocking(store: RedisSessionStore) -> object:
+    return await store.wait_for_messages(_sid(1), 0)
+
+
+async def _op_list(store: RedisSessionStore) -> object:
+    return await store.list_sessions()
+
+
+async def _op_find_subscribers(store: RedisSessionStore) -> object:
+    return await store.find_subscribers(_URIS[0])
+
+
+_SESSION_OPERATIONS = {
+    "create": (_seed_nothing, _op_create),
+    "get": (_seed_subscribed, _op_get),
+    "peek": (_seed_subscribed, _op_peek),
+    "update_binds_owner": (_seed_unowned, _op_update_binds_owner),
+    "add_subscription": (_seed_subscribed, _op_add_subscription),
+    "add_subscription_already_subscribed": (_seed_subscribed, _op_add_subscription_again),
+    "remove_subscription": (_seed_subscribed, _op_remove_subscription),
+    "delete": (_seed_two_messages, _op_delete),
+    "enqueue_message": (_seed_two_messages, _op_enqueue),
+    "dequeue_messages": (_seed_two_messages, _op_dequeue),
+    "wait_for_messages": (_seed_two_messages, _op_wait_without_blocking),
+    "list_sessions": (_seed_subscribed, _op_list),
+    "find_subscribers": (_seed_subscribed, _op_find_subscribers),
+}
+
+
+def _surfaced_as_mcp_error(raised: Exception, error: type[Exception]) -> bool:
+    return isinstance(raised, MCPError) and raised.code == -32603 and type(raised.__cause__) is error
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", _PHASES)
+@pytest.mark.parametrize("name", list(_SESSION_OPERATIONS))
+async def test_session_store_operation_is_all_or_nothing_under_faults(name: str, phase: str):
+    seed, operation = _SESSION_OPERATIONS[name]
+
+    runs = await _sweep(_session_scenario(seed, operation), phase, _surfaced_as_mcp_error, session_store=True)
+
+    assert runs > 0 or phase == _BETWEEN
+
+
+# --- task store ----------------------------------------------------------------------------------------------
+
+
+def _task(task_id: str, status: str = "working", revision: int = 0) -> TaskRecord:
+    return TaskRecord(
+        task_id=task_id,
+        owner="alice",
+        created_at=_NOW,
+        last_updated_at=_NOW,
+        expires_at=datetime(2026, 1, 1, 1, tzinfo=UTC),
+        status=status,  # ty: ignore[invalid-argument-type]
+        revision=revision,
+    )
+
+
+async def _task_view(store: RedisTaskStore) -> object:
+    return {task_id: await store.get(task_id) for task_id in ("t1", "t2", "t3")}
+
+
+def _task_scenario(
+    seed: Callable[[RedisTaskStore], Awaitable[None]],
+    operation: Callable[[RedisTaskStore], Awaitable[object]],
+) -> Build:
+    async def build(client: FaultyRedis) -> Scenario:
+        store = RedisTaskStore(redis_client=client)
+        await seed(store)
+        return Scenario(operation=lambda: operation(store), view=lambda: _task_view(store))
+
+    return build
+
+
+async def _seed_no_tasks(store: RedisTaskStore) -> None:
+    return None
+
+
+async def _seed_working_task(store: RedisTaskStore) -> None:
+    await store.create(_task("t1"), 2)
+
+
+async def _seed_finished_tasks_at_retention_bound(store: RedisTaskStore) -> None:
+    for task_id in ("t1", "t2"):
+        await store.create(_task(task_id), 1)
+        current = await store.get(task_id)
+        assert current is not None
+        await store.update(replace(current, status="completed"))
+
+
+async def _op_create_task(store: RedisTaskStore) -> object:
+    return await store.create(_task("t1"), 2)
+
+
+async def _op_create_task_evicting_oldest_finished(store: RedisTaskStore) -> object:
+    return await store.create(_task("t3"), 1)
+
+
+async def _op_get_task(store: RedisTaskStore) -> object:
+    return await store.get("t1")
+
+
+async def _op_update_task_to_terminal(store: RedisTaskStore) -> object:
+    updated = await store.update(replace(_task("t1"), status="completed", result={"ok": True}))
+    assert updated is not None
+    return updated
+
+
+_TASK_OPERATIONS = {
+    "create": (_seed_no_tasks, _op_create_task),
+    "create_evicting_oldest_finished": (
+        _seed_finished_tasks_at_retention_bound,
+        _op_create_task_evicting_oldest_finished,
+    ),
+    "get": (_seed_working_task, _op_get_task),
+    "update_to_terminal": (_seed_working_task, _op_update_task_to_terminal),
+}
+
+
+def _propagated_unchanged(raised: Exception, error: type[Exception]) -> bool:
+    return type(raised) is error
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", _PHASES)
+@pytest.mark.parametrize("name", list(_TASK_OPERATIONS))
+async def test_task_store_operation_is_all_or_nothing_under_faults(name: str, phase: str):
+    seed, operation = _TASK_OPERATIONS[name]
+
+    runs = await _sweep(_task_scenario(seed, operation), phase, _propagated_unchanged, session_store=False)
+
+    assert runs > 0 or phase == _BETWEEN
+
+
+# --- supervisor ----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", _ERRORS)
+async def test_supervisor_start_cancels_record_when_create_fails_after_applying(
+    error: type[Exception], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(tasks_module, "uuid", SimpleNamespace(uuid4=lambda: UUID(int=7)))
+    client = _fresh_redis()
+    store = RedisTaskStore(redis_client=client)
+    supervisor = _TaskSupervisor(store, max_tasks_per_caller=None, shutdown_event=None, on_change=lambda _: None)
+
+    async def run() -> dict[str, object]:
+        return {}
+
+    runner = asyncio.ensure_future(run())
+    client.arm(RedisFault(at=0, when="after", error=error))
+
+    with pytest.raises(error):
+        await supervisor.start("alice", runner)
+
+    client.arm(None)
+    left = await store.get(str(UUID(int=7)))
+    assert left is not None
+    assert left.status == "cancelled"
+    await runner
+
+
+# --- regression ----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [ConnectionError, TimeoutError])
+async def test_dequeue_messages_raises_when_connection_fails_after_the_drain_applied(error: type[Exception]):
+    client = _fresh_redis()
+    store = RedisSessionStore(redis_client=client)
+    await _seed_queue(store, 2)
+    client.arm(RedisFault(at=0, when="after", error=error))
+
+    with pytest.raises(MCPError) as raised:
+        await store.dequeue_messages(_sid(1))
+
+    assert raised.value.code == -32603
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_faulty_redis_records_non_transactional_pipeline():
+    client = _fresh_redis()
+
+    client.pipeline()
+    client.pipeline(transaction=False)
+
+    assert client.pipeline_transactions == [True, False]
+    assert not all(client.pipeline_transactions)

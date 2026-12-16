@@ -102,6 +102,48 @@ def test_source_modules_use_named_error_code_constants():
     assert offenders == []
 
 
+def _flag_jsonrpc_error_literal(tree: ast.AST) -> list[int]:
+    """Return line numbers of dict literals that spell a JSON-RPC error envelope inline.
+
+    An envelope is a dict literal whose keys include both the string constants
+    ``"jsonrpc"`` and ``"error"``.
+
+    Limit: ``dict(...)`` calls and keys assigned to a dict after it is created are not checked.
+    """
+    lines: list[int] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            keys = {key.value for key in node.keys if isinstance(key, ast.Constant)}
+            if {"jsonrpc", "error"} <= keys:
+                lines.append(node.lineno)
+    return lines
+
+
+@pytest.mark.unit
+def test_source_modules_build_jsonrpc_errors_through_helpers():
+    """Test no module except protocol.py and streams.py spells a JSON-RPC error envelope inline."""
+    offenders = [
+        f"{path.name}:{line}"
+        for path in sorted(_PACKAGE_DIR.glob("*.py"))
+        if path.name not in {"protocol.py", "streams.py"}
+        for line in _flag_jsonrpc_error_literal(ast.parse(path.read_text(encoding="utf-8")))
+    ]
+
+    assert offenders == []
+
+
+@pytest.mark.unit
+def test_flag_jsonrpc_error_literal_detects_envelope_only():
+    """Test the AST check flags an envelope and accepts OAuth-style and result dicts."""
+    envelope = ast.parse("x = {'jsonrpc': '2.0', 'id': 1, 'error': {'code': 1}}")
+    oauth = ast.parse("x = {'error': 'missing_session_id', 'error_description': 'd'}")
+    result = ast.parse("x = {'jsonrpc': '2.0', 'id': 1, 'result': {}}")
+
+    assert _flag_jsonrpc_error_literal(envelope) == [1]
+    assert _flag_jsonrpc_error_literal(oauth) == []
+    assert _flag_jsonrpc_error_literal(result) == []
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize(
     "name",

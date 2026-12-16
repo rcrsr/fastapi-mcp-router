@@ -796,32 +796,27 @@ class RedisSessionStore(SessionStore):
             is absent or expired.
 
         Raises:
-            MCPError: -32603 if the Redis operation fails.
+            MCPError: -32603 if the Redis operation fails. This does not mean nothing was
+                dequeued: if the connection fails after Redis applied the pipeline, the
+                messages are already removed and lost. The call is never retried, because a
+                retry would return [] and hide the loss.
         """
         queue_key = self._queue_key(session_id)
-        for attempt in range(2):
-            try:
-                pipe = self._redis.pipeline()
-                pipe.lrange(queue_key, 0, -1)
-                pipe.delete(queue_key)
-                pipe.exists(self._session_key(session_id))
-                results = await pipe.execute()
-                raw_messages: list[str | bytes] = results[0]  # type: ignore[assignment]  # ty:ignore[invalid-assignment]
-                if not raw_messages or not results[2]:
-                    return []
-                raw_messages.reverse()
-                return [json.loads(m if isinstance(m, str) else m.decode()) for m in raw_messages]
-            except MCPError:
-                raise
-            except (ConnectionError, TimeoutError, OSError) as e:
-                if attempt == 0:
-                    logger.warning("dequeue_messages transient failure for %s, retrying: %.80r", log_tag(session_id), e)
-                    await asyncio.sleep(0.5)
-                    continue
-                raise _redis_error("dequeuing messages", e) from e
-            except Exception as e:
-                raise _redis_error("dequeuing messages", e) from e
-        return []  # unreachable but satisfies type checker
+        try:
+            pipe = self._redis.pipeline()
+            pipe.lrange(queue_key, 0, -1)
+            pipe.delete(queue_key)
+            pipe.exists(self._session_key(session_id))
+            results = await pipe.execute()
+            raw_messages: list[str | bytes] = results[0]  # type: ignore[assignment]  # ty:ignore[invalid-assignment]
+            if not raw_messages or not results[2]:
+                return []
+            raw_messages.reverse()
+            return [json.loads(m if isinstance(m, str) else m.decode()) for m in raw_messages]
+        except MCPError:
+            raise
+        except Exception as e:
+            raise _redis_error("dequeuing messages", e) from e
 
     async def _live_candidates(self, index_key: str) -> list[str]:
         """Return the ids in an index set scored within the grace window."""

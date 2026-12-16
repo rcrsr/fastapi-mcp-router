@@ -29,6 +29,7 @@ from fastapi_mcp_router import (
     TaskExistsError,
     TaskLimitError,
     TaskRecord,
+    TaskStore,
     ToolContext,
     ToolError,
 )
@@ -55,7 +56,7 @@ def _roots(name: str) -> dict[str, object]:
 
 
 def _new_supervisor(
-    *, max_tasks_per_caller: int | None = None, store: InMemoryTaskStore | None = None
+    *, max_tasks_per_caller: int | None = None, store: TaskStore | None = None
 ) -> tuple[_TaskSupervisor, list[_Event]]:
     events: list[_Event] = []
 

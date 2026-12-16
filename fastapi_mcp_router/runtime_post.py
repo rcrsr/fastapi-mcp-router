@@ -42,7 +42,7 @@ logger = logging.getLogger("fastapi_mcp_router.router")
 # Notifications dispatched to a handler; every other notification is ignored.
 _HANDLED_NOTIFICATIONS = frozenset({"notifications/initialized", "notifications/cancelled"})
 
-_LOWEST_LEGACY_VERSION = "2025-03-26"
+_LOWEST_LEGACY_VERSION = _SUPPORTED_PROTOCOL_VERSIONS[-1]
 
 
 def _negotiate_initialize_version(requested: str) -> str:
@@ -139,16 +139,10 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         """
         if not raw_body or raw_body.strip() == b"":
             logger.info("Empty body received - returning parse error (-32700)")
-            return JSONResponse(
-                status_code=200,
-                content={
-                    "jsonrpc": "2.0",
-                    "error": {
-                        "code": PARSE_ERROR,
-                        "message": "Parse error: Empty request body. Send JSON-RPC 2.0 formatted requests.",
-                    },
-                    "id": None,
-                },
+            return json_rpc_error(
+                request_id=None,
+                code=PARSE_ERROR,
+                message="Parse error: Empty request body. Send JSON-RPC 2.0 formatted requests.",
             )
 
         try:
@@ -693,7 +687,9 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         protocol_version = header_version
         logger.debug("MCP-Protocol-Version header: %.80r", protocol_version)
         if not protocol_version:
-            logger.info("Missing MCP-Protocol-Version header, assuming 2025-03-26 for backwards compatibility")
+            logger.info(
+                "Missing MCP-Protocol-Version header, assuming %s for backwards compatibility", _LOWEST_LEGACY_VERSION
+            )
             return _LOWEST_LEGACY_VERSION
         if protocol_version not in _SUPPORTED_PROTOCOL_VERSIONS:
             raise _UnsupportedVersionHeader(protocol_version)
