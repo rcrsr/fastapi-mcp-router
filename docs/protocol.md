@@ -261,7 +261,7 @@ Standard JSON-RPC codes plus the codes this library defines:
 
 | Code | Meaning | Where it is raised |
 |------|---------|--------------------|
-| `-32700` | Parse error (invalid JSON, or nesting deeper than the parser accepts) | Any request |
+| `-32700` | Parse error (invalid JSON, or nesting deeper than 500 levels) | Any request |
 | `-32600` | Invalid request | Any request; a POST body over `max_body_bytes` (HTTP 413, `id` null) |
 | `-32601` | Method not found | Unknown or unroutable method; a `ToolContext` operation that is unavailable in the request mode |
 | `-32602` | Invalid params | `clientInfo` plus `capabilities` over 16,384 bytes on `initialize`, `subscriptions/listen` params (HTTP 400), unknown tool, non-object `arguments` on `tools/call` or `prompts/get` (every version), invalid arguments on versions before `2025-11-25`, bad cursor, bad `requestState`, unknown task, non-object `params` (including `null`) on a legacy request, an `MCP-Protocol-Version` header that names no supported legacy version (HTTP 400; a POST echoes the request `id`, a GET or DELETE has `id` null); a legacy notification (no `id` member) with such params gets 202 and no body |

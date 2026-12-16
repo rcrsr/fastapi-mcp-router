@@ -19,7 +19,7 @@ from fastapi_mcp_router.auth import (
     _session_owner_mismatch,
 )
 from fastapi_mcp_router.exceptions import INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, PARSE_ERROR, MCPError
-from fastapi_mcp_router.protocol import json_rpc_error
+from fastapi_mcp_router.protocol import _nests_too_deep, json_rpc_error
 from fastapi_mcp_router.runtime_base import _MethodCall
 from fastapi_mcp_router.runtime_sse import _delete_session_quietly, _keep_session_alive, _SseRuntime
 from fastapi_mcp_router.runtime_stateless import _StatelessRuntime
@@ -135,14 +135,15 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                 message="Parse error: Empty request body. Send JSON-RPC 2.0 formatted requests.",
             )
 
+        parse_failure = None
         try:
             body = json.loads(raw_body)
+            if _nests_too_deep(raw_body, body):
+                raise RecursionError
         except ValueError as e:
             parse_failure = (type(e).__name__, f"Parse error: {e}")
         except RecursionError as e:
             parse_failure = (type(e).__name__, "Parse error: JSON nesting too deep")
-        else:
-            parse_failure = None
         if parse_failure is not None:
             logger.warning("JSON parse error: %s", parse_failure[0])
             return json_rpc_error(request_id=None, code=PARSE_ERROR, message=parse_failure[1])

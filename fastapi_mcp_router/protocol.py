@@ -13,9 +13,9 @@ Key protocol rules:
   (errors are at JSON-RPC protocol level, not HTTP transport level)
 
 Also holds the wire-id predicate (`_is_wire_id`, a JSON-RPC id or progress
-token), the pagination cursor helpers (`encode_cursor`, `decode_cursor`,
-`paginate`), and the signed requestState helpers (`encode_request_state`,
-`decode_request_state`).
+token), the request-body nesting check (`_nests_too_deep`), the pagination
+cursor helpers (`encode_cursor`, `decode_cursor`, `paginate`), and the signed
+requestState helpers (`encode_request_state`, `decode_request_state`).
 """
 
 import base64
@@ -27,6 +27,41 @@ from fastapi.responses import JSONResponse
 
 _CURSOR_BYTE_LENGTH = 8
 _REQUEST_STATE_PREFIX = "v1."
+# Most container levels a request body may nest, the body itself included. The parser's own limit varies by
+# CPython version (about 1000 on 3.11, 65000 on 3.14) and can exceed what json.dumps and repr accept.
+_MAX_JSON_DEPTH = 500
+
+
+def _nests_too_deep(raw_body: bytes, body: object) -> bool:
+    """Report whether a parsed request body nests past ``_MAX_JSON_DEPTH`` container levels.
+
+    Walks the body one level at a time, without recursion. A body with too few opening
+    brackets to reach the limit skips the walk.
+
+    Args:
+        raw_body: The bytes ``body`` was parsed from.
+        body: The parsed JSON value.
+
+    Returns:
+        True when some value sits inside more than ``_MAX_JSON_DEPTH`` containers.
+    """
+    if raw_body.count(b"{") + raw_body.count(b"[") <= _MAX_JSON_DEPTH:
+        return False
+    level: list[object] = [body]
+    for _ in range(_MAX_JSON_DEPTH + 1):
+        children: list[object] = []
+        nested = False
+        for value in level:
+            if isinstance(value, dict):
+                children.extend(value.values())
+                nested = True
+            elif isinstance(value, list):
+                children.extend(value)
+                nested = True
+        if not nested:
+            return False
+        level = children
+    return True
 
 
 def encode_cursor(offset: int) -> str:

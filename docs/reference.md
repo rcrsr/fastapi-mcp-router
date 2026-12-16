@@ -843,7 +843,7 @@ from fastapi_mcp_router import TaskLimitError
 from fastapi_mcp_router import PARSE_ERROR
 ```
 
-`Final[int]` constant, `-32700`. Parse error (invalid JSON, or nesting deeper than the parser accepts).
+`Final[int]` constant, `-32700`. Parse error (invalid JSON, or nesting deeper than 500 levels).
 
 ## INVALID_REQUEST
 

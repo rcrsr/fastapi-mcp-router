@@ -2012,6 +2012,82 @@ def test_nested_arguments_never_return_internal_error(mcp: MCPRouter, caplog: py
     assert [r for r in caplog.records if r.levelno >= 40] == []
 
 
+def _nested_object(depth: int) -> bytes:
+    return b'{"a":' * depth + b"0" + b"}" * depth
+
+
+_NESTED_BODIES = {
+    "id": (b'{"jsonrpc":"2.0","id":', b',"method":"tools/list"}'),
+    "jsonrpc": (b'{"id":1,"method":"tools/list","jsonrpc":', b"}"),
+    "reply-id": (b'{"jsonrpc":"2.0","result":{},"id":', b"}"),
+    "tool-name": (b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":', b"}}"),
+    "cursor": (b'{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursor":', b"}}"),
+    "capabilities": (
+        b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18",'
+        b'"clientInfo":{"name":"a","version":"1"},"capabilities":',
+        b"}}",
+    ),
+}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("depth", [501, 50_000])
+@pytest.mark.parametrize("field", list(_NESTED_BODIES))
+def test_body_nested_past_limit_returns_parse_error_for_any_field(
+    caplog: pytest.LogCaptureFixture, field: str, depth: int
+):
+    """A body past the nesting limit gets -32700 wherever the nesting sits, even when the parser accepts it.
+
+    At 50,000 levels CPython 3.14+ parses the body but cannot encode or repr it again.
+    """
+    app = FastAPI()
+    app.include_router(MCPRouter(sessions=SessionConfig(store=InMemorySessionStore())), prefix="/mcp")
+    prefix, suffix = _NESTED_BODIES[field]
+
+    with caplog.at_level("INFO"):
+        response = TestClient(app, raise_server_exceptions=False).post(
+            "/mcp",
+            content=prefix + _nested_object(depth) + suffix,
+            headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "dev", "Content-Type": "application/json"},
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {"code": -32700, "message": "Parse error: JSON nesting too deep"},
+    }
+    assert [r for r in caplog.records if r.levelno >= 40] == []
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(("depth", "accepted"), [(498, True), (499, False)])
+def test_body_nesting_limit_counts_every_level(client: TestClient, depth: int, accepted: bool):
+    """The body object is level 1 and params level 2, so 498 more levels reach the 500 limit."""
+    body = b'{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"x":' + _nested_object(depth) + b"}}"
+
+    response = client.post(
+        "/mcp",
+        content=body,
+        headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "dev", "Content-Type": "application/json"},
+    )
+
+    assert ("result" in response.json()) is accepted
+    assert (response.json().get("error", {}).get("code") == -32700) is not accepted
+
+
+@pytest.mark.integration
+def test_body_with_many_shallow_containers_is_accepted(client: TestClient):
+    """The limit is on depth, not on how many arrays and objects a body holds."""
+    response = client.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"x": [[{}] for _ in range(2000)]}},
+        headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "dev"},
+    )
+
+    assert "result" in response.json()
+
+
 _ALL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"]
 
 
