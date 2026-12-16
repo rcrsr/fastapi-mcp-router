@@ -960,7 +960,11 @@ async def test_url_elicitation_handler_sees_only_the_action(client: httpx2.Async
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-@pytest.mark.parametrize("caps", [{}, {"elicitation": {}}, FORM_CAPS], ids=["none", "empty", "form-only"])
+@pytest.mark.parametrize(
+    "caps",
+    [{}, {"elicitation": {}}, FORM_CAPS, {"elicitation": True}],
+    ids=["none", "empty", "form-only", "non-object"],
+)
 async def test_url_elicitation_requires_url_capability(client: httpx2.AsyncClient, caps: dict[str, object]) -> None:
     response = await _call(client, "pay", caps=caps)
 
