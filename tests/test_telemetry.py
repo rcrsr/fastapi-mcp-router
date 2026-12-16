@@ -2,7 +2,7 @@
 
 Tests get_tracer() and get_meter() behavior under three conditions:
 - enable=False: always returns None regardless of OTel availability
-- _otel_trace/_otel_metrics is None (OTel not installed): returns None
+- opentelemetry cannot be imported (OTel not installed): returns None
 - OTel available: returns a tracer/meter instance
 
 Integration tests verify router telemetry behavior using mock tracers/meters
@@ -10,8 +10,12 @@ injected by patching get_tracer and get_meter before router creation.
 """
 
 import hashlib
+import importlib.util
 import logging
+import sys
 from collections.abc import Callable
+from contextvars import Token
+from types import ModuleType
 from unittest.mock import MagicMock, patch
 
 import httpx2
@@ -19,7 +23,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from opentelemetry import baggage, context, trace
 
-from fastapi_mcp_router import AuthConfig, MCPRouter, TelemetryConfig, ToolError
+from fastapi_mcp_router import AuthConfig, MCPRouter, TelemetryConfig, ToolError, telemetry
 from fastapi_mcp_router.telemetry import log_tag, record_span_error, trace_context_from_meta
 
 # ---------------------------------------------------------------------------
@@ -74,6 +78,18 @@ def _tools_call_body(tool_name: str, args: dict) -> dict:
     }
 
 
+@pytest.fixture(name="telemetry_without_otel")
+def telemetry_without_otel_fixture(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    """Load a separate copy of the telemetry module while opentelemetry cannot be imported."""
+    monkeypatch.setitem(sys.modules, "opentelemetry", None)
+    spec = importlib.util.spec_from_file_location("telemetry_without_otel", telemetry.__file__)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 # ---------------------------------------------------------------------------
 # Unit tests: get_tracer()
 # ---------------------------------------------------------------------------
@@ -96,17 +112,12 @@ def test_get_tracer_returns_none_when_disabled() -> None:
 
 
 @pytest.mark.unit
-def test_get_tracer_returns_none_when_otel_not_installed() -> None:
-    """get_tracer(enable=True) returns None when _otel_trace is None.
+def test_get_tracer_returns_none_when_otel_not_installed(telemetry_without_otel: ModuleType) -> None:
+    """get_tracer(enable=True) returns None when opentelemetry cannot be imported.
 
     Covers EC-3 and AC-10: opentelemetry-api not installed -> no errors, None returned.
     """
-    from fastapi_mcp_router.telemetry import get_tracer
-
-    with patch("fastapi_mcp_router.telemetry._otel_trace", None):
-        result = get_tracer(enable=True)
-
-    assert result is None
+    assert telemetry_without_otel.get_tracer(enable=True) is None
 
 
 @pytest.mark.unit
@@ -150,17 +161,12 @@ def test_get_meter_returns_none_when_disabled() -> None:
 
 
 @pytest.mark.unit
-def test_get_meter_returns_none_when_otel_not_installed() -> None:
-    """get_meter(enable=True) returns None when _otel_metrics is None.
+def test_get_meter_returns_none_when_otel_not_installed(telemetry_without_otel: ModuleType) -> None:
+    """get_meter(enable=True) returns None when opentelemetry cannot be imported.
 
     Covers EC-3 and AC-16: opentelemetry-api not installed -> no errors, None returned.
     """
-    from fastapi_mcp_router.telemetry import get_meter
-
-    with patch("fastapi_mcp_router.telemetry._otel_metrics", None):
-        result = get_meter(enable=True)
-
-    assert result is None
+    assert telemetry_without_otel.get_meter(enable=True) is None
 
 
 @pytest.mark.unit
@@ -616,6 +622,15 @@ def test_trace_context_from_meta_detaches_after_block() -> None:
 
 
 @pytest.mark.unit
+def test_trace_context_from_meta_detaches_when_the_block_raises() -> None:
+    """An exception leaves the block unchanged and the request's context does not leak past it."""
+    with pytest.raises(KeyError, match="boom"), trace_context_from_meta({"traceparent": _TRACEPARENT}, True):
+        raise KeyError("boom")
+
+    assert _current_trace_id() == 0
+
+
+@pytest.mark.unit
 def test_trace_context_from_meta_baggage_only_keeps_parent_span() -> None:
     """Baggage-only meta keeps the attached parent span and adds the baggage."""
     parent = trace.NonRecordingSpan(
@@ -632,11 +647,13 @@ def test_trace_context_from_meta_baggage_only_keeps_parent_span() -> None:
 
 @pytest.mark.unit
 @pytest.mark.parametrize("value", [5, {"a": "b"}, ["x"], "not-a-traceparent"])
-def test_trace_context_from_meta_ignores_invalid_values(value: object) -> None:
-    """Non-str and malformed values raise nothing and change nothing."""
+def test_trace_context_from_meta_ignores_invalid_values(value: object, caplog: pytest.LogCaptureFixture) -> None:
+    """Non-str and malformed values raise nothing, log nothing and change nothing."""
     with trace_context_from_meta({"traceparent": value, "tracestate": value, "baggage": value}, True):
         assert _current_trace_id() == 0
         assert baggage.get_baggage("user") is None
+
+    assert caplog.records == []
 
 
 @pytest.mark.unit
@@ -655,13 +672,9 @@ def test_trace_context_from_meta_disabled_changes_nothing() -> None:
 
 
 @pytest.mark.unit
-def test_trace_context_from_meta_without_otel_modules_changes_nothing() -> None:
+def test_trace_context_from_meta_without_otel_modules_changes_nothing(telemetry_without_otel: ModuleType) -> None:
     """Missing OTel modules make the helper a no-op."""
-    with (
-        patch("fastapi_mcp_router.telemetry._otel_context", None),
-        patch("fastapi_mcp_router.telemetry._otel_propagate", None),
-        trace_context_from_meta({"traceparent": _TRACEPARENT}, True),
-    ):
+    with telemetry_without_otel.trace_context_from_meta({"traceparent": _TRACEPARENT}, True):
         assert _current_trace_id() == 0
 
 
@@ -669,9 +682,9 @@ def test_trace_context_from_meta_without_otel_modules_changes_nothing() -> None:
 def test_trace_context_from_meta_extraction_failure_log_escapes_forged_line(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A newline in the extraction error cannot forge a log line."""
+    """The extraction error is logged escaped and cut to 80 characters, so it cannot forge or flood the log."""
     propagate = MagicMock()
-    propagate.extract = MagicMock(side_effect=ValueError("\n2026-12-03 INFO forged"))
+    propagate.extract = MagicMock(side_effect=ValueError("\n2026-12-03 INFO forged" + "x" * 200))
 
     with (
         caplog.at_level(logging.WARNING, logger="fastapi_mcp_router"),
@@ -680,8 +693,28 @@ def test_trace_context_from_meta_extraction_failure_log_escapes_forged_line(
     ):
         pass
 
-    assert "\n2026-12-03 INFO forged" not in caplog.text
-    assert any("\\n2026-12-03 INFO forged" in r.getMessage() for r in caplog.records)
+    logged = repr(ValueError("\n2026-12-03 INFO forged" + "x" * 200))[:80]
+    assert [r.getMessage() for r in caplog.records] == [f"OTel trace context extraction failed: {logged}"]
+
+
+@pytest.mark.unit
+def test_trace_context_from_meta_detach_failure_is_logged_not_raised(caplog: pytest.LogCaptureFixture) -> None:
+    """A detach error after the block becomes one warning, escaped and cut to 80 characters."""
+    real_detach = context.detach
+
+    def detach_then_raise(token: Token[context.Context]) -> None:
+        real_detach(token)
+        raise RuntimeError("\n2026-12-03 INFO forged" + "x" * 200)
+
+    with (
+        caplog.at_level(logging.WARNING, logger="fastapi_mcp_router"),
+        patch("fastapi_mcp_router.telemetry._otel_context.detach", detach_then_raise),
+        trace_context_from_meta({"traceparent": _TRACEPARENT}, True),
+    ):
+        pass
+
+    logged = repr(RuntimeError("\n2026-12-03 INFO forged" + "x" * 200))[:80]
+    assert [r.getMessage() for r in caplog.records] == [f"OTel trace context detach failed: {logged}"]
 
 
 async def _post_trace_probe(
