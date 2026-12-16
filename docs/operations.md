@@ -124,7 +124,7 @@ ACL SETUSER billing-mcp on >change-me ~billing:mcp:* +get +set +expire +pexpire 
 
 ### Retrying clients
 
-`RedisSessionStore` and `RedisTaskStore` raise `ValueError` at construction for a Redis client that retries failed commands. redis-py re-runs a whole `MULTI`/`EXEC` pipeline or `EVAL` script after a lost reply, so a retried command can apply twice or lose its reply. Build the client with `redis.asyncio.Redis.from_url(url)`, or pass `retry=Retry(NoBackoff(), 0)` (from `redis.asyncio.retry` and `redis.backoff`) when you construct it with `Redis(host=...)`. Setting `retry_on_error` or `retry_on_timeout` also counts as retrying. The check reads the client's connection pool, so a client without one, such as `redis.asyncio.cluster.RedisCluster` (which retries by default), is not checked; pass it `retry=Retry(NoBackoff(), 0)` yourself.
+`RedisSessionStore` and `RedisTaskStore` raise `ValueError` at construction for a Redis client that retries failed commands. redis-py re-runs a whole `MULTI`/`EXEC` pipeline or `EVAL` script after a lost reply, so a retried command can apply twice or lose its reply. Build the client with `redis.asyncio.Redis.from_url(url)`, or pass `retry=Retry(NoBackoff(), 0)` (from `redis.asyncio.retry` and `redis.backoff`) when you construct it with `Redis(host=...)`. Without an explicit `retry`, setting `retry_on_error` or `retry_on_timeout` also counts as retrying; an explicit `retry` takes precedence. A `retry` whose count cannot be read is rejected too. The check reads the client's connection pool, so a client without one, such as `redis.asyncio.cluster.RedisCluster` (which retries by default), is not checked; pass it `retry=Retry(NoBackoff(), 0)` yourself.
 
 ## Graceful Shutdown
 

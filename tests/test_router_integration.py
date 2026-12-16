@@ -1934,7 +1934,9 @@ async def test_delete_without_session_mechanism_returns_405_allow_post() -> None
     assert resp.headers["Allow"] == "POST"
 
 
-_DEEP = 10000
+# Past the parser limit on every supported CPython: ~1000 on 3.11, ~10000 on 3.12 and 3.13, ~65000 on 3.14+.
+# The closed forms stay under the default 4 MiB max_body_bytes.
+_DEEP = 1_000_000
 _TOOL_CALL_PREFIX = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"value":'
 
 

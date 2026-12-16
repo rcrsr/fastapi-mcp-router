@@ -26,13 +26,13 @@ def _caller_identity(request: Request, api_key: str | None, bearer_token: str | 
        ``request.state.connection_id`` are set.
     2. ``oauth:{oauth_client_id}``.
     3. ``conn:{connection_id}``.
-    4. ``sha256:`` plus an unsalted SHA-256 digest of the bearer token.
-    5. ``sha256:`` plus an unsalted SHA-256 digest of the API key.
+    4. ``sha256:`` plus an unsalted SHA-256 digest of ``bearer:<token>``.
+    5. ``sha256:`` plus an unsalted SHA-256 digest of ``api_key:<key>``.
 
     Falsy ids such as an empty string count as unset, matching the session
     creators. The OAuth and connection forms carry distinct prefixes, and the
-    two credential digests hash the credential tagged with its kind
-    (``bearer:<token>`` or ``api_key:<key>``), so the forms cannot collide.
+    two credential digests hash the credential tagged with its kind, so the
+    forms cannot collide.
     Call only after ``_check_authentication`` so validators and middleware have
     set state.
 

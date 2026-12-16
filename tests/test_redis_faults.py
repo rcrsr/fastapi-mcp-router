@@ -504,25 +504,62 @@ async def test_faulty_redis_records_non_transactional_pipeline():
 # --- retrying clients ----------------------------------------------------------------------------------------
 
 
-def _retrying_clients() -> list[aioredis.Redis]:
-    return [
-        aioredis.Redis(host="localhost"),
-        aioredis.Redis(host="localhost", retry=Retry(ExponentialBackoff(), 3)),
-        aioredis.Redis(host="localhost", retry=None, retry_on_error=[ConnectionError]),  # ty:ignore[invalid-argument-type]
-        aioredis.Redis(connection_pool=ConnectionPool(host="localhost", retry=Retry(NoBackoff(), -1))),
-    ]
+async def _close_client(client: object) -> None:
+    """Release a real client's pool; ``Redis.aclose`` is missing on redis-py 5.0.0 and ``close`` warns on newer ones."""
+    if isinstance(client, aioredis.Redis) and not isinstance(client, fakeredis.FakeAsyncRedis):
+        await client.connection_pool.disconnect()
+
+
+# redis-py retries by default only on newer releases; skip the default-client case where it does not.
+_DEFAULT_CLIENT_RETRIES = bool(aioredis.Redis(host="localhost").connection_pool.connection_kwargs.get("retry"))
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store_class", [RedisSessionStore, RedisTaskStore])
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(
+            lambda: aioredis.Redis(host="localhost"),
+            marks=pytest.mark.skipif(not _DEFAULT_CLIENT_RETRIES, reason="this redis-py does not retry by default"),
+            id="default-client",
+        ),
+        pytest.param(lambda: aioredis.Redis(host="localhost", retry=Retry(ExponentialBackoff(), 3)), id="retry-3"),
+        pytest.param(
+            lambda: aioredis.Redis(host="localhost", retry=None, retry_on_error=[ConnectionError]),  # ty:ignore[invalid-argument-type]
+            id="retry-on-error",
+        ),
+        pytest.param(
+            lambda: aioredis.Redis(connection_pool=ConnectionPool(host="localhost", retry=Retry(NoBackoff(), -1))),
+            id="retry-forever",
+        ),
+    ],
+)
+async def test_construct_redis_store_rejects_retrying_client(
+    store_class: type[RedisSessionStore | RedisTaskStore], make: Callable[[], aioredis.Redis]
+):
+    client = make()
+
+    try:
+        with pytest.raises(ValueError, match="retries failed commands"):
+            store_class(redis_client=client)
+    finally:
+        await _close_client(client)
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("store_class", [RedisSessionStore, RedisTaskStore])
-@pytest.mark.parametrize("index", range(4))
-def test_construct_redis_store_rejects_retrying_client(
-    store_class: type[RedisSessionStore | RedisTaskStore], index: int
+@pytest.mark.parametrize(
+    "retry", [object(), SimpleNamespace(get_retries=lambda: "3")], ids=["no-count", "non-int-count"]
+)
+def test_construct_redis_store_rejects_retry_with_undeterminable_count(
+    store_class: type[RedisSessionStore | RedisTaskStore], retry: object
 ):
-    client = _retrying_clients()[index]
+    client = SimpleNamespace(connection_pool=SimpleNamespace(connection_kwargs={"retry": retry}))
 
-    with pytest.raises(ValueError, match="retries failed commands"):
-        store_class(redis_client=client)
+    with pytest.raises(ValueError, match="cannot determine retry count"):
+        store_class(redis_client=client)  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]
 
 
 class _NoPool:
@@ -549,10 +586,10 @@ async def test_construct_redis_store_accepts_client_without_retries(
 ):
     client = make()
 
-    store_class(redis_client=client)  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]
-
-    if isinstance(client, aioredis.Redis) and not isinstance(client, fakeredis.FakeAsyncRedis):
-        await client.aclose()
+    try:
+        store_class(redis_client=client)  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]
+    finally:
+        await _close_client(client)
 
 
 class CuttingProxy:
@@ -634,7 +671,7 @@ async def proxied_client_fixture(cutting_proxy: CuttingProxy) -> AsyncGenerator[
     try:
         yield client
     finally:
-        await client.aclose()
+        await _close_client(client)
 
 
 @pytest.mark.integration
@@ -686,11 +723,10 @@ async def test_task_start_with_lost_create_reply_cancels_orphan(
     runner = asyncio.ensure_future(run())
     cutting_proxy.arm(b"EVAL")
 
-    with pytest.raises(Exception) as raised:
+    with pytest.raises(redis.exceptions.ConnectionError):
         await supervisor.start("alice", runner)
 
     assert cutting_proxy.cuts == 1
-    assert type(raised.value).__name__ != "TaskExistsError"
     left = await store.get(str(UUID(int=7)))
     assert left is not None
     assert left.status == "cancelled"

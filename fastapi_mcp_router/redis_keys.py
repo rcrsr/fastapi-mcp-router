@@ -127,7 +127,8 @@ def _reject_retrying_client(class_name: str, redis_client: object) -> None:
     otherwise none. Clients without an inspectable connection pool (test doubles, cluster clients) are skipped.
 
     Raises:
-        ValueError: If the client's connection pool retries failed commands, including retry forever.
+        ValueError: If the client's connection pool retries failed commands, including retry forever, or
+            sets a ``retry`` whose count is not an int and so cannot be checked.
     """
     pool = getattr(redis_client, "connection_pool", None)
     kwargs = getattr(pool, "connection_kwargs", None)
@@ -138,7 +139,10 @@ def _reject_retrying_client(class_name: str, redis_client: object) -> None:
         get_retries = getattr(retry, "get_retries", None)
         count = get_retries() if callable(get_retries) else getattr(retry, "_retries", None)
         if not isinstance(count, int):
-            return
+            raise ValueError(
+                f"{class_name}.redis_client has a retry policy but cannot determine retry count; "
+                "build the client with redis.asyncio.Redis.from_url(url) or retry=Retry(NoBackoff(), 0)."
+            )
     elif kwargs.get("retry_on_error") or kwargs.get("retry_on_timeout"):
         count = 1
     else:
