@@ -12,6 +12,7 @@ import logging
 import time
 from collections.abc import AsyncGenerator, Callable, MutableMapping
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -1424,22 +1425,31 @@ def test_feed_full_of_terminal_updates_drops_a_new_non_terminal_one(
     assert "running-task" not in caplog.text
 
 
+class _NaNErrorTaskStore(InMemoryTaskStore):
+    """Returns failed records whose error JSON cannot carry, as a faulty custom store could."""
+
+    async def update(self, record: TaskRecord) -> TaskRecord | None:
+        if record.status == "failed":
+            record = replace(record, error={"code": -32602, "message": "bad", "data": {"x": float("nan")}})
+        return await super().update(record)
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_task_status_that_is_not_strict_json_is_skipped_and_the_stream_continues(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A NaN in one task's error data loses that notification only, not the stream or other tasks."""
+    """A stored status JSON cannot carry loses that notification only, not the stream or other tasks."""
     gates = {"a": asyncio.Event()}
-    mcp, app, _ = _build(tasks=True, gates=gates)
+    mcp, app, _ = _build(tasks=True, gates=gates, task_store=_NaNErrorTaskStore())
     fail = asyncio.Event()
 
     @mcp.tool(task_support="optional")
     async def broken(ctx: ToolContext) -> str:
-        """Become a task, then fail with data JSON cannot carry."""
+        """Become a task, then fail."""
         await ctx.start_task()
         await fail.wait()
-        raise MCPError(code=-32602, message="bad", data={"x": float("nan")})
+        raise MCPError(code=-32602, message="bad")
 
     async with asgi_client(app, headers=AUTH) as client:
         broken_id = await _create_task(client, "broken")

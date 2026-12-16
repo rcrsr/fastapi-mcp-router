@@ -502,13 +502,22 @@ class _TasksRuntime(_RuntimeBase):
 
         Args:
             task_run: Escalation state of the task; its task_id is set.
-            exc: What the handler raised; an MCPError is reported as is, anything else as an internal error.
+            exc: What the handler raised; an MCPError is reported as is, without any data that is
+                not strict JSON, and anything else as an internal error.
         """
         error: dict[str, object]
         if isinstance(exc, MCPError):
             error = {"code": exc.code, "message": exc.message}
             if exc.data is not None:
-                error["data"] = exc.data
+                # Data the store or the response cannot encode would hide the failure from the client.
+                try:
+                    json.dumps(exc.data, allow_nan=False, ensure_ascii=False).encode()
+                except Exception as e:
+                    logger.error(
+                        "Task %s MCPError data dropped: %s", log_tag(cast(str, task_run.task_id)), type(e).__name__
+                    )
+                else:
+                    error["data"] = exc.data
         else:
             logger.error(
                 "Task %s handler failed: %s",

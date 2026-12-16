@@ -957,6 +957,37 @@ async def test_protocol_and_registry_wrapped_errors_after_escalation_fail_the_ta
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "data",
+    [{"x": float("nan")}, {"x": object()}, {"x": "\ud800"}],
+    ids=["nan", "object", "lone-surrogate"],
+)
+async def test_mcp_error_data_the_wire_cannot_carry_is_dropped_and_the_task_still_fails(
+    per_router_store: Callable[[], Any], data: dict[str, object], caplog: pytest.LogCaptureFixture
+):
+    gate = asyncio.Event()
+    gate.set()
+    outcome = MCPError(code=-32602, message="bad", data=data)
+    router = _escalating_router(gate, outcome, tasks=TaskConfig(store=per_router_store()))
+    async with asgi_client(mount_mcp(router)) as client:
+        task_id = (await _call(client, "work")).json()["result"]["taskId"]
+        for _ in range(50):
+            response = await _rpc(client, "tasks/get", {"taskId": task_id}, name=task_id)
+            if response.json().get("result", {}).get("status") != "working":
+                break
+            await asyncio.sleep(0.01)
+
+    body = response.json()
+    assert "error" not in body
+    assert body["result"]["status"] == "failed"
+    assert body["result"]["error"] == {"code": -32602, "message": "bad"}
+    dropped = [r.getMessage() for r in caplog.records if "MCPError data dropped" in r.getMessage()]
+    assert len(dropped) == 1
+    assert task_id not in dropped[0]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_unexpected_exception_after_escalation_is_logged_and_fails_with_internal_error(monkeypatch, caplog):
     gate = asyncio.Event()
     gate.set()
