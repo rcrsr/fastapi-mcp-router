@@ -457,7 +457,7 @@ class _MethodsRuntime(_TasksRuntime):
         """
         trace_ctx_cm = trace_context_from_meta(
             params.get("_meta") if params else None,
-            self.telemetry.enabled and self.telemetry.extract_trace_context,
+            self.telemetry.extract_trace_context,
             self.telemetry.extract_baggage,
         )
         trace_ctx_cm.__enter__()
@@ -810,8 +810,7 @@ class _MethodsRuntime(_TasksRuntime):
         if call.params and "arguments" in call.params and not isinstance(call.params["arguments"], dict):
             raise MCPError(code=INVALID_PARAMS, message="Invalid params: arguments must be an object")
         prompt_name = call.params.get("name", "") if call.params else ""
-        prompt_arguments = call.params.get("arguments", {}) if call.params else {}
-        prompt_args = dict(prompt_arguments) if isinstance(prompt_arguments, dict) else {}
+        prompt_args = dict(call.params.get("arguments", {})) if call.params else {}
         if call.protocol_version in _STATELESS_PROTOCOL_VERSIONS:
 
             async def _get_prompt(context: ToolContext, _progress: object | None) -> dict[str, object]:

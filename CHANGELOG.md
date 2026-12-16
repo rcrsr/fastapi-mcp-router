@@ -83,6 +83,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`tools/call` sends `ToolError.details`:** A `ToolError` with `details` now yields an `isError` result with a second text block holding the JSON of `details`, after the message block. Before, `details` was dropped. Details that cannot be converted to JSON, hold NaN or infinity, or exceed 64 KiB of JSON are dropped with one ERROR log. ([#135](https://github.com/rcrsr/fastapi-mcp-router/pull/135))
 - **BREAKING: Private error code constants are removed:** `_HEADER_MISMATCH`, `_MISSING_REQUIRED_CLIENT_CAPABILITY`, and `_UNSUPPORTED_PROTOCOL_VERSION` no longer exist in `fastapi_mcp_router.exceptions`. Migration: import `HEADER_MISMATCH`, `MISSING_REQUIRED_CLIENT_CAPABILITY`, and `UNSUPPORTED_PROTOCOL_VERSION` from `fastapi_mcp_router`. No shim. ([#135](https://github.com/rcrsr/fastapi-mcp-router/pull/135))
 - **BREAKING: `"params": null` is rejected on legacy paths:** A request whose `params` is `null` (or any non-object) now gets `-32602` "Invalid params: params must be an object"; before, `null` was read as `{}`. Migration: omit `params` when there are none. No shim. ([#135](https://github.com/rcrsr/fastapi-mcp-router/pull/135))
+- **Development tooling:** Internal cleanups with no change to runtime behavior. ([#144](https://github.com/rcrsr/fastapi-mcp-router/pull/144))
 
 ### Fixed
 
