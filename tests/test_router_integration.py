@@ -6,7 +6,7 @@ header validation, and JSON-RPC error handling.
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, MutableMapping
 from datetime import UTC, datetime
 from typing import cast
 from unittest.mock import AsyncMock, patch
@@ -1775,9 +1775,15 @@ _SESSION_INIT_BODY = {
 }
 
 
-def _build_session_not_found_app(mode: str, deleter: AsyncMock | None = None) -> FastAPI:
+def _build_session_not_found_app(
+    mode: str,
+    deleter: AsyncMock | None = None,
+    *,
+    sessions: dict[str, MCPSessionData] | None = None,
+) -> FastAPI:
     """Build an app with store or callback sessions whose callers tok-a and tok-b own distinct client ids."""
-    sessions: dict[str, MCPSessionData] = {}
+    if sessions is None:
+        sessions = {}
 
     async def getter(session_id: str) -> MCPSessionData | None:
         """Look up a session."""
@@ -1926,3 +1932,340 @@ async def test_delete_without_session_mechanism_returns_405_allow_post() -> None
 
     assert resp.status_code == 405
     assert resp.headers["Allow"] == "POST"
+
+
+# Past the parser limit on every supported CPython: ~1000 on 3.11, ~10000 on 3.12 and 3.13, ~65000 on 3.14+.
+# The closed forms stay under the default 4 MiB max_body_bytes.
+_DEEP = 1_000_000
+_TOOL_CALL_PREFIX = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"value":'
+
+
+def _nested_array_call(depth: int) -> bytes:
+    return _TOOL_CALL_PREFIX + b"[" * depth + b"]" * depth + b"}}}"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("body", "protocol_version"),
+    [
+        (b"[" * _DEEP, "2025-06-18"),
+        (b"[" * _DEEP + b"]" * _DEEP, "2025-06-18"),
+        (_nested_array_call(_DEEP), "2025-06-18"),
+        (_nested_array_call(_DEEP), "2026-07-28"),
+    ],
+    ids=["unclosed", "closed", "nested-params", "nested-params-stateless"],
+)
+def test_deeply_nested_body_returns_parse_error_with_warning(
+    client: TestClient, caplog: pytest.LogCaptureFixture, body: bytes, protocol_version: str
+):
+    """A body nested too deep for the JSON parser is a -32700 parse error with one traceback-free WARNING."""
+    with caplog.at_level("DEBUG"):
+        response = client.post(
+            "/mcp",
+            content=body,
+            headers={
+                "MCP-Protocol-Version": protocol_version,
+                "X-API-Key": "dev",
+                "Content-Type": "application/json",
+            },
+        )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["error"]["code"] == -32700
+    assert data["id"] is None
+    assert data["error"]["message"] == "Parse error: JSON nesting too deep"
+    assert [r for r in caplog.records if r.levelno >= 40] == []
+    warnings = [r for r in caplog.records if r.levelname == "WARNING" and r.module == "runtime_post"]
+    assert len(warnings) == 1
+    assert warnings[0].exc_info is None
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("depth", [100, 1000, 5000, 10000])
+def test_nested_arguments_never_return_internal_error(mcp: MCPRouter, caplog: pytest.LogCaptureFixture, depth: int):
+    """Nested object arguments never produce -32603 or an ERROR record, whether parsed or rejected."""
+
+    @mcp.tool()
+    async def ignore(message: str = "") -> str:
+        """Ignore the nested object argument."""
+        return "ok"
+
+    app = FastAPI()
+    app.include_router(mcp, prefix="/mcp")
+    body = (
+        b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ignore","arguments":'
+        + b'{"a":' * depth
+        + b"1"
+        + b"}" * depth
+        + b"}}}"
+    )
+
+    with caplog.at_level("DEBUG"):
+        response = TestClient(app).post(
+            "/mcp",
+            content=body,
+            headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "dev", "Content-Type": "application/json"},
+        )
+
+    assert response.json().get("error", {}).get("code") != -32603
+    assert [r for r in caplog.records if r.levelno >= 40] == []
+
+
+def _nested_object(depth: int) -> bytes:
+    return b'{"a":' * depth + b"0" + b"}" * depth
+
+
+_NESTED_BODIES = {
+    "id": (b'{"jsonrpc":"2.0","id":', b',"method":"tools/list"}'),
+    "jsonrpc": (b'{"id":1,"method":"tools/list","jsonrpc":', b"}"),
+    "reply-id": (b'{"jsonrpc":"2.0","result":{},"id":', b"}"),
+    "tool-name": (b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":', b"}}"),
+    "cursor": (b'{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursor":', b"}}"),
+    "capabilities": (
+        b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18",'
+        b'"clientInfo":{"name":"a","version":"1"},"capabilities":',
+        b"}}",
+    ),
+}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("depth", [501, 50_000])
+@pytest.mark.parametrize("field", list(_NESTED_BODIES))
+def test_body_nested_past_limit_returns_parse_error_for_any_field(
+    caplog: pytest.LogCaptureFixture, field: str, depth: int
+):
+    """A body past the nesting limit gets -32700 wherever the nesting sits, even when the parser accepts it.
+
+    At 50,000 levels CPython 3.14+ parses the body but cannot encode or repr it again.
+    """
+    app = FastAPI()
+    app.include_router(MCPRouter(sessions=SessionConfig(store=InMemorySessionStore())), prefix="/mcp")
+    prefix, suffix = _NESTED_BODIES[field]
+
+    with caplog.at_level("INFO"):
+        response = TestClient(app, raise_server_exceptions=False).post(
+            "/mcp",
+            content=prefix + _nested_object(depth) + suffix,
+            headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "dev", "Content-Type": "application/json"},
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {"code": -32700, "message": "Parse error: JSON nesting too deep"},
+    }
+    assert [r for r in caplog.records if r.levelno >= 40] == []
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(("depth", "accepted"), [(498, True), (499, False)])
+def test_body_nesting_limit_counts_every_level(client: TestClient, depth: int, accepted: bool):
+    """The body object is level 1 and params level 2, so 498 more levels reach the 500 limit."""
+    body = b'{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"x":' + _nested_object(depth) + b"}}"
+
+    response = client.post(
+        "/mcp",
+        content=body,
+        headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "dev", "Content-Type": "application/json"},
+    )
+
+    assert ("result" in response.json()) is accepted
+    assert (response.json().get("error", {}).get("code") == -32700) is not accepted
+
+
+@pytest.mark.integration
+def test_body_with_many_shallow_containers_is_accepted(client: TestClient):
+    """The limit is on depth, not on how many arrays and objects a body holds."""
+    response = client.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"x": [[{}] for _ in range(2000)]}},
+        headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "dev"},
+    )
+
+    assert "result" in response.json()
+
+
+_ALL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"]
+
+
+def _unsupported_version_body(requested: str) -> dict[str, object]:
+    """Build the JSON-RPC body a legacy request with an unsupported MCP-Protocol-Version header gets."""
+    return {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {
+            "code": -32602,
+            "message": f"Unsupported protocol version: {requested}",
+            "data": {"supported": _ALL_VERSIONS, "requested": requested},
+        },
+    }
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["2024-11-05", "1.0.0", "2025-08-01"])
+@pytest.mark.parametrize("mode", ["store", "callback"])
+async def test_get_with_unsupported_version_header_returns_400(mode: str, version: str) -> None:
+    """A legacy GET with an unsupported MCP-Protocol-Version header gets 400 -32602 and opens no session."""
+    sessions: dict[str, MCPSessionData] = {}
+    app = _build_session_not_found_app(mode, sessions=sessions)
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        headers = {"Authorization": "Bearer tok-a", "MCP-Protocol-Version": version}
+        if mode == "store":
+            init = await client.post("/mcp", json=_SESSION_INIT_BODY, headers={"Authorization": "Bearer tok-a"})
+            headers["Mcp-Session-Id"] = init.headers["Mcp-Session-Id"]
+
+        resp = await asyncio.wait_for(client.get("/mcp", headers=headers), timeout=5.0)
+
+    assert resp.status_code == 400
+    assert resp.json() == _unsupported_version_body(version)
+    assert "Mcp-Session-Id" not in resp.headers
+    if mode == "callback":
+        assert sessions == {}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["store", "callback"])
+async def test_delete_with_unsupported_version_header_returns_400_and_keeps_session(mode: str) -> None:
+    """A legacy DELETE with an unsupported version header gets 400 and leaves the session in place."""
+    deleter = AsyncMock() if mode == "callback" else None
+    app = _build_session_not_found_app(mode, deleter=deleter)
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        init = await client.post("/mcp", json=_SESSION_INIT_BODY, headers={"Authorization": "Bearer tok-a"})
+        headers = {"Authorization": "Bearer tok-a", "Mcp-Session-Id": init.headers["Mcp-Session-Id"]}
+
+        rejected = await client.delete("/mcp", headers={**headers, "MCP-Protocol-Version": "1.0.0"})
+        if deleter is not None:
+            deleter.assert_not_called()
+        deleted = await client.delete("/mcp", headers={**headers, "MCP-Protocol-Version": "2025-06-18"})
+
+    assert rejected.status_code == 400
+    assert rejected.json() == _unsupported_version_body("1.0.0")
+    assert deleted.status_code == 204
+
+
+async def _open_get_headers(app: FastAPI, headers: dict[str, str]) -> tuple[int, dict[str, str]]:
+    """Send one GET over raw ASGI, return the response status and headers once they start, then disconnect."""
+    started: asyncio.Future[tuple[int, dict[str, str]]] = asyncio.get_running_loop().create_future()
+    disconnect = asyncio.Event()
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/mcp",
+        "raw_path": b"/mcp",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
+        "server": ("test", 80),
+        "client": ("127.0.0.1", 1234),
+    }
+    sent = False
+
+    async def receive() -> dict[str, object]:
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: MutableMapping[str, object]) -> None:
+        if message["type"] == "http.response.start" and not started.done():
+            raw = cast(list[tuple[bytes, bytes]], message["headers"])
+            started.set_result((cast(int, message["status"]), {k.decode(): v.decode() for k, v in raw}))
+
+    task = asyncio.ensure_future(app(scope, receive, send))
+    try:
+        return await asyncio.wait_for(started, timeout=5.0)
+    finally:
+        disconnect.set()
+        await asyncio.wait_for(task, timeout=5.0)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["2025-06-18", None])
+async def test_get_with_supported_or_missing_header_opens_stream(version: str | None) -> None:
+    """A store-mode GET with a supported or missing version header still opens the event stream."""
+    app = _build_session_not_found_app("store")
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        init = await client.post("/mcp", json=_SESSION_INIT_BODY, headers={"Authorization": "Bearer tok-a"})
+    headers = {"Authorization": "Bearer tok-a", "Mcp-Session-Id": init.headers["Mcp-Session-Id"]}
+    if version is not None:
+        headers["MCP-Protocol-Version"] = version
+
+    status, response_headers = await _open_get_headers(app, headers)
+
+    assert status == 200
+    assert response_headers["content-type"].startswith("text/event-stream")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verb", ["GET", "DELETE"])
+async def test_unsupported_version_header_without_credentials_returns_401(verb: str) -> None:
+    """Authentication runs before the version check, so a bad header without credentials gets 401."""
+    app = _build_session_not_found_app("store")
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.request(verb, "/mcp", headers={"MCP-Protocol-Version": "1.0.0"})
+
+    assert resp.status_code == 401
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verb", ["GET", "DELETE"])
+async def test_unsupported_version_header_with_disallowed_origin_returns_403(verb: str) -> None:
+    """Origin validation runs before the version check, so a bad header with a disallowed Origin gets 403."""
+    app = FastAPI()
+    router = MCPRouter(
+        auth=AuthConfig(validator=accept_test_key),
+        sessions=SessionConfig(store=InMemorySessionStore(), legacy_sse=True),
+        allowed_origins=["https://ok.example"],
+    )
+    app.include_router(router, prefix="/mcp")
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.request(
+            verb,
+            "/mcp",
+            headers={"X-API-Key": "test-key", "MCP-Protocol-Version": "1.0.0", "Origin": "https://evil.example"},
+        )
+
+    assert resp.status_code == 403
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_get_api_key_callback_with_unsupported_version_header_returns_400_not_405() -> None:
+    """The version check precedes the callback API-key GET 405."""
+    app = FastAPI()
+    callbacks = SessionCallbacks(AsyncMock(return_value=None), AsyncMock(return_value="s-0"))
+    router = MCPRouter(
+        auth=AuthConfig(validator=accept_test_key), sessions=SessionConfig(callbacks=callbacks, legacy_sse=True)
+    )
+    app.include_router(router, prefix="/mcp")
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.get("/mcp", headers={"X-API-Key": "test-key", "MCP-Protocol-Version": "1.0.0"})
+
+    assert resp.status_code == 400
+    assert resp.json() == _unsupported_version_body("1.0.0")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_delete_without_sessions_and_unsupported_version_header_returns_400_not_405() -> None:
+    """The version check precedes the 405 for a router with no session store or callbacks."""
+    app = FastAPI()
+    app.include_router(api_key_router(), prefix="/mcp")
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.delete("/mcp", headers={"X-API-Key": "test-key", "MCP-Protocol-Version": "1.0.0"})
+
+    assert resp.status_code == 400
+    assert resp.json() == _unsupported_version_body("1.0.0")

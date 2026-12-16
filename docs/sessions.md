@@ -30,8 +30,8 @@ Stateful mode adds HTTP endpoints at the mounted prefix:
 | Method | Path | Purpose |
 |--------|------|---------|
 | POST | `/mcp` | Streamable HTTP: JSON or SSE response based on `Accept` header |
-| DELETE | `/mcp` | Session termination (204 on success; requires authentication; 400 without the `Mcp-Session-Id` header; 404 for an unknown, expired, or other-caller session; 405 with callback sessions that have no `deleter` or on a router with no session store or callbacks) |
-| GET | `/mcp` | Legacy SSE stream (only when `SessionConfig.legacy_sse=True`; `SessionConfig` itself requires `store` or `callbacks`); counts toward `SessionConfig.max_listen_streams_per_caller` (HTTP 429 `too_many_streams` over the limit) |
+| DELETE | `/mcp` | Session termination (204 on success; requires authentication; 400 without the `Mcp-Session-Id` header; 404 for an unknown, expired, or other-caller session; 405 with callback sessions that have no `deleter` or on a router with no session store or callbacks; 405 with `Allow: POST` before authentication for a `2026-07-28` header; 400 `-32602` after authentication for an `MCP-Protocol-Version` header naming no supported legacy version, before the checks that follow) |
+| GET | `/mcp` | Legacy SSE stream (only when `SessionConfig.legacy_sse=True`, without it every GET gets Starlette's 405; `SessionConfig` itself requires `store` or `callbacks`); counts toward `SessionConfig.max_listen_streams_per_caller` (HTTP 429 `too_many_streams` over the limit; 405 with `Allow: POST` before authentication for a `2026-07-28` header; 400 `-32602` after authentication for an unsupported legacy `MCP-Protocol-Version` header) |
 
 The `Mcp-Session-Id` header tracks sessions across requests. Clients requesting `Accept: text/event-stream` on POST receive a `StreamingResponse` with the JSON-RPC result as an SSE data event. Without that header (or with `Accept: application/json`), POST returns a standard `JSONResponse`.
 
@@ -69,12 +69,15 @@ Both built-in stores share the same expiry and limits. The defaults suit most se
 
 `max_sessions_per_caller` is a fairness control, not an abuse boundary. Without an `AuthConfig`, any non-empty `X-API-Key` or Bearer value is a new caller identity.
 
+**Binding rules.** A session counts toward `max_sessions_per_caller` only once a store call binds it to its owner; a session that is created but not yet bound does not count. Later `update()` calls on an already-bound session never check the limit and never remove the session. Deleting or expiring a session unbinds it, so an `update()` that stores it again is a new binding, checked like a first `update()`.
+
 **Subscribe races.** A `resources/subscribe` or `resources/unsubscribe` racing a `DELETE` or expiry returns `-32602` "Session not found" and never re-binds the session. Only a custom store whose `add_subscription()` or `remove_subscription()` call `update()` re-binds it, and at the limit that request gets `-32000`.
 
 ### InMemorySessionStore
 
 Stores sessions in a dict guarded by an `asyncio.Lock`. State is not shared between workers and is lost on restart, so use `RedisSessionStore` in production.
 
+- `get()` removes an expired session when it is read; the `create()` sweep keeps sessions that are never read again from accumulating.
 - `create()` sweeps expired sessions at most once per `ttl_seconds`.
 - A full store sweeps expired sessions at most once per `min(1 s, ttl_seconds)`, then rejects if it is still full.
 
@@ -86,12 +89,12 @@ Shares sessions across workers and containers. Requires the `redis` package. It 
 import redis.asyncio as redis
 from fastapi_mcp_router import RedisSessionStore
 
-client = redis.Redis(host="localhost")
+client = redis.Redis.from_url("redis://localhost")
 store = RedisSessionStore(redis_client=client)
 ```
 
 - **Keys:** `{prefix}session:{id}` (JSON) and `{prefix}queue:{id}` (list), plus the index sets described below. Every key starts with `key_prefix` (default `mcp:`); give each app or environment that shares a Redis database its own prefix, and no prefix may be a prefix of another.
-- **Failed dequeue can lose messages:** If the connection drops after Redis applied the dequeue pipeline, `dequeue_messages` raises an `MCPError` although the batch it removed is already gone. The error does not mean the queue is intact. The router does not retry the dequeue; its streams retry on the next tick.
+- **Failed dequeue can lose messages:** If the connection drops after Redis applied the dequeue pipeline, `dequeue_messages` raises an `MCPError` although the batch it removed is already gone. The error does not mean the queue is intact. The store rejects a retrying standalone Redis client at construction, so the dequeue is never re-sent; it cannot check a cluster client, which retries by default. The router's streams retry on the next tick. See [Retrying clients](operations.md#retrying-clients).
 - **`max_sessions` is soft:** The count and the insert are not atomic, so concurrent creates on several workers can overshoot slightly.
 - **`max_sessions_per_caller` is strict on standalone Redis:** A binding never succeeds past the limit, though a concurrent binding can be refused even when it would have fit.
 - **ACL:** A command the Redis ACL denies fails with `-32603`. The store always sends `ZADD`, `ZRANGEBYSCORE`, `ZREM`, and `ZREMRANGEBYSCORE`, plus `ZCOUNT` only with `max_sessions` set and `ZCARD` only with a per-caller limit; allow all six whatever the limits. Keys and commands are listed in [Redis ACL](operations.md#redis-acl).
@@ -104,13 +107,14 @@ You need this section only to operate or debug the Redis data.
 - **Reads:** `get()` sends no `SET`. One pipeline refreshes the session TTL and the queue TTL with `EXPIRE`, which does not create a missing key (so a session with no queue gets none), so it does not overwrite a concurrent `update()` or recreate a deleted session. When `EXPIRE` finds the key gone, it removes the index and owner entries it just added and returns `None`.
 - **`last_activity`:** The stored value is the time of the last `create()` or `update()`. `get()` returns a `Session` whose `last_activity` is the current time.
 - **Session index:** The store always keeps a sorted set at `{prefix}session-index`, scored by each key's expiry time, and `get()`, `update()`, and `add_subscription()` refresh the score. `list_sessions()` reads it, so it never scans the keyspace. `create()` prunes entries past a 60 second grace window and, with `max_sessions` set, counts the unexpired entries and rejects a new session at the cap.
-- **Subscriber index:** One sorted set per subscribed URI at `{prefix}session-subscribers:{sha256(uri)}`, scored the same way, backs `find_subscribers()`.
+- **Subscriber index:** One sorted set per subscribed URI at `{prefix}session-subscribers:{sha256(uri)}`, scored the same way, backs `find_subscribers()`. It is written whether or not `max_sessions` is set.
 - **Supersets:** The index sets are checked against the session records. `list_sessions()` and `find_subscribers()` return only sessions whose key still exists (and, for `find_subscribers()`, whose record lists the URI), so a stale entry is never returned.
 - **Owner index:** `max_sessions_per_caller` keeps one sorted set per owner at `{prefix}session-owner:{sha256(owner)}` (`{prefix}session-owner:anonymous` for an anonymous caller), scored by key expiry. The first `update()` of a session binds it, and a new binding past the limit removes the session and fails with `-32000`.
 - **Atomic binding:** On standalone Redis the prune, `ZADD`, and `ZCARD` run in one `MULTI`/`EXEC` transaction. A binding that takes the owner past the limit is removed and refused. The refused entry counts until it is removed.
 - **Older sessions:** `get()` adds a session to its owner set, so sessions created before the limit existed are counted on first read. A `get()` before a session's first `update()` therefore binds it without the limit check, and that `update()` is not refused. The router always calls `update()` right after `create()`, so its own flows are not affected.
-- **Rolling upgrades:** While old and new workers share one Redis, workers on 0.5.0 and earlier write no owner sets, so new workers can over-count or under-count a caller for up to one TTL. Workers on 0.9.0 and earlier never write the subscriber sets, and write the session index only when `max_sessions` is set (the default; 0.5.0 and earlier never). During a rolling upgrade, `find_subscribers()` can omit a session whose subscriptions only old workers changed, and `list_sessions()` can omit a session that only old workers running with `max_sessions=None` created or refreshed. Both last until an upgraded worker's `get()` or `update()` of that session, at most one session TTL after the last old worker stops. A `notify_*` call can miss that session during the window. Downgrading to 0.9.0 orphans only the subscriber sets, which expire within one TTL plus 60 s.
+- **Rolling upgrades:** While old and new workers share one Redis, workers on 0.5.0 and earlier write no owner sets, so new workers can over-count or under-count a caller for up to one TTL. Workers on 0.9.0 and earlier never write the subscriber sets, and write the session index only when `max_sessions` is set (the default; 0.5.0 and earlier never). During a rolling upgrade, `find_subscribers()` can omit a session whose subscriptions only old workers changed, and `list_sessions()` can omit a session that only old workers running with `max_sessions=None` created or refreshed. Both last until an upgraded worker's `get()` or `update()` of that session, at most one session TTL after the last old worker stops. A `notify_*` call can miss that session during the window. This window is a temporary exception to the store contract checks `check_list_sessions_has_live_sessions` and `check_find_subscribers_matches_exact_uri`. Downgrading to 0.9.0 orphans only the subscriber sets, which expire within one TTL plus 60 s.
 - **Deletes:** `delete()` always reads the session first to find its subscribed URIs and, with a per-caller limit, its owner; then deletes the session and queue keys and removes the owner, URI-set and session-index entries in one pipeline (one `MULTI`/`EXEC` transaction on standalone Redis), so a failure leaves the session and its entries together. A record whose owner cannot be read is still deleted.
+- **Queue cleanup:** `dequeue_messages()` returns `[]` and deletes the queue once the session key is gone.
 
 ### Custom SessionStore
 
@@ -120,7 +124,7 @@ Implement the `SessionStore` ABC with its 11 abstract async methods: `create`, `
 - **`peek()`:** Must return the session like `get()` (`None` when absent or expired) without refreshing its activity or extending its lifetime. The router uses it before the owner check, so a non-owner cannot keep another caller's session alive.
 - **`update()`:** Must persist `Session.owner`. A store that drops it fails `initialize` with `-32603`.
 - **Size check:** `initialize` rejects `clientInfo` plus `capabilities` over 16,384 bytes of compact JSON with `-32602` before the store is called.
-- **`wait_for_messages()`:** Optional. The router calls it to wait for the next queued message on a stream. The default returns queued messages at once, then polls `dequeue_messages()` once a second until `timeout_seconds` elapses. Override it only if the backend can wake a waiter sooner. It must not return an empty list before `timeout_seconds` elapses, and a message enqueued during the wait must not be lost unless the call is cancelled, or raises, after it has taken messages off the queue. The router cancels a pending wait only when the stream ends. If the store raises, both stream kinds log the error and retry on the next tick, and five consecutive failures end the stream: a legacy SSE stream ends with an `event: error` frame; a `subscriptions/listen` stream ends with a JSON-RPC error frame carrying an `MCPError`'s code and message, or `-32603` "Internal error" for any other exception.
+- **`wait_for_messages()`:** Optional. The router calls it on every stream tick to wait for the next queued message, in place of `dequeue_messages()`. The default returns queued messages at once, then polls `dequeue_messages()` once a second until `timeout_seconds` elapses; a `timeout_seconds` of zero or less checks once without blocking. Override it only if the backend can wake a waiter sooner. It must not return an empty list before `timeout_seconds` elapses, and a message enqueued during the wait must be returned by that call, the next wait, or a `dequeue_messages()` call; it is lost only if the call is cancelled, or raises, after it has taken messages off the queue. The router cancels a pending wait only when the stream ends. If the store raises, both stream kinds log a warning, with the traceback for any exception other than `MCPError`, and retry on the next tick, and five consecutive failures end the stream: a legacy SSE stream ends with an `event: error` frame; a `subscriptions/listen` stream ends with a JSON-RPC error frame carrying an `MCPError`'s code and message, and its data when set, or `-32603` "Internal error" for any other exception.
 - **Subscriptions:** `add_subscription()` and `remove_subscription()` are abstract and must each be one atomic step (a compare-and-set, Lua script, or transaction), or concurrent `resources/subscribe` calls can lose a uri and overshoot the 100-subscription limit. The contract suite checks that concurrent changes are kept.
 
 **Task records** are not session data. The tasks extension keeps them in a separate `TaskStore`; see [Task stores](tasks.md#task-stores).
@@ -134,8 +138,10 @@ The identity is the first available of:
 1. `oauth+conn:{n}:{oauth_client_id}:{connection_id}` when both `request.state.oauth_client_id` and `request.state.connection_id` are set (`n` is the length of `oauth_client_id` in characters, so the pair is unambiguous)
 2. `oauth:{request.state.oauth_client_id}` when only `oauth_client_id` is set
 3. `conn:{request.state.connection_id}` when only `connection_id` is set
-4. `sha256:` plus the SHA-256 digest of the Bearer token
-5. `sha256:` plus the SHA-256 digest of the `X-API-Key` value
+4. `sha256:` plus the SHA-256 digest of `bearer:<token>` for the Bearer token
+5. `sha256:` plus the SHA-256 digest of `api_key:<key>` for the `X-API-Key` value
+
+Bearer and API-key identities both start with `sha256:` and differ by the hashed input, so the same string sent as a Bearer token and as an API key yields different identities.
 
 ### Setting a Stable Per-User Identity
 
@@ -178,8 +184,8 @@ mcp = MCPRouter(
 - **Owner:** `MCPSessionData.owner` is a read-only property derived from `oauth_client_id` and `connection_id` (`oauth+conn:{n}:{oauth_client_id}:{connection_id}` when both are set, else `oauth:{oauth_client_id}`, else `conn:{connection_id}`, else `None`). There is no `owner=` argument. Persist both ids in `creator` and return them from `getter`. GET and POST with a session ID from a different caller then get 404.
 - **No identity:** `creator` is not called when both ids are unset or empty; the request gets 401.
 - **Creation fails closed:** When the session that `getter` returns is not bound to the creating caller, the router logs an error, refuses the session, and the request gets HTTP 500 (`internal_error`, "Failed to create session"). With a `deleter`, the router deletes the refused session (a failing `deleter` is logged) and the client still gets the 500. Without one, the refused session stays in your store, so the creator must bind the ids it receives. A `getter` that returns `None` does not trigger the `deleter`.
-- **GET:** With `legacy_sse=True`, a legacy GET from a caller without a Bearer token, such as an API-key caller, returns 405 with `Allow: POST`.
-- **DELETE:** With a `deleter`, DELETE with a session ID calls it for the owner and returns 204. Without one, DELETE returns 405.
+- **GET:** With `legacy_sse=True`, a legacy GET from a caller without a Bearer token, such as an API-key caller, returns 405 with `Allow: POST`. An unsupported `MCP-Protocol-Version` header gets 400 before this 405 (see [HTTP Status Codes](router.md#http-status-codes)).
+- **DELETE:** With a `deleter`, DELETE with a session ID calls it for the owner and returns 204. Without one, DELETE returns 405. An unsupported `MCP-Protocol-Version` header gets 400 before this 405 (see [HTTP Status Codes](router.md#http-status-codes)).
 
 ## Message Queue
 

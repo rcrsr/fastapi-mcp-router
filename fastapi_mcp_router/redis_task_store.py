@@ -9,7 +9,7 @@ from typing import Final, cast, get_args
 
 from fastapi_mcp_router import tasks as tasks_module
 from fastapi_mcp_router.exceptions import TaskExistsError, TaskLimitError
-from fastapi_mcp_router.redis_keys import RedisClient, _text, _validate_key_prefix
+from fastapi_mcp_router.redis_keys import RedisClient, _reject_retrying_client, _text, _validate_key_prefix
 from fastapi_mcp_router.tasks import TaskRecord, TaskStatus, TaskStore, _format_timestamp, _parse_timestamp
 
 try:
@@ -243,12 +243,14 @@ class RedisTaskStore(TaskStore):
 
         Raises:
             RuntimeError: If redis.asyncio is not installed.
-            ValueError: If key_prefix is not a valid prefix.
+            ValueError: If key_prefix is not a valid prefix, or if redis_client retries
+                failed commands.
         """
         if _aioredis_runtime is None:
             raise RuntimeError(
                 "redis-py is required for RedisTaskStore. Install it with: pip install 'fastapi-mcp-router[redis]'"
             )
+        _reject_retrying_client("RedisTaskStore", redis_client)
         validated = _validate_key_prefix("RedisTaskStore", key_prefix)
         self._redis = redis_client
         self._task_prefix = f"{validated}task:"

@@ -84,6 +84,44 @@ _BASE64_HEADER_PREFIX = "=?base64?"
 _BASE64_HEADER_SUFFIX = "?="
 
 
+def _unsupported_version_data(requested: str) -> dict[str, object]:
+    """Build the error data of an unsupported-version rejection.
+
+    Args:
+        requested: The version the client asked for.
+
+    Returns:
+        The `supported` list of every version the server speaks and the `requested` value.
+    """
+    return {"supported": list(_ALL_PROTOCOL_VERSIONS), "requested": requested}
+
+
+class _UnsupportedVersionHeader(MCPError):
+    """A legacy `MCP-Protocol-Version` header names no supported version; the request gets HTTP 400."""
+
+    def __init__(self, requested: str) -> None:
+        super().__init__(
+            code=INVALID_PARAMS,
+            message=f"Unsupported protocol version: {requested}",
+            data=_unsupported_version_data(requested),
+        )
+
+
+def _is_unsupported_legacy_header(header_version: str | None) -> bool:
+    """Decide whether a legacy request's MCP-Protocol-Version header is unsupported.
+
+    A missing or empty header means the lowest legacy version and is supported. Callers check stateless
+    requests first, so a stateless version never reaches this predicate.
+
+    Args:
+        header_version: Raw MCP-Protocol-Version header value, or None.
+
+    Returns:
+        True when the header is present and names no supported legacy version.
+    """
+    return bool(header_version) and header_version not in _SUPPORTED_PROTOCOL_VERSIONS
+
+
 def _is_stateless_request(header_version: str | None, params: object) -> bool:
     """Decide whether a request is served statelessly (2026-07-28 and later).
 
@@ -214,7 +252,7 @@ def _unsupported_version_rejection(header_version: str) -> _Rejection | None:
     return (
         UNSUPPORTED_PROTOCOL_VERSION,
         f"Unsupported protocol version: {header_version}",
-        {"supported": list(_ALL_PROTOCOL_VERSIONS), "requested": header_version},
+        _unsupported_version_data(header_version),
     )
 
 

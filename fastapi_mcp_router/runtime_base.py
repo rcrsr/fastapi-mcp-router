@@ -37,6 +37,8 @@ from fastapi_mcp_router.session import (
 from fastapi_mcp_router.session_store import SessionConfig, SessionStore
 from fastapi_mcp_router.stateless import (
     _TASK_METHODS,
+    _is_unsupported_legacy_header,
+    _UnsupportedVersionHeader,
 )
 from fastapi_mcp_router.streams import _RequestStream
 from fastapi_mcp_router.tasks import (
@@ -528,6 +530,23 @@ class _RuntimeBase:
             f"Request body exceeds the {self._max_body_bytes}-byte limit; raise max_body_bytes to accept larger bodies",
             status_code=413,
         )
+
+    def _unsupported_version_response(self, request: Request) -> JSONResponse | None:
+        """Build the 400 response for a legacy request whose MCP-Protocol-Version header is unsupported.
+
+        Args:
+            request: FastAPI Request object.
+
+        Returns:
+            A 400 JSON-RPC -32602 response with a null id and the supported versions in its data,
+            or None when the header is missing, empty, or names a supported version.
+        """
+        requested = request.headers.get("MCP-Protocol-Version")
+        if requested is None or not _is_unsupported_legacy_header(requested):
+            return None
+        error = _UnsupportedVersionHeader(requested)
+        logger.warning("Rejected request: %.80r (code: %s)", error.message, error.code)
+        return json_rpc_error(None, error.code, error.message, error.data, status_code=400)
 
     def _missing_session_id_response(self, description: str) -> JSONResponse:
         """Build the 400 response for a request without an Mcp-Session-Id header.

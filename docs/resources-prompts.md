@@ -55,9 +55,9 @@ mcp.register_provider(
 `FileResourceProvider` enforces:
 
 - Path traversal protection (rejects `..`)
-- 10 MB file size limit, enforced on the bytes read, so a file that grows after the size check is rejected
+- 10 MiB file size limit, enforced on the bytes read, so a file that grows after the size check is rejected
 - Extension allowlist (default: `.txt`, `.md`, `.json`, `.yaml`), checked on the resolved path
-- Root-relative URIs: listing returns `file:///<path relative to root_path>`, never the absolute root, and lists only files a read accepts (no symlink that leaves the root or points to a disallowed extension); calling the provider directly accepts `file:///a.md`, `file://a.md` and `a.md` alike (over MCP the registered prefix routes the URI), and absolute filesystem paths are not accepted
+- Root-relative URIs: listing returns `file:///<path relative to root_path>`, never the absolute root, and lists only paths a read accepts (no symlink that leaves the root or points to a disallowed extension); a file over 10 MiB is still listed and its read returns `-32602`; calling the provider directly accepts `file:///a.md`, `file://a.md` and `a.md` alike (over MCP the registered prefix routes the URI), and absolute filesystem paths are not accepted
 - One not-found error: a path outside the root (including a symlink escape), a missing file, a directory, or a disallowed extension all return `-32602` `Resource not found: <uri>`
 - Threaded reads: path resolution, the size check, the read, and the decoding or base64 encoding run in one worker thread, off the event loop, and listing walks the tree in a worker thread
 - Trust boundary: the root must not be writable by untrusted parties; a symlink or file swapped in between the checks and the open is followed; a hard link to a file outside the root is not rejected

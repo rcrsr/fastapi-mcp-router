@@ -48,7 +48,7 @@ from fastapi_mcp_router.types import F, Icon, require_icon_models
 
 logger = logging.getLogger(__name__)
 
-_FILE_SIZE_LIMIT = 10 * 1024 * 1024  # 10 MB in bytes
+_FILE_SIZE_LIMIT = 10 * 1024 * 1024  # 10 MiB in bytes
 _MAX_URI_LENGTH = 2048
 
 
@@ -356,7 +356,7 @@ class FileResourceProvider(ResourceProvider):
     """Local filesystem resource provider with sandboxed access.
 
     Provides read access to files under a root directory. Access is restricted
-    to files with allowed extensions and enforces a 10 MB file size limit. Path
+    to files with allowed extensions and enforces a 10 MiB file size limit. Path
     traversal attempts using ".." segments are rejected. The size limit is
     enforced on the bytes actually read.
 
@@ -432,7 +432,11 @@ class FileResourceProvider(ResourceProvider):
         self._inflight_walks: dict[asyncio.AbstractEventLoop, asyncio.Task[list[Resource]]] = {}
 
     async def list_resources(self) -> list[Resource]:
-        """List every file under root_path that read_resource accepts.
+        """List every file under root_path whose path read_resource accepts.
+
+        The listing filters by path only (suffix, root containment, resolved extension). A file over
+        the 10 MiB read limit is still listed, and reading it returns -32602; the read-time size
+        check is the authority on whether a file is readable.
 
         The whole directory walk runs in one worker thread so it never blocks the event loop.
         With ``list_cache_ttl_seconds`` set, the listing is reused until the TTL expires and concurrent
@@ -517,8 +521,9 @@ class FileResourceProvider(ResourceProvider):
                 continue
             relative = file_path.relative_to(self.root_path)
             uri = f"file:///{relative.as_posix()}"
-            # List only what read_resource accepts: a symlink leaving the root or onto a
-            # disallowed extension would otherwise be listed yet read as not found
+            # List only paths read_resource accepts by path: a symlink leaving the root or onto a
+            # disallowed extension would otherwise be listed yet read as not found. File size is not
+            # checked here; an oversized file is listed and its read returns -32602.
             try:
                 _resolve_file_uri(uri, self.root_path, self.allowed_extensions)
             except (MCPError, OSError):
@@ -550,9 +555,9 @@ class FileResourceProvider(ResourceProvider):
                 is outside root (including a symlink escape), is missing or not a
                 regular file, has an extension not allowed, or cannot be resolved
                 (embedded NUL, over-long name, symlink loop); -32602
-                "File exceeds 10 MB limit (<n> bytes): <uri>" if the file exceeds 10 MB
-                when checked; -32602 "File exceeds 10 MB limit: <uri>" if it grows past
-                10 MB after that check
+                "File exceeds 10 MiB limit (<n> bytes): <uri>" if the file exceeds 10 MiB
+                when checked; -32602 "File exceeds 10 MiB limit: <uri>" if it grows past
+                10 MiB after that check
             OSError: Other filesystem errors (e.g. PermissionError) propagate;
                 ResourceRegistry maps them to -32603 "Resource read failed"
 
@@ -636,34 +641,34 @@ def _resolve_file_uri(uri: str, root_path: Path, allowed_extensions: set[str]) -
 
 
 def _validate_file_size(file_size: int, uri: str) -> None:
-    """Reject a file size above the 10 MB limit.
+    """Reject a file size above the 10 MiB limit.
 
     Args:
         file_size: Size in bytes of the opened file
         uri: Original URI (for error messages)
 
     Raises:
-        MCPError: -32602 if the size exceeds 10 MB
+        MCPError: -32602 if the size exceeds 10 MiB
     """
     if file_size > _FILE_SIZE_LIMIT:
         raise MCPError(
             code=INVALID_PARAMS,
-            message=f"File exceeds 10 MB limit ({file_size} bytes): {uri}",
+            message=f"File exceeds 10 MiB limit ({file_size} bytes): {uri}",
         )
 
 
 def _read_file_within_limit(candidate: Path, uri: str) -> bytes:
-    """Read a resolved file, enforcing the 10 MB limit on the bytes actually read.
+    """Read a resolved file, enforcing the 10 MiB limit on the bytes actually read.
 
     Args:
         candidate: Resolved absolute file path
         uri: Original URI (for error messages)
 
     Returns:
-        The file content, at most 10 MB
+        The file content, at most 10 MiB
 
     Raises:
-        MCPError: -32602 if the opened file is not a regular file, is over 10 MB, or grows past it while being read
+        MCPError: -32602 if the opened file is not a regular file, is over 10 MiB, or grows past it while being read
         OSError: Any filesystem error (e.g. PermissionError, file deleted before open)
     """
     # O_NONBLOCK keeps the open from blocking on a FIFO swapped in after the is_file check;
@@ -676,7 +681,7 @@ def _read_file_within_limit(candidate: Path, uri: str) -> bytes:
         _validate_file_size(file_stat.st_size, uri)
         data = handle.read(_FILE_SIZE_LIMIT + 1)
     if len(data) > _FILE_SIZE_LIMIT:
-        raise MCPError(code=INVALID_PARAMS, message=f"File exceeds 10 MB limit: {uri}")
+        raise MCPError(code=INVALID_PARAMS, message=f"File exceeds 10 MiB limit: {uri}")
     return data
 
 

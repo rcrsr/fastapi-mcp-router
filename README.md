@@ -91,8 +91,8 @@ For a team adding MCP to an existing FastAPI app. Facts are from each project's 
 **Choose something else when you need:**
 
 - **STDIO transport or an MCP client library.** This library is an HTTP server only. FastMCP and the SDK ship both.
-- **A built-in OAuth server, OAuth proxy, or identity-provider integrations.** This library validates credentials through your `AuthConfig.validator` and serves Protected Resource Metadata; it does not issue tokens or register clients. FastMCP has these built in.
-- **Tools generated from an OpenAPI spec or from existing endpoints.** Tools here are written by hand, by design: a tool serves a model and an endpoint serves a developer. See [Designing Tools](docs/tool-design.md). FastMCP imports OpenAPI specs.
+- **An OAuth server, OAuth proxy, or identity-provider integrations.** This library only validates credentials (`AuthConfig.validator`) and serves Protected Resource Metadata. FastMCP has all three.
+- **Tools generated from an OpenAPI spec or existing endpoints.** Tools here are hand-written by design: a tool serves a model, an endpoint a developer ([Designing Tools](docs/tool-design.md)). FastMCP imports OpenAPI.
 - **Server composition, proxying, or managed hosting.** FastMCP provides them.
 
 **Status:** Beta. Breaking changes are possible before 1.0 and are marked BREAKING in the [changelog](CHANGELOG.md).

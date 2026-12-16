@@ -62,7 +62,8 @@ class Session:
         client_info: Client implementation info (clientInfo) from the initialize request.
         capabilities: Client capabilities from the initialize request.
         message_queue: Queued server-to-client messages, max 1000.
-        subscriptions: Resource URIs with active subscriptions, max 100.
+        subscriptions: Resource URIs with active subscriptions, at most the
+            `max_subscriptions` cap the router passes to `add_subscription()`.
         owner: Opaque caller identity recorded at initialize. None means the
             session is not bound: an older session or an anonymous caller.
     """
@@ -566,8 +567,8 @@ class InMemorySessionStore(SessionStore):
     (default 10000) unless max_sessions is None, else ValueError. create() does
     not enforce it, since the owner is bound after creation.
 
-    The per-caller limit is a fairness control, not an abuse boundary. Without an
-    auth_validator any non-empty X-API-Key or Bearer value is a new caller identity,
+    The per-caller limit is a fairness control, not an abuse boundary. Without
+    `auth=AuthConfig(...)` any non-empty X-API-Key or Bearer value is a new caller identity,
     and callers with no identity share one anonymous bucket.
 
     Attributes:

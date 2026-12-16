@@ -19,17 +19,18 @@ from fastapi_mcp_router.auth import (
     _session_owner_mismatch,
 )
 from fastapi_mcp_router.exceptions import INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, PARSE_ERROR, MCPError
-from fastapi_mcp_router.protocol import json_rpc_error
+from fastapi_mcp_router.protocol import _nests_too_deep, json_rpc_error
 from fastapi_mcp_router.runtime_base import _MethodCall
 from fastapi_mcp_router.runtime_sse import _delete_session_quietly, _keep_session_alive, _SseRuntime
 from fastapi_mcp_router.runtime_stateless import _StatelessRuntime
 from fastapi_mcp_router.session_store import SessionStore, _check_client_params_size
 from fastapi_mcp_router.stateless import (
-    _ALL_PROTOCOL_VERSIONS,
     _DATE_SHAPE,
     _SUPPORTED_PROTOCOL_VERSIONS,
     _is_stateless_request,
+    _is_unsupported_legacy_header,
     _negotiate_protocol_version,
+    _UnsupportedVersionHeader,
 )
 from fastapi_mcp_router.streams import _CleanupStreamingResponse, _error_frame, _RequestStream
 from fastapi_mcp_router.telemetry import log_tag
@@ -56,17 +57,6 @@ def _negotiate_initialize_version(requested: str) -> str:
     if _DATE_SHAPE.fullmatch(requested) and requested >= _LOWEST_LEGACY_VERSION:
         return _negotiate_protocol_version(requested)
     return _LOWEST_LEGACY_VERSION
-
-
-class _UnsupportedVersionHeader(MCPError):
-    """A legacy `MCP-Protocol-Version` header names no supported version; the request gets HTTP 400."""
-
-    def __init__(self, requested: str) -> None:
-        super().__init__(
-            code=INVALID_PARAMS,
-            message=f"Unsupported protocol version: {requested}",
-            data={"supported": list(_ALL_PROTOCOL_VERSIONS), "requested": requested},
-        )
 
 
 @dataclass
@@ -145,15 +135,18 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                 message="Parse error: Empty request body. Send JSON-RPC 2.0 formatted requests.",
             )
 
+        parse_failure = None
         try:
             body = json.loads(raw_body)
+            if _nests_too_deep(raw_body, body):
+                raise RecursionError
         except ValueError as e:
-            logger.warning("JSON parse error: %s", type(e).__name__)
-            return json_rpc_error(
-                request_id=None,
-                code=PARSE_ERROR,
-                message=f"Parse error: {e}",
-            )
+            parse_failure = (type(e).__name__, f"Parse error: {e}")
+        except RecursionError as e:
+            parse_failure = (type(e).__name__, "Parse error: JSON nesting too deep")
+        if parse_failure is not None:
+            logger.warning("JSON parse error: %s", parse_failure[0])
+            return json_rpc_error(request_id=None, code=PARSE_ERROR, message=parse_failure[1])
 
         logger.debug("Request body: %r", body)
         if not isinstance(body, dict):
@@ -691,7 +684,7 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
                 "Missing MCP-Protocol-Version header, assuming %s for backwards compatibility", _LOWEST_LEGACY_VERSION
             )
             return _LOWEST_LEGACY_VERSION
-        if protocol_version not in _SUPPORTED_PROTOCOL_VERSIONS:
+        if _is_unsupported_legacy_header(protocol_version):
             raise _UnsupportedVersionHeader(protocol_version)
         return protocol_version
 
@@ -766,8 +759,10 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
               logging/setLevel, subscriptions, unconfigured features) is
               HTTP 404 with -32601; notifications are 202
             - Results carry resultType, and cacheable ones ttlMs and cacheScope
-            - GET and DELETE with such a version header are HTTP 405 with
-              ``Allow: POST``
+            - DELETE with such a version header is HTTP 405 with ``Allow: POST``, before
+              authentication; GET gets the same only with SessionConfig(legacy_sse=True).
+              Without it no GET route exists and Starlette answers every GET with its own
+              405 (``Allow: DELETE``)
 
         Authentication:
             - Requires X-API-Key or Authorization: Bearer token

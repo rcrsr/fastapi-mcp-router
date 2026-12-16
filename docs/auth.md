@@ -112,7 +112,7 @@ Rules:
 - `"*"` (or `["*"]`) disables the check; use it only when another layer validates `Origin`.
 - `None` (the default) and `[]` allow loopback only.
 
-A rejected request gets HTTP 403 with a JSON-RPC error body, `id` null and code `-32000`, whose message names `allowed_origins`. The check runs first inside the handler: before the handler's 405 (GET and DELETE on `2026-07-28`) and before authentication, including for `2026-07-28` stateless requests. A `rate_limit_dependency` runs before it. A method with no registered route (GET with `SessionConfig(legacy_sse=False)`, or any other verb) gets Starlette's 405 with no Origin check.
+A rejected request gets HTTP 403 with a JSON-RPC error body, `id` null and code `-32000`, whose message names `allowed_origins`. The check runs first inside the handler: before the handler's 405 (DELETE on `2026-07-28`, and GET on `2026-07-28` with `SessionConfig(legacy_sse=True)`) and before authentication, including for `2026-07-28` stateless requests. A `rate_limit_dependency` runs before it. A method with no registered route (GET with `SessionConfig(legacy_sse=False)`, or any other verb) gets Starlette's 405 with no Origin check.
 
 Migration: pass `allowed_origins=[...]` for browser clients on other origins, or `"*"` when another layer validates `Origin`.
 

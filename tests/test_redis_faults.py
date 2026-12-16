@@ -8,15 +8,23 @@ and no run may leave an orphaned key.
 
 import asyncio
 import itertools
-from collections.abc import Awaitable, Callable
+import threading
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 from uuid import UUID
 
 import fakeredis
 import pytest
+import pytest_asyncio
+import redis.asyncio as aioredis
 import redis.exceptions
+from fakeredis import TcpFakeServer
+from redis.asyncio.connection import ConnectionPool
+from redis.asyncio.retry import Retry
+from redis.backoff import ExponentialBackoff, NoBackoff
 
 from fastapi_mcp_router import (
     MCPError,
@@ -491,3 +499,235 @@ async def test_faulty_redis_records_non_transactional_pipeline():
 
     assert client.pipeline_transactions == [True, False]
     assert not all(client.pipeline_transactions)
+
+
+# --- retrying clients ----------------------------------------------------------------------------------------
+
+
+async def _close_client(client: object) -> None:
+    """Release a real client's pool; ``Redis.aclose`` is missing on redis-py 5.0.0 and ``close`` warns on newer ones."""
+    if isinstance(client, aioredis.Redis) and not isinstance(client, fakeredis.FakeAsyncRedis):
+        await client.connection_pool.disconnect()
+
+
+# redis-py retries by default only on newer releases; skip the default-client case where it does not.
+_DEFAULT_CLIENT_RETRIES = bool(aioredis.Redis(host="localhost").connection_pool.connection_kwargs.get("retry"))
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store_class", [RedisSessionStore, RedisTaskStore])
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(
+            lambda: aioredis.Redis(host="localhost"),
+            marks=pytest.mark.skipif(not _DEFAULT_CLIENT_RETRIES, reason="this redis-py does not retry by default"),
+            id="default-client",
+        ),
+        pytest.param(lambda: aioredis.Redis(host="localhost", retry=Retry(ExponentialBackoff(), 3)), id="retry-3"),
+        pytest.param(
+            lambda: aioredis.Redis(host="localhost", retry=None, retry_on_error=[ConnectionError]),  # ty:ignore[invalid-argument-type]
+            id="retry-on-error",
+        ),
+        pytest.param(
+            lambda: aioredis.Redis(connection_pool=ConnectionPool(host="localhost", retry=Retry(NoBackoff(), -1))),
+            id="retry-forever",
+        ),
+    ],
+)
+async def test_construct_redis_store_rejects_retrying_client(
+    store_class: type[RedisSessionStore | RedisTaskStore], make: Callable[[], aioredis.Redis]
+):
+    client = make()
+
+    try:
+        with pytest.raises(ValueError, match="retries failed commands"):
+            store_class(redis_client=client)
+    finally:
+        await _close_client(client)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("store_class", [RedisSessionStore, RedisTaskStore])
+@pytest.mark.parametrize(
+    "retry", [object(), SimpleNamespace(get_retries=lambda: "3")], ids=["no-count", "non-int-count"]
+)
+def test_construct_redis_store_rejects_retry_with_undeterminable_count(
+    store_class: type[RedisSessionStore | RedisTaskStore], retry: object
+):
+    client = SimpleNamespace(connection_pool=SimpleNamespace(connection_kwargs={"retry": retry}))
+
+    with pytest.raises(ValueError, match="cannot determine retry count"):
+        store_class(redis_client=client)  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]
+
+
+class _NoPool:
+    """A client double with no connection_pool attribute."""
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store_class", [RedisSessionStore, RedisTaskStore])
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: aioredis.Redis.from_url("redis://localhost"),
+        lambda: aioredis.Redis(host="localhost", retry=None),  # ty:ignore[invalid-argument-type]
+        lambda: aioredis.Redis(host="localhost", retry=Retry(NoBackoff(), 0)),
+        fakeredis.FakeAsyncRedis,
+        FaultyRedis,
+        MagicMock,
+        _NoPool,
+    ],
+)
+async def test_construct_redis_store_accepts_client_without_retries(
+    store_class: type[RedisSessionStore | RedisTaskStore], make: Callable[[], object]
+):
+    client = make()
+
+    try:
+        store_class(redis_client=client)  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]
+    finally:
+        await _close_client(client)
+
+
+class CuttingProxy:
+    """A TCP proxy to a fakeredis server that can drop the reply to one chosen command after it applied."""
+
+    def __init__(self, upstream_port: int) -> None:
+        self.upstream_port = upstream_port
+        self.port = 0
+        self.token: bytes | None = None
+        self.cuts = 0
+        self.seen: dict[bytes, int] = {}
+        self._server: asyncio.Server | None = None
+
+    @property
+    def url(self) -> str:
+        return f"redis://127.0.0.1:{self.port}"
+
+    def arm(self, token: bytes) -> None:
+        self.token = token
+        self.cuts = 0
+        self.seen = {}
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        self.port = self._server.sockets[0].getsockname()[1]
+
+    async def stop(self) -> None:
+        assert self._server is not None
+        self._server.close()
+        await self._server.wait_closed()
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        up_reader, up_writer = await asyncio.open_connection("127.0.0.1", self.upstream_port)
+        cut = asyncio.Event()
+
+        async def upstream() -> None:
+            while data := await reader.read(65536):
+                if self.token is not None and self.token in data:
+                    self.seen[self.token] = self.seen.get(self.token, 0) + data.count(self.token)
+                    self.token = None
+                    self.cuts += 1
+                    cut.set()
+                up_writer.write(data)
+                await up_writer.drain()
+            up_writer.close()
+
+        async def downstream() -> None:
+            while data := await up_reader.read(65536):
+                if cut.is_set():
+                    await asyncio.sleep(0.1)
+                    writer.transport.abort()
+                    return
+                writer.write(data)
+                await writer.drain()
+
+        await asyncio.gather(upstream(), downstream(), return_exceptions=True)
+        writer.close()
+
+
+@pytest_asyncio.fixture(name="cutting_proxy")
+async def cutting_proxy_fixture() -> AsyncGenerator[CuttingProxy]:
+    server = TcpFakeServer(("127.0.0.1", 0))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    proxy = CuttingProxy(server.server_address[1])
+    await proxy.start()
+    try:
+        yield proxy
+    finally:
+        await proxy.stop()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest_asyncio.fixture(name="proxied_client")
+async def proxied_client_fixture(cutting_proxy: CuttingProxy) -> AsyncGenerator[aioredis.Redis]:
+    client = aioredis.Redis.from_url(cutting_proxy.url)
+    try:
+        yield client
+    finally:
+        await _close_client(client)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_dequeue_with_lost_reply_raises_and_sends_pipeline_once(
+    proxied_client: aioredis.Redis, cutting_proxy: CuttingProxy
+):
+    store = RedisSessionStore(redis_client=proxied_client)
+    session = await store.create("2025-06-18", {}, {})
+    for number in range(3):
+        await store.enqueue_message(session.session_id, {"n": number})
+    cutting_proxy.arm(b"LRANGE")
+
+    with pytest.raises(MCPError) as raised:
+        await store.dequeue_messages(session.session_id)
+
+    assert raised.value.code == -32603
+    assert cutting_proxy.seen == {b"LRANGE": 1}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_enqueue_with_lost_reply_raises_and_queues_one_copy(
+    proxied_client: aioredis.Redis, cutting_proxy: CuttingProxy
+):
+    store = RedisSessionStore(redis_client=proxied_client)
+    session = await store.create("2025-06-18", {}, {})
+    cutting_proxy.arm(b"EVAL")
+
+    with pytest.raises(MCPError):
+        await store.enqueue_message(session.session_id, {"n": 9})
+
+    assert cutting_proxy.cuts == 1
+    assert await store.dequeue_messages(session.session_id) == [{"n": 9}]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_task_start_with_lost_create_reply_cancels_orphan(
+    proxied_client: aioredis.Redis, cutting_proxy: CuttingProxy, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(tasks_module, "uuid", SimpleNamespace(uuid4=lambda: UUID(int=7)))
+    store = RedisTaskStore(redis_client=proxied_client)
+    supervisor = _TaskSupervisor(store, max_tasks_per_caller=None, shutdown_event=None, on_change=lambda _: None)
+
+    async def run() -> dict[str, object]:
+        return {}
+
+    runner = asyncio.ensure_future(run())
+    cutting_proxy.arm(b"EVAL")
+
+    with pytest.raises(redis.exceptions.ConnectionError):
+        await supervisor.start("alice", runner)
+
+    assert cutting_proxy.cuts == 1
+    left = await store.get(str(UUID(int=7)))
+    assert left is not None
+    assert left.status == "cancelled"
+    await runner

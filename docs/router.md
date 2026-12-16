@@ -45,7 +45,7 @@ What a tool, or a router `notify_*` helper, can send to the client in each mode 
 
 - **Legacy versions** (`2025-11-25`, `2025-06-18`, `2025-03-26`) use `initialize`.
 - On `initialize`, a body `protocolVersion` clamps down to the highest legacy version that is `<=` the requested one.
-- On a legacy POST, the `MCP-Protocol-Version` header must name a legacy version exactly. Any other header gets HTTP 400 with `-32602`.
+- On a legacy POST, GET or DELETE, the `MCP-Protocol-Version` header must name a legacy version exactly. Any other header gets HTTP 400 with `-32602`.
 - **Stateless versions** never clamp. An unsupported stateless version returns HTTP 400 with `-32022`.
 - See [Protocol Version Negotiation](protocol.md#protocol-version-negotiation) for the full rules.
 
@@ -86,11 +86,12 @@ Most JSON-RPC errors return HTTP 200 with an `error` body. These are the excepti
 | 401 | No `auth=` and the request is not a direct loopback peer with a credential header, or the validator rejects it; with callback sessions, a Bearer `initialize` or a Bearer GET without `Mcp-Session-Id` whose validator set neither `request.state.oauth_client_id` nor `request.state.connection_id` | Auth challenge; for the callback identity case `{"error": "unauthorized", ...}` (see [Callback Sessions](sessions.md#callback-sessions)) |
 | 413 | POST body over `max_body_bytes` | JSON-RPC `-32600`, `id` null |
 | 400 | `2026-07-28`: request validation fails, a client capability is missing (`-32021`), or a `subscriptions/listen` check fails | JSON-RPC error |
-| 400 | Legacy POST whose `MCP-Protocol-Version` header names no supported legacy version (a notification or client reply gets 202 instead) | JSON-RPC `-32602` "Unsupported protocol version: ..." with `data.supported` and `data.requested` |
+| 400 | Legacy request (POST, GET, DELETE) whose `MCP-Protocol-Version` header names no supported legacy version (a POST notification or client reply gets 202 instead). On GET and DELETE it is checked after authentication, before any session lookup | JSON-RPC `-32602` "Unsupported protocol version: ..." with `data.supported` and `data.requested` |
 | 400 | Legacy request with no `Mcp-Session-Id` header when it needs a session: a POST other than `initialize` with a session store, a Bearer POST other than `initialize` with `SessionConfig(callbacks=...)`, a GET with a session store, or a DELETE with a session store or with callbacks that have a `deleter`. With callback sessions, a Bearer GET without the header creates a session and opens its stream; the response carries `Mcp-Session-Id`. | `{"error": "missing_session_id", ...}` |
 | 404 | `2026-07-28`: the method cannot be routed | JSON-RPC `-32601` |
 | 404 | Legacy request naming a session that is unknown, expired, or owned by another caller (POST, GET, DELETE) | `{"error": "session_not_found", "error_description": "Session <id> not found or expired", "action": "reconnect"}` |
-| 405 | A GET or DELETE with a `2026-07-28` header, before authentication (`Allow: POST`); a DELETE on a router with no session store and no callbacks (`Allow: POST`); a DELETE with callback sessions and no `deleter` (`Allow: GET, POST` with `legacy_sse=True` and a Bearer token, else `Allow: POST`); a legacy GET with callback sessions from a caller without a Bearer token, such as an API-key caller (`Allow: POST`) | `{"error": "method_not_allowed", ...}` |
+| 405 | A DELETE with a `2026-07-28` header, or a GET with a `2026-07-28` header when `SessionConfig(legacy_sse=True)` registers the GET route, before authentication (`Allow: POST`); a DELETE on a router with no session store and no callbacks (`Allow: POST`); a DELETE with callback sessions and no `deleter` (`Allow: GET, POST` with `legacy_sse=True` and a Bearer token, else `Allow: POST`); a legacy GET with callback sessions from a caller without a Bearer token, such as an API-key caller (`Allow: POST`) | `{"error": "method_not_allowed", ...}` |
+| 405 | A method with no registered route: any GET without `SessionConfig(legacy_sse=True)`, whatever its headers, or any other verb such as PUT. Starlette answers before the handler runs, so there is no Origin check and no authentication. `Allow` names a registered method, not all of them | `{"detail": "Method Not Allowed"}` |
 | 204 | Legacy DELETE removed the session | Empty |
 | 500 | Callback sessions: the id the creator returned cannot be read back by the getter, or is not bound to the caller | `{"error": "internal_error", ...}` |
 | Validator's status, or 500 | `AuthConfig.validator` raises an `HTTPException` other than 401 (its status and headers are kept) or any other exception (500), on every verb; rendered by FastAPI, not JSON-RPC; see [When Authentication Fails](auth.md#when-authentication-fails) | FastAPI error response |
@@ -98,4 +99,4 @@ Most JSON-RPC errors return HTTP 200 with an `error` body. These are the excepti
 | 202 | Notifications and client responses | Empty |
 | 499 | The client disconnected while the request body was being read | An empty `{}` that the client never reads |
 
-**Check order:** Origin 403, then 401, then 413. The Origin check runs first inside the handler, before the handler's 405 and authentication. A `rate_limit_dependency` and Starlette's 405 for an unregistered method run earlier. All codes are in [Error Codes](protocol.md#error-codes).
+**Check order:** Origin 403, then 401, then 413 on a POST. On a GET or DELETE the handler checks Origin 403, then the `2026-07-28` 405 (before authentication), then 401, then the unsupported-version 400, then the configuration 405s and the session checks (400, 404, 429). A `rate_limit_dependency` and Starlette's 405 for an unregistered method run earlier. All codes are in [Error Codes](protocol.md#error-codes).
