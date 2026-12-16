@@ -30,8 +30,11 @@ def _caller_identity(request: Request, api_key: str | None, bearer_token: str | 
     5. ``sha256:`` plus an unsalted SHA-256 digest of the API key.
 
     Falsy ids such as an empty string count as unset, matching the session
-    creators. The prefixes keep the namespaces from colliding. Call only after
-    ``_check_authentication`` so validators and middleware have set state.
+    creators. The OAuth and connection forms carry distinct prefixes, and the
+    two credential digests hash the credential tagged with its kind
+    (``bearer:<token>`` or ``api_key:<key>``), so the forms cannot collide.
+    Call only after ``_check_authentication`` so validators and middleware have
+    set state.
 
     Args:
         request: FastAPI Request object.

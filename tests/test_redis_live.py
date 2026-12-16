@@ -18,6 +18,8 @@ from urllib.parse import urlparse
 import pytest
 import pytest_asyncio
 import redis.asyncio as aioredis
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
 from redis.exceptions import ResponseError
 
 from fastapi_mcp_router import (
@@ -111,6 +113,7 @@ async def noscript_client_fixture(client: aioredis.Redis) -> AsyncGenerator[aior
             username=ACL_USER,
             password=ACL_PASSWORD,
             decode_responses=True,
+            retry=Retry(NoBackoff(), 0),
         )
         try:
             yield restricted

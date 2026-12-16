@@ -18,7 +18,13 @@ from enum import Enum
 from typing import cast
 
 from fastapi_mcp_router.exceptions import INTERNAL_ERROR, SERVER_ERROR, MCPError
-from fastapi_mcp_router.redis_keys import RedisClient, RedisPipeline, _text, _validate_key_prefix
+from fastapi_mcp_router.redis_keys import (
+    RedisClient,
+    RedisPipeline,
+    _reject_retrying_client,
+    _text,
+    _validate_key_prefix,
+)
 from fastapi_mcp_router.session_store import (
     _DEFAULT_MAX_SESSIONS,
     _DEFAULT_SESSION_TTL_SECONDS,
@@ -274,11 +280,13 @@ class RedisSessionStore(SessionStore):
             RuntimeError: If redis.asyncio is not installed.
             ValueError: If ttl_seconds is not a positive int, if max_sessions or
                 max_sessions_per_caller is not a positive int or None, if
-                max_sessions_per_caller is not less than max_sessions, or if
-                key_prefix is not a valid prefix.
+                max_sessions_per_caller is not less than max_sessions, if
+                key_prefix is not a valid prefix, or if redis_client retries failed
+                commands.
         """
         if _aioredis_runtime is None:
             raise RuntimeError("redis-py is required for RedisSessionStore. Install it with: pip install redis")
+        _reject_retrying_client("RedisSessionStore", redis_client)
         _validate_positive_limit("RedisSessionStore", "ttl_seconds", ttl_seconds, allow_none=False)
         resolved = _resolve_max_sessions_per_caller("RedisSessionStore", max_sessions, max_sessions_per_caller)
         self._key_prefix = _validate_key_prefix("RedisSessionStore", key_prefix)
@@ -798,8 +806,9 @@ class RedisSessionStore(SessionStore):
         Raises:
             MCPError: -32603 if the Redis operation fails. This does not mean nothing was
                 dequeued: if the connection fails after Redis applied the pipeline, the
-                messages are already removed and lost. The call is never retried, because a
-                retry would return [] and hide the loss.
+                messages are already removed and lost. The store rejects a retrying client
+                whose connection pool it can inspect, so redis-py never re-sends the pipeline,
+                which would return [] and hide the loss; a cluster client is not checked.
         """
         queue_key = self._queue_key(session_id)
         try:

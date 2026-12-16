@@ -124,7 +124,7 @@ A store implements `create`, `get`, and `update` (compare-and-set on `TaskRecord
 - `notifications/tasks` frames reach only streams on the worker that wrote or observed the change. The handler's worker also pushes the remote cancels and answers it picks up.
 - `TaskConfig.max_tasks_per_caller` is enforced across workers.
 
-**Redis store:** `RedisTaskStore(redis_client=client)` takes a `redis.asyncio.Redis` and is the shared store the library provides. Install it with the `redis` extra. It needs standalone Redis 4.0 or later; Cluster is not supported. It keeps the cap and retention bound across workers, and Redis errors propagate unchanged. Pass `key_prefix` (default `mcp:`) to give each app or environment that shares a Redis database its own keys. Key patterns and ACL commands are under [Redis ACL](operations.md#redis-acl).
+**Redis store:** `RedisTaskStore(redis_client=client)` takes a `redis.asyncio.Redis` and is the shared store the library provides. Install it with the `redis` extra. It needs standalone Redis 4.0 or later; Cluster is not supported. It keeps the cap and retention bound across workers, and Redis errors propagate unchanged. Pass `key_prefix` (default `mcp:`) to give each app or environment that shares a Redis database its own keys. Key patterns and ACL commands are under [Redis ACL](operations.md#redis-acl). The store rejects a Redis client that retries failed commands; see [Retrying clients](operations.md#retrying-clients).
 
 ```python
 import redis.asyncio as aioredis

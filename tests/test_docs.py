@@ -65,6 +65,15 @@ def test_document_every_public_export_in_reference() -> None:
 
 
 @pytest.mark.unit
+def test_list_every_public_export_in_reference_index() -> None:
+    text = (ROOT / "docs" / "reference.md").read_text(encoding="utf-8")
+    index = text.split("\n## ", 1)[0]
+    indexed = {name.removesuffix("()") for name in re.findall(r"\[`([^`]+)`\]\(#", index)}
+    missing = [name for name in fastapi_mcp_router.__all__ if name not in indexed]
+    assert missing == []
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "name",
     [

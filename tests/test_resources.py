@@ -655,7 +655,7 @@ async def test_read_resource_builds_contents_off_event_loop_thread(
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_read_resource_rejects_file_grown_after_size_check(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A file that grows past 10 MB after the size check is rejected after reading only limit + 1 bytes."""
+    """A file that grows past 10 MiB after the size check is rejected after reading only limit + 1 bytes."""
     limit = 10 * 1024 * 1024
     target = tmp_path / "grown.txt"
     target.write_bytes(b"x" * limit)
@@ -698,7 +698,7 @@ async def test_read_resource_rejects_file_grown_after_size_check(tmp_path, monke
         await FileResourceProvider(root_path=tmp_path).read_resource("file:///grown.txt")
 
     assert exc_info.value.code == -32602
-    assert exc_info.value.message == "File exceeds 10 MB limit: file:///grown.txt"
+    assert exc_info.value.message == "File exceeds 10 MiB limit: file:///grown.txt"
     assert read_sizes == [limit + 1]
     assert bytes_returned == [limit + 1]
 
@@ -1101,7 +1101,7 @@ _10_MB = 10 * 1024 * 1024  # 10485760 bytes
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_file_resource_provider_accepts_file_at_exactly_10mb(tmp_path) -> None:
-    """FileResourceProvider succeeds for a file at exactly 10 MB."""
+    """FileResourceProvider succeeds for a file at exactly 10 MiB."""
     exact_file = tmp_path / "exact.txt"
     exact_file.write_bytes(b"x" * _10_MB)
 
@@ -1114,7 +1114,7 @@ async def test_file_resource_provider_accepts_file_at_exactly_10mb(tmp_path) -> 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_file_resource_provider_rejects_file_at_10mb_plus_one(tmp_path) -> None:
-    """FileResourceProvider raises MCPError -32602 for files at 10 MB + 1 byte."""
+    """FileResourceProvider raises MCPError -32602 for files at 10 MiB + 1 byte."""
     over_file = tmp_path / "over.txt"
     over_file.write_bytes(b"x" * (_10_MB + 1))
 

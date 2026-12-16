@@ -1,6 +1,6 @@
 """The Redis client protocol and the key-name and text helpers shared by the Redis stores."""
 
-from collections.abc import Awaitable, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
 from typing import Protocol
 
 __all__ = ["RedisClient", "RedisPipeline"]
@@ -116,3 +116,36 @@ def _validate_key_prefix(class_name: str, key_prefix: object) -> str:
 def _text(value: str | bytes) -> str:
     """Return a Redis reply as ``str``, decoding ``bytes``."""
     return value if isinstance(value, str) else value.decode()
+
+
+def _reject_retrying_client(class_name: str, redis_client: object) -> None:
+    """Raise ValueError when ``redis_client`` would re-send a failed command.
+
+    redis-py re-runs a whole MULTI/EXEC pipeline or script after a lost reply, so a retrying client can
+    apply a command twice or lose its reply. The effective retry count mirrors redis-py's connection
+    setup: an explicit ``retry`` wins, then ``retry_on_error``/``retry_on_timeout`` imply one retry,
+    otherwise none. Clients without an inspectable connection pool (test doubles, cluster clients) are skipped.
+
+    Raises:
+        ValueError: If the client's connection pool retries failed commands, including retry forever.
+    """
+    pool = getattr(redis_client, "connection_pool", None)
+    kwargs = getattr(pool, "connection_kwargs", None)
+    if not isinstance(kwargs, Mapping):
+        return
+    retry = kwargs.get("retry")
+    if retry:
+        get_retries = getattr(retry, "get_retries", None)
+        count = get_retries() if callable(get_retries) else getattr(retry, "_retries", None)
+        if not isinstance(count, int):
+            return
+    elif kwargs.get("retry_on_error") or kwargs.get("retry_on_timeout"):
+        count = 1
+    else:
+        count = 0
+    if count != 0:
+        raise ValueError(
+            f"{class_name}.redis_client retries failed commands (retries={count}); "
+            "a retried command can apply twice or lose its reply. "
+            "Build the client with redis.asyncio.Redis.from_url(url) or retry=Retry(NoBackoff(), 0)."
+        )

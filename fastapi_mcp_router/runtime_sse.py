@@ -420,6 +420,10 @@ class _SseRuntime(_RuntimeBase):
         provided, this endpoint returns an SSE stream for Streamable HTTP
         transport. The route exists only when legacy_sse is set, which requires one of them.
 
+        Checks run in this order: Origin (403), stateless protocol version (405, Allow: POST),
+        authentication (401), unsupported MCP-Protocol-Version header (400), then the session
+        configuration checks below.
+
         Args:
             request: FastAPI Request object
             background_tasks: FastAPI BackgroundTasks for async operations
@@ -431,6 +435,7 @@ class _SseRuntime(_RuntimeBase):
         Raises:
             403 Forbidden when the Origin header is not allowed (see allowed_origins)
             401 Unauthorized when authentication fails or identity not found
+            400 Bad Request (-32602) when the MCP-Protocol-Version header names no supported version
             404 Not Found when the session is terminated, expired, or unknown
             405 Method Not Allowed (Allow: POST) for a stateless protocol version
             405 Method Not Allowed (Allow: POST) when callback sessions are configured
@@ -452,6 +457,10 @@ class _SseRuntime(_RuntimeBase):
         if not is_valid:
             logger.warning("Unauthenticated GET request to MCP endpoint")
             return self._unauthenticated_response(_missing_validator_hint(request, self.auth_validator))
+
+        rejection = self._unsupported_version_response(request)
+        if rejection is not None:
+            return rejection
 
         # session_store path: require Mcp-Session-Id header, resume existing session
         if self.session_store is not None:
@@ -851,11 +860,16 @@ class _SseRuntime(_RuntimeBase):
         """
         Delete an MCP session by session ID.
 
+        Checks run in this order: Origin (403), stateless protocol version (405, Allow: POST),
+        authentication (401), unsupported MCP-Protocol-Version header (400), then the session
+        configuration checks below.
+
         Args:
             request: FastAPI Request object containing Mcp-Session-Id header
 
         Returns:
             204 No Content on successful deletion.
+            400 Bad Request (-32602) when the MCP-Protocol-Version header names no supported version.
             400 Bad Request when the Mcp-Session-Id header is missing.
             404 Not Found when the session is unknown, expired, or owned by another caller.
             405 Method Not Allowed on a stateless protocol version or when no session store or callbacks are
@@ -873,6 +887,9 @@ class _SseRuntime(_RuntimeBase):
         if not is_valid:
             logger.warning("Unauthenticated DELETE request to MCP endpoint")
             return self._unauthenticated_response(_missing_validator_hint(request, self.auth_validator))
+        rejection = self._unsupported_version_response(request)
+        if rejection is not None:
+            return rejection
         caller = _caller_identity(request, api_key, bearer_token)
         if self.session_store is not None:
             return await self._delete_store_session(self.session_store, request, caller)
