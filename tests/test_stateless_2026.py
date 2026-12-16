@@ -1075,3 +1075,15 @@ async def test_prompts_get_with_one_input_request_runs_dependency_teardown_twice
     assert first.json()["result"]["resultType"] == "input_required"
     assert retry.json()["result"]["resultType"] == "complete"
     assert events == ["setup", "teardown", "setup", "teardown"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [[], "x", 1, True, None], ids=["array", "string", "int", "bool", "null"])
+async def test_prompts_get_non_object_arguments_returns_32602(
+    stateless_client: httpx2.AsyncClient, value: object
+) -> None:
+    response = await _post(stateless_client, "prompts/get", _params(name="greet", arguments=value), name="greet")
+
+    assert response.status_code == 200
+    assert response.json()["error"] == {"code": -32602, "message": "Invalid params: arguments must be an object"}

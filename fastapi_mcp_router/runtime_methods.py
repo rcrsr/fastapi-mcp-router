@@ -807,6 +807,8 @@ class _MethodsRuntime(_TasksRuntime):
         """Answer prompts/get; stateless versions run it through the input-request flow."""
         logger.info("Handling prompts/get request")
         registry = self._require_prompts(call.method)
+        if call.params and "arguments" in call.params and not isinstance(call.params["arguments"], dict):
+            raise MCPError(code=INVALID_PARAMS, message="Invalid params: arguments must be an object")
         prompt_name = call.params.get("name", "") if call.params else ""
         prompt_arguments = call.params.get("arguments", {}) if call.params else {}
         prompt_args = dict(prompt_arguments) if isinstance(prompt_arguments, dict) else {}

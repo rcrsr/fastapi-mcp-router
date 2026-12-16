@@ -415,6 +415,14 @@ def test_telemetry_config_rejects_baggage_without_prerequisites(enabled: bool, e
 
 
 @pytest.mark.unit
+def test_telemetry_config_rejects_trace_context_when_disabled() -> None:
+    """Test TelemetryConfig raises ValueError when trace context extraction is set with telemetry off."""
+    message = "TelemetryConfig.extract_trace_context=True requires enabled=True."
+    with pytest.raises(ValueError, match=re.escape(message)):
+        TelemetryConfig(enabled=False, extract_trace_context=True)
+
+
+@pytest.mark.unit
 def test_telemetry_config_rejects_baggage_with_default_trace_context() -> None:
     """Test TelemetryConfig raises ValueError for baggage alone, since trace context defaults off."""
     message = "TelemetryConfig.extract_baggage=True requires extract_trace_context=True and enabled=True."
@@ -706,10 +714,30 @@ def test_accept_session_config_with_optional_settings() -> None:
 
 
 @pytest.mark.unit
-def test_accept_session_config_with_callbacks_and_no_cap() -> None:
-    config = SessionConfig(callbacks=_callbacks(), max_listen_streams_per_caller=None)
+@pytest.mark.parametrize("cap", [1, 5, None])
+def test_reject_session_config_listen_cap_with_callbacks_and_no_legacy_sse(cap: int | None) -> None:
+    message = (
+        "SessionConfig.max_listen_streams_per_caller requires store or legacy_sse=True; "
+        "callback-managed sessions without legacy_sse open no streams to cap."
+    )
 
-    assert config.max_listen_streams_per_caller is None
+    with pytest.raises(ValueError, match=re.escape(message)):
+        SessionConfig(callbacks=_callbacks(), max_listen_streams_per_caller=cap)
+
+
+@pytest.mark.unit
+def test_accept_session_config_with_callbacks_and_default_cap() -> None:
+    implicit = SessionConfig(callbacks=_callbacks())
+    explicit = SessionConfig(callbacks=_callbacks(), max_listen_streams_per_caller=10)
+
+    assert implicit.max_listen_streams_per_caller == 10
+    assert explicit.max_listen_streams_per_caller == 10
+
+
+@pytest.mark.unit
+def test_reject_session_config_with_callbacks_and_zero_cap_names_positive_int() -> None:
+    with pytest.raises(ValueError, match=re.escape("must be a positive int or None")):
+        SessionConfig(callbacks=_callbacks(), max_listen_streams_per_caller=0)
 
 
 @pytest.mark.unit

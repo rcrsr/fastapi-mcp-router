@@ -801,13 +801,15 @@ class TelemetryConfig:
         extract_trace_context: If True, `traceparent` and `tracestate`
             in a tools/call `params._meta` become the parent of the tool span
             (default False, since trace context is client-controlled and untrusted).
+            Requires `enabled`.
         extract_baggage: If True, `baggage` in `params._meta` is extracted too
             (default False, since it propagates to downstream services).
             Requires `extract_trace_context` and `enabled`.
 
     Raises:
         ValueError: If a field is not a bool, or `extract_baggage` is True while `extract_trace_context`
-            or `enabled` is False.
+            or `enabled` is False,
+            or `extract_trace_context` is True while `enabled` is False.
     """
 
     enabled: bool = True
@@ -823,6 +825,8 @@ class TelemetryConfig:
             raise ValueError(
                 "TelemetryConfig.extract_baggage=True requires extract_trace_context=True and enabled=True."
             )
+        if self.extract_trace_context and not self.enabled:
+            raise ValueError("TelemetryConfig.extract_trace_context=True requires enabled=True.")
 
 
 def _is_async_callable(value: object) -> bool:

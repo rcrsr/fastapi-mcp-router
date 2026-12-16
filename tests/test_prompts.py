@@ -194,6 +194,64 @@ async def test_prompts_get_calls_handler_and_returns_messages() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["2025-03-26", "2025-06-18", "2025-11-25"])
+@pytest.mark.parametrize("value", [[], "x", 1, True, None], ids=["array", "string", "int", "bool", "null"])
+async def test_prompts_get_non_object_arguments_returns_32602(version: str, value: object) -> None:
+    """prompts/get with present non-object arguments is -32602 at HTTP 200 and skips the handler."""
+    mcp = MCPRouter()
+    calls: list[str] = []
+
+    @mcp.prompt()
+    async def greet() -> list[dict]:
+        """Greet."""
+        calls.append("called")
+        return [{"role": "user", "content": "hi"}]
+
+    app = mount_mcp(mcp)
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "prompts/get",
+                "params": {"name": "greet", "arguments": value},
+            },
+            headers={**MCP_HEADERS, "MCP-Protocol-Version": version},
+        )
+
+    assert resp.status_code == 200
+    assert resp.json()["error"] == {"code": -32602, "message": "Invalid params: arguments must be an object"}
+    assert calls == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_prompts_get_omitted_arguments_reaches_handler() -> None:
+    """prompts/get without an arguments key runs the handler with no arguments."""
+    mcp = MCPRouter()
+
+    @mcp.prompt()
+    async def greet() -> list[dict]:
+        """Greet."""
+        return [{"role": "user", "content": "hi"}]
+
+    app = mount_mcp(mcp)
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/mcp",
+            json=make_jsonrpc("prompts/get", params={"name": "greet"}),
+            headers=MCP_HEADERS,
+        )
+
+    assert resp.status_code == 200
+    assert resp.json()["result"]["messages"][0]["content"] == {"type": "text", "text": "hi"}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_prompts_get_sync_handler_works() -> None:
     """Sync handler works the same as async handler."""
     mcp = MCPRouter()

@@ -33,13 +33,13 @@ Every request runs in one of three modes. The mode decides what sessions, stream
 
 | Mode | Applies when | Sessions | Response | Lambda |
 |------|--------------|----------|----------|--------|
-| Legacy stateless | A `2025-*` request and no `sessions=` store | No | JSON | Yes |
-| Legacy stateful | A `2025-*` request and `sessions=SessionConfig(store=...)` | `Mcp-Session-Id` | JSON or SSE by `Accept` | No |
+| Legacy stateless | A `2025-*` request and no `sessions=`, or a caller without a Bearer token on a `SessionConfig(callbacks=...)` router | No | JSON | Yes |
+| Legacy stateful | A `2025-*` request and `sessions=SessionConfig(store=...)`, or a Bearer caller with `SessionConfig(callbacks=...)` | `Mcp-Session-Id` | JSON or SSE by `Accept` with a store; JSON with callbacks | No |
 | Stateless `2026-07-28` | The request names `2026-07-28` or later | No | JSON, or SSE on the POST's own stream | Yes |
 
 A fourth state, **inside a task**, applies after a handler calls `ctx.start_task()`; see [Tasks](tasks.md).
 
-What a tool can send to the client in each mode is listed under [ToolContext by mode](tool-context.md#toolcontext-by-mode).
+What a tool, or a router `notify_*` helper, can send to the client in each mode is listed under [ToolContext by mode](tool-context.md#toolcontext-by-mode).
 
 ## Version Negotiation
 
