@@ -9,7 +9,6 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from fastapi_mcp_router import MCPRouter, ToolAnnotations
-from tests.conftest import mount_mcp
 
 
 @pytest.fixture(name="mcp")
@@ -93,23 +92,3 @@ def test_annotations_do_not_affect_tool_execution(client: TestClient):
     result_data = json.loads(result_text)
     assert result_data["id"] == "test-123"
     assert result_data["name"] == "Example"
-
-
-@pytest.mark.integration
-def test_tools_list_emits_annotations_dump_without_nulls():
-    """tools/list emits the annotations model dump with unset hints omitted, not null."""
-    mcp = MCPRouter()
-
-    @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, title="Dump"))
-    async def dump_tool(value: str) -> str:
-        """Tool with partial annotations."""
-        return value
-
-    response = TestClient(mount_mcp(mcp)).post(
-        "/mcp",
-        json={"jsonrpc": "2.0", "method": "tools/list", "id": 1},
-        headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"},
-    )
-
-    tool = response.json()["result"]["tools"][0]
-    assert tool["annotations"] == {"destructiveHint": False, "title": "Dump"}

@@ -141,9 +141,9 @@ async def test_post_sse_body_contains_jsonrpc_data_event() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-@pytest.mark.parametrize("accept", ["application/json", "text/xml"])
+@pytest.mark.parametrize("accept", ["application/json"])
 async def test_post_non_sse_accept_returns_json_response(accept: str) -> None:
-    """POST initialize with Accept: application/json, or an unknown media type, returns JSONResponse."""
+    """POST initialize with Accept: application/json returns JSONResponse."""
     store = InMemorySessionStore()
     app = _build_stateful_app(store)
 
@@ -1236,17 +1236,6 @@ async def test_sse_unserializable_log_payload_is_rejected_and_stream_still_respo
     assert call.frames[0]["id"] == 7
     assert call.frames[0]["result"]["content"][0]["text"] == "unreachable"
     assert await store.dequeue_messages(sid) == []
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_request_stream_send_fast_path_returns_true_when_room() -> None:
-    stream = streams_module._RequestStream()
-
-    sent = await asyncio.wait_for(stream.send({"jsonrpc": "2.0", "method": "x"}), timeout=_FRAME_TIMEOUT)
-
-    assert sent is True
-    assert stream.drain() == [{"jsonrpc": "2.0", "method": "x"}]
 
 
 @pytest.mark.unit

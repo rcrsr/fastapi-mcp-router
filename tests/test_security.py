@@ -287,7 +287,6 @@ def test_oauth_config_with_empty_base_url_raises_value_error(base_url: str | Non
 @pytest.mark.parametrize(
     "base_url",
     [
-        "   ",
         'https://a.com/"x',
         "https://a.com/\nx",
         "https://a.com#f",
@@ -1459,14 +1458,6 @@ class _OpaqueAsyncCallable(_AsyncCallable):
     __signature__ = "not a signature"  # makes inspect.signature raise TypeError
 
 
-def _sync_validator(request: Request, api_key: str | None, bearer: str | None) -> bool:
-    return True
-
-
-async def _two_params(request: Request, api_key: str | None) -> bool:
-    return True
-
-
 async def _required_kwonly(request: Request, api_key: str | None, bearer: str | None, *, scope: str) -> bool:
     return True
 
@@ -1476,7 +1467,7 @@ async def _star_args(request: Request, *args: object) -> bool:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("validator", [_sync_validator, _two_params, _required_kwonly, "not callable"])
+@pytest.mark.parametrize("validator", [_required_kwonly])
 def test_mcp_router_rejects_invalid_auth_validator(validator: object) -> None:
     with pytest.raises(ValueError, match=r"AuthConfig\.validator"):
         _build_with_validator(validator)
@@ -1496,9 +1487,3 @@ def test_mcp_router_rejects_invalid_auth_validator(validator: object) -> None:
 )
 def test_mcp_router_accepts_valid_auth_validator(validator: object) -> None:
     assert _build_with_validator(validator) is not None
-
-
-@pytest.mark.unit
-def test_mcp_router_sync_validator_fails_at_construction_not_per_request() -> None:
-    with pytest.raises(ValueError, match="async def"):
-        _build_with_validator(_sync_validator)

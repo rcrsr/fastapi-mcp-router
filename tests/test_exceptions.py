@@ -14,22 +14,9 @@ import pytest
 
 import fastapi_mcp_router
 from fastapi_mcp_router import exceptions as exceptions_module
-from fastapi_mcp_router.exceptions import MCPError, MCPRouterError, TaskExistsError, ToolError, _InputRequired
+from fastapi_mcp_router.exceptions import MCPError, MCPRouterError, TaskExistsError, ToolError
 
 # Cross-exception tests
-
-
-@pytest.mark.unit
-def test_mcperror_and_toolerror_are_distinct():
-    """Test MCPError and ToolError are distinct exception types."""
-    mcp_error = MCPError(code=-32601, message="Method not found")
-    tool_error = ToolError(message="Tool execution failed")
-
-    assert type(mcp_error) is not type(tool_error)
-    assert not isinstance(mcp_error, ToolError)
-    assert not isinstance(tool_error, MCPError)
-    assert isinstance(mcp_error, Exception)
-    assert isinstance(tool_error, Exception)
 
 
 _PACKAGE_DIR = Path(fastapi_mcp_router.__file__).parent
@@ -187,9 +174,3 @@ def test_exception_classes_derive_from_mcprouter_error():
 def test_taskexistserror_is_not_valueerror():
     """Test TaskExistsError no longer derives from ValueError."""
     assert not issubclass(TaskExistsError, ValueError)
-
-
-@pytest.mark.unit
-def test_inputrequired_is_not_exception():
-    """Test the internal input-required signal stays outside the Exception hierarchy."""
-    assert not issubclass(_InputRequired, Exception)

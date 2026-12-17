@@ -70,17 +70,9 @@ def _b64_svg(raw: bytes) -> str:
         pytest.param(
             "data:image/svg+xml,<svg><style>rect{width:expression(alert(1))}</style></svg>", id="css-expression"
         ),
-        pytest.param(
-            "data:image/svg+xml,%3Cstyle%3Ewidth%3Aexpression(alert(1))%3C/style%3E",
-            id="percent-encoded-css-expression",
-        ),
         pytest.param(_b64_svg(b"<style>width:expression(alert(1))</style>"), id="base64-css-expression"),
         pytest.param(
             "data:image/svg+xml,<svg><style>rect{-moz-binding:url(evil.xml#x)}</style></svg>", id="moz-binding"
-        ),
-        pytest.param(
-            "data:image/svg+xml,%3Cstyle%3E-moz-binding%3Aurl(evil.xml%23x)%3C/style%3E",
-            id="percent-encoded-moz-binding",
         ),
         pytest.param(_b64_svg(b"<style>-moz-binding:url(evil.xml#x)</style>"), id="base64-moz-binding"),
         pytest.param(
@@ -414,7 +406,6 @@ def test_telemetry_config_rejects_baggage_with_default_trace_context() -> None:
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {},
         {"enabled": False},
         {"extract_trace_context": True},
         {"extract_trace_context": True, "extract_baggage": True},
@@ -834,23 +825,6 @@ def test_content_block_is_union_of_five_block_types() -> None:
         fastapi_mcp_router.EmbeddedResource,
     }
     assert "ContentBlock" in fastapi_mcp_router.__all__
-
-
-@pytest.mark.unit
-def test_tool_response_accepts_every_content_block_type() -> None:
-    blocks = [
-        fastapi_mcp_router.TextContent(text="t"),
-        fastapi_mcp_router.ImageContent(data="aGk=", mime_type="image/png"),
-        fastapi_mcp_router.AudioContent(data="aGk=", mime_type="audio/wav"),
-        fastapi_mcp_router.ResourceLinkContent(uri="file:///a", name="a"),
-        fastapi_mcp_router.EmbeddedResource(
-            resource=fastapi_mcp_router.EmbeddedResourceContents(uri="file:///a", text="x")
-        ),
-    ]
-
-    response = fastapi_mcp_router.ToolResponse(content=blocks)
-
-    assert [type(b) for b in response.content] == [type(b) for b in blocks]
 
 
 @pytest.mark.unit

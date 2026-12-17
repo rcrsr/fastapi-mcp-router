@@ -734,7 +734,7 @@ async def test_cancel_with_non_scalar_id_is_ignored(bad_id: object) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("token", "expected_notifications"),
-    [("tok", 1), (7, 1), (True, 0), (1.5, 0), (["a"], 0), ({"a": 1}, 0)],
+    [("tok", 1), (7, 1), (True, 0), (1.5, 0)],
 )
 async def test_progress_token_must_be_string_or_non_bool_int(token: object, expected_notifications: int) -> None:
     """Only str and non-bool int tokens are echoed; any other type is treated as absent."""

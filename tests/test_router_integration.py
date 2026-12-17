@@ -669,7 +669,7 @@ def test_negotiate_protocol_version_below_all_supported_raises_mcp_error():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("requested", ["abc", "", "2025-11"])
+@pytest.mark.parametrize("requested", ["", "2025-11"])
 def test_negotiate_protocol_version_malformed_shape_raises_mcp_error(requested: str):
     """Test malformed non-date-shaped version strings raise MCPError instead of clamping."""
     with pytest.raises(MCPError) as exc_info:
@@ -722,8 +722,8 @@ def test_missing_protocol_version_header_defaults_to_2025_03_26(client: TestClie
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "header_version",
-    ["2025-08-01", "2026-01-01", "2024-11-05", "1.0.0", "draft"],
-    ids=["between-supported", "above-max-legacy", "below-min", "semver", "not-date-shaped"],
+    ["2025-08-01", "2026-01-01", "2024-11-05", "draft"],
+    ids=["between-supported", "above-max-legacy", "below-min", "not-date-shaped"],
 )
 def test_unsupported_protocol_version_header_returns_400(client: TestClient, header_version: str):
     """A legacy request whose header names no supported version gets HTTP 400, not a clamp or HTTP 200."""

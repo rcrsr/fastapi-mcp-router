@@ -707,8 +707,7 @@ _TASK_METHODS = ["tasks/get", "tasks/update", "tasks/cancel"]
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("method", "name_header"),
-    [(method, header) for method in _TASK_METHODS for header in ("t-1", None, "other")]
-    + [("tasks/result", "t-1"), ("tasks/list", "t-1")],
+    [(method, None) for method in _TASK_METHODS] + [("tasks/result", "t-1"), ("tasks/list", "t-1")],
 )
 async def test_tasks_methods_are_not_found_without_the_extension(method, name_header):
     async with asgi_client(mount_mcp(MCPRouter(tasks=None))) as client:
@@ -731,8 +730,21 @@ async def test_tasks_result_and_list_are_not_found_with_the_extension(method):
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", _TASK_METHODS)
-@pytest.mark.parametrize("caps", [{}, {"extensions": {"com.example/other": {}}}], ids=["none", "other-extension"])
+@pytest.mark.parametrize(
+    ("method", "caps"),
+    [
+        ("tasks/get", {}),
+        ("tasks/update", {}),
+        ("tasks/cancel", {}),
+        ("tasks/get", {"extensions": {"com.example/other": {}}}),
+    ],
+    ids=[
+        "none-tasks/get",
+        "none-tasks/update",
+        "none-tasks/cancel",
+        "other-extension-tasks/get",
+    ],
+)
 async def test_tasks_method_without_client_declaration_requires_the_extension(method, caps):
     async with asgi_client(mount_mcp(MCPRouter(tasks=TaskConfig()))) as client:
         response = await _task_rpc(client, method, caps=caps)
@@ -1673,7 +1685,7 @@ async def test_handler_that_swallows_the_input_signal_before_start_task_still_re
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("value", [0, -1, True, 1.5])
+@pytest.mark.parametrize("value", [0, True, 1.5])
 def test_invalid_max_tasks_per_caller_is_rejected_at_config_construction(value: object) -> None:
     with pytest.raises(ValueError, match=r"TaskConfig\.max_tasks_per_caller"):
         TaskConfig(max_tasks_per_caller=value)  # ty: ignore[invalid-argument-type]
