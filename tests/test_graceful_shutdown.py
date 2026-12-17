@@ -602,6 +602,28 @@ async def test_cancel_tool_calls_leaves_cleanup_tasks_running() -> None:
         call.cancel()
 
 
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_cancel_tool_calls_logs_a_handler_that_fails_on_cancellation(caplog: pytest.LogCaptureFixture) -> None:
+    """A handler whose cleanup raises during shutdown is logged with its traceback, and shutdown returns."""
+    runtime = MCPRouter()._runtime
+
+    async def fail_in_cleanup() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            raise RuntimeError("cleanup failed")
+
+    call = asyncio.get_running_loop().create_task(fail_in_cleanup())
+    runtime._hold_tool_call(call)
+    await asyncio.sleep(0)
+
+    await runtime.cancel_tool_calls()
+
+    failures = [r for r in caplog.records if "failed during shutdown" in r.getMessage()]
+    assert [r.exc_info[1] for r in failures if r.exc_info] == [call.exception()]
+
+
 class _NoIterSet(set):
     """Set whose iteration raises, while copy() still works (C-level copy)."""
 
@@ -623,6 +645,36 @@ async def test_cancel_tool_calls_snapshots_set_once() -> None:
         assert call.cancelled()
     finally:
         call.cancel()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_server_cancelling_an_uncommitted_stateless_request_cancels_the_tool() -> None:
+    """When the server cancels the request before any notification, the tool is cancelled with it."""
+    mcp = MCPRouter()
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    @mcp.tool()
+    async def slow() -> str:
+        """Block without sending progress."""
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return "unreachable"
+
+    body, headers = _stateless_call("slow")
+    async with asgi_client(mount_mcp(mcp), headers=_KEY) as client:
+        post = asyncio.create_task(client.post("/mcp", json=body, headers=headers))
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+
+        post.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await post
+
+        await asyncio.wait_for(cancelled.wait(), timeout=5.0)
 
 
 # ---------------------------------------------------------------------------
@@ -774,3 +826,36 @@ async def test_shutdown_returns_when_stateless_stream_client_stops_reading(
     exchange = _StalledExchange(mount_mcp(mcp), {**headers, **_KEY}, body)
 
     await _assert_shutdown_with_stalled_client(mcp, exchange, started, cancelled, tool_returns)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_result_of_a_tool_that_outlives_its_client_is_dropped_with_a_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A tool that returns after the client left logs that its response was not delivered."""
+    mcp = MCPRouter()
+    started = asyncio.Event()
+
+    @mcp.tool()
+    async def stubborn(ctx: ToolContext) -> str:
+        """Commit the stream, then return normally when cancelled."""
+        await ctx.report_progress(1, 2)
+        started.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.Event().wait()
+        return "too late"
+
+    body, headers = _stateless_call("stubborn")
+    exchange = _StalledExchange(mount_mcp(mcp), {**headers, **_KEY}, body)
+    exchange.release.set()
+    await asyncio.wait_for(started.wait(), timeout=5.0)
+    (call,) = mcp._runtime._tool_calls
+
+    exchange.disconnect.set()
+    await asyncio.wait_for(exchange.task, timeout=5.0)
+    await asyncio.wait_for(asyncio.wait({call}), timeout=5.0)
+
+    assert "too late" not in exchange.body.decode()
+    dropped = [r.getMessage() for r in caplog.records if "dropped before delivery" in r.getMessage()]
+    assert dropped == ["Client disconnected; response for request 7 dropped before delivery"]

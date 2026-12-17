@@ -530,6 +530,30 @@ async def test_client_disconnect_deletes_the_listen_session() -> None:
     assert await store.list_sessions() == []
 
 
+class _DeleteFailsStore(InMemorySessionStore):
+    """A store whose delete always raises."""
+
+    async def delete(self, session_id: str) -> None:
+        raise ConnectionError("delete down")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_failed_listen_session_delete_is_logged_without_the_session_id(caplog: pytest.LogCaptureFixture) -> None:
+    mcp, app, store = _build(custom_store=_DeleteFailsStore())
+    assert store is not None
+
+    async with _listening(mcp, app, {"toolsListChanged": True}) as stream:
+        (listen_id,) = await store.list_sessions()
+        stream.disconnect.set()
+        await stream.wait_done()
+        await _eventually(lambda: "Failed to delete listen session" in caplog.text)
+
+    failures = [r for r in caplog.records if "Failed to delete listen session" in r.getMessage()]
+    assert len(failures) == 1
+    assert listen_id not in caplog.text
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_stream_has_no_session_header_and_session_is_owned_by_the_caller() -> None:
@@ -1425,6 +1449,24 @@ def test_feed_full_of_terminal_updates_drops_a_new_non_terminal_one(
     assert "running-task" not in caplog.text
 
 
+@pytest.mark.unit
+def test_full_feed_sheds_its_oldest_update_and_never_a_terminal_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A full feed drops its oldest non-terminal update, and grows rather than lose a terminal one."""
+    monkeypatch.setattr("fastapi_mcp_router.streams._QUEUE_MAX", 2)
+    mcp, _, _ = _build(tasks=True)
+    feed: list[dict] = []
+    mcp._runtime.task_feeds = {task_id: [feed] for task_id in ("a", "b", "c", "d")}
+
+    mcp._runtime._on_task_change(_task_record("a", "completed", result={"content": []}))
+    mcp._runtime._on_task_change(_task_record("b", "input_required"))
+    mcp._runtime._on_task_change(_task_record("c", "cancelled"))
+    after_shedding = [message["params"]["taskId"] for message in feed]
+    mcp._runtime._on_task_change(_task_record("d", "cancelled"))
+
+    assert after_shedding == ["a", "c"]
+    assert [message["params"]["taskId"] for message in feed] == ["a", "c", "d"]
+
+
 class _NaNErrorTaskStore(InMemoryTaskStore):
     """Returns failed records whose error JSON cannot carry, as a faulty custom store could."""
 
@@ -1571,6 +1613,44 @@ async def test_disconnected_stream_unsubscribes_without_disturbing_another(caplo
 
     assert _statuses(stream_b).count("completed") == 1
     assert warnings == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_task_feeds_are_released_for_unknown_ids_at_once_and_for_the_rest_on_disconnect() -> None:
+    gates = {"a": asyncio.Event()}
+    mcp, app, _ = _build(tasks=True, gates=gates)
+
+    async with asgi_client(app, headers=AUTH) as client:
+        task_id = await _create_task(client, "work", {"name": "a"})
+        async with _listening(mcp, app, {"taskIds": [task_id, "unknown"]}, caps=DECLARED_CAPS) as stream:
+            assert set(mcp._runtime.task_feeds) == {task_id}
+            stream.disconnect.set()
+            await stream.wait_done()
+            assert mcp._runtime.task_feeds == {}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_task_feeds_are_released_when_the_stream_fails_to_open() -> None:
+    store = _FailingListenStore(create_error=MCPError(-32000, "store unavailable"))
+    mcp, app, _ = _build(tasks=True, custom_store=store)
+
+    response = await _post_listen(app, {"taskIds": ["t-1"]}, caps=DECLARED_CAPS)
+
+    assert response.json()["error"]["code"] == -32000
+    assert mcp._runtime.task_feeds == {}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_resource_subscriptions_are_not_honored_by_a_router_without_resources() -> None:
+    mcp, app, _ = _build(resources=False)
+
+    async with _listening(mcp, app, {"resourceSubscriptions": ["docs://readme"]}) as stream:
+        pass
+
+    assert _params(stream.frames[0])["notifications"] == {}
 
 
 # --- shared session store across routers (multi-worker) ----------------------

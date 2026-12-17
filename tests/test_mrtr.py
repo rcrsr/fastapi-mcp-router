@@ -405,6 +405,7 @@ async def test_list_methods_are_never_input_required(client: httpx2.AsyncClient,
         "expired",
         "garbage",
         "unknown-version",
+        "resigned-other-payload-version",
     ],
 )
 async def test_invalid_request_state_is_rejected_with_one_message(
@@ -435,6 +436,8 @@ async def test_invalid_request_state_is_rejected_with_one_message(
         token = "garbage"
     elif case == "unknown-version":
         token = token.replace("v1.", "v2.", 1)
+    elif case == "resigned-other-payload-version":
+        token = _tampered_state(token, version=99)
 
     response = await _call(
         client, tool, arguments=arguments, responses={"name": _accepted("A")}, state=token, api_key=api_key

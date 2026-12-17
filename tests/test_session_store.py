@@ -376,6 +376,55 @@ async def test_sessions_of_tenants_sharing_an_oauth_client_are_isolated() -> Non
     assert session.owner == _format_owner("app", UUID(int=1))
 
 
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_deleting_one_session_frees_one_slot_of_the_per_caller_limit() -> None:
+    """After a delete the caller's other sessions still count toward its limit."""
+    store = InMemorySessionStore(max_sessions_per_caller=2)
+
+    async def open_session() -> str:
+        session = await store.create("2025-06-18", {}, {})
+        session.owner = "a"
+        await store.update(session)
+        return session.session_id
+
+    first = await open_session()
+    await open_session()
+    await store.delete(first)
+    await open_session()
+
+    with pytest.raises(MCPError, match="for this caller"):
+        await open_session()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_find_subscribers_leaves_out_expired_sessions() -> None:
+    """A session past its lifetime gets no resource notifications, even before it is swept."""
+    store = InMemorySessionStore(ttl_seconds=60)
+    live, expired = [await store.create("2025-06-18", {}, {}) for _ in range(2)]
+    for session in (live, expired):
+        session.subscriptions = {"docs://a"}
+        await store.update(session)
+    store._sessions[expired.session_id].last_activity = datetime.now(UTC) - timedelta(seconds=61)
+
+    assert await store.find_subscribers("docs://a") == [live.session_id]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_default_wait_returns_a_message_that_arrives_before_the_deadline() -> None:
+    """A store that keeps the base wait_for_messages gets the message at the next poll, not at the deadline."""
+    store = InMemorySessionStore()
+    session = await store.create("2025-06-18", {}, {})
+    waiter = asyncio.create_task(SessionStore.wait_for_messages(store, session.session_id, 30.0))
+    await asyncio.sleep(0)
+
+    await store.enqueue_message(session.session_id, {"n": 1})
+
+    assert await asyncio.wait_for(waiter, timeout=5) == [{"n": 1}]
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_per_caller_limit_counts_tenants_sharing_an_oauth_client_separately() -> None:

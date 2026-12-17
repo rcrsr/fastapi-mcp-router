@@ -803,6 +803,23 @@ async def test_log_notifications_are_emitted_at_or_above_log_level(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_log_notification_carries_the_logger_name_the_tool_gave() -> None:
+    mcp = MCPRouter()
+
+    @mcp.tool()
+    async def named(ctx: ToolContext) -> str:
+        """Log under its own logger name."""
+        await ctx.log("error", "x", logger="db")
+        return "finished"
+
+    async with asgi_client(mount_mcp(mcp), headers=AUTH) as client:
+        response = await _call_tool(client, "named", SSE_ACCEPT, {META_LOG: "info"})
+
+    assert _frames(response)[0]["params"]["logger"] == "db"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_log_notifications_are_dropped_when_log_level_is_absent(context_client: httpx2.AsyncClient) -> None:
     response = await _call_tool(context_client, "chatty", SSE_ACCEPT)
 
@@ -1001,6 +1018,48 @@ def test_non_ascii_digit_version_is_not_stateless() -> None:
     fullwidth = "-".join("".join(chr(0xFF10 + int(d)) for d in part) for part in VERSION.split("-"))
     assert _is_stateless_request(fullwidth, None) is False
     assert _is_stateless_request(VERSION, None) is True
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("header", "params", "expected"),
+    [
+        ("2025-06-18", {"_meta": {META_VERSION: VERSION}}, False),
+        (" ", {"_meta": {META_VERSION: VERSION}}, True),
+        (None, {"_meta": {META_VERSION: None}}, False),
+        (None, {"_meta": {META_VERSION: ""}}, False),
+        (None, {"_meta": {}}, False),
+        (None, {"_meta": [META_VERSION]}, False),
+        (None, {"_meta": {META_VERSION: 5}}, True),
+        ("draft", {"_meta": {}}, False),
+        ("draft", {"_meta": {META_VERSION: VERSION}}, True),
+    ],
+    ids=[
+        "legacy-header-wins-over-meta",
+        "blank-header-falls-back-to-meta",
+        "null-meta-version",
+        "empty-meta-version",
+        "no-version",
+        "meta-not-an-object",
+        "meta-version-not-a-string",
+        "undated-header-without-meta-version",
+        "undated-header-with-meta-version",
+    ],
+)
+def test_request_is_classified_by_header_then_meta_version(header: str | None, params: object, expected: bool) -> None:
+    from fastapi_mcp_router.stateless import _is_stateless_request
+
+    assert _is_stateless_request(header, params) is expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "value", ["=?base64?ZXU=", "ZXU=?=", "=?base64?="], ids=["no-suffix", "no-prefix", "too-short"]
+)
+def test_partial_base64_wrapper_in_a_header_is_a_literal_value(value: str) -> None:
+    from fastapi_mcp_router.stateless import _decode_header_value
+
+    assert _decode_header_value(value) == value
 
 
 @pytest.mark.integration
