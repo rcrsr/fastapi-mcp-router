@@ -112,6 +112,8 @@ async def test_expired_active_and_finished_tasks_of_one_owner_both_free_their_sl
 
     assert await store.get("c") is not None
     assert await store.get("d") is not None
+    with pytest.raises(TaskLimitError):
+        await store.create(replace(make_record("e"), expires_at=at(NOW + 7200)), 2)
 
 
 @pytest.mark.unit

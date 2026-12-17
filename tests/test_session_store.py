@@ -158,9 +158,8 @@ def _build_session_store_app(*, legacy_sse: bool = False) -> FastAPI:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-@pytest.mark.parametrize("accept", ["application/json, text/event-stream"])
-async def test_post_after_delete_session_returns_404(accept: str) -> None:
-    """POST with a session ID terminated via DELETE returns 404 for either Accept header."""
+async def test_post_after_delete_session_returns_404() -> None:
+    """POST with a session ID terminated via DELETE returns 404."""
     app = _build_session_store_app()
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -187,7 +186,7 @@ async def test_post_after_delete_session_returns_404(accept: str) -> None:
                 "X-API-Key": "test-key",
                 "Mcp-Session-Id": session_id,
                 "MCP-Protocol-Version": "2025-06-18",
-                "Accept": accept,
+                "Accept": "application/json, text/event-stream",
             },
         )
         assert response.status_code == 404

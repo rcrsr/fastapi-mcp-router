@@ -515,12 +515,20 @@ class _TasksRuntime(_RuntimeBase):
 
         Args:
             task_run: Escalation state of the task; its task_id is set.
-            exc: What the handler raised; an MCPError is reported as is, without any data that is
-                not strict JSON, and anything else as an internal error.
+            exc: What the handler raised; an MCPError is reported as is, except that a message
+                or data that is not strict JSON is replaced by "Internal error" or dropped, and
+                anything else is an internal error.
         """
         error: dict[str, object]
         if isinstance(exc, MCPError):
             error = {"code": exc.code, "message": exc.message}
+            try:
+                _require_wire_json(error)
+            except Exception as e:
+                logger.error(
+                    "Task %s MCPError message replaced: %s", log_tag(cast(str, task_run.task_id)), type(e).__name__
+                )
+                error["message"] = "Internal error"
             if exc.data is not None:
                 # Data the store or the response cannot encode would hide the failure from the client.
                 try:

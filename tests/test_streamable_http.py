@@ -141,8 +141,7 @@ async def test_post_sse_body_contains_jsonrpc_data_event() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-@pytest.mark.parametrize("accept", ["application/json"])
-async def test_post_non_sse_accept_returns_json_response(accept: str) -> None:
+async def test_post_non_sse_accept_returns_json_response() -> None:
     """POST initialize with Accept: application/json returns JSONResponse."""
     store = InMemorySessionStore()
     app = _build_stateful_app(store)
@@ -151,7 +150,7 @@ async def test_post_non_sse_accept_returns_json_response(accept: str) -> None:
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await _post_initialize(
             client,
-            extra_headers={"Accept": accept},
+            extra_headers={"Accept": "application/json"},
         )
 
     assert response.status_code == 200

@@ -3639,8 +3639,7 @@ class _Slug(BaseModel):
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", ["BAD"], ids=["pattern"])
-async def test_call_tool_model_constraint_violation_is_invalid_params_without_calling_handler(value: str) -> None:
+async def test_call_tool_model_constraint_violation_is_invalid_params_without_calling_handler() -> None:
     registry = ToolRegistry()
     calls: list[str] = []
 
@@ -3650,19 +3649,15 @@ async def test_call_tool_model_constraint_violation_is_invalid_params_without_ca
         return slug
 
     with pytest.raises(MCPError) as exc_info:
-        await registry._call_tool("slugger", {"slug": value})
+        await registry._call_tool("slugger", {"slug": "BAD"})
 
     assert exc_info.value.code == -32602
     assert calls == []
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "bad",
-    [_Slug(slug="a")],
-    ids=["instance"],
-)
-def test_tool_decorator_rejects_non_model_input_schema(bad: object) -> None:
+def test_tool_decorator_rejects_non_model_input_schema() -> None:
+    bad = _Slug(slug="a")
     registry = ToolRegistry()
 
     async def handler(slug: str) -> str:

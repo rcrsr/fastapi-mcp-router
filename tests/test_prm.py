@@ -140,24 +140,17 @@ def test_challenge_url_resolves_to_served_metadata(prefix: str) -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    ("resource", "served_path", "missing_path"),
-    [
-        ("https://api.example.io", "/.well-known/oauth-protected-resource", None),
-    ],
-)
-def test_create_prm_router_registers_single_route(resource: str, served_path: str, missing_path: str | None) -> None:
-    """The router serves the path-inserted URL for a resource with a path, the root URL otherwise."""
+def test_create_prm_router_registers_single_route() -> None:
+    """The router serves the root URL for a resource without a path."""
+    resource = "https://api.example.io"
     app = FastAPI()
     app.include_router(create_prm_router(_oauth(resource=resource, authorization_servers=["https://a.io"])))
     client = TestClient(app)
 
-    served = client.get(served_path)
+    served = client.get("/.well-known/oauth-protected-resource")
 
     assert served.status_code == 200
     assert served.json()["resource"] == resource
-    if missing_path is not None:
-        assert client.get(missing_path).status_code == 404
 
 
 # ---------------------------------------------------------------------------

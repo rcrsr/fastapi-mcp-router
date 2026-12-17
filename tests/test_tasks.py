@@ -1115,6 +1115,33 @@ async def test_mcp_error_data_the_wire_cannot_carry_is_dropped_and_the_task_stil
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_mcp_error_message_the_wire_cannot_carry_is_replaced_and_the_task_still_fails(
+    per_router_store: Callable[[], Any], caplog: pytest.LogCaptureFixture
+):
+    gate = asyncio.Event()
+    gate.set()
+    outcome = MCPError(code=-32602, message="bad \ud800", data={"ok": 1})
+    router = _escalating_router(gate, outcome, tasks=TaskConfig(store=per_router_store()))
+    async with asgi_client(mount_mcp(router)) as client:
+        task_id = (await _call(client, "work")).json()["result"]["taskId"]
+        for _ in range(50):
+            response = await _rpc(client, "tasks/get", {"taskId": task_id}, name=task_id)
+            if response.json().get("result", {}).get("status") != "working":
+                break
+            await asyncio.sleep(0.01)
+
+    body = response.json()
+    assert "error" not in body
+    assert body["result"]["status"] == "failed"
+    assert body["result"]["error"] == {"code": -32602, "message": "Internal error", "data": {"ok": 1}}
+    replaced = [r.getMessage() for r in caplog.records if "MCPError message replaced" in r.getMessage()]
+    assert len(replaced) == 1
+    assert task_id not in replaced[0]
+    assert "ud800" not in replaced[0]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 @pytest.mark.parametrize("default", [float("nan"), object(), "\ud800"], ids=["nan", "object", "lone-surrogate"])
 async def test_input_request_the_wire_cannot_carry_fails_the_task_instead_of_parking_it(
     per_router_store: Callable[[], Any], default: object, caplog: pytest.LogCaptureFixture
@@ -1771,8 +1798,10 @@ async def test_expired_task_runner_stops_when_the_cancelled_write_fails(monkeypa
 
 
 @pytest.mark.unit
-def test_cancel_all_reaches_a_runner_on_another_live_loop():
+def test_cancel_all_reaches_a_runner_on_another_live_loop(monkeypatch):
     """A runner on another running loop is cancelled there, not only marked cancelled in the store."""
+    # A long poll keeps the watcher from stopping the runner, so only cancel_all can.
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 30)
     supervisor, _ = new_supervisor()
     started = threading.Event()
     stopped = threading.Event()
@@ -1785,13 +1814,12 @@ def test_cancel_all_reaches_a_runner_on_another_live_loop():
         if runner.cancelled():
             stopped.set()
 
-    # The watcher polls once per second and would also stop the runner, so the wait below is shorter.
     thread = threading.Thread(target=asyncio.run, args=(supervise(),))
     thread.start()
     try:
         assert started.wait(5)
         asyncio.run(supervisor.cancel_all())
-        assert stopped.wait(tasks_module._TASK_WATCH_POLL_SECONDS / 2)
+        assert stopped.wait(5)
     finally:
         thread.join(10)
 

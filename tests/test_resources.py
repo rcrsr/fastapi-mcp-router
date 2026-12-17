@@ -1727,15 +1727,14 @@ async def test_resources_list_emits_icons_when_negotiated_version_supports_them(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-@pytest.mark.parametrize("protocol_version", ["2025-06-18"])
-async def test_resources_list_omits_icons_below_negotiated_version(protocol_version: str) -> None:
+async def test_resources_list_omits_icons_below_negotiated_version() -> None:
     """Icons are omitted from resources/list when negotiated version is below 2025-11-25."""
     mcp = MCPRouter()
     _register_resource_with_icon(mcp)
 
     app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
-    headers = {**_MCP_HEADERS, "MCP-Protocol-Version": protocol_version}
+    headers = {**_MCP_HEADERS, "MCP-Protocol-Version": "2025-06-18"}
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post("/mcp", json=_rpc("resources/list"), headers=headers)
 

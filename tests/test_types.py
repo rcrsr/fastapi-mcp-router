@@ -452,6 +452,27 @@ def _callbacks() -> SessionCallbacks:
     return SessionCallbacks(getter=_callback, creator=_callback)  # ty: ignore[invalid-argument-type]
 
 
+_FROZEN_CONFIG_FACTORIES = [
+    pytest.param(TelemetryConfig, lambda: TelemetryConfig(), id="telemetry"),
+    pytest.param(StatelessConfig, lambda: StatelessConfig(request_state_secret="x" * 32), id="stateless"),
+    pytest.param(AuthConfig, lambda: AuthConfig(validator=_validator), id="auth"),
+    pytest.param(OAuthConfig, lambda: _oauth(), id="oauth"),
+    pytest.param(SessionConfig, lambda: SessionConfig(callbacks=_callbacks()), id="session"),
+]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("config_class", "make"), _FROZEN_CONFIG_FACTORIES)
+def test_config_is_frozen_and_keyword_only(config_class: type, make: collections.abc.Callable[[], object]) -> None:
+    instance = make()
+    field_name = dataclasses.fields(instance)[0].name  # ty: ignore[invalid-argument-type]
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        setattr(instance, field_name, None)
+    with pytest.raises(TypeError, match="takes 1 positional argument"):
+        config_class(None)
+
+
 @pytest.mark.unit
 def test_accept_auth_config_with_validator_only() -> None:
     config = AuthConfig(validator=_validator)

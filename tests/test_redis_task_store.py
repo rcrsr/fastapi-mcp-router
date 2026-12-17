@@ -400,3 +400,9 @@ async def test_create_rejects_naive_timestamp_and_stores_nothing(field: str) -> 
 
     assert await store.get("t1") is None
     assert await all_keys(client) == set()
+
+
+@pytest.mark.unit
+def test_redis_task_store_rejects_positional_client() -> None:
+    with pytest.raises(TypeError):
+        RedisTaskStore(fakeredis.FakeAsyncRedis())  # ty: ignore[missing-argument, too-many-positional-arguments]  # positional client is rejected on purpose

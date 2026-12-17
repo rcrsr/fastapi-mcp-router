@@ -401,7 +401,7 @@ async def test_elicitation_defaults_only_schema_unaffected() -> None:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["cancel"])
+@pytest.mark.parametrize("action", ["decline", "cancel"])
 async def test_elicitation_enum_validation_skipped_for_decline_and_cancel(action: str) -> None:
     """Decline/cancel responses skip enum validation even with out-of-set content."""
     prop = _ENUM_SCHEMAS["untitledSingle"][0]
@@ -990,10 +990,15 @@ _SECRET_CASES = [
     ({"type": "array"}, "SECRETVALUE"),
     ({"type": "string", "minLength": 99}, "SECRETVALUE"),
     ({"type": "string", "maxLength": 3}, "SECRETVALUE"),
+    ({"type": "string", "pattern": "^[0-9]$"}, "SECRETVALUE"),
     ({"type": "number", "minimum": 5}, -987654),
     ({"type": "number", "maximum": 5}, 987654),
     ({"type": "array", "minItems": 5}, ["SECRETVALUE"]),
     ({"type": "array", "maxItems": 1}, ["SECRETVALUE", "SECRETVALUE"]),
+    ({"type": "string", "format": "email"}, "SECRETVALUE"),
+    ({"type": "string", "format": "uri"}, "SECRETVALUE"),
+    ({"type": "string", "format": "date"}, "SECRETVALUE"),
+    ({"type": "string", "format": "date-time"}, "SECRETVALUE"),
     ({"type": "string", "enum": ["a"]}, "SECRETVALUE"),
 ]
 
