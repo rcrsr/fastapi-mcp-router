@@ -37,7 +37,7 @@ What a method does depends on the [request mode](router.md#request-modes). Code 
 - **`2026-07-28` progress / log:** Sent on the POST's SSE stream only with a `progressToken` / `logLevel`. See [Rules on 2026-07-28 requests](#rules-on-2026-07-28-requests).
 - **`2026-07-28` client input:** `-32021` when the client did not declare the capability.
 - **`2026-07-28` start_task:** Bound only when tasks are enabled, the tool is not `forbidden`, and the client declared the extension.
-- **Callback sessions:** With `SessionConfig(callbacks=...)` there is no session store, so a Bearer caller's session gets the Legacy stateless behaviour: progress and log do nothing, and sample and elicit raise `-32601`.
+- **Callback sessions:** On legacy requests, a Bearer caller's `SessionConfig(callbacks=...)` session follows the Legacy stateless row, because there is no session store. `2026-07-28` requests follow the `2026-07-28` row, with or without a store.
 - **Router `notify_*` helpers:** `notify_tools_list_changed()`, `notify_resources_list_changed()`, `notify_prompts_list_changed()`, and `notify_resource_updated()` enqueue onto session-store queues. Without `SessionConfig(store=...)`, including with `SessionConfig(callbacks=...)`, they do nothing and raise nothing. With a store they reach legacy stateful sessions and `2026-07-28` `subscriptions/listen` streams. See [Notification Triggers](reference.md#notification-triggers).
 
 **How many times the handler runs:**
@@ -85,7 +85,7 @@ async def train_model(dataset: str, progress: ProgressCallback) -> dict:
 | `total` | `int` | Total units |
 | `message` | `str \| None` | Optional status text |
 
-Each call emits `notifications/progress` only when the client supplied a `progressToken` in the request `_meta`; otherwise it is a no-op. Legacy stateless mode always injects a no-op callback. See [ToolContext by mode](#toolcontext-by-mode).
+Each call emits `notifications/progress` only when the client supplied a `progressToken` in the request `_meta`; otherwise it is a no-op. Legacy stateless mode always injects a no-op callback. In a legacy stateful session, the first progress call after the client sends `notifications/cancelled` raises `asyncio.CancelledError`, with or without a `progressToken`. That notification does not cancel a tool that never reports progress. See [ToolContext by mode](#toolcontext-by-mode).
 
 ## Logging
 
@@ -98,7 +98,7 @@ async def work(ctx: ToolContext) -> str:
     return "ok"
 ```
 
-On legacy stateful sessions, the router sends `notifications/message` events, and clients set the minimum level with `logging/setLevel`. On `2026-07-28` the level comes from `_meta`. See [ToolContext by mode](#toolcontext-by-mode).
+On legacy stateful sessions, the router sends `notifications/message` events, and clients set the minimum level with `logging/setLevel`. Until they do it is `info`, so `debug` messages are dropped. On `2026-07-28` the level comes from `_meta`. See [ToolContext by mode](#toolcontext-by-mode).
 
 Log levels follow the MCP specification (ascending priority): `debug`, `info`, `notice`, `warning`, `error`, `critical`, `alert`, `emergency`.
 
@@ -120,7 +120,7 @@ async def ask_llm(question: str, ctx: ToolContext) -> dict:
     return {"answer": result["content"], "model": result["model"]}
 ```
 
-`ctx.sample()` returns the raw `CreateMessageResult` dict. Optional parameters (`system_prompt`, `temperature`, `stop_sequences`, `model_preferences`) that are `None` are omitted from the request. A JSON-RPC error reply from the client is raised as `MCPError` in the tool.
+`ctx.sample()` returns the raw `CreateMessageResult` dict. Optional parameters (`system_prompt`, `temperature`, `stop_sequences`, `model_preferences`) that are `None` are omitted from the request. On legacy stateful sessions, a JSON-RPC error reply from the client is raised as `MCPError` in the tool.
 
 On legacy versions, sampling requires `SessionConfig(store=..., sampling_enabled=True)`. On `2026-07-28` it uses [multi round-trip input](#asking-the-client-for-input-2026-07-28) and needs neither. See [ToolContext by mode](#toolcontext-by-mode).
 

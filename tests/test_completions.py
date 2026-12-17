@@ -369,3 +369,46 @@ async def test_completion_complete_omitted_ref_and_argument_reach_handler_as_emp
 
     assert "result" in resp.json()
     assert received == [({}, {})]
+
+
+async def _initialize_capabilities(app: FastAPI, version: str) -> dict:
+    """Post a legacy initialize request and return the advertised capabilities."""
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": version,
+                    "capabilities": {},
+                    "clientInfo": {"name": "t", "version": "1"},
+                },
+            },
+            headers={"MCP-Protocol-Version": version, "X-API-Key": "test-key"},
+        )
+    return resp.json()["result"]["capabilities"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["2025-03-26", "2025-06-18", "2025-11-25"])
+async def test_initialize_lists_completions_with_handler(version: str) -> None:
+    async def handler(ref: dict, argument: dict) -> dict:
+        """Return no completions."""
+        return {"values": []}
+
+    capabilities = await _initialize_capabilities(_make_app(completion_handler=handler), version)
+
+    assert capabilities["completions"] == {}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["2025-03-26", "2025-06-18", "2025-11-25"])
+async def test_initialize_omits_completions_without_handler(version: str) -> None:
+    capabilities = await _initialize_capabilities(_make_app(), version)
+
+    assert "completions" not in capabilities

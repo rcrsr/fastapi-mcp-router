@@ -48,7 +48,7 @@ class RedisPipeline(Protocol):
 
 
 class RedisClient(Protocol):
-    """Structural protocol for the ``redis.asyncio.Redis`` methods ``RedisSessionStore`` and ``RedisTaskStore`` call.
+    """Structural protocol of the async Redis client that ``RedisSessionStore`` and ``RedisTaskStore`` accept.
 
     A ``redis.asyncio.Redis`` instance satisfies it. A test double must implement every
     ``RedisClient`` method, and its ``pipeline()`` must return an object implementing every

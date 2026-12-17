@@ -271,7 +271,7 @@ class _MethodsRuntime(_TasksRuntime):
         result = handle_initialize(call.params, call.protocol_version, self.server_info)
         capabilities = dict(cast(dict[str, object], result["capabilities"]))
         offered_capabilities = self._offered_capabilities()
-        for cap in ("tools", "resources", "prompts", "extensions"):
+        for cap in ("tools", "resources", "prompts", "completions", "extensions"):
             if cap in offered_capabilities:
                 capabilities[cap] = offered_capabilities[cap]
         legacy_extensions = {

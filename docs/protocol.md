@@ -23,7 +23,7 @@ The router dispatches the inbound methods below. On legacy stateful sessions it 
 | `logging/setLevel` | Request | Sets minimum log level for the session |
 | `completion/complete` | Request | Returns argument completion suggestions |
 | `ping` | Request | Health check (returns `{}`) |
-| `notifications/initialized` | Notification | Post-init acknowledgment (returns 202) |
+| `notifications/initialized` | Notification | Post-init acknowledgment (returns 202; with sessions, 400 without `Mcp-Session-Id` and 404 for an unknown session) |
 | `notifications/cancelled` | Notification | Request cancellation |
 | `server/discover` | Request | Capabilities and versions (`2026-07-28` only) |
 | `subscriptions/listen` | Request | Notification stream (`2026-07-28`, needs a session store); `_meta` `clientInfo` plus `clientCapabilities` over 16,384 bytes get `-32602` at HTTP 400 |
@@ -44,7 +44,7 @@ Anything else is legacy and runs the 2025 negotiation described below, unchanged
 
 Negotiation is driven by the `MCP-Protocol-Version` HTTP header on every legacy request (POST, GET, DELETE), and by `params.protocolVersion` first on `initialize`. The two sources follow different spec rules. The `initialize` body version is a lifecycle negotiation: the server answers with a version it supports, so the router **clamps** it to the highest version in its legacy whitelist that is `<=` the requested version, using ISO-date lexicographic comparison. The header is not negotiated: the transport spec requires HTTP 400 for an invalid or unsupported `MCP-Protocol-Version`, so a header that does not name a whitelisted version exactly is rejected with HTTP 400 and `-32602`, never clamped.
 
-On `initialize`, a non-empty string `params.protocolVersion` wins over the header. A date-shaped value `>= 2025-03-26` is clamped to the highest whitelist version `<=` it. Any other string (below `2025-03-26`, or not date-shaped such as `draft`) negotiates `2025-03-26` and never errors. A non-string value (number, null, object, list, bool) returns `-32602` "Invalid params: protocolVersion must be a string" at HTTP 200. An empty string or a missing key falls back to the header, then to `2025-03-26`. All other methods read the header only. The negotiated version is stored on a `SessionConfig(store=...)` session, so later requests without the header keep it; the `SessionCallbacks` path still derives later requests from the header.
+On `initialize`, a non-empty string `params.protocolVersion` wins over the header. A date-shaped value `>= 2025-03-26` is clamped to the highest whitelist version `<=` it. Any other string (below `2025-03-26`, or not date-shaped such as `draft`) negotiates `2025-03-26` and never errors. A non-string value (number, null, object, list, bool) returns `-32602` "Invalid params: protocolVersion must be a string" at HTTP 200. An empty string or a missing key falls back to the header, then to `2025-03-26`. All other methods read the header only. The negotiated version is stored on a `SessionConfig(store=...)` session. It applies to every later request, even one whose header is missing or names another supported version. The `SessionCallbacks` path still derives later requests from the header.
 
 Legacy whitelist (highest to lowest): `2025-11-25`, `2025-06-18`, `2025-03-26`.
 
@@ -178,7 +178,7 @@ Every error response in this table is a JSON-RPC envelope echoing the request `i
 }
 ```
 
-`capabilities` lists `tools` and `logging` always, plus `resources`, `prompts`, and `completions` when those features are configured. When `sessions=SessionConfig(store=...)` is set, `tools` and `prompts` also carry `listChanged: true`, and `resources` carries `subscribe: true` and `listChanged: true` (on `2026-07-28`, `subscribe` means resource subscriptions through `subscriptions/listen` `resourceSubscriptions`; `resources/subscribe` itself is not routable); the example above shows the shape without a store. The same table decides which methods are routable. The server info is the default name/version merged with the router's `server_info`.
+`capabilities` lists `tools` and `logging` always, plus `resources`, `prompts`, and `completions` when those features are configured. The legacy `initialize` response lists `completions` too, but lists `logging` only when a session store is set. When `sessions=SessionConfig(store=...)` is set, `tools` and `prompts` also carry `listChanged: true`, and `resources` carries `subscribe: true` and `listChanged: true` (on `2026-07-28`, `subscribe` means resource subscriptions through `subscriptions/listen` `resourceSubscriptions`; `resources/subscribe` itself is not routable); the example above shows the shape without a store. The same table decides which methods are routable. The server info is the default name/version merged with the router's `server_info`.
 
 ## subscriptions/listen
 
@@ -188,7 +188,7 @@ Available on `2026-07-28` only when a session store is configured (otherwise `-3
 |-----|------|--------|
 | `toolsListChanged` | `bool` | Deliver `notifications/tools/list_changed` |
 | `promptsListChanged` | `bool` | Deliver `notifications/prompts/list_changed` (honored only when prompts are offered) |
-| `resourcesListChanged` | `bool` | Deliver `notifications/resources/list_changed` |
+| `resourcesListChanged` | `bool` | Deliver `notifications/resources/list_changed` (honored only when resources are offered) |
 | `resourceSubscriptions` | `list[str]` | Deliver `notifications/resources/updated` for these URIs (at most 100; honored only when resources are offered) |
 | `taskIds` | `list[str]` | Tasks extension only: deliver `notifications/tasks` for these task ids (at most 100). Only the caller's unexpired tasks in the task store are agreed; unknown, foreign, and expired ids are silently omitted |
 
@@ -210,7 +210,7 @@ Without the tasks extension, `taskIds` is ignored like any unknown key.
 
 - **Acknowledgement:** The first frame is `notifications/subscriptions/acknowledged`. Its `params.notifications` lists exactly what the server honors, and echoes `taskIds` only when at least one id was agreed.
 - **Task frames:** After the acknowledgement, the stream sends one `notifications/tasks` snapshot per agreed task, then one per later status change.
-- **Tagging:** Every frame carries `_meta["io.modelcontextprotocol/subscriptionId"]` equal to the request id.
+- **Tagging:** Every frame carries `_meta["io.modelcontextprotocol/subscriptionId"]` equal to the request id. The one exception is the JSON-RPC error frame that ends a stream after a store error.
 - **Keepalive:** The stream sends `: keepalive` comments every 30 seconds, or every half store TTL when that is shorter. They also refresh the session TTL.
 - **Store error:** A store error mid-stream is logged and retried on the next tick (a keepalive refresh error, at the next keepalive). Five consecutive failures of the same operation end the stream with a JSON-RPC error frame: the `MCPError`'s code and message, or `-32603` "Internal error" for any other exception (the exception text is logged, never sent).
 - **Normal end:** The stream ends with a `complete` result when the router's shutdown event is set or the session expires.
@@ -264,7 +264,7 @@ Standard JSON-RPC codes plus the codes this library defines:
 | `-32700` | Parse error (invalid JSON, or nesting deeper than 500 levels) | Any request |
 | `-32600` | Invalid request | Any request; a POST body over `max_body_bytes` (HTTP 413, `id` null) |
 | `-32601` | Method not found | Unknown or unroutable method; a `ToolContext` operation that is unavailable in the request mode |
-| `-32602` | Invalid params | `clientInfo` plus `capabilities` over 16,384 bytes on `initialize`, `subscriptions/listen` params (HTTP 400), unknown tool, non-object `arguments` on `tools/call` or `prompts/get` (every version), invalid arguments on versions before `2025-11-25`, bad cursor, bad `requestState`, unknown task, non-object `params` (including `null`) on a legacy request, an `MCP-Protocol-Version` header that names no supported legacy version (HTTP 400; a POST echoes the request `id`, a GET or DELETE has `id` null); a legacy notification (no `id` member) with such params gets 202 and no body |
+| `-32602` | Invalid params | `clientInfo` plus `capabilities` over 16,384 bytes on `initialize` with a session store, `subscriptions/listen` params (HTTP 400), unknown tool, non-object `arguments` on `tools/call` or `prompts/get` (every version), invalid arguments on versions before `2025-11-25`, bad cursor, bad `requestState`, unknown task, non-object `params` (including `null`) on a legacy request, an `MCP-Protocol-Version` header that names no supported legacy version (HTTP 400; a POST echoes the request `id`, a GET or DELETE has `id` null); a legacy notification (no `id` member) with such params gets 202 and no body |
 | `-32603` | Internal error | Unexpected handler or store failure; a `ToolError` from a resource handler, resource provider, prompt, or completion handler, which keeps its message and carries `data.details` when `details` is set (raise `MCPError(INVALID_PARAMS, ...)` for an unknown resource instead) |
 | `-32000` | Limit reached, or Origin not allowed | Too many active tasks (`ctx.start_task()`), too many listen streams (HTTP 429; a legacy `GET /mcp` over the same limit returns 429 with `too_many_streams`, not a JSON-RPC error), or too many sessions (`max_sessions` or `max_sessions_per_caller` of `InMemorySessionStore` or `RedisSessionStore`; HTTP 200, on `initialize` and on `subscriptions/listen`); a disallowed `Origin` header on any request, with `id` null (HTTP 403, see [Origin Validation](auth.md#origin-validation)); a caller missing a scope the called tool declares (HTTP 403, `data.requiredScopes`, `WWW-Authenticate` with `error="insufficient_scope"`, see [Tool Scopes](auth.md#tool-scopes)) |
 | `-32020` | Header mismatch | A `2026-07-28` routing header is missing or disagrees with the body (HTTP 400) |

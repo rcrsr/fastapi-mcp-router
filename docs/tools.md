@@ -153,7 +153,7 @@ How the decorator finds dependencies:
 
 - **Markers:** A `Depends` marker is found as a default, in `Annotated` metadata, or in `Annotated[T, Depends(fn)] | None` (also `Optional[...]`). `Security(fn)` counts as `Depends`.
 - **Bare `Depends()`:** Calls the annotated class, as FastAPI does. With no callable annotation the decorator raises `ValueError`.
-- **Client values:** A client value for a `Depends` parameter, or any other injected parameter, is rejected with `-32602`. Under `**kwargs` it is dropped, and the dependency result replaces it. A resource URI variable with the same name is overwritten.
+- **Client values:** A client value for a `Depends` parameter, or any other injected parameter, is rejected as an invalid argument (an `isError` result on `2025-11-25` and later, `-32602` earlier). Under `**kwargs` it is dropped, and the dependency result replaces it. A resource URI variable with the same name is overwritten.
 
 ```python
 from fastapi import Request, BackgroundTasks
@@ -196,9 +196,9 @@ The router builds each tool's `Depends()` graph at registration and solves it wi
 | Task | When the detached handler ends, after the HTTP response (the stack lives in the task's runner) |
 | `2026-07-28` input rounds | Once per round; see [Rules on 2026-07-28 requests](tool-context.md#rules-on-2026-07-28-requests) |
 
-A `yield` dependency sees the handler's own exception, as in a FastAPI route. If it suppresses that exception instead of re-raising, the call still fails: `-32603` "Tool execution failed", "Resource handler failed", or "Prompt handler failed".
+A `yield` dependency sees the handler's own exception, as in a FastAPI route. If it suppresses that exception instead of re-raising, the call still fails: `-32603` "Tool execution failed", "Resource handler failed", or "Prompt handler failed". A generator tool in a stateful session follows the same rule. Without a session, a generator tool's dependency sees `ToolError("Generator raised an exception")` in place of an unexpected exception. A `ToolError` or `MCPError` arrives unchanged.
 
-**Errors while solving:** The mapping is the same for tools, resources, and prompts. It is a JSON-RPC error on every protocol version, never an `isError` result.
+**Errors while solving:** The mapping is the same for tools, resources, and prompts. Except for a `ToolError` on `tools/call`, which is an `isError` result, it is a JSON-RPC error on every protocol version.
 
 | Failure | Result |
 |---------|--------|
@@ -216,7 +216,7 @@ Errors from dependencies and teardown, by handler kind:
 **Limits:**
 
 - **No request data in dependencies:** A parameter in a dependency with no marker is a query parameter to FastAPI. Registration raises `ValueError` for a dependency that reads query, path, body, form, file, `Response`, or `WebSocket` data. A default does not help, because a plain parameter with a default is still a query parameter and is rejected; take the value from a nested `Depends()`, `Header()` or `Cookie()`, or use a constant or closure inside the dependency.
-- **`Header()` on the handler:** A `Header()` directly on a handler parameter is not read from the request and stays unsupported. Put it in a dependency, or read `request.headers`.
+- **`Header()` on the handler:** A `Header()` directly on a handler parameter is not read from the request and stays unsupported. Registration does not reject it: the parameter is advertised as a normal tool argument, so the model can set its value. Never use it for identity or authorization. Put it in a dependency, or read `request.headers`.
 - **Request:** The router passes the incoming Starlette `Request` to dependencies for `tools/call`, `resources/read`, and `prompts/get`, so they see its headers, app, and overrides.
 - **`BackgroundTasks`:** For `tools/call`, `resources/read`, and `prompts/get`, the router passes the request's `BackgroundTasks` to dependencies, which Starlette runs after the response stream ends. A task added after the response is sent never runs. Tasks added from a `yield` teardown, which runs before the response stream ends, do run.
 
@@ -240,7 +240,7 @@ async def get_order(order_id: int, db=Depends(get_db)) -> dict:
 
 ## Content Blocks
 
-Tools may return `TextContent`, `ImageContent`, `AudioContent`, `ResourceLinkContent`, or `EmbeddedResource` (inline `text` or `blob` resource contents), or a list mixing them. A dict whose `type` is `text`, `image`, `audio`, `resource_link`, or `resource` (or a list of only such dicts and content models) is also treated as content blocks; any other dict or list is serialized as JSON text. A `resource_link` block reaches a `2025-03-26` client as a text block (`name: uri`).
+Tools may return `TextContent`, `ImageContent`, `AudioContent`, `ResourceLinkContent`, or `EmbeddedResource` (inline `text` or `blob` resource contents), or a list mixing them. A dict is also treated as a content block when its `type` is `text`, `image`, `audio`, `resource_link`, or `resource`. It must have that block's required fields and no other keys. The same holds for a list of only such dicts and content models. Any other dict or list, including a block with an extra or missing key, is serialized as JSON text. A `resource_link` block reaches a `2025-03-26` client as a text block (`name: uri`).
 
 ```python
 from fastapi_mcp_router import EmbeddedResource
@@ -341,7 +341,7 @@ async def forecast(**kwargs: object) -> dict:
 Rules:
 
 - **Handler gets validated values.** The handler receives validated types (`BaseModel` instances, `Enum` members) for the fields the client supplied or a `model_validator` set. An omitted field is absent, so the handler's own default applies; under `**kwargs`, use `kwargs.get`. Model defaults are advertised, never injected.
-- **Unknown arguments** are rejected with `-32602` unless the handler takes `**kwargs` and the model does not set `extra="forbid"`; then the raw value reaches `**kwargs`. The advertised schema carries `additionalProperties: false` exactly when they are rejected, at the root only; a model with `extra="allow"` and no `**kwargs` is advertised with `false`.
+- **Unknown arguments** are rejected as invalid arguments (see [Error Flow](#error-flow)) unless the handler takes `**kwargs` and the model does not set `extra="forbid"`; then the raw value reaches `**kwargs`. The advertised schema carries `additionalProperties: false` exactly when they are rejected, at the root only; a model with `extra="allow"` and no `**kwargs` is advertised with `false`.
 - **Registration checks.** `ValueError` is raised when the model and handler disagree: a model field that is not a handler parameter (unless the handler takes `**kwargs`), a field named like an injected or `Depends` parameter, a handler parameter that is not a model field, a handler parameter without a default that is not a required field, a model that cannot produce a JSON schema, or a field with an alias different from its name. The root schema must have `"type": "object"`.
 - **Only a model class is accepted.** A `dict` raises `ValueError` naming this migration, as do a `RootModel` subclass, a model instance, and any other value.
 - **Advertised, not enforced.** Keys added only through `json_schema_extra` (`allOf`, `if`/`then`/`else`) appear in `tools/list` but are not checked. Enforce them with a `model_validator`.
@@ -443,10 +443,11 @@ To return content blocks (an image, a resource) together with `isError: true`, r
 ```
 Tool raises ToolError  -->  isError: true response  -->  LLM sees error, can retry
 Tool raises MCPError   -->  JSON-RPC error response  -->  Request terminates
-Tool raises Exception  -->  Wrapped as MCPError -32603  -->  Request terminates
+Plain tool raises Exception  -->  Wrapped as MCPError -32603  -->  Request terminates
+Generator tool raises Exception  -->  isError: true response, fixed text  -->  LLM sees error, can retry
 ```
 
-An unhandled exception reaches the client as `-32603` with the fixed message `Tool execution failed`. The exception text and traceback go to the server log only, so internal details do not leak to clients. To show the client a message, raise `ToolError` (recoverable) or `MCPError` (protocol error) with the text you want.
+An unhandled exception from a plain tool reaches the client as `-32603` with the fixed message `Tool execution failed`. From a generator tool, it becomes an `isError: true` result with the fixed message `Generator raised an exception`; see [Generator Tools](#generator-tools). In both cases the exception text and traceback go to the server log only, so internal details do not leak to clients. To show the client a message, raise `ToolError` (recoverable) or `MCPError` (protocol error) with the text you want.
 
 Invalid arguments:
 

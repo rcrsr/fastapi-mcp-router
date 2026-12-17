@@ -25,22 +25,24 @@ Pick the store by where your server runs:
 | A custom `SessionStore` | You keep session state in another database. See [Custom SessionStore](#custom-sessionstore). |
 | `SessionCallbacks` | Your app already owns session records. See [Callback sessions](#callback-sessions). |
 
-Stateful mode adds HTTP endpoints at the mounted prefix:
+The router serves these HTTP endpoints at the mounted prefix. POST and DELETE exist on every router. GET needs `SessionConfig.legacy_sse=True`:
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| POST | `/mcp` | Streamable HTTP: JSON or SSE response based on `Accept` header |
+| POST | `/mcp` | Streamable HTTP. Legacy requests: JSON, or SSE based on the `Accept` header with a session store; always JSON with callback sessions. `2026-07-28` requests: see [Request Modes](router.md#request-modes) |
 | DELETE | `/mcp` | Session termination (204 on success; requires authentication; 400 without the `Mcp-Session-Id` header; 404 for an unknown, expired, or other-caller session; 405 with callback sessions that have no `deleter` or on a router with no session store or callbacks; 405 with `Allow: POST` before authentication for a `2026-07-28` header; 400 `-32602` after authentication for an `MCP-Protocol-Version` header naming no supported legacy version, before the checks that follow) |
-| GET | `/mcp` | Legacy SSE stream (only when `SessionConfig.legacy_sse=True`, without it every GET gets Starlette's 405; `SessionConfig` itself requires `store` or `callbacks`); counts toward `SessionConfig.max_listen_streams_per_caller` (HTTP 429 `too_many_streams` over the limit; 405 with `Allow: POST` before authentication for a `2026-07-28` header; 400 `-32602` after authentication for an unsupported legacy `MCP-Protocol-Version` header) |
+| GET | `/mcp` | Legacy SSE stream (only when `SessionConfig.legacy_sse=True`, without it every GET gets Starlette's 405; `SessionConfig` itself requires `store` or `callbacks`); counts toward `SessionConfig.max_listen_streams_per_caller` (HTTP 429 `too_many_streams` over the limit; 405 with `Allow: POST` for a caller without a Bearer token with callback sessions; 405 with `Allow: POST` before authentication for a `2026-07-28` header; 400 `-32602` after authentication for an unsupported legacy `MCP-Protocol-Version` header) |
 
-The `Mcp-Session-Id` header tracks sessions across requests. Clients requesting `Accept: text/event-stream` on POST receive a `StreamingResponse` with the JSON-RPC result as an SSE data event. Without that header (or with `Accept: application/json`), POST returns a standard `JSONResponse`.
+On legacy requests, the `Mcp-Session-Id` header tracks the session. With a session store, a legacy client that sends `Accept: text/event-stream` on POST receives a `StreamingResponse` with the JSON-RPC result as an SSE data event. Without that header, or with callback sessions, a legacy POST returns a standard `JSONResponse`. A `2026-07-28` `tools/call` can stream without a store; see [Rules on 2026-07-28 requests](tool-context.md#rules-on-2026-07-28-requests).
 
 ## Session Lifecycle
+
+These steps describe legacy requests. With callback sessions, only a caller with a Bearer token gets a session; see [Callback sessions](#callback-sessions).
 
 1. Client sends `initialize` via POST (with or without `Accept: text/event-stream`)
 2. Server creates a session, returns `Mcp-Session-Id` header
 3. Client sends requests via POST with `Mcp-Session-Id`
-4. For SSE streaming: client POSTs with `Accept: text/event-stream` to receive SSE responses
+4. For SSE streaming with a session store: client POSTs with `Accept: text/event-stream` to receive SSE responses
 5. With `SessionConfig.legacy_sse=True`: client may also open GET SSE stream for server-push events
 6. Client sends an authenticated DELETE to terminate, or session expires after TTL
 7. A request with a terminated, expired, or unknown session ID returns HTTP 404; the client re-initializes to get a new session
@@ -105,8 +107,8 @@ You need this section only to operate or debug the Redis data.
 
 - **Writes:** `create()` and `update()` write the session with `SET key value EX ttl`, so the key always carries its TTL.
 - **Reads:** `get()` sends no `SET`. One pipeline refreshes the session TTL and the queue TTL with `EXPIRE`, which does not create a missing key (so a session with no queue gets none), so it does not overwrite a concurrent `update()` or recreate a deleted session. When `EXPIRE` finds the key gone, it removes the index and owner entries it just added and returns `None`.
-- **`last_activity`:** The stored value is the time of the last `create()` or `update()`. `get()` returns a `Session` whose `last_activity` is the current time.
-- **Session index:** The store always keeps a sorted set at `{prefix}session-index`, scored by each key's expiry time, and `get()`, `update()`, and `add_subscription()` refresh the score. `list_sessions()` reads it, so it never scans the keyspace. `create()` prunes entries past a 60 second grace window and, with `max_sessions` set, counts the unexpired entries and rejects a new session at the cap.
+- **`last_activity`:** The stored value is the time of the last `create()`, `update()`, or subscription change. `get()` returns a `Session` whose `last_activity` is the current time.
+- **Session index:** The store always keeps a sorted set at `{prefix}session-index`, scored by each key's expiry time. These calls refresh the score: `get()`, `update()`, an `add_subscription()` that adds the URI or finds it already subscribed, and a `remove_subscription()` that removes a URI. `list_sessions()` reads it, so it never scans the keyspace. `create()` prunes entries past a 60 second grace window and, with `max_sessions` set, counts the unexpired entries and rejects a new session at the cap.
 - **Subscriber index:** One sorted set per subscribed URI at `{prefix}session-subscribers:{sha256(uri)}`, scored the same way, backs `find_subscribers()`. It is written whether or not `max_sessions` is set.
 - **Supersets:** The index sets are checked against the session records. `list_sessions()` and `find_subscribers()` return only sessions whose key still exists (and, for `find_subscribers()`, whose record lists the URI), so a stale entry is never returned.
 - **Owner index:** `max_sessions_per_caller` keeps one sorted set per owner at `{prefix}session-owner:{sha256(owner)}` (`{prefix}session-owner:anonymous` for an anonymous caller), scored by key expiry. The first `update()` of a session binds it, and a new binding past the limit removes the session and fails with `-32000`.
@@ -131,7 +133,7 @@ Implement the `SessionStore` ABC with its 11 abstract async methods: `create`, `
 
 ## Session Ownership
 
-A session belongs to the caller that created it, so one user cannot read or end another user's session. The router binds the session at `initialize` to the caller's identity (`Session.owner`). POST, GET, and DELETE that carry the session ID must come from the same caller. A different caller receives HTTP 404, the same as an unknown session, so session IDs cannot be probed. DELETE without valid credentials returns 401 before any session lookup.
+A session belongs to the caller that created it, so one user cannot read or end another user's session. The router binds the session at `initialize` to the caller's identity (`Session.owner`). Legacy POST, GET, and DELETE requests that carry the session ID must come from the same caller. A different caller receives HTTP 404, the same as an unknown session, so session IDs cannot be probed. With callback sessions, requests without a Bearer token follow [Callback sessions](#callback-sessions). A legacy DELETE without valid credentials returns 401 before any session lookup. A `2026-07-28` POST ignores the session ID, and a `2026-07-28` GET or DELETE returns 405.
 
 The identity is the first available of:
 
@@ -165,7 +167,7 @@ Set `connection_id` only from a credential the validator has verified. An unveri
 - **Token refresh:** Without `connection_id` or `oauth_client_id`, the identity is the token digest. A client that refreshes its Bearer token mid-session gets a new digest, receives 404, and must re-initialize. With `oauth_client_id` alone, the identity is `oauth:{id}`, stable across token refresh. With both set, the identity is the pair, so `connection_id` must be stable across token refresh.
 - **`oauth_client_id` is the app, not the user:** With only `oauth_client_id` set, all users of that client share one owner. They can use each other's sessions and tasks given the id, and share one `max_sessions_per_caller` count (1,000 by default). To separate users, set a per-user `connection_id` alongside it. Otherwise accept the shared identity and size `max_sessions_per_caller` for the client's whole user base, or pass `None`.
 - **No raw credentials:** The router stores only the digest. It is unsalted SHA-256, so API keys must be high-entropy.
-- **Empty values:** Empty-string `oauth_client_id` and `connection_id` count as unset, here and for the identifier passed to `SessionCallbacks.creator`.
+- **Empty values:** Empty-string `oauth_client_id` and `connection_id` count as unset when the identity is derived. `SessionCallbacks.creator` receives both values as the validator set them, so one can be an empty string.
 - **Anonymous sessions:** A session has no owner when the validator accepts a request with no Bearer token or `X-API-Key` and sets neither identifier. Only an anonymous caller can use it; an authenticated caller gets 404, the same as for another caller's session.
 - **Per-caller limits:** Each identity has its own `max_sessions_per_caller` count; see [Expiry and Limits](#expiry-and-limits).
 - **Store contract:** A session store must return `Session.owner` from `get()` after `update()`. If the owner does not round-trip, the router deletes the new session and `initialize` fails with `-32603`. This is the second guarantee in the `SessionStore` docstring, and `check_update_persists_every_field` tests it.
@@ -181,11 +183,17 @@ mcp = MCPRouter(
 )
 ```
 
-- **Owner:** `MCPSessionData.owner` is a read-only property derived from `oauth_client_id` and `connection_id` (`oauth+conn:{n}:{oauth_client_id}:{connection_id}` when both are set, else `oauth:{oauth_client_id}`, else `conn:{connection_id}`, else `None`). There is no `owner=` argument. Persist both ids in `creator` and return them from `getter`. GET and POST with a session ID from a different caller then get 404.
-- **No identity:** `creator` is not called when both ids are unset or empty; the request gets 401.
+The rules in this list cover legacy requests. A `2026-07-28` request never calls `creator`, `getter`, or `deleter`.
+
+- **Bearer callers only:** Only a request with a Bearer token can create or resume a callback session. A JSON-RPC request without one, such as an API-key caller's, is served as [legacy stateless](router.md#request-modes). The router calls neither `creator` nor `getter` for it, returns no `Mcp-Session-Id`, and ignores one it sends.
+- **Lookups without a Bearer token:** A client reply with a session ID still calls `getter` to check the owner. So does a DELETE with a session ID when a `deleter` is set.
+- **Owner:** `MCPSessionData.owner` is a read-only property derived from `oauth_client_id` and `connection_id` (`oauth+conn:{n}:{oauth_client_id}:{connection_id}` when both are set, else `oauth:{oauth_client_id}`, else `conn:{connection_id}`, else `None`). There is no `owner=` argument. Persist both ids in `creator` and return them from `getter`. A GET or POST with a Bearer token and a session ID from a different caller then gets 404.
+- **No identity:** A Bearer request that would create a session gets 401 when both ids are unset or empty, and `creator` is not called. Such requests are `initialize` and, with `legacy_sse=True`, a GET without `Mcp-Session-Id`.
 - **Creation fails closed:** When the session that `getter` returns is not bound to the creating caller, the router logs an error, refuses the session, and the request gets HTTP 500 (`internal_error`, "Failed to create session"). With a `deleter`, the router deletes the refused session (a failing `deleter` is logged) and the client still gets the 500. Without one, the refused session stays in your store, so the creator must bind the ids it receives. A `getter` that returns `None` does not trigger the `deleter`.
 - **GET:** With `legacy_sse=True`, a legacy GET from a caller without a Bearer token, such as an API-key caller, returns 405 with `Allow: POST`. An unsupported `MCP-Protocol-Version` header gets 400 before this 405 (see [HTTP Status Codes](router.md#http-status-codes)).
 - **DELETE:** With a `deleter`, DELETE with a session ID calls it for the owner and returns 204. Without one, DELETE returns 405. An unsupported `MCP-Protocol-Version` header gets 400 before this 405 (see [HTTP Status Codes](router.md#http-status-codes)).
+
+Callback sessions have no message queue. On legacy requests, `resources/subscribe`, sampling, elicitation, progress, and logging need `SessionConfig(store=...)`. On `2026-07-28` requests, sampling, elicitation, progress, and logging work without a store; see [ToolContext by Mode](tool-context.md#toolcontext-by-mode). `subscriptions/listen` exists only on `2026-07-28` and needs a store: without one it returns `-32601` at HTTP 404. The `notify_*` helpers need a store on every version and do nothing without one. Only `event_subscriber` events reach a callback-mode GET stream.
 
 ## Message Queue
 
@@ -243,9 +251,9 @@ A `2026-07-28` client has no session, so it opens a `subscriptions/listen` strea
  "params": {"notifications": {"toolsListChanged": true, "resourceSubscriptions": ["file:///data/report.txt"]}}}
 ```
 
-- **Filter keys:** `toolsListChanged`, `promptsListChanged`, `resourcesListChanged` (booleans) and `resourceSubscriptions` (up to 100 URIs).
+- **Filter keys:** `toolsListChanged`, `promptsListChanged`, `resourcesListChanged` (booleans) and `resourceSubscriptions` (up to 100 URIs). With `tasks=`, also `taskIds` (up to 100); see [Tasks](tasks.md#limits).
 - **Ack:** The first frame is `notifications/subscriptions/acknowledged`, listing what the server honors. A feature the server does not offer is dropped from the ack.
-- **Tagging:** Every frame carries `_meta["io.modelcontextprotocol/subscriptionId"]` equal to the request id.
+- **Tagging:** Every frame carries `_meta["io.modelcontextprotocol/subscriptionId"]` equal to the request id. The one exception is the JSON-RPC error frame that ends a stream after a store error.
 - **Triggering:** `notify_tools_list_changed()`, `notify_resources_list_changed()`, `notify_prompts_list_changed()`, and `notify_resource_updated(uri)` reach matching streams.
 - **Polling latency:** The stream waits on its session queue with `SessionStore.wait_for_messages()`. Both bundled stores use the default, which polls once a second, so notifications can arrive about a second after the `notify_*` call. A custom store can override the method to wake sooner.
 - **Stream cap:** Each caller may hold `SessionConfig.max_listen_streams_per_caller` streams (default 10, per worker; `None` is unlimited); beyond that the request returns HTTP 429. Legacy GET streams (store-backed or callback-mode) share the same per-caller count; over the limit a legacy GET returns 429 with `{"error": "too_many_streams"}`. A cap other than the default 10, including `None`, with callbacks and `legacy_sse=False` raises `ValueError`: no stream exists to cap.

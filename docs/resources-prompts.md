@@ -90,7 +90,7 @@ class DatabaseProvider(ResourceProvider):
 
 Call `await mcp.notify_resource_updated(uri)` when the content behind a URI changes. How clients subscribe depends on the [request mode](router.md#request-modes):
 
-- **Legacy stateful:** Clients call `resources/subscribe`. Subscriptions are per session, with a maximum of 100 per session.
+- **Legacy stateful with a session store:** Clients call `resources/subscribe`. Subscriptions are per session, with a maximum of 100 per session. With callback sessions it returns `-32601`.
 - **`2026-07-28`:** Clients pass `resourceSubscriptions` to `subscriptions/listen`; see [Listening for Notifications](sessions.md#listening-for-notifications-2026-07-28).
 - **Legacy stateless:** Subscriptions are not available.
 
@@ -112,6 +112,7 @@ The registry inspects the function signature:
 - Parameters without defaults become **required** arguments
 - Parameters with defaults become **optional** arguments
 - The `self` parameter is filtered out
+- Argument values are passed as the client sent them, without validation or conversion. MCP clients send strings, so an `int` parameter such as `max_length` receives a `str`; convert it in the handler
 
 Both sync and async handlers are supported. The handler must return `list[dict]` where each dict has `role` ("user" or "assistant") and `content` keys. A `str` content is wrapped as a `{"type": "text", "text": ...}` block on the wire. A `dict` content (text, image, audio, or embedded resource block) is forwarded unchanged, so a prompt can return an image or an embedded resource directly.
 
@@ -141,5 +142,7 @@ async def complete(ref: dict, argument: dict) -> dict:
 
 mcp = MCPRouter(completion_handler=complete)
 ```
+
+A `completion_handler` that is not `async def` raises `ValueError` when you construct the router. The router cuts a `values` list to its first 100 entries.
 
 A `ToolError` from the completion handler returns a JSON-RPC `-32603` that keeps its message, with `data.details` set when `details` is not `None`, matching [resource and prompt handlers](#depends-and-request) and [Protocol](protocol.md).

@@ -214,7 +214,7 @@ The 401 `WWW-Authenticate` header names `{base_url}/.well-known/oauth-protected-
 
 - `resource` must be the public URL clients call, including the mount prefix (`https://api.example.com/mcp` for a router mounted at `/mcp`). The library takes it from `OAuthConfig.resource` and never derives it from the mount path.
 - `base_url` is the public URL that serves the metadata document. `OAuthConfig` requires it. The `Host` header is never used.
-- `OAuthConfig` raises `ValueError` for a `resource` that is not an absolute http(s) URL with a host. Userinfo, query, fragment, whitespace, quotes, backslash, braces, `%`, non-ASCII or non-printable characters, and an unparsable port are rejected too.
+- `OAuthConfig` raises `ValueError` for a `resource` that is not an absolute http(s) URL with a host. Userinfo, query, fragment, dot segments (`.` or `..`), empty path segments (`//`), whitespace, quotes, backslash, braces, `%`, non-ASCII or non-printable characters, and an unparsable port are rejected too.
 
 ## Using fastapi-oauth-server
 
@@ -239,7 +239,7 @@ oauth = OAuthServer(
     # HS256 secret of at least 32 bytes.
     signing_key=os.environ["OAUTH_SIGNING_KEY"],
     protected_resource_metadata=True,
-    # In production also pass client_store and grant_store, because the
+    # In production also pass client_store, grant_store and ephemeral_store, because the
     # in-memory stores warn. Configure clients and scopes as in the linked guide.
 )
 
@@ -267,20 +267,22 @@ See the [router wiring guide](https://github.com/rcrsr/fastapi-oauth-server/blob
 
 - **One resource constant:** Share one `RESOURCE` between `OAuthServer(resources=[...])` and `OAuthConfig.resource`, and one `ISSUER` between `OAuthServer(issuer=...)` and `authorization_servers`. It may have a path such as `/mcp`.
 - **Serve the document once:** `OAuthServer(protected_resource_metadata=True)` serves the metadata document. Do not also mount `create_prm_router`: both register the same path and Starlette silently uses the first.
-- **Check the audience:** A resource server MUST check that the token audience is its own resource (MCP spec). `verify_access_token(..., resource=RESOURCE)` does. A hand-written validator must check `aud` too.
+- **Check the audience:** A resource server MUST check that the token audience is its own resource (MCP spec). `OAuthServer.verify_access_token(..., resource=RESOURCE)` and `JwksVerifier(resource=RESOURCE)` do. A hand-written validator must check `aud` too.
 - **Omit `offline_access`:** Leave `offline_access` out of `scopes_supported`; the MCP `2026-07-28` spec says servers SHOULD NOT advertise it.
 - **Let a verifier outage propagate:** When `JwksVerifier` cannot reach its keys it raises `OAuthError` (503). Do not catch it and return `None`: a 401 sends the client back through authorization. A validator exception is rendered by FastAPI, not turned into a JSON-RPC error, on POST, DELETE, and legacy GET alike. An `HTTPException` with status 401 becomes the standard challenge; any other `HTTPException` passes through with its status and headers; anything else is a 500. All fail closed. To fail with a specific status, raise `HTTPException`; a return value can only mean accepted or 401. Map `OAuthError` in the adapter so the 503 and its headers reach the client:
 
 ```python
 from fastapi import HTTPException
-from fastapi_oauth_server import OAuthError
+from fastapi_oauth_server import JwksVerifier, OAuthError
+
+verifier = JwksVerifier(issuer=ISSUER, resource=RESOURCE)  # needs fastapi-oauth-server[rs256]
 
 
 async def auth_validator(request: Request, api_key: str | None, bearer_token: str | None) -> dict | None:
     if bearer_token is None:
         return None
     try:
-        return await verifier.verify_access_token(bearer_token, resource=RESOURCE)
+        return await verifier.verify(bearer_token)
     except OAuthError as e:
         raise HTTPException(e.status_code, headers=e.headers) from e
 ```
