@@ -57,7 +57,8 @@ class Session:
         created_at: UTC datetime when the session was created, immutable.
         last_activity: UTC datetime of the last access. A store's get() sets it to the
             current time on the returned object; the Redis store persists it only on
-            create() and update().
+            create(), update(), and an add_subscription() or remove_subscription()
+            that changes the record.
         protocol_version: Negotiated MCP protocol version string.
         client_info: Client implementation info (clientInfo) from the initialize request.
         capabilities: Client capabilities from the initialize request.
@@ -902,9 +903,10 @@ class InMemorySessionStore(SessionStore):
     async def list_sessions(self) -> list[str]:
         """Return the ids of all live (non-expired) sessions.
 
-        Expiration is judged against the current time without mutating or
-        removing expired entries; expired sessions are removed by get() and by
-        create()'s sweep.
+        Expiration is judged against the current time without changing or
+        removing expired entries. create()'s sweep removes them, and so does any
+        method that looks the session up by id, such as get() or peek(). update()
+        does not check expiry.
 
         Returns:
             List of session_id strings for sessions currently present and unexpired.

@@ -9,9 +9,11 @@ body as a JSON array. Non-generator tools follow the existing code path.
 
 import json
 from collections.abc import AsyncGenerator
+from typing import Annotated
 
 import httpx2
 import pytest
+from fastapi import Depends
 
 from fastapi_mcp_router import AuthConfig, InMemorySessionStore, MCPError, MCPRouter, SessionConfig
 from tests.conftest import accept_test_key, mount_mcp
@@ -282,3 +284,34 @@ async def test_stateful_post_generator_mcp_error_is_jsonrpc_error() -> None:
     assert "result" not in body, f"Expected no result, got: {body}"
     assert body["error"]["code"] == -32602
     assert body["error"]["message"] == "bad params from generator"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_stateful_post_generator_error_swallowed_by_dependency_is_jsonrpc_error() -> None:
+    """A generator error that a yield dependency swallows returns -32603, not partial results."""
+    mcp = _make_router()
+    swallowed: list[str] = []
+
+    async def swallowing() -> AsyncGenerator[str]:
+        try:
+            yield "res"
+        except RuntimeError as e:
+            swallowed.append(str(e))
+
+    @mcp.tool()
+    async def swallowed_gen(res: Annotated[str, Depends(swallowing)]) -> AsyncGenerator[dict]:
+        """Raise after one yield while a dependency swallows the error."""
+        yield {"partial": True}
+        raise RuntimeError("boom")
+
+    app = mount_mcp(mcp)
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        session_id = await _initialize_session(client)
+        body = await _call_tool(client, session_id, "swallowed_gen", {})
+
+    assert "result" not in body, f"Expected no result, got: {body}"
+    assert body["error"]["code"] == -32603
+    assert body["error"]["message"] == "Tool execution failed"
+    assert swallowed == ["boom"]

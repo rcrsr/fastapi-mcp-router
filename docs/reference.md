@@ -57,7 +57,7 @@ All 13 parameters are keyword-only. `MCPRouter` is the only way to build the rou
 | `server_info` | `ServerInfo \| None` | `None` | Server metadata for initialize |
 | `extensions` | `dict[str, dict[str, object]] \| None` | `None` | Extension settings keyed by extension identifier, advertised as `capabilities.extensions` in `server/discover` and in `initialize`. `initialize` never lists the tasks extension. Must not contain `TASKS_EXTENSION`; use `tasks=`. Deep-copied at construction. `None` or `{}` omits `capabilities.extensions` entirely |
 | `rate_limit_dependency` | `Callable \| None` | `None` | FastAPI rate limit dependency |
-| `completion_handler` | [`CompletionHandler`](#completionhandler) \| None | `None` | Async `(ref, argument)` callback serving `completion/complete`; its presence advertises the `completions` capability on `server/discover` |
+| `completion_handler` | [`CompletionHandler`](#completionhandler) \| None | `None` | Async `(ref, argument)` callback serving `completion/complete`; its presence advertises the `completions` capability on `server/discover` and in the legacy `initialize` response |
 | `stateless` | `StatelessConfig \| None` | `None` | Stateless request handling settings; see [StatelessConfig](#statelessconfig). `None` uses the defaults |
 | `tasks` | `TaskConfig \| None` | `None` | Tasks extension settings; see [TaskConfig](#taskconfig). Passing it is the only way to enable tasks, and it advertises `TASKS_EXTENSION` (value `{}`) in `server/discover` |
 | `telemetry` | `TelemetryConfig \| None` | `None` | OpenTelemetry settings; see [TelemetryConfig](#telemetryconfig). `None` uses the defaults |
@@ -104,13 +104,13 @@ Decorator. Registers an async function as an MCP tool.
 | `description` | Docstring | Tool description |
 | `input_schema` | Auto-generated | `BaseModel` subclass describing the parameters; advertised as `model_json_schema()`, plus `additionalProperties: false` when unknown arguments are rejected, and used to validate arguments. A `dict` raises `ValueError` (see [Explicit Schemas](tools.md#explicit-schemas)) |
 | `annotations` | `None` | A `ToolAnnotations` model (e.g., `ToolAnnotations(readOnlyHint=True)`); a `dict` raises `ValueError` at registration. See [ToolAnnotations](#toolannotations). |
-| `output_schema` | `None` | Pydantic model class (`RootModel` subclasses allowed) for the structured result; enables `structuredContent`. `outputSchema` is `model_json_schema(mode="serialization")`; each result is validated and a failure is `-32603`. A dict or non-model raises `ValueError`. Neither `outputSchema` nor `structuredContent` is emitted on `2025-03-26` (including requests with no session and no version header); the tool still returns text |
+| `output_schema` | `None` | Pydantic model class (`RootModel` subclasses allowed) for the structured result; enables `structuredContent`. `outputSchema` is `model_json_schema(mode="serialization")`; each result is validated and a failure is `-32603`. A dict or non-model raises `ValueError`. Neither `outputSchema` nor `structuredContent` is emitted on `2025-03-26` (including requests with no session and no version header); the tool still returns text. On `2025-06-18` and `2025-11-25` a non-object `outputSchema` or result is omitted as well; non-object structured output needs `2026-07-28` |
 | `title` | `None` | Human-readable tool title. See [Titles and Icons](tools.md#titles-and-icons) |
 | `icons` | `None` | List of `Icon` models; a `dict` entry raises `ValueError` at registration. See [Icon](#icon) and [Titles and Icons](tools.md#titles-and-icons). |
 | `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`; `"required"` only checks the client declaration and does not force `start_task()`. Provisional. See [Tasks](tasks.md#enabling-tasks) |
 | `scopes` | `None` | Sequence of scope tokens a caller must all hold to call the tool; duplicates are removed, first-seen order kept. Requires a router built with `auth=AuthConfig(validator=..., granted_scopes=...)`: registering a tool with scopes on a router without it raises `ValueError`. Scopes are enforced only by such a router, and are not advertised in `tools/list`. A caller missing one gets HTTP 403 `insufficient_scope`; see [Tool Scopes](auth.md#tool-scopes) |
 
-**Raises:** `TypeError` if the function is not async, or the decorator is used without parentheses (`@mcp.tool` instead of `@mcp.tool()`). `ValueError` if the tool name is not 1-128 ASCII characters from `A-Z a-z 0-9 _ - .` (an explicit `name=""` included) or is already registered (the same function registered twice included). `ValueError` if `input_schema` is a dict, an instance, a `RootModel` subclass or not a model class, its root schema is not an object, or the model and handler disagree. `ValueError` if `output_schema` is a dict, an instance or not a Pydantic model class, cannot produce a JSON schema, or the tool is an async generator and the model's root schema type is not array. `ValueError` if `annotations` is not a `ToolAnnotations` instance, or `icons` is not a list of `Icon` instances. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter, or `scopes` is a bare string, is empty, or holds a non-string or invalid RFC 6749 scope token. `ValueError` if `scopes` is given and the router has no `AuthConfig.granted_scopes`. `ValueError` if `task_support` is not `"forbidden"` and the router has no `tasks=TaskConfig()`.
+**Raises:** `TypeError` if the function is not async, or the decorator is used without parentheses (`@mcp.tool` instead of `@mcp.tool()`). `ValueError` if the tool name is not 1-128 ASCII characters from `A-Z a-z 0-9 _ - .` (an explicit `name=""` included) or is already registered (the same function registered twice included). `ValueError` if `input_schema` is a dict, an instance, a `RootModel` subclass or not a model class, its root schema is not an object, or the model and handler disagree. `ValueError` if `output_schema` is a dict, an instance or not a Pydantic model class, cannot produce a JSON schema, or the tool is an async generator and the model's root schema type is not array. `ValueError` if `annotations` is not a `ToolAnnotations` instance, or `icons` is not a list of `Icon` instances. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter, or `scopes` is a bare string, is empty, or holds a non-string or invalid RFC 6749 scope token. `ValueError` if `scopes` is given and the router has no `AuthConfig.granted_scopes`. `ValueError` if `task_support` is not `"forbidden"` and the router has no `tasks=TaskConfig()`. `ValueError` if the `output_schema` model declares no fields, or the handler is annotated to return `ToolResponse` and `output_schema` is set. `ValueError` if an `x-mcp-header` annotation is invalid (see [x-mcp-header Rules](protocol.md#x-mcp-header-rules)). `ValueError` if a dependency reads query, path, body, form, file, `Response`, or `WebSocket` data, a bare `Depends()` has no callable type annotation, or a string annotation cannot be resolved.
 
 Filtered parameters (excluded from the auto-generated schema): `self`, `cls`, `*args`, `**kwargs`; `FastAPI.Depends()` defaults and `Annotated[T, Depends(...)]` parameters; `Request` and `BackgroundTasks`; `ProgressCallback` and `ToolContext`.
 
@@ -151,7 +151,17 @@ Decorator. Registers an async function as an MCP resource handler. URI supports 
 | `mime_type` | `None` | MIME type for the content |
 | `icons` | `None` | List of `Icon` models. A `dict` entry raises `ValueError` at registration. Only emitted in `resources/list` and `resources/templates/list` for clients negotiating `2025-11-25` or later |
 
-**Raises:** `TypeError` if the function is not async, or the decorator is used without parentheses. `ValueError` if the URI contains anything other than simple `{name}` placeholders, has more than one placeholder in a path segment, or is already registered; if a placeholder names a parameter that is not regular or keyword-only (positional-only, `*args`, or `**kwargs` itself), even when the handler has `**kwargs`; if a placeholder names no parameter and the handler has no `**kwargs`; or if a required parameter is neither a placeholder nor a `Depends()` parameter. `ValueError` if `icons` is not a list of `Icon` instances (a `dict` entry included).
+**Raises:**
+- `TypeError` if the function is not async, or the decorator is used without parentheses
+- `ValueError` if the URI contains anything other than simple `{name}` placeholders, or has more than one placeholder in a path segment
+- `ValueError` if a placeholder name repeats or is not a valid identifier
+- `ValueError` if the template is already registered. Placeholder names are ignored, so `docs://{a}` and `docs://{b}` collide
+- `ValueError` if a placeholder names a parameter that is not regular or keyword-only (positional-only, `*args`, or `**kwargs` itself), even when the handler has `**kwargs`
+- `ValueError` if a placeholder names no parameter and the handler has no `**kwargs`
+- `ValueError` if a required parameter is neither a placeholder nor a `Depends()` parameter
+- `ValueError` if `icons` is not a list of `Icon` instances (a `dict` entry included)
+- `ValueError` if a dependency reads query, path, body, form, file, `Response`, or `WebSocket` data
+- `ValueError` if a bare `Depends()` has no callable type annotation, or a string annotation cannot be resolved
 
 #### prompt()
 
@@ -174,7 +184,7 @@ Decorator. Registers a sync or async function as an MCP prompt. Arguments are au
 | `description` | Docstring | Prompt description |
 | `icons` | `None` | List of `Icon` models. A `dict` entry raises `ValueError` at registration. Only emitted in `prompts/list` for clients negotiating `2025-11-25` or later |
 
-**Raises:** `TypeError` if the decorator is used without parentheses. `ValueError` if a prompt with the same name is already registered. `ValueError` if `icons` is not a list of `Icon` instances (a `dict` entry included).
+**Raises:** `TypeError` if the decorator is used without parentheses. `ValueError` if a prompt with the same name is already registered. `ValueError` if `icons` is not a list of `Icon` instances (a `dict` entry included). `ValueError` if a dependency reads query, path, body, form, file, `Response`, or `WebSocket` data, a bare `Depends()` has no callable type annotation, or a string annotation cannot be resolved.
 
 #### register_provider()
 
@@ -192,7 +202,7 @@ Registers a `ResourceProvider` for all URIs starting with `uri_prefix`.
 async MCPRouter.shutdown() -> None
 ```
 
-Sets the router's internal shutdown event, signaling active SSE generator loops to exit gracefully (each yields a `: server-shutdown` comment before closing). In-flight SSE `tools/call` handlers are cancelled and awaited for up to 5 s (a handler still running after that is left running and logged), and their streams end with no response frame. `shutdown()` does not wait for a client that has stopped reading; its stream ends once the client reads the frames already queued. JSON-mode calls, including a `2026-07-28` call that has sent no notification yet, are left to the ASGI server's drain; a streamed call that starts or commits after `shutdown()` begins is not cancelled. Call from a FastAPI lifespan handler:
+Sets the router's internal shutdown event, which signals active SSE streams to exit gracefully. A legacy GET stream sends a `: server-shutdown` comment before closing, and a `subscriptions/listen` stream ends with a `complete` result. Running tasks of the tasks extension are marked cancelled and their handlers cancelled. In-flight SSE `tools/call` handlers are cancelled and awaited for up to 5 s (a handler still running after that is left running and logged), and their streams end with no response frame. `shutdown()` does not wait for a client that has stopped reading; its stream ends once the client reads the frames already queued. JSON-mode calls, including a `2026-07-28` call that has sent no notification yet, are left to the ASGI server's drain; a streamed call that starts or commits after `shutdown()` begins is not cancelled. Call from a FastAPI lifespan handler:
 
 ```python
 from contextlib import asynccontextmanager
@@ -249,7 +259,7 @@ async def on_report_change() -> None:
     await mcp.notify_resource_updated("file:///data/report.txt")
 ```
 
-**Raises:** `MCPError(-32603)` only if the underlying `SessionStore` lookup itself fails (e.g. an unreachable Redis backend). Failure to enqueue onto an individual session's queue is logged and does not stop delivery to the remaining sessions.
+**Raises:** whatever the store's session lookup raises: `MCPError(-32603)` from `RedisSessionStore` when Redis fails, and a custom store's own exception unchanged. Failure to enqueue onto an individual session's queue is logged and does not stop delivery to the remaining sessions.
 
 ## create_prm_router()
 
@@ -295,7 +305,7 @@ Frozen keyword-only dataclass grouping settings for stateless (`2026-07-28`) req
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `request_state_secret` | `str \| bytes \| None` | `None` | HMAC key (at least 32 bytes; `str` is UTF-8 encoded; reads back as immutable `bytes`) signing `requestState` for `2026-07-28` input-required results. `None` generates a random key per router and logs a warning on the first input-required result; set it for multi-worker and Lambda deployments |
+| `request_state_secret` | `str \| bytes \| bytearray \| None` | `None` | HMAC key (at least 32 bytes; `str` is UTF-8 encoded; reads back as immutable `bytes`) signing `requestState` for `2026-07-28` input-required results. `None` generates a random key per router and logs a warning on the first input-required result; set it for multi-worker and Lambda deployments |
 | `request_state_ttl_seconds` | `int` | `300` | Seconds a `requestState` stays valid. Tokens are signed, not encrypted (elicited content is readable by anyone who sees the token) and not single-use, so handlers must treat replayed answers as possibly stale |
 
 **Raises** at construction:
@@ -320,6 +330,7 @@ Frozen keyword-only dataclass grouping settings for the tasks extension. Pass it
 
 **Raises** at construction:
 - `ValueError` if `max_tasks_per_caller` is not a positive int or `None`
+- `ValueError` ("TaskConfig.store must be a TaskStore instance, got the class {N}. Pass an instance, e.g. store={N}().") if `store` is a class; "... got {type}." for any other non-`TaskStore` value
 
 ## TelemetryConfig
 
@@ -437,7 +448,7 @@ Frozen positional dataclass grouping the callbacks for callback-based session pe
 **Refusal cleanup:** when creation is refused because the session `getter` returns is not bound to the creating caller (HTTP 500, "Failed to create session"), the router calls `deleter` with the created ID and logs a deleter failure. `creator` must therefore return the ID of a newly created session: the router cannot tell whether the ID is new, so an existing session's ID returned by `creator` is deleted on refusal. A `getter` that raises after `creator` succeeded also triggers the deleter before the error propagates. A non-string ID from `creator` is never passed to the deleter. Without a `deleter` the refused session stays in your storage. A `getter` that returns `None` does not trigger the deleter.
 
 **Raises** at construction:
-- `ValueError` ("SessionCallbacks.<field> must be callable.") if `getter`, `creator`, or a set `deleter` is not callable
+- `ValueError` ("SessionCallbacks.<field> must be an `async def` callable, got {label}.") if `getter`, `creator`, or a set `deleter` is a synchronous callable
 
 ## ServerInfo
 
@@ -492,7 +503,7 @@ See [Tasks](tasks.md).
 from fastapi_mcp_router import ToolContext
 ```
 
-Per-request handle injected into tools that declare a `ToolContext` parameter. Excluded from the generated JSON Schema. The router binds each operation to the current request.
+Per-request handle injected into tools and prompts that declare a `ToolContext` parameter. In a prompt it is unbound on legacy requests, even with a session. Excluded from the generated JSON Schema. The router binds each operation to the current request.
 
 For how each operation behaves per request mode, see [ToolContext by mode](tool-context.md#toolcontext-by-mode).
 
@@ -531,9 +542,9 @@ The router builds a `ToolContext` on real calls. Build your own to unit-test a t
 | `await start_task()` | Provisional. Turn the call into a task; returns `None`. No-op when tasks are not bound or it was already called. See [Tasks](tasks.md) |
 | `await list_roots(*, key=None)` | Request the client's roots; returns a dict with a `roots` list. Only bound on stateless `2026-07-28` requests |
 
-`sample()` and `elicit()` raise `MCPError` (-32601) when unavailable, raise `MCPError` (-32021) on `2026-07-28` requests when the client did not declare the capability, and raise `MCPError` with the client's code when the client replies with a JSON-RPC error. `list_roots()` and `elicit_url()` raise `MCPError` (-32601) when unbound, and `MCPError` (-32021) on `2026-07-28` requests when the client did not declare the capability. `elicit_url()` raises `ValueError` when `url` is not an absolute `http` or `https` URL with a host and without userinfo, whitespace, or control characters.
+`sample()` and `elicit()` raise `MCPError` (-32601) when unavailable, and raise `MCPError` (-32021) on `2026-07-28` requests when the client did not declare the capability. On legacy stateful sessions, they raise `MCPError` with the client's code when the client replies with a JSON-RPC error. They also raise `MCPError` (-32603) there when the client does not answer within 60 s (`sample()`) or 30 s (`elicit()`). `list_roots()` and `elicit_url()` raise `MCPError` (-32601) when unbound, and `MCPError` (-32021) on `2026-07-28` requests when the client did not declare the capability. `elicit_url()` raises `ValueError` when `url` is not an absolute `http` or `https` URL with a host and without userinfo, whitespace, or control characters.
 
-`key` must be a non-empty `str` (otherwise `ValueError`). On a stateless `2026-07-28` request it names the request in `inputRequests`/`inputResponses`; the default is `"<method>#<n>"`, counted from 1 per method per run. When the answer is not yet available the router returns an `input_required` result with a signed `requestState` and the handler re-runs on retry. Legacy session calls accept and ignore `key`.
+`key` must be a non-empty `str` (otherwise `ValueError`). On a stateless `2026-07-28` request it names the request in `inputRequests`/`inputResponses`; the default is `"<method>#<n>"`, counted from 1 per method per run. When the answer is not yet available the router returns an `input_required` result with a signed `requestState` and the handler re-runs on retry. Legacy session calls accept and ignore `key`. On a stateless `2026-07-28` request, using one `key` for two different requests in the same run raises `MCPError` (-32602).
 
 ## ProgressCallback
 
@@ -614,7 +625,8 @@ Pydantic model for per-item icons attached to tools, resources, resource templat
 
 **Raises (on construction):**
 - `ValueError` if `src` uses a scheme other than `https://` or `data:`
-- `ValueError` if the icon is SVG and contains `<script>`, an event-handler attribute (e.g. `onload=`), a `javascript:` URI, or other executable content — including such content hidden inside a base64-encoded `data:` payload
+- `ValueError` if `src`, whatever its declared media type, contains `<script>`, an event-handler attribute (e.g. `onload=`), a `javascript:` URI, or other executable content. This includes such content hidden inside a percent-encoded or base64-encoded `data:` payload
+- `ValueError` if a base64 `data:` payload cannot be decoded
 - `ValueError` if `mime_type` is set to a value outside the allowed image-type list
 
 For how icons appear on tools, see [Titles and Icons](tools.md#titles-and-icons). Executable-content filtering is a best-effort blocklist, not an exhaustive sanitizer: it screens out common script/event-handler patterns at registration time but is not a substitute for render-time defenses. Consumers rendering icon `src` values (especially inline SVG or `data:` payloads) should still enforce a restrictive CSP (`script-src 'none'`) and/or sanitize with a library such as DOMPurify before rendering.
@@ -652,6 +664,8 @@ from fastapi_mcp_router import ContentBlock
 
 Type alias `TextContent | ImageContent | AudioContent | ResourceLinkContent | EmbeddedResource`: the five MCP content block types a `ToolResponse` carries. A plain union, not discriminated.
 
+Every block type also accepts two optional fields: `annotations` (`dict[str, object] | None`) and `meta` (`dict[str, object] | None`, sent as `_meta`).
+
 ## TextContent
 
 ```python
@@ -676,7 +690,7 @@ Pydantic model for image content in MCP tool responses. Flat base64-encoded wire
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `type` | `str` | `"image"` | Content type identifier |
-| `data` | `str` | (required) | Base64-encoded image bytes |
+| `data` | `str` | (required) | Base64-encoded image bytes. A `data` value with a URI scheme is accepted at construction, but the call then fails with `-32602` |
 | `mime_type` | `str` | (required) | MIME type, e.g. `"image/png"` |
 
 Sent on the wire on every negotiated protocol version (see [Protocol version negotiation](protocol.md#protocol-version-negotiation)).
@@ -706,7 +720,7 @@ Pydantic model for audio content in MCP tool responses. Same flat base64-encoded
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `type` | `str` | `"audio"` | Content type identifier |
-| `data` | `str` | (required) | Base64-encoded audio bytes |
+| `data` | `str` | (required) | Base64-encoded audio bytes. A `data` value with a URI scheme is accepted at construction, but the call then fails with `-32602` |
 | `mime_type` | `str` | (required) | MIME type, e.g. `"audio/mpeg"` |
 
 Sent on every negotiated protocol version, like `ImageContent`.
@@ -745,7 +759,7 @@ Content block carrying a resource inline.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `type` | `str` | `"resource"` | Always `"resource"` |
-| `resource` | `EmbeddedResourceContents` | (required) | `uri`, optional `mime_type`, and exactly one of `text` or `blob` (base64) |
+| `resource` | `EmbeddedResourceContents` | (required) | `uri`, optional `mime_type`, optional `meta` (sent as `_meta`), and exactly one of `text` or `blob` (base64) |
 
 Validation fails if both or neither of `text` and `blob` are set.
 
@@ -980,7 +994,7 @@ Dataclass for resource content: `uri`, optional `mime_type`, and exactly one of 
 from fastapi_mcp_router import EmbeddedResourceContents
 ```
 
-Pydantic model for the `resource` field of an [`EmbeddedResource`](#embeddedresource): `uri`, optional `mime_type`, and exactly one of `text` or `blob` (base64).
+Pydantic model for the `resource` field of an [`EmbeddedResource`](#embeddedresource): `uri`, optional `mime_type`, optional `meta` (sent as `_meta`), and exactly one of `text` or `blob` (base64).
 
 ## SessionGetter
 
@@ -1071,7 +1085,7 @@ async SessionStore.remove_subscription(session_id: str, uri: str) -> bool
 | `add_subscription` | Adds `uri` unless the session already holds `max_subscriptions`. Returns `SubscriptionResult`; the router answers `LIMIT_REACHED` with `-32602` "Subscription limit exceeded (max 100)" |
 | `remove_subscription` | Removes `uri`. Returns `False` when the session is absent or expired, `True` otherwise, including when `uri` was not subscribed |
 
-`RedisSessionStore` overrides both with a compare-and-set Lua script on the session key, retrying when another writer changed the record first, and refreshes the key TTL. `InMemorySessionStore` overrides both too: it edits under its lock and never revives a deleted or expired session (it returns `SESSION_NOT_FOUND` / `False`). A custom store that implements them with `get()` and `update()` can re-store such a session through `update()`. The Redis override makes at most 20 attempts, sleeping a short randomized backoff (growing per attempt, capped at 10 ms) between them, then raises `MCPError(-32603)`. `add_subscription()` also refreshes the session-index entry and its own URI entry, including when it returns `ALREADY_SUBSCRIBED`; if the session key is gone by then, it removes both entries again; neither method refreshes the owner entry, so a direct caller should call `get()` first, as the router does. `resources/unsubscribe` is idempotent for a uri that is not subscribed (it returns `{}`), but like `resources/subscribe` it returns `-32602` "Session not found" when the session vanishes mid-call.
+`RedisSessionStore` overrides both with a compare-and-set Lua script on the session key, retrying when another writer changed the record first. It refreshes the key TTL only when it changes the record, not for `ALREADY_SUBSCRIBED`, `LIMIT_REACHED`, or removing a URI that was not subscribed. `InMemorySessionStore` overrides both too: it edits under its lock and never revives a deleted or expired session (it returns `SESSION_NOT_FOUND` / `False`). A custom store that implements them with `get()` and `update()` can re-store such a session through `update()`. The Redis override makes at most 20 attempts, sleeping a short randomized backoff (growing per attempt, capped at 10 ms) between them, then raises `MCPError(-32603)`. `add_subscription()` also refreshes the session-index entry and its own URI entry, including when it returns `ALREADY_SUBSCRIBED`; if the session key is gone by then, it removes both entries again; neither method refreshes the owner entry, so a direct caller should call `get()` first, as the router does. `resources/unsubscribe` is idempotent for a uri that is not subscribed (it returns `{}`), but like `resources/subscribe` it returns `-32602` "Session not found" when the session vanishes mid-call.
 
 ### SubscriptionResult
 
@@ -1117,7 +1131,7 @@ async InMemorySessionStore.list_sessions() -> list[str]
 async InMemorySessionStore.find_subscribers(uri: str) -> list[str]
 ```
 
-`list_sessions()` returns the ids of sessions currently present and unexpired, judged against the current time without mutating or removing expired entries (expired entries are removed by `get()` and by `create()`'s sweep). Sessions created by `subscriptions/listen` streams appear in this list too; distinguish them by `protocol_version` (`2026-07-28`). `find_subscribers(uri)` returns the same live-session filter intersected with `uri in session.subscriptions`.
+`list_sessions()` returns the ids of sessions that are present and unexpired at the time of the call. It does not change or remove expired entries. `create()`'s sweep removes them, and so does any method that looks the session up by id, such as `get()` or `peek()`. `update()` does not check expiry. Sessions created by `subscriptions/listen` streams appear in this list too; distinguish them by `protocol_version` (`2026-07-28`). `find_subscribers(uri)` returns the same live-session filter intersected with `uri in session.subscriptions`.
 
 **Example:**
 
@@ -1231,7 +1245,7 @@ from fastapi_mcp_router import InMemoryTaskStore
 
 In-process `TaskStore`, used when `TaskConfig.store` is not given. Takes no constructor arguments.
 
-It holds no asyncio primitives and its methods never suspend, so each call is atomic within one event loop. It stores and returns copies of records, judges expiry with the current UTC time, and keeps all state in process memory, so everything is lost on restart. The retention bound is enforced in `create`, which tracks each owner's finish order privately. Without `TaskConfig.max_tasks_per_caller` nothing bounds retention except the TTL.
+It holds no asyncio primitives and its methods never suspend, so each call is atomic within one event loop. It stores and returns copies of records, judges expiry with the current UTC time, and keeps all state in process memory, so everything is lost on restart. The retention bound is enforced in `create`, which tracks each owner's finish order privately. With `TaskConfig(max_tasks_per_caller=None)` nothing bounds retention except the TTL (the default cap is 100).
 
 ## RedisTaskStore
 
@@ -1249,7 +1263,7 @@ from fastapi_mcp_router import RedisTaskStore
 | `key_prefix` | `"mcp:"` | Start of every key name. Stores with different prefixes on one Redis share no keys, caps, or retention, provided no prefix is a prefix of another (`mcp:` and `mcp:session:` alias). Raises `ValueError` unless a non-empty `str` without whitespace, a backslash, or any of `*?[]` |
 
 
-`create` and `update` are one `EVAL` each, so the cap, the retention bound, and the revision check hold across workers; `get` is one `HGETALL`. Expiry uses the worker clock (`now >= expires_at`), and every key also gets a Redis expiry a fixed margin after the record expires. `update` ignores `record.owner`, as `TaskStore.update` requires; the owner keys come from the stored record. Requires standalone Redis 4.0 or later; Redis Cluster is not supported. Redis exceptions propagate unchanged. Keys and ACL commands are under [Redis ACL](operations.md#redis-acl).
+`create` and `update` are one `EVAL` each, so the cap, the retention bound, and the revision check hold across workers; `get` is one `HGETALL`. Expiry uses the worker clock (`now >= expires_at`), and every key also gets a Redis expiry a fixed margin after the record expires. `update` ignores `record.owner`, as `TaskStore.update` requires; the owner keys come from the stored record. Requires standalone Redis 4.0 or later; Redis Cluster is not supported. Redis exceptions propagate unchanged. `result` and `error` must be JSON-strict: `NaN` or infinity raises `ValueError` from `update`, unlike `InMemoryTaskStore`. Keys and ACL commands are under [Redis ACL](operations.md#redis-acl).
 
 ## TaskRecord
 
@@ -1411,7 +1425,7 @@ Dataclass tracking a single MCP session.
 |-------|------|-------------|
 | `session_id` | `str` | UUID4 identifier |
 | `created_at` | `datetime` | UTC creation time |
-| `last_activity` | `datetime` | Last access time. `get()` sets it to now on the returned object; `RedisSessionStore` persists it only on `create()` and `update()` |
+| `last_activity` | `datetime` | Last access time. `get()` sets it to now on the returned object; `RedisSessionStore` persists it only on `create()`, `update()`, and an `add_subscription()` or `remove_subscription()` that changes the record |
 | `protocol_version` | `str` | Negotiated protocol version |
 | `client_info` | `dict` | Client `clientInfo` |
 | `capabilities` | `dict` | Client capabilities |
@@ -1425,7 +1439,7 @@ Dataclass tracking a single MCP session.
 from fastapi_mcp_router import RedisClient
 ```
 
-`Protocol` of the async Redis methods `RedisSessionStore` and `RedisTaskStore` call: `get`, `delete`, `eval`, `pipeline` (with the pipeline methods the session store batches), `hgetall`, `zadd`, `zcount`, `zrangebyscore`, `zremrangebyscore`, and `zrem`. A `redis.asyncio.Redis` instance satisfies it. A test double must implement every `RedisClient` method, and its `pipeline()` must return an object implementing every [`RedisPipeline`](#redispipeline) method. Pass it as the keyword-only `redis_client` of both stores.
+`Protocol` of the async Redis client `RedisSessionStore` and `RedisTaskStore` accept: `get`, `delete`, `eval`, `pipeline` (with the pipeline methods the session store batches), `hgetall`, `zadd`, `zcount`, `zrangebyscore`, `zremrangebyscore`, and `zrem`. A `redis.asyncio.Redis` instance satisfies it. A test double must implement every `RedisClient` method, and its `pipeline()` must return an object implementing every [`RedisPipeline`](#redispipeline) method. Pass it as the keyword-only `redis_client` of both stores.
 
 ## RedisPipeline
 
@@ -1456,12 +1470,13 @@ RedisSessionStore(
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
+| `redis_client` | required | A [`RedisClient`](#redisclient), normally a `redis.asyncio.Redis` (either `decode_responses` setting). Keyword-only |
 | `ttl_seconds` | `3600` | Seconds of inactivity before the session key expires. Raises `ValueError` unless a positive `int` (a `bool` is rejected) |
 | `max_sessions` | `10000` | Maximum live sessions; `None` is unlimited. Raises `ValueError` unless a positive `int` or `None` (a `bool` is rejected) |
 | `max_sessions_per_caller` | `max(1, max_sessions // 10)` (`None` when `max_sessions` is `None`) | Maximum live sessions per caller across workers; pass `None` to opt out. Same `ValueError` rules as [`InMemorySessionStore`](#inmemorysessionstore); binding semantics are in [Session Stores](sessions.md#session-stores) |
 | `key_prefix` | `"mcp:"` | Start of every key name. Stores with different prefixes on one Redis share no keys, caps, or sessions, provided no prefix is a prefix of another (`mcp:` and `mcp:session:` alias). Changing it on a live deployment abandons the existing sessions until they expire. Raises `ValueError` unless a non-empty `str` without whitespace, a backslash, or any of `*?[]` |
 
-Requires `redis.asyncio` (install `redis` package). Raises `ValueError` when `redis_client` retries failed commands; see [Retrying clients](operations.md#retrying-clients). It is a reference implementation of the `SessionStore` guarantees, supported on standalone Redis; it is not tested on Redis Cluster, so use it there at your own risk, or implement your own `SessionStore` (see [Custom SessionStore](sessions.md#custom-sessionstore)) and verify it with [the store contract suite](testing.md#testing-a-custom-store). `create()` raises `MCPError(-32000, "Too many active sessions")` at `max_sessions`, and `update()` raises `MCPError(-32000)` at the per-caller limit. A command the Redis ACL denies raises `MCPError(-32603)`. Key layout, TTLs, indexes, deletes, and known limits: [RedisSessionStore](sessions.md#redissessionstore) and [How RedisSessionStore Keeps Sessions](sessions.md#how-redissessionstore-keeps-sessions); ACL: [Redis ACL](operations.md#redis-acl).
+Raises `RuntimeError` when redis-py is not installed (`pip install 'fastapi-mcp-router[redis]'`). Raises `ValueError` when `redis_client` retries failed commands; see [Retrying clients](operations.md#retrying-clients). It is a reference implementation of the `SessionStore` guarantees, supported on standalone Redis; it is not tested on Redis Cluster, so use it there at your own risk, or implement your own `SessionStore` (see [Custom SessionStore](sessions.md#custom-sessionstore)) and verify it with [the store contract suite](testing.md#testing-a-custom-store). `create()` raises `MCPError(-32000, "Too many active sessions")` at `max_sessions`, and `update()` raises `MCPError(-32000)` at the per-caller limit. A command the Redis ACL denies raises `MCPError(-32603)`. Key layout, TTLs, indexes, deletes, and known limits: [RedisSessionStore](sessions.md#redissessionstore) and [How RedisSessionStore Keeps Sessions](sessions.md#how-redissessionstore-keeps-sessions); ACL: [Redis ACL](operations.md#redis-acl).
 
 ### RedisSessionStore.list_sessions() / find_subscribers()
 

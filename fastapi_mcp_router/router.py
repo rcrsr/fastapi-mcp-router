@@ -535,8 +535,9 @@ class MCPRouter(APIRouter):
             uri: URI of the resource that was updated.
 
         Raises:
-            MCPError: -32603 if the subscriber lookup itself fails (e.g. a
-                Redis-backed SessionStore is unreachable). Failures to
+            Exception: Whatever the store's session lookup raises. This is
+                MCPError (-32603) from RedisSessionStore when Redis fails, and
+                a custom store's own exception unchanged. Failures to
                 enqueue onto an individual session's queue are logged and
                 do not prevent delivery to the remaining subscribers.
 
@@ -574,8 +575,9 @@ class MCPRouter(APIRouter):
                 ``notifications/tools/list_changed``.
 
         Raises:
-            MCPError: -32603 if the session lookup itself fails (e.g. a
-                Redis-backed SessionStore is unreachable). Failures to
+            Exception: Whatever the store's session lookup raises. This is
+                MCPError (-32603) from RedisSessionStore when Redis fails, and
+                a custom store's own exception unchanged. Failures to
                 enqueue onto an individual session's queue are logged and
                 do not prevent delivery to the remaining sessions.
         """
@@ -854,7 +856,7 @@ class MCPRouter(APIRouter):
             provider: ResourceProvider instance to handle matching URIs
 
         Raises:
-            ValueError: If list_resources, subscribe or unsubscribe is not async, or if a
+            ValueError: If list_resources is not async, or if a
                 FileResourceProvider is registered under a prefix other than
                 "file://" or "file:///"
 

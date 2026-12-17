@@ -3402,6 +3402,67 @@ async def test_call_tool_handler_error_swallowed_by_yield_dependency_is_executio
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_call_tool_stateful_generator_error_swallowed_by_yield_dependency_is_execution_failure():
+    """A yield dependency that swallows a stateful generator's exception does not end the stream as a success."""
+    registry = ToolRegistry()
+    swallowed: list[str] = []
+
+    async def swallowing() -> AsyncGenerator[str]:
+        try:
+            yield "res"
+        except RuntimeError as e:
+            swallowed.append(str(e))
+
+    @registry.tool()
+    async def stream(res: Annotated[str, Depends(swallowing)]) -> AsyncGenerator[dict]:
+        yield {"res": res}
+        raise RuntimeError("boom")
+
+    gen = await registry._call_tool("stream", {}, request=_make_request({}), stateful=True)
+    with pytest.raises(MCPError) as exc_info:
+        _ = [item async for item in cast(AsyncGenerator[dict], gen)]
+
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == "Tool execution failed"
+    assert swallowed == ["boom"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_stateful_generator_early_close_with_dependency_swallowing_everything_is_quiet():
+    """Closing a stateful generator early raises nothing, even when a dependency swallows GeneratorExit."""
+    registry = ToolRegistry()
+    closed: list[str] = []
+
+    async def swallowing() -> AsyncGenerator[str]:
+        try:
+            yield "res"
+        except BaseException as e:
+            closed.append(type(e).__name__)
+
+    @registry.tool()
+    async def stream(res: Annotated[str, Depends(swallowing)]) -> AsyncGenerator[dict]:
+        yield {"n": 1}
+        yield {"n": 2}
+
+    @registry.tool()
+    async def bad(res: Annotated[str, Depends(swallowing)]) -> AsyncGenerator[dict]:
+        yield cast(dict, 1)
+
+    gen = cast(AsyncGenerator[dict], await registry._call_tool("stream", {}, request=_make_request({}), stateful=True))
+    first = await anext(gen)
+    await gen.aclose()
+
+    bad_gen = await registry._call_tool("bad", {}, request=_make_request({}), stateful=True)
+    with pytest.raises(ToolError, match="Generator yielded non-dict value: int"):
+        await registry._collect_generator(cast(AsyncGenerator[dict], bad_gen), "bad")
+
+    assert first == {"n": 1}
+    assert closed[0] == "GeneratorExit"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_solve_handler_dependencies_caps_long_http_exception_detail():
     """A long string HTTPException detail is cut to 200 characters, like other dependency errors."""
 

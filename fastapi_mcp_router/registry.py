@@ -66,15 +66,32 @@ def _unknown_tool_error(name: str) -> MCPError:
     return MCPError(code=INVALID_PARAMS, message=f"Tool not found: {name}")
 
 
-async def _generator_owning_stack(gen: AsyncGenerator[dict], stack: AsyncExitStack) -> AsyncGenerator[dict]:
+async def _generator_owning_stack(gen: AsyncGenerator[dict], stack: AsyncExitStack, name: str) -> AsyncGenerator[dict]:
     """Yield from a stateful generator tool, closing its dependency stack when it ends.
 
     The stack exits with the generator's own exit exception (the handler's error,
     or GeneratorExit when the consumer closes early), so a yield dependency sees it.
+
+    Args:
+        gen: The tool's generator.
+        stack: The call's dependency exit stack, closed when the generator ends.
+        name: The tool name, used in the failure log.
+
+    Raises:
+        MCPError: With -32603 when the generator raised and a dependency suppressed the error.
     """
-    async with stack, aclosing(gen):
-        async for item in gen:
-            yield item
+    raised = False
+    async with stack:
+        try:
+            async with aclosing(gen):
+                async for item in gen:
+                    yield item
+        except Exception:
+            raised = True
+            raise
+    if raised:
+        logger.error("Tool %.80r execution failed: exception suppressed by a dependency", name)
+        raise MCPError(code=INTERNAL_ERROR, message="Tool execution failed")
 
 
 def _json_text(value: object) -> str:
@@ -1237,7 +1254,7 @@ class ToolRegistry:
                 )
                 result = await self._run_tool(tool, sig, validated, solved, stateful, inject)
                 if stateful and tool.is_generator:
-                    return _generator_owning_stack(cast(AsyncGenerator[dict], result), stack.pop_all())
+                    return _generator_owning_stack(cast(AsyncGenerator[dict], result), stack.pop_all(), name)
                 return result
             # Reached only when a yield dependency suppressed the handler's exception.
             logger.error("Tool %.80r execution failed: exception suppressed by a dependency", name)

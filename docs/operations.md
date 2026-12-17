@@ -120,6 +120,8 @@ Example: with `key_prefix="billing:mcp:"` on a Redis shared with other apps, thi
 ACL SETUSER billing-mcp on >change-me ~billing:mcp:* +get +set +expire +pexpire +del +exists +lrange +llen +lpush +lpop +lrem +rpush +zadd +zcard +zcount +zrangebyscore +zrevrange +zrem +zremrangebyscore +hget +hmget +hset +hgetall +multi +exec +eval
 ```
 
+Add `+select` when the client connects to a database other than 0, for example `redis://host/1`: redis-py sends `SELECT` on connect.
+
 `RedisTaskStore` has JSON-strictness and retention-purge behaviours that affect sizing; see [Task stores](tasks.md#task-stores).
 
 ### Retrying clients
@@ -167,7 +169,7 @@ Install the optional dependency to enable tracing and metrics:
 pip install fastapi-mcp-router[otel]
 ```
 
-The library emits one span per `tools/call` invocation and increments a `mcp.server.request.count` counter per JSON-RPC request. Span attributes follow OTel RPC semantic conventions:
+The library emits one span per `tools/call` invocation and increments a `mcp.server.request.count` counter for each JSON-RPC request that passes protocol validation, and for legacy `notifications/initialized` and `notifications/cancelled`. The counter's only attribute is `rpc.method`: the method name, or `unknown` for a method the router does not serve. Span attributes follow OTel RPC semantic conventions:
 
 | Attribute | Value |
 |-----------|-------|

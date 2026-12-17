@@ -171,7 +171,8 @@ class RedisSessionStore(SessionStore):
     missing key, so it does not overwrite a concurrent update() or recreate a
     deleted session; when ``EXPIRE`` finds the key gone, it removes the index and
     owner entries it just added and returns None. The stored ``last_activity`` is
-    the time of the last create() or update() (informational); get() returns a
+    the time of the last create(), update(), or a subscription change that alters the
+    record (informational); get() returns a
     Session whose last_activity is the current time. get() also refreshes the queue's
     ``EXPIRE`` so a queue lives as long as the session read; update() does not. enqueue_message runs one
     ``EVAL`` script on ``{key_prefix}queue:{id}``: below 1,000 messages it runs ``LPUSH``
@@ -457,7 +458,8 @@ class RedisSessionStore(SessionStore):
         session's index and URI-set scores. With a
         per-caller limit it also adds the session to its owner set. The returned
         Session carries last_activity set to now; the stored value keeps the time of
-        the last create() or update(). If EXPIRE finds the key gone (concurrent
+        the last create(), update(), or a subscription change that alters the record.
+        If EXPIRE finds the key gone (concurrent
         delete or expiry), the index and owner entries just added are removed and
         None is returned.
 

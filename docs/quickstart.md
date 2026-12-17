@@ -127,7 +127,7 @@ async def review_code(language: str, style: str = "concise") -> list[dict]:
 
 ## Enable Stateful Mode
 
-You need stateful mode only when the server pushes notifications to clients or asks a `2025-*` client for input mid-call. It adds sessions and progress notifications, and it rules out AWS Lambda.
+You need stateful mode only when the server pushes notifications to clients or asks a `2025-*` client for input mid-call. It adds sessions, and progress notifications for `2025-*` clients, and it rules out AWS Lambda.
 
 In `server.py` from [Minimal Server](#minimal-server), this replaces `mcp = MCPRouter()` and its import line.
 
@@ -141,9 +141,11 @@ mcp = MCPRouter(
 
 POST requests with `Accept: text/event-stream` return SSE responses. Without that header, POST returns JSON. To also register a legacy GET SSE endpoint, set `legacy_sse=True` on the `SessionConfig`. See [Sessions, Streams, and Notifications](sessions.md).
 
+`2025-*` requests now need a session: send the `initialize` request above first, then add its `Mcp-Session-Id` response header to later calls.
+
 ## Deploy to AWS Lambda
 
-Wrap the app with Mangum for Lambda. Lambda needs a stateless mode, so do not pass `sessions=`. Lambda never sees a loopback client, so without an `AuthConfig` every request gets 401; see [Authentication](auth.md).
+Install Mangum with `pip install mangum`, then wrap the app for Lambda. Lambda needs a stateless mode, so do not pass `sessions=`. Lambda never sees a loopback client, so without an `AuthConfig` every request gets 401; see [Authentication](auth.md).
 
 ```python
 import os

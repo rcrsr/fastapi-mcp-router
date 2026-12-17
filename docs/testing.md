@@ -72,11 +72,11 @@ An async client works the same way: `await client.post("/mcp", **request)`.
 
 ## Origin
 
-`TestClient` sends no `Origin` header, so Origin validation passes. A request that sets another `Origin` gets HTTP 403 unless the origin is in `allowed_origins` (see [Origin validation](auth.md#origin-validation)).
+`TestClient` sends no `Origin` header, so Origin validation passes. A request that sets an `Origin` gets HTTP 403 unless the origin is loopback (`localhost`, `127.0.0.1`, `[::1]`) or in `allowed_origins`. `TestClient`'s own `http://testserver` is not loopback (see [Origin validation](auth.md#origin-validation)).
 
 ## Invalid arguments
 
-Arguments that fail validation return `-32602`. On `2025-11-25` and `2026-07-28` that is a result with `isError: true`, so the model can correct the call. On `2025-06-18` and earlier it is a JSON-RPC error. Assert on the shape of the version you test.
+On `2025-11-25` and `2026-07-28`, arguments that fail validation return a result with `isError: true` and no error code, so the model can correct the call. On `2025-06-18` and earlier they return a JSON-RPC `-32602` error. Assert on the shape of the version you test.
 
 ```python
 from fastapi import FastAPI
@@ -142,7 +142,7 @@ def test_ask_returns_input_required_result() -> None:
     assert result["resultType"] == "input_required"
 ```
 
-The result carries `inputRequests` and a signed `requestState`; repeat the call with `inputResponses` and the echoed `requestState` beside `name` and `arguments`. For a tool that becomes a task, declare `TASKS_EXTENSION` under `extensions` in `client_capabilities`, and read the task from the result: a `resultType: "task"` result carries the `taskId` that links it to later `tasks/get`, `tasks/update`, and `tasks/cancel` calls (see [Tasks](tasks.md)). The retry protocol is in [ToolContext](tool-context.md).
+The result carries `inputRequests` and a signed `requestState`; repeat the call with `inputResponses` and the echoed `requestState` beside `name` and `arguments`. For a tool that becomes a task, declare `TASKS_EXTENSION` under `extensions` in `client_capabilities`, and read the task from the result: a `resultType: "task"` result carries the `taskId` that links it to later `tasks/get`, `tasks/update`, and `tasks/cancel` calls (see [Tasks](tasks.md)). Make all of a task's calls inside one `with TestClient(app) as client:` block. A bare `TestClient(app)` runs each request on its own event loop, so the task is cancelled as soon as the first call returns. The retry protocol is in [ToolContext](tool-context.md).
 
 ## Mapped header arguments
 
