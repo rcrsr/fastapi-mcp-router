@@ -3445,20 +3445,36 @@ async def test_call_tool_stateful_generator_early_close_with_dependency_swallowi
         yield {"n": 1}
         yield {"n": 2}
 
-    @registry.tool()
-    async def bad(res: Annotated[str, Depends(swallowing)]) -> AsyncGenerator[dict]:
-        yield cast(dict, 1)
-
     gen = cast(AsyncGenerator[dict], await registry._call_tool("stream", {}, request=_make_request({}), stateful=True))
     first = await anext(gen)
     await gen.aclose()
 
-    bad_gen = await registry._call_tool("bad", {}, request=_make_request({}), stateful=True)
-    with pytest.raises(ToolError, match="Generator yielded non-dict value: int"):
-        await registry._collect_generator(cast(AsyncGenerator[dict], bad_gen), "bad")
-
     assert first == {"n": 1}
-    assert closed[0] == "GeneratorExit"
+    assert closed == ["GeneratorExit"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_collect_generator_non_dict_yield_with_swallowing_dependency_raises_tool_error():
+    """A dependency that swallows GeneratorExit does not hide the error for a non-dict yield."""
+    registry = ToolRegistry()
+    closed: list[str] = []
+
+    async def swallowing() -> AsyncGenerator[str]:
+        try:
+            yield "res"
+        except BaseException as e:
+            closed.append(type(e).__name__)
+
+    @registry.tool()
+    async def bad(res: Annotated[str, Depends(swallowing)]) -> AsyncGenerator[dict]:
+        yield cast(dict, 1)
+
+    gen = await registry._call_tool("bad", {}, request=_make_request({}), stateful=True)
+    with pytest.raises(ToolError, match="Generator yielded non-dict value: int"):
+        await registry._collect_generator(cast(AsyncGenerator[dict], gen), "bad")
+
+    assert closed == ["GeneratorExit"]
 
 
 @pytest.mark.unit
