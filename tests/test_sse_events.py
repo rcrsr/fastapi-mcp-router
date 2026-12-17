@@ -167,56 +167,6 @@ async def _run_sse_capture(
 
 
 # ---------------------------------------------------------------------------
-# event_subscriber events delivered in SSE stream
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.integration
-async def test_sse_delivers_subscriber_events() -> None:
-    """SSE stream delivers events emitted by event_subscriber.
-
-    Creates an event_subscriber that yields one event, verifies the SSE
-    stream body contains the event data payload.
-    """
-    received_calls: list[tuple[str, int | None]] = []
-
-    async def event_subscriber(
-        session_id: str,
-        last_event_id: int | None,
-    ) -> AsyncGenerator[tuple[int, dict]]:
-        """Yield one event then stop.
-
-        Args:
-            session_id: MCP session ID.
-            last_event_id: Last-Event-ID value from header, or None.
-        """
-        received_calls.append((session_id, last_event_id))
-        yield (1, {"jsonrpc": "2.0", "method": "notifications/tools/list_changed", "params": {}})
-
-    fastapi_app, _ = _build_stateful_app(event_subscriber=event_subscriber)
-    transport = httpx2.ASGITransport(app=fastapi_app)
-
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        session_id = await _create_session(client)
-
-    capture = await _run_sse_capture(
-        fastapi_app,
-        headers={
-            "Authorization": "Bearer test-token",
-            "Mcp-Session-Id": session_id,
-        },
-        settle_seconds=0.1,
-    )
-
-    assert capture.status_code == 200
-    full_content = "".join(capture.chunks)
-    assert "notifications/tools/list_changed" in full_content, (
-        f"Event payload not found in SSE stream: {full_content!r}"
-    )
-
-
-# ---------------------------------------------------------------------------
 # event formatted as id: N\nevent: message\ndata: {...}\n\n
 # ---------------------------------------------------------------------------
 

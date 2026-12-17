@@ -8,11 +8,13 @@ request validation, and regressions on the legacy and stateless paths.
 import asyncio
 import hashlib
 import json
+import logging
 import time
 from collections.abc import AsyncGenerator, Callable, MutableMapping
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import cast
+from typing import Any, cast
 
 import httpx2
 import pytest
@@ -30,7 +32,7 @@ from fastapi_mcp_router import (
 )
 from fastapi_mcp_router import tasks as tasks_module
 from fastapi_mcp_router.session_store import Session
-from fastapi_mcp_router.tasks import _TASK_TTL_MS
+from fastapi_mcp_router.tasks import _TASK_TTL_MS, TaskStatus
 from tests.conftest import asgi_client
 from tests.store_doubles import EarlyWaitSessionStore, PushSessionStore, ScriptedWaitSessionStore
 
@@ -526,6 +528,30 @@ async def test_client_disconnect_deletes_the_listen_session() -> None:
         await _eventually(lambda: _no_sessions(store))
 
     assert await store.list_sessions() == []
+
+
+class _DeleteFailsStore(InMemorySessionStore):
+    """A store whose delete always raises."""
+
+    async def delete(self, session_id: str) -> None:
+        raise ConnectionError("delete down")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_failed_listen_session_delete_is_logged_without_the_session_id(caplog: pytest.LogCaptureFixture) -> None:
+    mcp, app, store = _build(custom_store=_DeleteFailsStore())
+    assert store is not None
+
+    async with _listening(mcp, app, {"toolsListChanged": True}) as stream:
+        (listen_id,) = await store.list_sessions()
+        stream.disconnect.set()
+        await stream.wait_done()
+        await _eventually(lambda: "Failed to delete listen session" in caplog.text)
+
+    failures = [r for r in caplog.records if "Failed to delete listen session" in r.getMessage()]
+    assert len(failures) == 1
+    assert listen_id not in caplog.text
 
 
 @pytest.mark.integration
@@ -1396,6 +1422,92 @@ async def test_full_task_feed_drops_old_non_terminal_updates_so_the_terminal_one
     assert _statuses(stream)[-1] == "completed"
 
 
+def _task_record(task_id: str, status: TaskStatus, **fields: Any) -> TaskRecord:
+    now = datetime.now(UTC)
+    expires_at = now + timedelta(seconds=60)
+    return TaskRecord(
+        task_id=task_id, owner="a", status=status, created_at=now, last_updated_at=now, expires_at=expires_at, **fields
+    )
+
+
+@pytest.mark.unit
+def test_feed_full_of_terminal_updates_drops_a_new_non_terminal_one(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """One stream's feed spans tasks: another task's progress never displaces a terminal status."""
+    monkeypatch.setattr("fastapi_mcp_router.streams._QUEUE_MAX", 1)
+    mcp, _, _ = _build(tasks=True)
+    feed: list[dict] = []
+    mcp._runtime.task_feeds = {"finished-task": [feed], "running-task": [feed]}
+
+    with caplog.at_level(logging.WARNING, logger="fastapi_mcp_router.router"):
+        mcp._runtime._on_task_change(_task_record("finished-task", "completed", result={"content": []}))
+        mcp._runtime._on_task_change(_task_record("running-task", "input_required"))
+
+    assert [message["params"]["taskId"] for message in feed] == ["finished-task"]
+    assert len(caplog.records) == 1
+    assert "running-task" not in caplog.text
+
+
+@pytest.mark.unit
+def test_full_feed_sheds_its_oldest_update_and_never_a_terminal_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A full feed drops its oldest non-terminal update, and grows rather than lose a terminal one."""
+    monkeypatch.setattr("fastapi_mcp_router.streams._QUEUE_MAX", 2)
+    mcp, _, _ = _build(tasks=True)
+    feed: list[dict] = []
+    mcp._runtime.task_feeds = {task_id: [feed] for task_id in ("a", "b", "c", "d")}
+
+    mcp._runtime._on_task_change(_task_record("a", "completed", result={"content": []}))
+    mcp._runtime._on_task_change(_task_record("b", "input_required"))
+    mcp._runtime._on_task_change(_task_record("c", "cancelled"))
+    after_shedding = [message["params"]["taskId"] for message in feed]
+    mcp._runtime._on_task_change(_task_record("d", "cancelled"))
+
+    assert after_shedding == ["a", "c"]
+    assert [message["params"]["taskId"] for message in feed] == ["a", "c", "d"]
+
+
+class _NaNErrorTaskStore(InMemoryTaskStore):
+    """Returns failed records whose error JSON cannot carry, as a faulty custom store could."""
+
+    async def update(self, record: TaskRecord) -> TaskRecord | None:
+        if record.status == "failed":
+            record = replace(record, error={"code": -32602, "message": "bad", "data": {"x": float("nan")}})
+        return await super().update(record)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_task_status_that_is_not_strict_json_is_skipped_and_the_stream_continues(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A stored status JSON cannot carry loses that notification only, not the stream or other tasks."""
+    gates = {"a": asyncio.Event()}
+    mcp, app, _ = _build(tasks=True, gates=gates, task_store=_NaNErrorTaskStore())
+    fail = asyncio.Event()
+
+    @mcp.tool(task_support="optional")
+    async def broken(ctx: ToolContext) -> str:
+        """Become a task, then fail."""
+        await ctx.start_task()
+        await fail.wait()
+        raise MCPError(code=-32602, message="bad")
+
+    async with asgi_client(app, headers=AUTH) as client:
+        broken_id = await _create_task(client, "broken")
+        work_id = await _create_task(client, "work", {"name": "a"})
+        async with _listening(mcp, app, {"taskIds": [broken_id, work_id]}, caps=DECLARED_CAPS) as stream:
+            await stream.wait_frames(3)
+            fail.set()
+            await _eventually(lambda: "not serializable" in caplog.text)
+            gates["a"].set()
+            await _eventually(lambda: "completed" in _statuses(stream))
+
+    updates = [(_params(f)["taskId"], _params(f)["status"]) for f in _task_frames(stream)]
+    assert updates == [(broken_id, "working"), (work_id, "working"), (work_id, "completed")]
+    assert all(broken_id not in r.getMessage() for r in caplog.records if r.name == "fastapi_mcp_router.router")
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_undeclared_extension_is_a_400_missing_capability_error() -> None:
@@ -1501,6 +1613,44 @@ async def test_disconnected_stream_unsubscribes_without_disturbing_another(caplo
 
     assert _statuses(stream_b).count("completed") == 1
     assert warnings == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_task_feeds_are_released_for_unknown_ids_at_once_and_for_the_rest_on_disconnect() -> None:
+    gates = {"a": asyncio.Event()}
+    mcp, app, _ = _build(tasks=True, gates=gates)
+
+    async with asgi_client(app, headers=AUTH) as client:
+        task_id = await _create_task(client, "work", {"name": "a"})
+        async with _listening(mcp, app, {"taskIds": [task_id, "unknown"]}, caps=DECLARED_CAPS) as stream:
+            assert set(mcp._runtime.task_feeds) == {task_id}
+            stream.disconnect.set()
+            await stream.wait_done()
+            assert mcp._runtime.task_feeds == {}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_task_feeds_are_released_when_the_stream_fails_to_open() -> None:
+    store = _FailingListenStore(create_error=MCPError(-32000, "store unavailable"))
+    mcp, app, _ = _build(tasks=True, custom_store=store)
+
+    response = await _post_listen(app, {"taskIds": ["t-1"]}, caps=DECLARED_CAPS)
+
+    assert response.json()["error"]["code"] == -32000
+    assert mcp._runtime.task_feeds == {}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_resource_subscriptions_are_not_honored_by_a_router_without_resources() -> None:
+    mcp, app, _ = _build(resources=False)
+
+    async with _listening(mcp, app, {"resourceSubscriptions": ["docs://readme"]}) as stream:
+        pass
+
+    assert _params(stream.frames[0])["notifications"] == {}
 
 
 # --- shared session store across routers (multi-worker) ----------------------

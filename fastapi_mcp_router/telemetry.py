@@ -56,11 +56,9 @@ class SpanLike(Protocol):
 
     def set_attribute(self, key: str, value: AttributeValue) -> None:
         """Set one attribute on the span."""
-        ...
 
     def set_status(self, status: "Status") -> None:
         """Set the span status."""
-        ...
 
 
 class SpanContextManagerLike(Protocol):
@@ -68,7 +66,6 @@ class SpanContextManagerLike(Protocol):
 
     def __enter__(self) -> SpanLike:
         """Make the span current and return it."""
-        ...
 
     def __exit__(
         self,
@@ -78,7 +75,6 @@ class SpanContextManagerLike(Protocol):
         /,
     ) -> object:
         """End the span."""
-        ...
 
 
 Spans = tuple[SpanContextManagerLike | None, SpanLike | None]
@@ -90,7 +86,6 @@ class TracerLike(Protocol):
 
     def start_as_current_span(self, name: str) -> SpanContextManagerLike:
         """Start a span named ``name`` as a context manager that makes it current."""
-        ...
 
 
 class CounterLike(Protocol):
@@ -98,7 +93,6 @@ class CounterLike(Protocol):
 
     def add(self, amount: int, attributes: dict[str, str]) -> object:
         """Add ``amount`` to the counter with the given attributes."""
-        ...
 
 
 class MeterLike(Protocol):
@@ -106,7 +100,6 @@ class MeterLike(Protocol):
 
     def create_counter(self, name: str) -> CounterLike:
         """Create a counter instrument named ``name``."""
-        ...
 
 
 _TRACE_CONTEXT_KEYS = ("traceparent", "tracestate")

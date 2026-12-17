@@ -5,7 +5,6 @@ import re
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import get_type_hints
 from unittest.mock import patch
 
 import fakeredis
@@ -203,15 +202,6 @@ async def test_round_trip_with_decode_responses(decode_responses: bool) -> None:
 
 
 @pytest.mark.unit
-def test_task_record_timestamp_fields_are_datetimes() -> None:
-    hints = get_type_hints(TaskRecord)
-
-    assert hints["created_at"] is datetime
-    assert hints["last_updated_at"] is datetime
-    assert hints["expires_at"] is datetime
-
-
-@pytest.mark.unit
 @pytest.mark.asyncio
 async def test_create_writes_millisecond_iso_and_float_epoch_to_the_hash() -> None:
     client = fakeredis.FakeAsyncRedis(decode_responses=True)
@@ -280,6 +270,7 @@ async def test_create_terminal_records_evict_oldest_finished_above_retention_bou
         ("expires_at", "1e12"),
         ("result", "{not json"),
         ("revision", "x"),
+        ("created_at", "2026-01-01T00:00:00"),
     ],
 )
 async def test_get_corrupt_hash_raises_value_error_naming_task_id_only(field: str, value: str) -> None:
@@ -409,3 +400,9 @@ async def test_create_rejects_naive_timestamp_and_stores_nothing(field: str) -> 
 
     assert await store.get("t1") is None
     assert await all_keys(client) == set()
+
+
+@pytest.mark.unit
+def test_redis_task_store_rejects_positional_client() -> None:
+    with pytest.raises(TypeError):
+        RedisTaskStore(fakeredis.FakeAsyncRedis())  # ty: ignore[missing-argument, too-many-positional-arguments]  # positional client is rejected on purpose

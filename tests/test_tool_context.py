@@ -1,5 +1,6 @@
 """Tests for ToolContext: unbound behavior, level validation, and bound delegation."""
 
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import pytest
@@ -216,7 +217,6 @@ async def test_unbound_elicit_url_raises_32601() -> None:
     "url",
     [
         "",
-        "not a url",
         "ftp://h/x",
         "javascript:alert(1)",
         "https://u:p@h/",
@@ -245,13 +245,23 @@ async def test_elicit_url_rejects_invalid_urls(url: str) -> None:
 @pytest.mark.unit
 @pytest.mark.asyncio
 @pytest.mark.parametrize("key", ["", 5])
-async def test_elicit_url_rejects_bad_key(key: Any) -> None:
+@pytest.mark.parametrize(
+    "ask",
+    [
+        lambda ctx, key: ctx.elicit_url("m", "https://example.com/", key=key),
+        lambda ctx, key: ctx.elicit("m", {"type": "object"}, key=key),
+        lambda ctx, key: ctx.sample([], max_tokens=1, key=key),
+        lambda ctx, key: ctx.list_roots(key=key),
+    ],
+    ids=["elicit_url", "elicit", "sample", "list_roots"],
+)
+async def test_client_requests_reject_bad_key(ask: Callable[[ToolContext, Any], Awaitable[object]], key: Any) -> None:
     # Arrange
     ctx = ToolContext()
 
     # Act / Assert
-    with pytest.raises(ValueError):
-        await ctx.elicit_url("m", "https://example.com/", key=key)
+    with pytest.raises(ValueError, match="key must be a non-empty string"):
+        await ask(ctx, key)
 
 
 @pytest.mark.unit

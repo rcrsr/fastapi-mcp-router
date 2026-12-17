@@ -392,18 +392,6 @@ def test_task_store_guarantees_list_matches_contract_checks() -> None:
     assert set(_MUTANTS) == set(listed)
 
 
-@pytest.mark.unit
-def test_task_store_harness_is_frozen_and_keyword_only() -> None:
-    async def make_store() -> TaskStore:
-        return InMemoryTaskStore()
-
-    harness = TaskStoreHarness(make_store=make_store)
-    with pytest.raises(AttributeError):
-        harness.make_store = make_store  # ty: ignore[invalid-assignment]
-    with pytest.raises(TypeError):
-        TaskStoreHarness(make_store)  # ty: ignore[missing-argument, too-many-positional-arguments]
-
-
 async def _expire_in_memory(store: SessionStore, session_id: str) -> None:
     assert isinstance(store, InMemorySessionStore)
     store._sessions[session_id].last_activity = datetime.now(UTC) - timedelta(seconds=store._ttl() + 1)
@@ -640,15 +628,3 @@ def test_session_store_docstrings_state_no_mechanism() -> None:
     texts = [SessionStore.__doc__ or ""] + [m.__doc__ or "" for _, m in vars(SessionStore).items() if callable(m)]
     for text in texts:
         assert not re.search(r"\bTTL\b|\bLua\b|\bEVAL\b|\bGET \+|\bkey\b", text), text
-
-
-@pytest.mark.unit
-def test_session_store_harness_is_frozen_and_keyword_only() -> None:
-    async def make_store() -> SessionStore:
-        return InMemorySessionStore()
-
-    harness = SessionStoreHarness(make_store=make_store, expire=_expire_in_memory)
-    with pytest.raises(AttributeError):
-        harness.make_store = make_store  # ty: ignore[invalid-assignment]
-    with pytest.raises(TypeError):
-        SessionStoreHarness(make_store, _expire_in_memory)  # ty: ignore[missing-argument, too-many-positional-arguments]

@@ -6,7 +6,10 @@ compliance with JSON-RPC 2.0 specification.
 """
 
 import base64
+import hashlib
+import hmac
 import json
+from collections.abc import Callable
 
 import pytest
 
@@ -382,6 +385,43 @@ def test_request_state_trailing_junk_rejected():
 
     with pytest.raises(ValueError):
         decode_request_state(token + "-TAMPERED", _SECRET)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("malform", "message"),
+    [
+        (lambda token: token.rpartition(".")[0], "Invalid requestState format"),
+        (lambda token: f"{token}.extra", "Invalid requestState format"),
+        (lambda token: f"{token}!!!!", "Invalid requestState encoding"),
+        (lambda token: f"{token}é", "Invalid requestState encoding"),
+    ],
+    ids=["missing-mac", "extra-segment", "non-base64-mac", "non-ascii-mac"],
+)
+def test_request_state_malformed_token_rejected(malform: Callable[[str], str], message: str):
+    """Text added to or cut from a validly signed token is rejected, never ignored."""
+    token = encode_request_state({"a": "b"}, _SECRET)
+
+    with pytest.raises(ValueError, match=f"^{message}$"):
+        decode_request_state(malform(token), _SECRET)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (b"not json", "Invalid requestState payload"),
+        (b"[1]", "requestState payload must be an object"),
+    ],
+    ids=["not-json", "not-object"],
+)
+def test_request_state_signed_non_object_payload_rejected(body: bytes, message: str):
+    """A valid MAC does not make a payload that is not a JSON object acceptable."""
+    signing_input = b"v1." + base64.urlsafe_b64encode(body).rstrip(b"=")
+    mac = base64.urlsafe_b64encode(hmac.new(_SECRET, signing_input, hashlib.sha256).digest()).rstrip(b"=")
+
+    with pytest.raises(ValueError, match=f"^{message}$"):
+        decode_request_state(f"{signing_input.decode()}.{mac.decode()}", _SECRET)
 
 
 @pytest.mark.unit

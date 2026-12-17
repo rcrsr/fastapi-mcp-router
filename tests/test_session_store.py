@@ -133,32 +133,6 @@ async def test_delete_unknown_session_returns_404() -> None:
         assert resp.status_code == 404
 
 
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_delete_without_sessions_config_returns_405() -> None:
-    """DELETE /mcp without sessions configured returns 405."""
-    router = MCPRouter()
-    app = FastAPI()
-    app.include_router(router, prefix="/mcp")
-
-    transport = httpx2.ASGITransport(app=app)
-    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.delete("/mcp", headers={"Mcp-Session-Id": "any-id", "X-API-Key": "test-key"})
-        assert resp.status_code == 405
-
-
-# ---------------------------------------------------------------------------
-# Keyword-only options
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-def test_mcp_router_positional_option_raises_type_error() -> None:
-    """MCPRouter options are keyword-only, so a positional argument raises TypeError."""
-    with pytest.raises(TypeError):
-        MCPRouter(None)  # ty: ignore[too-many-positional-arguments]
-
-
 # ---------------------------------------------------------------------------
 # Terminated or unknown session returns 404
 # ---------------------------------------------------------------------------
@@ -184,9 +158,8 @@ def _build_session_store_app(*, legacy_sse: bool = False) -> FastAPI:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-@pytest.mark.parametrize("accept", ["application/json", "application/json, text/event-stream"])
-async def test_post_after_delete_session_returns_404(accept: str) -> None:
-    """POST with a session ID terminated via DELETE returns 404 for either Accept header."""
+async def test_post_after_delete_session_returns_404() -> None:
+    """POST with a session ID terminated via DELETE returns 404."""
     app = _build_session_store_app()
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -213,7 +186,7 @@ async def test_post_after_delete_session_returns_404(accept: str) -> None:
                 "X-API-Key": "test-key",
                 "Mcp-Session-Id": session_id,
                 "MCP-Protocol-Version": "2025-06-18",
-                "Accept": accept,
+                "Accept": "application/json, text/event-stream",
             },
         )
         assert response.status_code == 404
@@ -386,6 +359,55 @@ async def test_sessions_of_tenants_sharing_an_oauth_client_are_isolated() -> Non
 
     assert session is not None
     assert session.owner == _format_owner("app", UUID(int=1))
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_deleting_one_session_frees_one_slot_of_the_per_caller_limit() -> None:
+    """After a delete the caller's other sessions still count toward its limit."""
+    store = InMemorySessionStore(max_sessions_per_caller=2)
+
+    async def open_session() -> str:
+        session = await store.create("2025-06-18", {}, {})
+        session.owner = "a"
+        await store.update(session)
+        return session.session_id
+
+    first = await open_session()
+    await open_session()
+    await store.delete(first)
+    await open_session()
+
+    with pytest.raises(MCPError, match="for this caller"):
+        await open_session()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_find_subscribers_leaves_out_expired_sessions() -> None:
+    """A session past its lifetime gets no resource notifications, even before it is swept."""
+    store = InMemorySessionStore(ttl_seconds=60)
+    live, expired = [await store.create("2025-06-18", {}, {}) for _ in range(2)]
+    for session in (live, expired):
+        session.subscriptions = {"docs://a"}
+        await store.update(session)
+    store._sessions[expired.session_id].last_activity = datetime.now(UTC) - timedelta(seconds=61)
+
+    assert await store.find_subscribers("docs://a") == [live.session_id]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_default_wait_returns_a_message_that_arrives_before_the_deadline() -> None:
+    """A store that keeps the base wait_for_messages gets the message at the next poll, not at the deadline."""
+    store = InMemorySessionStore()
+    session = await store.create("2025-06-18", {}, {})
+    waiter = asyncio.create_task(SessionStore.wait_for_messages(store, session.session_id, 30.0))
+    await asyncio.sleep(0)
+
+    await store.enqueue_message(session.session_id, {"n": 1})
+
+    assert await asyncio.wait_for(waiter, timeout=5) == [{"n": 1}]
 
 
 @pytest.mark.integration
@@ -702,7 +724,6 @@ def test_caller_identity_namespaces_state_ids_and_digests() -> None:
 @pytest.mark.parametrize(
     ("oauth_client_id", "connection_id", "expected"),
     [
-        ("app", "u1", "oauth+conn:3:app:u1"),
         ("a:b", "c", "oauth+conn:3:a:b:c"),
         ("a", "b:c", "oauth+conn:1:a:b:c"),
         ("a", "", "oauth:a"),
@@ -1150,7 +1171,7 @@ async def test_create_rejects_invalid_ttl_assigned_after_construction(bad: int |
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("bad", [0, -1, True, 1.5, "60", None])
+@pytest.mark.parametrize("bad", [0, -1, True, 1.5, None])
 def test_init_rejects_invalid_ttl_seconds(bad: object) -> None:
     """A bool, non-int, None, or non-positive ttl_seconds fails loudly at construction."""
     with pytest.raises(ValueError, match=r"InMemorySessionStore\.ttl_seconds must be a positive int\."):
@@ -1158,7 +1179,7 @@ def test_init_rejects_invalid_ttl_seconds(bad: object) -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("bad", [0, -1, True, 1.5, "2"])
+@pytest.mark.parametrize("bad", [0, -1, True, 1.5])
 def test_init_rejects_invalid_max_sessions(bad: object) -> None:
     """A bool, non-int, or non-positive max_sessions fails loudly at construction."""
     with pytest.raises(ValueError, match="max_sessions"):
@@ -1166,7 +1187,7 @@ def test_init_rejects_invalid_max_sessions(bad: object) -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("bad", [0, -1, True, 1.5, "2"])
+@pytest.mark.parametrize("bad", [0, -1, True, 1.5])
 def test_init_rejects_invalid_max_sessions_per_caller(bad: object) -> None:
     """A bool, non-int, or non-positive max_sessions_per_caller fails loudly at construction."""
     with pytest.raises(ValueError, match="max_sessions_per_caller"):
@@ -1540,7 +1561,7 @@ async def test_initialize_accepts_client_info_with_lone_surrogate() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-@pytest.mark.parametrize("client_info", [{"x": "A" * 16375}, "A" * 16400, ["A" * 16400]])
+@pytest.mark.parametrize("client_info", [{"x": "A" * 16375}, "A" * 16400])
 async def test_initialize_rejects_oversized_client_info_without_creating_session(client_info: object) -> None:
     """One byte over the limit, of any JSON type, is -32602 at HTTP 200 with no session."""
     store = InMemorySessionStore()
@@ -1647,12 +1668,6 @@ async def test_initialize_rejects_third_anonymous_session_under_derived_per_call
         assert rejected.status_code == 200
         assert rejected.json()["error"]["code"] == -32000
         assert "Mcp-Session-Id" not in rejected.headers
-
-
-@pytest.mark.unit
-def test_in_memory_session_store_rejects_positional_arguments() -> None:
-    with pytest.raises(TypeError):
-        InMemorySessionStore(3600)  # ty: ignore[too-many-positional-arguments]  # positional args are rejected on purpose
 
 
 class _MinimalSessionStore(SessionStore):

@@ -272,7 +272,7 @@ def test_oauth_initialize_without_connection_id_returns_401(
 @pytest.mark.integration
 @pytest.mark.parametrize(
     ("method", "params"),
-    [("tools/call", {"name": "ping", "arguments": {}}), ("ping", None), ("tools/list", None)],
+    [("tools/call", {"name": "ping", "arguments": {}}), ("ping", None)],
 )
 def test_oauth_request_without_session_id_returns_400(
     session_store: dict[str, MCPSessionData],

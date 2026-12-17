@@ -461,6 +461,19 @@ async def test_prompts_get_returns_32601_when_none_registered() -> None:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_get_prompt_without_an_optional_arg_uses_the_handler_default() -> None:
+    """An omitted optional argument is not an error."""
+    registry = PromptRegistry()
+
+    @registry.prompt()
+    async def greet(name: str = "you") -> list[dict]:
+        return [{"role": "user", "content": {"type": "text", "text": f"hi {name}"}}]
+
+    assert "hi you" in str(await registry._get_prompt("greet", {}))
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_get_prompt_missing_required_arg_raises_mcp_error_32602() -> None:
     """Missing required argument raises MCPError -32602."""
     registry = PromptRegistry()
@@ -644,7 +657,7 @@ def test_list_prompts_emits_icons_when_negotiated_version_supports_them() -> Non
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("protocol_version", [None, "2025-06-18", "2025-03-26"])
+@pytest.mark.parametrize("protocol_version", [None, "2025-06-18"])
 def test_list_prompts_omits_icons_below_negotiated_version(protocol_version: str | None) -> None:
     """Icons are omitted from prompts/list when negotiated version is below 2025-11-25."""
     registry = PromptRegistry()

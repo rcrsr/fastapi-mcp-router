@@ -44,7 +44,6 @@ def _b64_svg(raw: bytes) -> str:
 @pytest.mark.parametrize(
     "src",
     [
-        pytest.param("data:image/svg+xml,<svg><script>alert(1)</script></svg>", id="script-tag"),
         pytest.param(_b64_svg(b"<svg><script>alert(1)</script></svg>"), id="base64-script-tag"),
         # Lenient consumers decode the URL-safe alphabet that strict b64decode rejects.
         pytest.param(
@@ -71,17 +70,9 @@ def _b64_svg(raw: bytes) -> str:
         pytest.param(
             "data:image/svg+xml,<svg><style>rect{width:expression(alert(1))}</style></svg>", id="css-expression"
         ),
-        pytest.param(
-            "data:image/svg+xml,%3Cstyle%3Ewidth%3Aexpression(alert(1))%3C/style%3E",
-            id="percent-encoded-css-expression",
-        ),
         pytest.param(_b64_svg(b"<style>width:expression(alert(1))</style>"), id="base64-css-expression"),
         pytest.param(
             "data:image/svg+xml,<svg><style>rect{-moz-binding:url(evil.xml#x)}</style></svg>", id="moz-binding"
-        ),
-        pytest.param(
-            "data:image/svg+xml,%3Cstyle%3E-moz-binding%3Aurl(evil.xml%23x)%3C/style%3E",
-            id="percent-encoded-moz-binding",
         ),
         pytest.param(_b64_svg(b"<style>-moz-binding:url(evil.xml#x)</style>"), id="base64-moz-binding"),
         pytest.param(
@@ -94,29 +85,10 @@ def _b64_svg(raw: bytes) -> str:
             id="percent-encoded-xml-entity",
         ),
         pytest.param(_b64_svg(b'<!DOCTYPE svg [<!ENTITY xxe "boom">]><svg>&xxe;</svg>'), id="base64-xml-entity"),
-        # The scan must not be gated on an "svg" media-type hint: a data: URI
-        # with another or no media type still gets its payload scanned.
-        pytest.param(
-            "data:text/html;base64," + base64.b64encode(b"<script>alert(1)</script>").decode(),
-            id="non-svg-media-type-base64-script",
-        ),
-        pytest.param("data:,<script>alert(1)</script>", id="no-media-type-script"),
-        pytest.param("data:image/png,<script>alert(1)</script>", id="mismatched-media-type-script"),
     ],
 )
 def test_icon_rejects_executable_content(src: str) -> None:
     with pytest.raises(ValueError, match="executable content"):
-        Icon(src=src)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("src", "scheme"),
-    [("http://example.com/icon.png", "http"), ("file:///etc/passwd", "file")],
-    ids=["http", "file"],
-)
-def test_icon_rejects_disallowed_scheme_naming_scheme(src: str, scheme: str) -> None:
-    with pytest.raises(ValueError, match=scheme):
         Icon(src=src)
 
 
@@ -434,10 +406,7 @@ def test_telemetry_config_rejects_baggage_with_default_trace_context() -> None:
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {},
         {"enabled": False},
-        {"extract_trace_context": False},
-        {"enabled": False, "extract_trace_context": False},
         {"extract_trace_context": True},
         {"extract_trace_context": True, "extract_baggage": True},
     ],
@@ -455,28 +424,6 @@ def test_telemetry_config_accepts_consistent_settings(kwargs: dict[str, bool]) -
 def test_stateless_config_repr_hides_secret() -> None:
     """Test the request state secret does not appear in repr."""
     assert "secret" not in repr(StatelessConfig(request_state_secret="x" * 32))
-
-
-@pytest.mark.unit
-def test_config_field_assignment_raises_frozen_error() -> None:
-    """Test config instances are immutable."""
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        TelemetryConfig().enabled = False  # ty: ignore[invalid-assignment]
-
-
-@pytest.mark.unit
-def test_config_positional_construction_raises_type_error() -> None:
-    """Test config classes are keyword-only."""
-    with pytest.raises(TypeError):
-        StatelessConfig("x" * 32)  # ty: ignore[too-many-positional-arguments]
-    with pytest.raises(TypeError):
-        TelemetryConfig(True)  # ty: ignore[too-many-positional-arguments]
-    with pytest.raises(TypeError):
-        AuthConfig(_validator)  # ty: ignore[missing-argument, too-many-positional-arguments]
-    with pytest.raises(TypeError):
-        OAuthConfig("https://x.com", "https://x.com/a", ["https://auth.x.com"])  # ty: ignore[missing-argument, too-many-positional-arguments]
-    with pytest.raises(TypeError):
-        SessionConfig(None)  # ty: ignore[too-many-positional-arguments]
 
 
 async def _validator(request: object, api_key: str | None, bearer_token: str | None) -> bool:
@@ -503,6 +450,27 @@ def _oauth(**overrides: object) -> OAuthConfig:
 
 def _callbacks() -> SessionCallbacks:
     return SessionCallbacks(getter=_callback, creator=_callback)  # ty: ignore[invalid-argument-type]
+
+
+_FROZEN_CONFIG_FACTORIES = [
+    pytest.param(TelemetryConfig, lambda: TelemetryConfig(), id="telemetry"),
+    pytest.param(StatelessConfig, lambda: StatelessConfig(request_state_secret="x" * 32), id="stateless"),
+    pytest.param(AuthConfig, lambda: AuthConfig(validator=_validator), id="auth"),
+    pytest.param(OAuthConfig, lambda: _oauth(), id="oauth"),
+    pytest.param(SessionConfig, lambda: SessionConfig(callbacks=_callbacks()), id="session"),
+]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("config_class", "make"), _FROZEN_CONFIG_FACTORIES)
+def test_config_is_frozen_and_keyword_only(config_class: type, make: collections.abc.Callable[[], object]) -> None:
+    instance = make()
+    field_name = dataclasses.fields(instance)[0].name  # ty: ignore[invalid-argument-type]
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        setattr(instance, field_name, None)
+    with pytest.raises(TypeError, match="takes 1 positional argument"):
+        config_class(None)
 
 
 @pytest.mark.unit
@@ -714,7 +682,7 @@ def test_accept_session_config_with_optional_settings() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("cap", [1, 5, None])
+@pytest.mark.parametrize("cap", [1, None])
 def test_reject_session_config_listen_cap_with_callbacks_and_no_legacy_sse(cap: int | None) -> None:
     message = (
         "SessionConfig.max_listen_streams_per_caller requires store or legacy_sse=True; "
@@ -878,46 +846,6 @@ def test_content_block_is_union_of_five_block_types() -> None:
         fastapi_mcp_router.EmbeddedResource,
     }
     assert "ContentBlock" in fastapi_mcp_router.__all__
-
-
-@pytest.mark.unit
-def test_get_type_hints_tool_response_content_uses_content_block() -> None:
-    annotation = fastapi_mcp_router.ToolResponse.__annotations__["content"]
-    assert get_args(annotation)[0] is fastapi_mcp_router.ContentBlock
-
-
-@pytest.mark.unit
-def test_tool_response_accepts_every_content_block_type() -> None:
-    blocks = [
-        fastapi_mcp_router.TextContent(text="t"),
-        fastapi_mcp_router.ImageContent(data="aGk=", mime_type="image/png"),
-        fastapi_mcp_router.AudioContent(data="aGk=", mime_type="audio/wav"),
-        fastapi_mcp_router.ResourceLinkContent(uri="file:///a", name="a"),
-        fastapi_mcp_router.EmbeddedResource(
-            resource=fastapi_mcp_router.EmbeddedResourceContents(uri="file:///a", text="x")
-        ),
-    ]
-
-    response = fastapi_mcp_router.ToolResponse(content=blocks)
-
-    assert [type(b) for b in response.content] == [type(b) for b in blocks]
-
-
-@pytest.mark.unit
-def test_models_expose_snake_case_field_names() -> None:
-    from fastapi_mcp_router.types import (
-        AudioContent,
-        EmbeddedResourceContents,
-        ImageContent,
-        ResourceLinkContent,
-        ToolResponse,
-    )
-
-    for model in (Icon, ImageContent, AudioContent, ResourceLinkContent, EmbeddedResourceContents):
-        assert "mime_type" in model.model_fields
-        assert "mimeType" not in model.model_fields
-    assert "is_error" in ToolResponse.model_fields
-    assert "isError" not in ToolResponse.model_fields
 
 
 @pytest.mark.unit

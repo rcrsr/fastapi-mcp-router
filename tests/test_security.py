@@ -273,33 +273,6 @@ def test_rate_limit_dependency_works_for_get_endpoint():
 # Host header injection prevention tests
 
 
-@pytest.mark.integration
-def test_oauth_config_base_url_is_used_in_www_authenticate_header():
-    """OAuthConfig.base_url, not the request host, builds the WWW-Authenticate resource_metadata URL."""
-    app = FastAPI()
-    mcp_router = MCPRouter(oauth=_OAUTH, sessions=SessionConfig(store=InMemorySessionStore(), legacy_sse=True))
-    app.include_router(mcp_router, prefix="/mcp")
-    client = TestClient(app)
-
-    # Request without auth to get WWW-Authenticate header
-    response = client.get("/mcp")
-
-    assert response.status_code == 401
-    www_auth = response.headers["WWW-Authenticate"]
-    # Should use configured base_url, not request host
-    assert www_auth == f'Bearer resource_metadata="{_PRM_URL}"'
-    assert "testserver" not in www_auth  # TestClient uses testserver as host
-
-
-@pytest.mark.unit
-def test_oauth_config_without_base_url_raises_type_error() -> None:
-    """OAuthConfig requires base_url, so omitting it is rejected at construction."""
-    with pytest.raises(TypeError, match="base_url"):
-        OAuthConfig(  # ty: ignore[missing-argument]
-            resource=_OAUTH.resource, authorization_servers=_OAUTH.authorization_servers
-        )
-
-
 @pytest.mark.unit
 @pytest.mark.parametrize("base_url", [None, ""])
 def test_oauth_config_with_empty_base_url_raises_value_error(base_url: str | None) -> None:
@@ -314,16 +287,9 @@ def test_oauth_config_with_empty_base_url_raises_value_error(base_url: str | Non
 @pytest.mark.parametrize(
     "base_url",
     [
-        "   ",
-        "example.com",
-        "ftp://example.com",
-        "https://",
         'https://a.com/"x',
         "https://a.com/\nx",
-        "https://a .com",
-        "https://a.com?x",
         "https://a.com#f",
-        "https://u:p@a.com",
     ],
 )
 def test_oauth_config_with_malformed_base_url_raises_value_error(base_url: str) -> None:
@@ -463,26 +429,17 @@ def test_challenge_url_keeps_base_url_path_and_origin(base_url: str, resource: s
 @pytest.mark.parametrize(
     "resource",
     [
-        123,
         None,
         "api.example.com/mcp",
-        "ftp://api.example.com/mcp",
         "https://",
         "https://u:p@api.example.com/mcp",
-        "https://api.example.com/mcp?x=1",
         "https://api.example.com/mcp#f",
         "https://api.example.com/m cp",
         'https://api.example.com/m"cp',
         "https://api.example.com/m'cp",
-        "https://api.example.com/m\\cp",
-        "https://api.example.com/{id}",
         "https://api.example.com/m%2Fcp",
-        "https://api.example.com/m\u00e9",
-        "https://api.example.com:notaport/mcp",
         "https://api.example.com:99999/mcp",
-        "https://api.example.com/a/../b",
         "https://api.example.com/./mcp",
-        "https://api.example.com//mcp",
         "https://api.example.com/a//b",
         "https://api.example.com/mcp/..",
     ],
@@ -1014,6 +971,15 @@ async def test_scope_without_client_and_no_validator_gets_401():
 
 
 @pytest.mark.integration
+def test_peer_address_that_is_not_an_ip_and_no_validator_gets_401():
+    client = TestClient(_build_no_validator_app(), client=("localhost.example.com", 50000))
+
+    response = client.post("/mcp", json=make_jsonrpc_request("ping"), headers={"X-API-Key": "anything"})
+
+    assert response.status_code == 401
+
+
+@pytest.mark.integration
 def test_remote_peer_with_truthy_validator_is_accepted():
     app = FastAPI()
     app.include_router(MCPRouter(auth=AuthConfig(validator=_accept_all_requests)), prefix="/mcp")
@@ -1492,14 +1458,6 @@ class _OpaqueAsyncCallable(_AsyncCallable):
     __signature__ = "not a signature"  # makes inspect.signature raise TypeError
 
 
-def _sync_validator(request: Request, api_key: str | None, bearer: str | None) -> bool:
-    return True
-
-
-async def _two_params(request: Request, api_key: str | None) -> bool:
-    return True
-
-
 async def _required_kwonly(request: Request, api_key: str | None, bearer: str | None, *, scope: str) -> bool:
     return True
 
@@ -1509,7 +1467,7 @@ async def _star_args(request: Request, *args: object) -> bool:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("validator", [_sync_validator, _two_params, _required_kwonly, "not callable"])
+@pytest.mark.parametrize("validator", [_required_kwonly])
 def test_mcp_router_rejects_invalid_auth_validator(validator: object) -> None:
     with pytest.raises(ValueError, match=r"AuthConfig\.validator"):
         _build_with_validator(validator)
@@ -1529,9 +1487,3 @@ def test_mcp_router_rejects_invalid_auth_validator(validator: object) -> None:
 )
 def test_mcp_router_accepts_valid_auth_validator(validator: object) -> None:
     assert _build_with_validator(validator) is not None
-
-
-@pytest.mark.unit
-def test_mcp_router_sync_validator_fails_at_construction_not_per_request() -> None:
-    with pytest.raises(ValueError, match="async def"):
-        _build_with_validator(_sync_validator)

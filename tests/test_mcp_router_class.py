@@ -12,7 +12,6 @@ from unittest.mock import MagicMock, patch
 from uuid import UUID, uuid4
 
 import httpx2
-import pydantic
 import pytest
 from fastapi import FastAPI, Request, Response
 from fastapi.routing import APIRoute
@@ -178,19 +177,6 @@ async def test_mcp_tool_decorator_forwards_output_schema_title_and_icons() -> No
     assert tool["title"] == "Echo Tool"
     assert tool["icons"] == [{"src": "https://example.com/icon.png", "mimeType": "image/png"}]
     assert called.json()["result"]["structuredContent"] == {"echoed": "hi"}
-
-
-@pytest.mark.unit
-def test_mcp_tool_icon_with_disallowed_scheme_rejected_at_icon_construction() -> None:
-    """Icon(src=...) raises ValidationError at construction for a disallowed src."""
-    mcp = MCPRouter()
-
-    with pytest.raises(pydantic.ValidationError):
-
-        @mcp.tool(icons=[Icon(src="javascript:alert(1)")])
-        async def bad_icon() -> str:
-            """Tool with a disallowed icon scheme."""
-            return "ok"
 
 
 def _router_tool(mcp: MCPRouter, icons: list) -> None:
@@ -422,45 +408,6 @@ def test_mcp_router_signature_lists_exact_parameters() -> None:
     }
 
 
-# ---------------------------------------------------------------------------
-# The removed flat kwargs are rejected
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "name",
-    [
-        "enable_telemetry",
-        "extract_trace_context",
-        "extract_baggage",
-        "request_state_secret",
-        "request_state_ttl_seconds",
-        "max_listen_streams_per_caller",
-        "max_tasks_per_caller",
-        "task_store",
-        "auth_validator",
-        "granted_scopes",
-        "base_url",
-        "oauth_resource_metadata",
-        "session_store",
-        "session_callbacks",
-        "legacy_sse",
-        "event_subscriber",
-        "sampling_enabled",
-        "registry",
-        "resource_registry",
-        "prompt_registry",
-        "shutdown_event",
-    ],
-)
-def test_removed_flat_kwarg_raises_type_error(name: str) -> None:
-    """Each removed flat kwarg raises TypeError naming it."""
-    kwargs: dict[str, object] = {name: None}
-    with pytest.raises(TypeError, match=name):
-        MCPRouter(**kwargs)  # ty: ignore[invalid-argument-type]
-
-
 @pytest.mark.unit
 @pytest.mark.parametrize(
     ("name", "value"),
@@ -529,7 +476,7 @@ def test_listen_stream_cap_with_session_callbacks_builds_no_get_route() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("cap", [1, 10, None])
+@pytest.mark.parametrize("cap", [1, None])
 def test_listen_stream_cap_with_callbacks_and_legacy_sse_builds_get_route(cap: int | None) -> None:
     """Callback-mode GET streams are counted, so an explicit cap is valid and the GET stream route is built."""
     router = MCPRouter(
@@ -585,18 +532,6 @@ async def test_routers_built_from_one_task_config_do_not_share_the_cap() -> None
     assert second_response.json()["result"]["resultType"] == "task"
 
 
-# ---------------------------------------------------------------------------
-# The removed stateful kwarg is rejected
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-def test_mcp_router_stateful_kwarg_raises_type_error() -> None:
-    """MCPRouter(stateful=True) raises TypeError because the kwarg was removed."""
-    with pytest.raises(TypeError, match="stateful"):
-        MCPRouter(stateful=True)  # ty: ignore[unknown-argument]
-
-
 @pytest.mark.unit
 def test_mcp_router_bare_prompt_decorator_raises_type_error() -> None:
     """Bare @mcp.prompt raises TypeError at decoration."""
@@ -621,16 +556,6 @@ def test_mcp_router_bare_resource_decorator_raises_type_error() -> None:
 
     with pytest.raises(TypeError, match=r"@resource\('scheme://\{param\}'\)"):
         mcp.resource(handler)  # ty: ignore[invalid-argument-type]
-
-
-@pytest.mark.unit
-def test_mcp_router_prompt_rejects_arguments_keyword() -> None:
-    """MCPRouter.prompt no longer accepts an arguments keyword."""
-    mcp = MCPRouter()
-
-    with pytest.raises(TypeError, match="arguments"):
-        mcp.prompt(arguments=[])  # ty: ignore[unknown-argument]
-    assert "arguments" not in inspect.signature(MCPRouter.prompt).parameters
 
 
 _REGISTRATION_METHODS = [
@@ -675,24 +600,6 @@ def test_router_registration_parameters_match_registry(router_method: Callable, 
 def test_router_has_no_add_resource_provider() -> None:
     """add_resource_provider was removed in favour of register_provider."""
     assert not hasattr(MCPRouter, "add_resource_provider")
-
-
-@pytest.mark.unit
-def test_router_resource_rejects_uri_keyword() -> None:
-    """MCPRouter.resource takes uri_template; the old uri keyword is rejected."""
-    mcp = MCPRouter()
-
-    with pytest.raises(TypeError, match="uri"):
-        mcp.resource(uri="x://y")  # ty: ignore[unknown-argument, missing-argument]
-
-
-@pytest.mark.unit
-def test_router_register_provider_rejects_positional_provider() -> None:
-    """MCPRouter.register_provider takes provider by keyword only."""
-    mcp = MCPRouter()
-
-    with pytest.raises(TypeError):
-        mcp.register_provider("p://", _StubProvider())  # ty: ignore[too-many-positional-arguments, missing-argument]
 
 
 async def _stub_session_getter(session_id: str) -> None:

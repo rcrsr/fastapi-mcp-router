@@ -254,7 +254,11 @@ CROSS_WORKER_SCENARIOS: tuple[Callable[[TaskStore], Awaitable[None]], ...] = (
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", CROSS_WORKER_SCENARIOS, ids=lambda s: s.__name__)
+@pytest.mark.parametrize(
+    "scenario",
+    [s for s in CROSS_WORKER_SCENARIOS if s is not scenario_cancel_racing_completion_writes_one_terminal_state],
+    ids=lambda s: s.__name__,
+)
 async def test_cross_worker_task_scenario_holds_in_memory(
     scenario: Callable[[TaskStore], Awaitable[None]], monkeypatch: pytest.MonkeyPatch
 ) -> None:

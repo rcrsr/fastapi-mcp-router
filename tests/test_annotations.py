@@ -9,7 +9,6 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from fastapi_mcp_router import MCPRouter, ToolAnnotations
-from tests.conftest import mount_mcp
 
 
 @pytest.fixture(name="mcp")
@@ -93,59 +92,3 @@ def test_annotations_do_not_affect_tool_execution(client: TestClient):
     result_data = json.loads(result_text)
     assert result_data["id"] == "test-123"
     assert result_data["name"] == "Example"
-
-
-@pytest.mark.integration
-def test_emit_typed_annotations_model_in_tools_list():
-    """A ToolAnnotations passed to tool(annotations=) appears in tools/list as its by-alias dump without nulls."""
-    mcp = MCPRouter()
-
-    hints = ToolAnnotations(readOnlyHint=True, title="Typed Tool")
-
-    @mcp.tool(annotations=hints)
-    async def typed_annotations_tool(value: str) -> str:
-        """Tool annotated via the typed ToolAnnotations model."""
-        return value
-
-    client = TestClient(mount_mcp(mcp))
-
-    request = {"jsonrpc": "2.0", "method": "tools/list", "id": 1}
-    response = client.post(
-        "/mcp",
-        json=request,
-        headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"},
-    )
-
-    assert response.status_code == 200
-    tools = response.json()["result"]["tools"]
-    tool = next(t for t in tools if t["name"] == "typed_annotations_tool")
-    assert tool["annotations"] == {"readOnlyHint": True, "title": "Typed Tool"}
-
-
-@pytest.mark.unit
-def test_reject_invalid_hint_type_at_model_construction():
-    """Validation happens when ToolAnnotations is built; tool() accepts only instances."""
-    from pydantic import ValidationError
-
-    with pytest.raises(ValidationError):
-        ToolAnnotations.model_validate({"readOnlyHint": {"nested": "object"}})
-
-
-@pytest.mark.integration
-def test_tools_list_emits_annotations_dump_without_nulls():
-    """tools/list emits the annotations model dump with unset hints omitted, not null."""
-    mcp = MCPRouter()
-
-    @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, title="Dump"))
-    async def dump_tool(value: str) -> str:
-        """Tool with partial annotations."""
-        return value
-
-    response = TestClient(mount_mcp(mcp)).post(
-        "/mcp",
-        json={"jsonrpc": "2.0", "method": "tools/list", "id": 1},
-        headers={"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"},
-    )
-
-    tool = response.json()["result"]["tools"][0]
-    assert tool["annotations"] == {"destructiveHint": False, "title": "Dump"}

@@ -29,7 +29,7 @@ Skip the hooks for one commit with `LEFTHOOK=0 git commit ...`. CI runs the same
 ## Running Checks
 
 ```bash
-# Tests with the coverage floor (97%)
+# Tests with the coverage floor (98%)
 uv run pytest
 
 # Tests without coverage, for faster iteration

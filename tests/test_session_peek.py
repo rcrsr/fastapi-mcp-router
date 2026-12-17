@@ -12,7 +12,7 @@ from fastapi import FastAPI, Request
 from fastapi_mcp_router import AuthConfig, InMemorySessionStore, MCPRouter, SessionConfig
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.redis_session_store import RedisSessionStore
-from fastapi_mcp_router.session_store import Session, SessionStore
+from fastapi_mcp_router.session_store import Session
 from tests.conftest import mount_mcp
 
 
@@ -84,17 +84,6 @@ async def test_peek_redis_returns_none_when_absent(redis_store: tuple[RedisSessi
     store, _redis = redis_store
 
     assert await store.peek("missing") is None
-
-
-@pytest.mark.unit
-def test_session_store_subclass_without_peek_raises_type_error() -> None:
-    """A SessionStore subclass that omits peek() cannot be instantiated."""
-
-    class _NoPeekStore(InMemorySessionStore):
-        peek = SessionStore.peek
-
-    with pytest.raises(TypeError, match="peek"):
-        _NoPeekStore()  # ty: ignore[abstract-class-instantiation]
 
 
 def _build_app(store: InMemorySessionStore) -> FastAPI:

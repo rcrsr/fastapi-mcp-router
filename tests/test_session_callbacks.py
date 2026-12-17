@@ -141,21 +141,6 @@ def test_session_callbacks_defaults_deleter_none_and_is_frozen() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Router configuration errors
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("old_kwarg", ["session_getter", "session_creator"])
-def test_mcp_router_with_removed_session_kwargs_raises_type_error(old_kwarg: str) -> None:
-    """The removed session_getter and session_creator keywords raise TypeError."""
-    kwargs: dict[str, object] = {old_kwarg: _stub_getter if old_kwarg == "session_getter" else _stub_creator}
-
-    with pytest.raises(TypeError, match=old_kwarg):
-        MCPRouter(**kwargs)  # ty: ignore[invalid-argument-type]
-
-
-# ---------------------------------------------------------------------------
 # DELETE on callback sessions
 # ---------------------------------------------------------------------------
 

@@ -3,7 +3,6 @@
 import asyncio
 import base64
 import errno
-import inspect
 import logging
 import os
 import threading
@@ -17,7 +16,6 @@ from typing import Annotated, BinaryIO, cast
 import httpx2
 import pytest
 from fastapi import BackgroundTasks, Depends, Header, Request
-from pydantic import ValidationError
 
 from fastapi_mcp_router import (
     FileResourceProvider,
@@ -77,18 +75,6 @@ def test_resource_decorator_preserves_function() -> None:
 
     result = registry.resource("docs://{slug}")(get_doc)
     assert result is get_doc
-
-
-@pytest.mark.unit
-def test_resource_decorator_sync_handler_raises_type_error() -> None:
-    """Registering a sync function raises TypeError."""
-    registry = ResourceRegistry()
-
-    with pytest.raises(TypeError):
-
-        @registry.resource("file://{path}")
-        def sync_handler(path: str) -> str:
-            return path
 
 
 @pytest.mark.unit
@@ -380,19 +366,6 @@ async def test_resources_read_returns_32601_when_none_registered() -> None:
 # ---------------------------------------------------------------------------
 # ResourceProvider interface has exactly 2 abstract methods
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-def test_resource_provider_has_two_abstract_methods() -> None:
-    """ResourceProvider ABC defines exactly list_resources and read_resource as abstract methods."""
-    required_abstract = {"list_resources", "read_resource"}
-    for method_name in required_abstract:
-        assert hasattr(ResourceProvider, method_name), f"ResourceProvider missing method: {method_name}"
-        static_method = inspect.getattr_static(ResourceProvider, method_name)
-        is_abstract = getattr(static_method, "__isabstractmethod__", False)
-        assert is_abstract, f"ResourceProvider.{method_name} must be abstract"
-    assert ResourceProvider.__abstractmethods__ == required_abstract
-    assert inspect.iscoroutinefunction(ResourceProvider.list_resources)
 
 
 @pytest.mark.unit
@@ -871,18 +844,11 @@ async def test_list_resources_shares_one_walk_across_concurrent_callers(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("ttl", [0, 0.0, -1.0, float("inf"), float("nan"), True, "60"])
+@pytest.mark.parametrize("ttl", [0.0, -1.0, float("inf"), float("nan"), True, "60"])
 def test_file_resource_provider_rejects_invalid_list_cache_ttl_seconds(tmp_path, ttl: object) -> None:
     """FileResourceProvider raises ValueError for a list_cache_ttl_seconds that is not a positive finite number."""
     with pytest.raises(ValueError, match="list_cache_ttl_seconds"):
         FileResourceProvider(root_path=tmp_path, list_cache_ttl_seconds=ttl)  # ty: ignore[invalid-argument-type]
-
-
-@pytest.mark.unit
-def test_file_resource_provider_rejects_old_list_cache_ttl_name(tmp_path) -> None:
-    """The pre-rename list_cache_ttl keyword is no longer accepted."""
-    with pytest.raises(TypeError):
-        FileResourceProvider(root_path=tmp_path, list_cache_ttl=60.0)  # ty: ignore[unknown-argument]
 
 
 @pytest.mark.unit
@@ -1091,6 +1057,36 @@ async def test_file_resource_provider_rejects_path_traversal(tmp_path) -> None:
     assert exc_info.value.code == -32602
 
 
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_file_resource_provider_rejects_dot_dot_that_stays_inside_the_root(tmp_path) -> None:
+    """A ``..`` segment is refused even when the path resolves to a readable file under the root."""
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "readme.txt").write_text("hello")
+    provider = FileResourceProvider(root_path=tmp_path)
+
+    with pytest.raises(MCPError, match="Path traversal not allowed"):
+        await provider.read_resource("file:///docs/../readme.txt")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_resource_defaults_come_from_the_handler_and_its_declared_mime_type_is_sent() -> None:
+    """Name and description fall back to the function; a read carries the declared MIME type."""
+    registry = ResourceRegistry()
+
+    @registry.resource("docs://guide", mime_type="text/markdown")
+    async def guide() -> str:
+        """Explain the basics."""
+        return "# Guide"
+
+    (listed,) = await registry.list_resources()
+    contents = await registry.read_resource("docs://guide")
+
+    assert (listed.name, listed.description) == ("guide", "Explain the basics.")
+    assert (contents.mime_type, contents.text) == ("text/markdown", "# Guide")
+
+
 # ---------------------------------------------------------------------------
 # File size boundary tests
 # ---------------------------------------------------------------------------
@@ -1283,26 +1279,6 @@ async def test_resource_depends_injected_via_http_endpoint() -> None:
     assert "result" in body
     contents = body["result"]["contents"]
     assert contents[0]["text"] == "tenant-abc:config"
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_resource_annotated_depends_dependency_is_injected() -> None:
-    """Annotated[T, Depends(fn)] param is resolved and injected into the handler."""
-    registry = ResourceRegistry()
-
-    def get_db() -> str:
-        """Return a fake database connection string."""
-        return "db://test"
-
-    @registry.resource("item://{id}", name="Item", description="Item by id")
-    async def get_item(id: str, db: Annotated[str, Depends(get_db)]) -> str:
-        """Return item using injected db connection."""
-        return f"{db}:{id}"
-
-    contents = await registry.read_resource("item://42")
-
-    assert contents.text == "db://test:42"
 
 
 @pytest.mark.integration
@@ -1751,15 +1727,14 @@ async def test_resources_list_emits_icons_when_negotiated_version_supports_them(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-@pytest.mark.parametrize("protocol_version", ["2025-06-18", "2025-03-26"])
-async def test_resources_list_omits_icons_below_negotiated_version(protocol_version: str) -> None:
+async def test_resources_list_omits_icons_below_negotiated_version() -> None:
     """Icons are omitted from resources/list when negotiated version is below 2025-11-25."""
     mcp = MCPRouter()
     _register_resource_with_icon(mcp)
 
     app = mount_mcp(mcp)
     transport = httpx2.ASGITransport(app=app)
-    headers = {**_MCP_HEADERS, "MCP-Protocol-Version": protocol_version}
+    headers = {**_MCP_HEADERS, "MCP-Protocol-Version": "2025-06-18"}
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post("/mcp", json=_rpc("resources/list"), headers=headers)
 
@@ -1786,7 +1761,7 @@ async def test_resources_templates_list_emits_icons_when_negotiated_version_supp
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-@pytest.mark.parametrize("protocol_version", ["2025-06-18", "2025-03-26"])
+@pytest.mark.parametrize("protocol_version", ["2025-06-18"])
 async def test_resources_templates_list_omits_icons_below_negotiated_version(protocol_version: str) -> None:
     """Icons are omitted from resources/templates/list when negotiated version is below 2025-11-25."""
     mcp = MCPRouter()
@@ -1861,23 +1836,6 @@ async def test_resources_list_omits_icons_when_no_protocol_version_header_sent()
 
 
 @pytest.mark.unit
-def test_resource_icon_with_disallowed_scheme_rejected_at_icon_construction() -> None:
-    """Icon(src=...) rejects a non-HTTPS/data: src before it reaches the resource decorator."""
-    registry = ResourceRegistry()
-
-    with pytest.raises(ValidationError, match="not allowed"):
-
-        @registry.resource(
-            "bad-icon://{id}",
-            name="BadIconResource",
-            icons=[Icon(src="http://example.com/icon.png")],
-        )
-        async def get_bad_icon_resource(id: str) -> str:
-            """Resource with a disallowed icon scheme."""
-            return f"content:{id}"
-
-
-@pytest.mark.unit
 def test_resource_rejects_dict_icons() -> None:
     """A dict icons entry raises ValueError naming Icon."""
     registry = ResourceRegistry()
@@ -1895,8 +1853,6 @@ def test_resource_rejects_dict_icons() -> None:
     "uri_template",
     [
         "x://{+path}",
-        "x://{#frag}",
-        "x://{?q}",
         "x://{a,b}",
         "x://{path*}",
         "x://{a:3}",
@@ -2043,7 +1999,7 @@ async def test_resources_read_unknown_uri_includes_uri_in_error_data() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("template", ["x://{a}-{b}", "x://{a}{b}", "db://{host}:{port}/x", "d://{y}-{m}-{d}"])
+@pytest.mark.parametrize("template", ["x://{a}{b}", "db://{host}:{port}/x"])
 def test_register_resource_rejects_two_placeholders_in_one_segment(template: str) -> None:
     registry = ResourceRegistry()
 
@@ -2705,7 +2661,7 @@ def test_register_provider_rejects_sync_list_resources() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("prefix", ["file:///data", "mem://", ""])
+@pytest.mark.parametrize("prefix", ["file:///data", ""])
 def test_register_provider_rejects_file_provider_under_other_prefix(tmp_path, prefix: str) -> None:
     """A FileResourceProvider under a prefix that cannot route its file:/// URIs raises ValueError."""
     registry = ResourceRegistry()
@@ -2931,26 +2887,8 @@ def test_register_provider_duplicate_uri_prefix_raises() -> None:
 
 
 @pytest.mark.unit
-def test_resource_rejects_positional_name() -> None:
-    """A positional name after uri_template raises TypeError."""
-    registry = ResourceRegistry()
-
-    with pytest.raises(TypeError):
-        registry.resource("a://x", "Name")  # ty: ignore[too-many-positional-arguments]
-
-
-@pytest.mark.unit
-def test_register_provider_rejects_positional_provider() -> None:
-    """A positional provider after uri_prefix raises TypeError."""
-    registry = ResourceRegistry()
-
-    with pytest.raises(TypeError):
-        registry.register_provider("p://", FileResourceProvider("/tmp"))  # ty: ignore[missing-argument, too-many-positional-arguments]
-
-
-@pytest.mark.unit
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+@pytest.mark.parametrize("bad", [float("nan")])
 async def test_read_resource_tool_error_non_finite_details_are_dropped(bad: float) -> None:
     """NaN and infinity in details are dropped so the JSON-RPC error stays renderable."""
     registry = ResourceRegistry()

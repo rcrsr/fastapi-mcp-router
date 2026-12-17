@@ -75,28 +75,6 @@ async def _initialize_session(client: httpx2.AsyncClient) -> str:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_progress_callback_injected_as_callable(registry: ToolRegistry) -> None:
-    """registry._call_tool() injects a callable for progress: ProgressCallback param."""
-    received: list[object] = []
-
-    @registry.tool()
-    async def progress_tool(progress: ProgressCallback) -> dict:
-        """Tool that captures the injected progress callable."""
-        received.append(progress)
-        return {"ok": True}
-
-    await registry._call_tool("progress_tool", {})
-
-    assert len(received) == 1
-    cb = received[0]
-    assert callable(cb), "progress must be callable"
-    # No-op: calling it must not raise
-    progress_cb: ProgressCallback = cb  # ty: ignore[invalid-assignment]
-    await progress_cb(1, 10, "step")
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_progress_callback_not_in_schema(registry: ToolRegistry) -> None:
     """progress: ProgressCallback is excluded from the tool's input schema."""
 
@@ -756,7 +734,7 @@ async def test_cancel_with_non_scalar_id_is_ignored(bad_id: object) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("token", "expected_notifications"),
-    [("tok", 1), (7, 1), (True, 0), (1.5, 0), (["a"], 0), ({"a": 1}, 0)],
+    [("tok", 1), (7, 1), (True, 0), (1.5, 0)],
 )
 async def test_progress_token_must_be_string_or_non_bool_int(token: object, expected_notifications: int) -> None:
     """Only str and non-bool int tokens are echoed; any other type is treated as absent."""

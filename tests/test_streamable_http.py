@@ -141,9 +141,8 @@ async def test_post_sse_body_contains_jsonrpc_data_event() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-@pytest.mark.parametrize("accept", ["application/json", "text/xml"])
-async def test_post_non_sse_accept_returns_json_response(accept: str) -> None:
-    """POST initialize with Accept: application/json, or an unknown media type, returns JSONResponse."""
+async def test_post_non_sse_accept_returns_json_response() -> None:
+    """POST initialize with Accept: application/json returns JSONResponse."""
     store = InMemorySessionStore()
     app = _build_stateful_app(store)
 
@@ -151,7 +150,7 @@ async def test_post_non_sse_accept_returns_json_response(accept: str) -> None:
     async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await _post_initialize(
             client,
-            extra_headers={"Accept": accept},
+            extra_headers={"Accept": "application/json"},
         )
 
     assert response.status_code == 200
@@ -941,20 +940,28 @@ async def test_mcp_error_from_tool_matches_between_sse_and_json_paths() -> None:
     assert len(call.frames) == 1
 
 
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_client_error_reply_makes_sample_raise_with_client_code() -> None:
-    store = InMemorySessionStore()
-    mcp = _make_stream_router(store)
+def _add_asking_tool(mcp: MCPRouter, capability: str) -> None:
+    """Register a tool ``ask`` that sends the client one sampling or elicitation request."""
 
     @mcp.tool()
     async def ask(ctx: ToolContext) -> str:
-        """Ask the client LLM and surface a protocol failure."""
-        await ctx.sample([{"role": "user", "content": {"type": "text", "text": "hi"}}], max_tokens=10)
+        """Ask the client and surface a protocol failure."""
+        if capability == "sampling":
+            await ctx.sample([{"role": "user", "content": {"type": "text", "text": "hi"}}], max_tokens=10)
+        else:
+            await ctx.elicit("name?", {"type": "object", "properties": {}})
         return "unreachable"
 
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capability", ["sampling", "elicitation"])
+async def test_client_error_reply_raises_in_the_asking_tool_with_the_client_code(capability: str) -> None:
+    store = InMemorySessionStore()
+    mcp = _make_stream_router(store)
+    _add_asking_tool(mcp, capability)
     app = mount_mcp(mcp)
-    sid = await _initialize(app, {"sampling": {}})
+    sid = await _initialize(app, {capability: {}})
 
     call = _start_call(app, sid, _call_body("ask"))
     await call.wait_for_frames(1)
@@ -971,16 +978,11 @@ async def test_client_error_reply_makes_sample_raise_with_client_code() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_sample_without_client_sampling_capability_returns_32601() -> None:
+@pytest.mark.parametrize("capability", ["sampling", "elicitation"])
+async def test_asking_a_client_that_did_not_declare_the_capability_returns_32601(capability: str) -> None:
     store = InMemorySessionStore()
     mcp = _make_stream_router(store)
-
-    @mcp.tool()
-    async def ask(ctx: ToolContext) -> str:
-        """Ask the client LLM."""
-        await ctx.sample([], max_tokens=10)
-        return "unreachable"
-
+    _add_asking_tool(mcp, capability)
     app = mount_mcp(mcp)
     sid = await _initialize(app, {})
 
@@ -988,7 +990,25 @@ async def test_sample_without_client_sampling_capability_returns_32601() -> None
     await call.wait_finished()
 
     assert call.frames[-1]["error"]["code"] == -32601
-    assert call.frames[-1]["error"]["message"] == "Client does not support sampling"
+    assert call.frames[-1]["error"]["message"] == f"Client does not support {capability}"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_client_reply_extends_the_life_of_its_session() -> None:
+    """A session whose client only answers server requests counts as active."""
+    store = InMemorySessionStore()
+    app = mount_mcp(_make_stream_router(store))
+    sid = await _initialize(app)
+    idle_since = datetime.now(UTC) - timedelta(seconds=60)
+    store._sessions[sid].last_activity = idle_since
+
+    response = await _post_json(app, sid, {"jsonrpc": "2.0", "id": "unknown", "result": {}})
+
+    session = await store.peek(sid)
+    assert response.status_code == 202
+    assert session is not None
+    assert session.last_activity > idle_since
 
 
 @pytest.mark.integration
@@ -1215,17 +1235,6 @@ async def test_sse_unserializable_log_payload_is_rejected_and_stream_still_respo
     assert call.frames[0]["id"] == 7
     assert call.frames[0]["result"]["content"][0]["text"] == "unreachable"
     assert await store.dequeue_messages(sid) == []
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_request_stream_send_fast_path_returns_true_when_room() -> None:
-    stream = streams_module._RequestStream()
-
-    sent = await asyncio.wait_for(stream.send({"jsonrpc": "2.0", "method": "x"}), timeout=_FRAME_TIMEOUT)
-
-    assert sent is True
-    assert stream.drain() == [{"jsonrpc": "2.0", "method": "x"}]
 
 
 @pytest.mark.unit
