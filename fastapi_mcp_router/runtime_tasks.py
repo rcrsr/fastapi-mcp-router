@@ -74,6 +74,16 @@ logger = logging.getLogger("fastapi_mcp_router.router")
 _TASKS_NOTIFICATION_METHOD = "notifications/tasks"
 
 
+def _require_wire_json(value: object) -> None:
+    """Raise unless ``value`` encodes to strict JSON in UTF-8, as a JSON response renders it.
+
+    Raises:
+        TypeError: If it holds a value JSON cannot encode.
+        ValueError: If it holds NaN, infinity, a circular reference, or a lone surrogate.
+    """
+    json.dumps(value, allow_nan=False, ensure_ascii=False).encode()
+
+
 @dataclass
 class _InputRound:
     """Answers available to, and input requests recorded by, one stateless handler run.
@@ -291,15 +301,18 @@ class _StatelessToolContext:
 
         Raises:
             MCPError: When the capability is not declared or a key is reused for a different request.
+            TypeError: When the call became a task and the request holds a value JSON cannot encode.
+            ValueError: As TypeError, for NaN, infinity, a circular reference, or a lone surrogate.
             _InputRequired: When no answer is available yet.
         """
         self._check_capability(capability, mode)
         resolved = key if key is not None else self.input_round.default_key(method)
         run = self.task_run
         if run is not None and run.task_id is not None:
-            answer = await run.supervisor.await_input(
-                run.task_id, resolved, {"method": method, "params": request_params}
-            )
+            input_request: dict[str, object] = {"method": method, "params": request_params}
+            # Raised in the tool: a stored request that cannot be encoded would break every tasks/get.
+            _require_wire_json(input_request)
+            answer = await run.supervisor.await_input(run.task_id, resolved, input_request)
             return cast(dict[str, object], answer)
         return self._answer_from_round(resolved, method, request_params)
 
@@ -511,7 +524,7 @@ class _TasksRuntime(_RuntimeBase):
             if exc.data is not None:
                 # Data the store or the response cannot encode would hide the failure from the client.
                 try:
-                    json.dumps(exc.data, allow_nan=False, ensure_ascii=False).encode()
+                    _require_wire_json(exc.data)
                 except Exception as e:
                     logger.error(
                         "Task %s MCPError data dropped: %s", log_tag(cast(str, task_run.task_id)), type(e).__name__

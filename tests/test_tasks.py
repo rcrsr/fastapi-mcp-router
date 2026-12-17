@@ -29,6 +29,7 @@ from fastapi_mcp_router import (
     TaskExistsError,
     TaskLimitError,
     TaskRecord,
+    TaskStore,
     ToolContext,
     ToolError,
 )
@@ -1098,6 +1099,32 @@ async def test_mcp_error_data_the_wire_cannot_carry_is_dropped_and_the_task_stil
     dropped = [r.getMessage() for r in caplog.records if "MCPError data dropped" in r.getMessage()]
     assert len(dropped) == 1
     assert task_id not in dropped[0]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("default", [float("nan"), object(), "\ud800"], ids=["nan", "object", "lone-surrogate"])
+async def test_input_request_the_wire_cannot_carry_fails_the_task_instead_of_parking_it(
+    per_router_store: Callable[[], Any], default: object, caplog: pytest.LogCaptureFixture
+):
+    store = per_router_store()
+    mcp = MCPRouter(tasks=TaskConfig(store=store))
+
+    @mcp.tool(task_support="optional")
+    async def ask(ctx: ToolContext) -> str:
+        await ctx.start_task()
+        await ctx.elicit("one?", {"type": "object", "properties": {"n": {"default": default}}})
+        return "unreachable"
+
+    async with asgi_client(mount_mcp(mcp)) as client:
+        task_id = (await _call(client, "ask", caps=_FULL_CAPS)).json()["result"]["taskId"]
+        await _wait_until_stored(store, task_id, lambda record: record.status != "working")
+        response = await _rpc(client, "tasks/get", {"taskId": task_id}, name=task_id, caps=_FULL_CAPS)
+
+    detail = response.json().get("result", {})
+    assert detail.get("status") == "failed", response.text
+    assert detail["error"] == {"code": -32603, "message": "Tool execution failed"}
+    assert any("execution failed" in r.getMessage() and r.exc_info for r in caplog.records)
 
 
 @pytest.mark.integration
@@ -2628,7 +2655,7 @@ class _PausedSecondAskTaskStore(InMemoryTaskStore):
         return await super().update(record)
 
 
-async def _wait_until_stored(store: InMemoryTaskStore, task_id: str, predicate: Callable[[TaskRecord], bool]) -> None:
+async def _wait_until_stored(store: TaskStore, task_id: str, predicate: Callable[[TaskRecord], bool]) -> None:
     for _ in range(200):
         stored = await store.get(task_id)
         if stored is not None and predicate(stored):
