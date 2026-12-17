@@ -972,6 +972,15 @@ async def test_scope_without_client_and_no_validator_gets_401():
 
 
 @pytest.mark.integration
+def test_peer_address_that_is_not_an_ip_and_no_validator_gets_401():
+    client = TestClient(_build_no_validator_app(), client=("localhost.example.com", 50000))
+
+    response = client.post("/mcp", json=make_jsonrpc_request("ping"), headers={"X-API-Key": "anything"})
+
+    assert response.status_code == 401
+
+
+@pytest.mark.integration
 def test_remote_peer_with_truthy_validator_is_accepted():
     app = FastAPI()
     app.include_router(MCPRouter(auth=AuthConfig(validator=_accept_all_requests)), prefix="/mcp")

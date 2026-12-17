@@ -190,6 +190,9 @@ async def test_foreign_origin_on_stateless_version_gets_403(origin_app: FastAPI,
         "http://localhost:",
         "https://app.example.com?x",
         "https://app.example.com\\@evil.com",
+        "http://localhost:99999",
+        "http://[::1",
+        "http://local\thost",
     ],
 )
 async def test_lookalike_or_malformed_origin_is_forbidden(origin_app: FastAPI, verb: str, origin: str) -> None:
@@ -214,6 +217,9 @@ async def test_lookalike_or_malformed_origin_is_forbidden(origin_app: FastAPI, v
         ["https://*.example.com"],
         ["*", "https://app.example.com"],
         ["https://app.example.com:"],
+        ["://app.example.com"],
+        ["https://"],
+        ["https://app example.com"],
     ],
     ids=[
         "bare_string",
@@ -227,6 +233,9 @@ async def test_lookalike_or_malformed_origin_is_forbidden(origin_app: FastAPI, v
         "wildcard_host",
         "star_mixed",
         "empty_port",
+        "empty_scheme",
+        "empty_host",
+        "space_in_host",
     ],
 )
 def test_invalid_allowed_origins_raise_value_error(bad: object) -> None:

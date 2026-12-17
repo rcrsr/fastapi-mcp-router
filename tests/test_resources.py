@@ -1064,6 +1064,36 @@ async def test_file_resource_provider_rejects_path_traversal(tmp_path) -> None:
     assert exc_info.value.code == -32602
 
 
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_file_resource_provider_rejects_dot_dot_that_stays_inside_the_root(tmp_path) -> None:
+    """A ``..`` segment is refused even when the path resolves to a readable file under the root."""
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "readme.txt").write_text("hello")
+    provider = FileResourceProvider(root_path=tmp_path)
+
+    with pytest.raises(MCPError, match="Path traversal not allowed"):
+        await provider.read_resource("file:///docs/../readme.txt")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_resource_defaults_come_from_the_handler_and_its_declared_mime_type_is_sent() -> None:
+    """Name and description fall back to the function; a read carries the declared MIME type."""
+    registry = ResourceRegistry()
+
+    @registry.resource("docs://guide", mime_type="text/markdown")
+    async def guide() -> str:
+        """Explain the basics."""
+        return "# Guide"
+
+    (listed,) = await registry.list_resources()
+    contents = await registry.read_resource("docs://guide")
+
+    assert (listed.name, listed.description) == ("guide", "Explain the basics.")
+    assert (contents.mime_type, contents.text) == ("text/markdown", "# Guide")
+
+
 # ---------------------------------------------------------------------------
 # File size boundary tests
 # ---------------------------------------------------------------------------
