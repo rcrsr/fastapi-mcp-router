@@ -270,6 +270,7 @@ async def test_create_terminal_records_evict_oldest_finished_above_retention_bou
         ("expires_at", "1e12"),
         ("result", "{not json"),
         ("revision", "x"),
+        ("created_at", "2026-01-01T00:00:00"),
     ],
 )
 async def test_get_corrupt_hash_raises_value_error_naming_task_id_only(field: str, value: str) -> None:

@@ -830,6 +830,16 @@ def test_validate_elicitation_content_ignores_limits_of_the_wrong_json_type() ->
     """A keyword whose value is not of the right JSON type is not applied."""
     assert _check({"type": "string", "minLength": "9"}, "a") == {"f": "a"}
     assert _check({"type": "number", "minimum": "9"}, 1) == {"f": 1}
+    assert _check({"type": "string", "minLength": True}, "") == {"f": ""}
+    assert _check({"type": "boolean", "minimum": 9}, True) == {"f": True}
+
+
+@pytest.mark.unit
+def test_validate_elicitation_content_ignores_schema_parts_that_are_not_schemas() -> None:
+    """A boolean property schema, a typeless schema, and choices without a ``const`` do not fail the answer."""
+    assert _validate_elicitation_content({"f": 1}, {"type": "object", "properties": {"f": True}}) == {"f": 1}
+    assert _validate_elicitation_content("x", {}) == "x"
+    assert _check({"type": "string", "oneOf": [None, {"title": "no const"}, {"const": "a"}]}, "a") == {"f": "a"}
 
 
 @pytest.mark.unit
@@ -880,6 +890,7 @@ _FORMATS_VALID = [
     ("date-time", "2024-01-01T10:00:00+02:00"),
     ("date-time", "2024-01-01T10:00:00.123-05:30"),
     ("date-time", "2024-01-01t10:00:00z"),
+    ("date-time", "2024-01-01T23:59:59+23:59"),
     ("nonsense", "anything at all"),
 ]
 _FORMATS_INVALID = [
@@ -889,10 +900,17 @@ _FORMATS_INVALID = [
     ("uri", "no-scheme"),
     ("uri", "https://exa mple.com"),
     ("uri", "https://example.com/\x00"),
+    ("uri", "https://example.com/\x7f"),
+    ("uri", "https://[::1"),
     ("date", "2024-02-30"),
+    ("date", "2023-02-29"),
+    ("date", "2024-13-01"),
     ("date", "20240101"),
     ("date", "\u0662\u0660\u0662\u0664-\u0660\u0661-\u0660\u0661"),
     ("date-time", "2024-01-01T10:00:00"),
+    ("date-time", "2024-02-30T10:00:00Z"),
+    ("date-time", "2024-01-01T10:00:00+24:00"),
+    ("date-time", "2024-01-01T10:00:00+02:60"),
     ("date-time", "2024-01-01T23:59:60Z"),
     ("date-time", "2024-01-01 10:00:00Z"),
     ("date-time", "2024-01-01T10:00:00+0200"),
@@ -1085,11 +1103,12 @@ def test_validate_elicitation_content_checks_array_item_type() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(("pattern", "good", "bad"), [("^[]$]$", "$", "x"), ("^[^]$]$", "b", "$")])
-def test_validate_elicitation_content_pattern_keeps_leading_bracket_literal_in_class(
-    pattern: str, good: str, bad: str
-) -> None:
-    """A ``]`` right after ``[`` or ``[^`` is a literal, so a following ``$`` stays inside the class."""
+@pytest.mark.parametrize(
+    ("pattern", "good", "bad"),
+    [("^[]$]$", "$", "x"), ("^[^]$]$", "b", "$"), ("^[ab$]$", "$", "x"), ("^[^^]$", "b", "b\n"), ("^[a]$", "a", "a\n")],
+)
+def test_validate_elicitation_content_pattern_tracks_where_a_class_ends(pattern: str, good: str, bad: str) -> None:
+    """``$`` is a literal inside a class, also after a leading ``]``, and an end anchor right after it."""
     prop = {"type": "string", "pattern": pattern}
 
     assert _check(prop, good) == {"f": good}

@@ -91,6 +91,30 @@ async def test_expiry_boundary_is_inclusive_and_frees_cap(store: TaskStore, cloc
 
 
 @pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_of_an_id_never_created_returns_none(store: TaskStore) -> None:
+    assert await store.update(make_record("ghost")) is None
+    assert await store.get("ghost") is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_expired_active_and_finished_tasks_of_one_owner_both_free_their_slots(
+    store: TaskStore, clock: Callable[[float], None]
+) -> None:
+    await store.create(make_record("a-active"), 2)
+    await store.create(make_record("b-finished"), 2)
+    assert await store.update(replace(make_record("b-finished"), status="completed")) is not None
+
+    clock(NOW + 3600)
+    for task_id in ("c", "d"):
+        await store.create(replace(make_record(task_id), expires_at=at(NOW + 7200)), 2)
+
+    assert await store.get("c") is not None
+    assert await store.get("d") is not None
+
+
+@pytest.mark.unit
 def test_task_record_fields_are_pinned() -> None:
     assert {f.name for f in fields(TaskRecord)} == {
         "task_id",

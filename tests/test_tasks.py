@@ -405,6 +405,67 @@ async def test_duplicate_pending_key_is_rejected_and_first_waiter_survives(super
     runner.cancel()
 
 
+class _RequestRemovalFailsTaskStore(InMemoryTaskStore):
+    """Raises on the write that returns a parked task to working."""
+
+    async def update(self, record: TaskRecord) -> TaskRecord | None:
+        if record.status == "working":
+            raise RuntimeError("store down")
+        return await super().update(record)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_failed_input_request_removal_is_logged_and_the_key_stays_taken(caplog: pytest.LogCaptureFixture):
+    supervisor, _ = new_supervisor(store=_RequestRemovalFailsTaskStore())
+    record, runner = await start_task(supervisor)
+    waiter = asyncio.create_task(supervisor.await_input(record.task_id, "k", ROOTS_REQUEST))
+    await asyncio.sleep(0)
+
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    with pytest.raises(MCPError) as exc:
+        await supervisor.await_input(record.task_id, "k", ROOTS_REQUEST)
+
+    failures = [r.getMessage() for r in caplog.records if "clear an input request" in r.getMessage()]
+    assert len(failures) == 1
+    assert record.task_id not in failures[0]
+    assert (exc.value.code, exc.value.message) == (-32602, "Input request key 'k' is already pending")
+    runner.cancel()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_input_wait_started_after_the_runner_ended_is_cancelled(supervisor):
+    record, runner = await start_task(supervisor)
+    runner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await runner
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(supervisor.await_input(record.task_id, "k", ROOTS_REQUEST), timeout=2)
+
+    assert (await supervisor.get(record.task_id, "a")).status == "working"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_input_wait_is_cancelled_when_the_record_vanishes_before_its_answer_is_read():
+    store = InMemoryTaskStore()
+    supervisor, _ = new_supervisor(store=store)
+    record, runner = await start_task(supervisor)
+    waiter = asyncio.create_task(supervisor.await_input(record.task_id, "k", ROOTS_REQUEST))
+    await asyncio.sleep(0)
+
+    await supervisor.answer(record.task_id, "a", {"k": roots_answer("x")})
+    del store._records[record.task_id]
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(waiter, timeout=2)
+    runner.cancel()
+
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_answer_rejects_invalid_answer_and_leaves_every_request_pending(supervisor):
@@ -491,6 +552,25 @@ async def test_on_change_fires_working_once_when_a_parked_waiter_is_cancelled():
     assert set(events[0][2]) == {"k"}
     assert events[1][0] == "working"
     assert events[1][2] == {}
+    runner.cancel()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_cancelling_one_of_two_waits_keeps_the_task_waiting_for_the_other(supervisor):
+    record, runner = await start_task(supervisor)
+    dropped = asyncio.create_task(supervisor.await_input(record.task_id, "k1", ROOTS_REQUEST))
+    kept = asyncio.create_task(supervisor.await_input(record.task_id, "k2", ROOTS_REQUEST))
+    await asyncio.sleep(0)
+
+    dropped.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await dropped
+
+    stored = await supervisor.get(record.task_id, "a")
+    assert stored.status == "input_required"
+    assert set(stored.input_requests) == {"k2"}
+    kept.cancel()
     runner.cancel()
 
 
@@ -651,9 +731,10 @@ async def test_tasks_result_and_list_are_not_found_with_the_extension(method):
 @pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", _TASK_METHODS)
-async def test_tasks_method_without_client_declaration_requires_the_extension(method):
+@pytest.mark.parametrize("caps", [{}, {"extensions": {"com.example/other": {}}}], ids=["none", "other-extension"])
+async def test_tasks_method_without_client_declaration_requires_the_extension(method, caps):
     async with asgi_client(mount_mcp(MCPRouter(tasks=TaskConfig()))) as client:
-        response = await _task_rpc(client, method, caps={})
+        response = await _task_rpc(client, method, caps=caps)
 
     assert response.status_code == 400
     error = _error(response)
@@ -693,7 +774,7 @@ async def test_tasks_update_with_non_object_input_responses_is_invalid_params():
         response = await _task_rpc(client, "tasks/update", extra={"taskId": "t-1", "inputResponses": []})
 
     assert response.status_code == 200
-    assert _error(response)["code"] == -32602
+    assert _error(response) == {"code": -32602, "message": "Invalid params: inputResponses must be an object"}
 
 
 @pytest.mark.integration
@@ -703,7 +784,7 @@ async def test_tasks_get_without_task_id_is_invalid_params():
         response = await _task_rpc(client, "tasks/get", extra={}, name_header=None)
 
     assert response.status_code == 200
-    assert _error(response)["code"] == -32602
+    assert _error(response) == {"code": -32602, "message": "Invalid params: taskId must be a non-empty string"}
 
 
 @pytest.mark.integration
@@ -900,6 +981,39 @@ async def test_required_tool_without_client_declaration_is_rejected_and_never_ru
     assert error["code"] == -32021
     assert error["data"] == {"requiredCapabilities": {"extensions": {_TASKS_KEY: {}}}}
     assert ran is False
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_hidden_tool_that_requires_tasks_answers_like_an_unknown_tool():
+    mcp = _escalating_router(
+        asyncio.Event(), support="required", tasks=TaskConfig(), tool_filter=lambda request: ["work"]
+    )
+    async with asgi_client(mount_mcp(mcp)) as client:
+        hidden = await _call(client, "work", caps={})
+        unknown = await _call(client, "nope", caps={})
+
+    assert hidden.status_code == unknown.status_code
+    assert _error(hidden) == json.loads(json.dumps(_error(unknown)).replace("nope", "work"))
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_start_task_in_a_tool_without_task_support_is_a_no_op():
+    store = _RecordingTaskStore()
+    mcp = MCPRouter(tasks=TaskConfig(store=store))
+
+    @mcp.tool()
+    async def plain(ctx: ToolContext) -> str:
+        await ctx.start_task()
+        return "done"
+
+    async with asgi_client(mount_mcp(mcp)) as client:
+        response = await _call(client, "plain")
+
+    assert store.created == []
+    assert response.json()["result"]["resultType"] == "complete"
+    assert response.json()["result"]["content"][0]["text"] == "done"
 
 
 @pytest.mark.integration
@@ -1585,6 +1699,117 @@ async def test_store_errors_on_terminal_writes_leave_no_unretrieved_runner_excep
 
     assert response.json()["result"]["resultType"] == "task"
     assert unretrieved == []
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_cancel_all_stops_every_runner_and_logs_each_failed_cancelled_write(caplog: pytest.LogCaptureFixture):
+    supervisor, _ = new_supervisor(store=_TerminalWritesFailTaskStore())
+    runners = [(await start_task(supervisor))[1] for _ in range(2)]
+
+    await supervisor.cancel_all()
+
+    results = await asyncio.wait_for(asyncio.gather(*runners, return_exceptions=True), timeout=2)
+    assert [type(result) for result in results] == [asyncio.CancelledError] * 2
+    failures = [r for r in caplog.records if "record task cancellation at shutdown" in r.getMessage()]
+    assert len(failures) == 2
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_expired_task_runner_stops_when_the_cancelled_write_fails(monkeypatch, caplog: pytest.LogCaptureFixture):
+    monkeypatch.setattr(tasks_module, "_TASK_WATCH_POLL_SECONDS", 0.01)
+    supervisor, _ = new_supervisor(store=_TerminalWritesFailTaskStore())
+    record, runner = await start_task(supervisor)
+
+    supervisor._runtimes[record.task_id].expires_at = record.created_at
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(runner, timeout=2)
+    failures = [r.getMessage() for r in caplog.records if "record task cancellation for task" in r.getMessage()]
+    assert len(failures) == 1
+    assert record.task_id not in failures[0]
+
+
+@pytest.mark.unit
+def test_cancel_all_reaches_a_runner_on_another_live_loop():
+    """A runner on another running loop is cancelled there, not only marked cancelled in the store."""
+    supervisor, _ = new_supervisor()
+    started = threading.Event()
+    stopped = threading.Event()
+
+    async def supervise() -> None:
+        _, runner = await start_task(supervisor)
+        started.set()
+        with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+            await asyncio.wait_for(asyncio.shield(runner), timeout=5)
+        if runner.cancelled():
+            stopped.set()
+
+    # The watcher polls once per second and would also stop the runner, so the wait below is shorter.
+    thread = threading.Thread(target=asyncio.run, args=(supervise(),))
+    thread.start()
+    try:
+        assert started.wait(5)
+        asyncio.run(supervisor.cancel_all())
+        assert stopped.wait(tasks_module._TASK_WATCH_POLL_SECONDS / 2)
+    finally:
+        thread.join(10)
+
+
+@pytest.mark.unit
+def test_cancel_all_records_the_cancel_when_the_runners_loop_is_closed():
+    """A task left behind by a closed loop is still marked cancelled, without an error."""
+    supervisor, events = new_supervisor()
+    abandoned = asyncio.new_event_loop()
+    abandoned.set_exception_handler(lambda _loop, _context: None)  # silences "Task was destroyed but it is pending"
+    abandoned.run_until_complete(start_task(supervisor))
+    abandoned.close()
+
+    asyncio.run(supervisor.cancel_all())
+
+    assert [event[0] for event in events] == ["cancelled"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_raising_on_change_is_logged_and_the_write_still_counts(caplog: pytest.LogCaptureFixture):
+    def fail(record: TaskRecord) -> None:
+        raise RuntimeError("listener down")
+
+    supervisor = _TaskSupervisor(InMemoryTaskStore(), max_tasks_per_caller=None, shutdown_event=None, on_change=fail)
+    record, runner = await start_task(supervisor)
+
+    written = await supervisor.finish(record.task_id, "completed", result={"x": 1})
+
+    assert written is True
+    assert (await supervisor.get(record.task_id, "a")).status == "completed"
+    failures = [r.getMessage() for r in caplog.records if "report a change to task" in r.getMessage()]
+    assert len(failures) == 1
+    assert record.task_id not in failures[0]
+    runner.cancel()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("api_key", "expected"), [("", 1), ("k", 0)], ids=["anonymous", "identified"])
+async def test_task_creation_warns_once_about_anonymous_callers_only(
+    monkeypatch, caplog: pytest.LogCaptureFixture, api_key: str, expected: int
+):
+    async def accept_all(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        return True
+
+    monkeypatch.setattr("fastapi_mcp_router.auth._anonymous_tasks_warned", False)
+    gate = asyncio.Event()
+    gate.set()
+    mcp = _escalating_router(gate, tasks=TaskConfig(), auth=AuthConfig(validator=accept_all))
+    async with asgi_client(mount_mcp(mcp)) as client:
+        for _ in range(2):
+            created = (await _call(client, "work", api_key=api_key)).json()["result"]
+            assert created["resultType"] == "task"
+
+    warnings = [r for r in caplog.records if "Task created for an anonymous caller" in r.getMessage()]
+    assert len(warnings) == expected
 
 
 @pytest.mark.integration
