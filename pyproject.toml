@@ -70,7 +70,7 @@ addopts = """
     --cov-report=term-missing
     --cov-report=html:coverage/html
     --cov-report=xml:coverage/coverage.xml
-    --cov-fail-under=97
+    --cov-fail-under=98
     --junitxml=reports/junit.xml
 """
 markers = [
