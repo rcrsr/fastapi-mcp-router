@@ -4,7 +4,7 @@ Read this page before you deploy. Without an `AuthConfig`, the router accepts on
 
 ## Auth Validator
 
-An `AuthConfig.validator` is an async function that decides whether a request may proceed. Pass it as `auth=AuthConfig(validator=...)`. It must be an `async def` (or a callable object whose `__call__` is `async def`) that accepts `(request, api_key, bearer_token)` as three positional arguments; a sync function, a sync wrapper, or a function with another arity raises `ValueError` when the `AuthConfig` is built. It runs on every POST, GET, and DELETE to the MCP endpoint. Return a truthy value to accept the caller, or a falsy value to reject it with HTTP 401:
+An `AuthConfig.validator` is an async function that decides whether a request may proceed. Pass it as `auth=AuthConfig(validator=...)`. It must be an `async def` (or a callable object whose `__call__` is `async def`) that accepts `(request, api_key, bearer_token)` as three positional arguments; a sync function, a sync wrapper, or a function with another arity raises `ValueError` when the `AuthConfig` is built. It runs on every POST and DELETE to the MCP endpoint, and on GET with `SessionConfig(legacy_sse=True)`, unless the Origin check (403) or the `2026-07-28` check on GET and DELETE (405) rejects the request first. Return a truthy value to accept the caller, or a falsy value to reject it with HTTP 401:
 
 ```python
 import secrets

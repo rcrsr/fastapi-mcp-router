@@ -54,8 +54,8 @@ All 13 parameters are keyword-only. `MCPRouter` is the only way to build the rou
 | `oauth` | `OAuthConfig \| None` | `None` | OAuth protected-resource metadata and the base URL of the 401 `resource_metadata` challenge; see [OAuthConfig](#oauthconfig) |
 | `sessions` | `SessionConfig \| None` | `None` | Session persistence and the legacy stream and sampling options; see [SessionConfig](#sessionconfig). `None` makes legacy requests stateless |
 | `tool_filter` | `ToolFilter \| None` | `None` | Per-request tool filtering |
-| `server_info` | `ServerInfo \| None` | `None` | Server metadata for initialize |
-| `extensions` | `dict[str, dict[str, object]] \| None` | `None` | Extension settings keyed by extension identifier, advertised as `capabilities.extensions` in `server/discover` and in `initialize`. `initialize` never lists the tasks extension. Must not contain `TASKS_EXTENSION`; use `tasks=`. Deep-copied at construction. `None` or `{}` omits `capabilities.extensions` entirely |
+| `server_info` | `ServerInfo \| None` | `None` | Server metadata for `initialize` and `server/discover` |
+| `extensions` | `dict[str, dict[str, object]] \| None` | `None` | Extension settings keyed by extension identifier, advertised as `capabilities.extensions` in `server/discover` and in `initialize`. `initialize` never lists the tasks extension. Must not contain `TASKS_EXTENSION`; use `tasks=`. Deep-copied at construction. `None` or `{}` omits `capabilities.extensions`, except that `tasks=` still adds it in `server/discover` |
 | `rate_limit_dependency` | `Callable \| None` | `None` | FastAPI rate limit dependency |
 | `completion_handler` | [`CompletionHandler`](#completionhandler) \| None | `None` | Async `(ref, argument)` callback serving `completion/complete`; its presence advertises the `completions` capability on `server/discover` and in the legacy `initialize` response |
 | `stateless` | `StatelessConfig \| None` | `None` | Stateless request handling settings; see [StatelessConfig](#statelessconfig). `None` uses the defaults |
@@ -457,7 +457,7 @@ Frozen positional dataclass grouping the callbacks for callback-based session pe
 from fastapi_mcp_router import ServerInfo
 ```
 
-`TypedDict` (total=False) for server metadata in the `initialize` response.
+`TypedDict` (total=False) for server metadata in the `initialize` and `server/discover` responses.
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -545,7 +545,7 @@ The router builds a `ToolContext` on real calls. Build your own to unit-test a t
 
 `sample()` and `elicit()` raise `MCPError` (-32601) when unavailable, and raise `MCPError` (-32021) on `2026-07-28` requests when the client did not declare the capability. On legacy stateful sessions, they raise `MCPError` with the client's code when the client replies with a JSON-RPC error. They also raise `MCPError` (-32603) there when the client does not answer within 60 s (`sample()`) or 30 s (`elicit()`). `list_roots()` and `elicit_url()` raise `MCPError` (-32601) when unbound, and `MCPError` (-32021) on `2026-07-28` requests when the client did not declare the capability. `elicit_url()` raises `ValueError` when `url` is not an absolute `http` or `https` URL with a host and without userinfo, whitespace, or control characters.
 
-`key` must be a non-empty `str` (otherwise `ValueError`). On a stateless `2026-07-28` request it names the request in `inputRequests`/`inputResponses`; the default is `"<method>#<n>"`, counted from 1 per method per run. When the answer is not yet available the router returns an `input_required` result with a signed `requestState` and the handler re-runs on retry. Legacy session calls accept and ignore `key`. On a stateless `2026-07-28` request, using one `key` for two different requests in the same run raises `MCPError` (-32602).
+`key` must be a non-empty `str` (otherwise `ValueError`). On a stateless `2026-07-28` request it names the request in `inputRequests`/`inputResponses`; the default is `"<method>#<n>"`, counted from 1 per method per run. When the answer is not yet available the router returns an `input_required` result with a signed `requestState` and the handler re-runs on retry; after `start_task()` the call waits for the answer instead. Legacy session calls accept and ignore `key`. On a stateless `2026-07-28` request, using one `key` for two different requests in the same run raises `MCPError` (-32602). After `start_task()`, only a `key` whose earlier request is still pending raises it.
 
 ## ProgressCallback
 
@@ -1281,7 +1281,7 @@ Frozen dataclass: the snapshot of one task, as persisted by a `TaskStore`.
 | `task_id` | `str` | Unique task identifier |
 | `owner` | `str \| None` | Caller that created the task; `None` for anonymous callers |
 | `created_at` | `datetime` | Creation time, timezone-aware UTC with millisecond precision |
-| `last_updated_at` | `datetime` | Time of the last status change, same type and precision |
+| `last_updated_at` | `datetime` | Time of the last update, same type and precision. An update that leaves `status` unchanged, such as a partial answer, also sets it |
 | `expires_at` | `datetime` | Timezone-aware UTC instant after which the task no longer exists |
 | `status` | `"working" \| "input_required" \| "completed" \| "failed" \| "cancelled"` | Current status (default `"working"`) |
 | `input_requests` | `dict[str, dict[str, object]]` | Outstanding input requests keyed by request key |

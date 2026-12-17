@@ -11,7 +11,7 @@ The router dispatches the inbound methods below. On legacy stateful sessions it 
 | `initialize` | Request | Protocol handshake, returns capabilities |
 | `tools/list` | Request | Returns registered tools with JSON schemas |
 | `tools/call` | Request | Executes a tool with arguments |
-| `resources/list` | Request | Returns resources and URI templates |
+| `resources/list` | Request | Returns registered resources, without URI templates |
 | `resources/templates/list` | Request | Returns registered resource URI templates |
 | `resources/read` | Request | Reads resource content by URI |
 | `resources/subscribe` | Request | Subscribes to resource changes (stateful) |
@@ -178,7 +178,7 @@ Every error response in this table is a JSON-RPC envelope echoing the request `i
 }
 ```
 
-`capabilities` lists `tools` and `logging` always, plus `resources`, `prompts`, and `completions` when those features are configured. The legacy `initialize` response lists `completions` too, but lists `logging` only when a session store is set. When `sessions=SessionConfig(store=...)` is set, `tools` and `prompts` also carry `listChanged: true`, and `resources` carries `subscribe: true` and `listChanged: true` (on `2026-07-28`, `subscribe` means resource subscriptions through `subscriptions/listen` `resourceSubscriptions`; `resources/subscribe` itself is not routable); the example above shows the shape without a store. The same table decides which methods are routable. The server info is the default name/version merged with the router's `server_info`.
+`capabilities` lists `tools` and `logging` always, plus `resources`, `prompts`, and `completions` when those features are configured, and `extensions` when `extensions=` or `tasks=` is set. The legacy `initialize` response lists `completions` too, but lists `logging` only when a session store is set and never lists the tasks extension. When `sessions=SessionConfig(store=...)` is set, `tools` and `prompts` also carry `listChanged: true`, and `resources` carries `subscribe: true` and `listChanged: true` (on `2026-07-28`, `subscribe` means resource subscriptions through `subscriptions/listen` `resourceSubscriptions`; `resources/subscribe` itself is not routable); the example above shows the shape without a store. The same table decides which methods are routable. The server info is the default name/version merged with the router's `server_info`.
 
 ## subscriptions/listen
 

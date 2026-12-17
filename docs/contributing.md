@@ -24,7 +24,7 @@ The git hooks run these checks for you:
 | commit-msg | The first line starts with a conventional prefix: `feat`, `fix`, `docs`, `ci`, `test`, `chore`, `refactor`, `perf`, `build`, or `release`, e.g. `fix: reject empty cursor` |
 | pre-push | `ty` type check and the full test suite (about 50 s) |
 
-Skip the hooks for one commit with `LEFTHOOK=0 git commit ...`. CI runs the same checks.
+Skip the hooks for one commit with `LEFTHOOK=0 git commit ...`. CI runs the same checks, except the commit message prefix.
 
 ## Running Checks
 

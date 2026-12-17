@@ -101,7 +101,8 @@ Confirm the release page lists a `.whl` and a `.tar.gz` and that
 
 ## Rollback
 
-- Tag pushed but PyPI publish failed: fix on `main`, re-run the workflow. PyPI
+- Tag pushed but PyPI publish failed: re-run the workflow. A re-run builds the
+  tagged commit, so a fix on `main` takes effect only with a new tag. PyPI
   rejects re-uploads of an existing version; a new patch version is required if
   the artifact reached PyPI.
 - PR merged but tag not pushed: nothing is public yet. Revert the squash commit

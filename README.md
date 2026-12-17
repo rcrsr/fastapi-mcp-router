@@ -67,7 +67,7 @@ That's it. Your FastAPI app now speaks MCP over Streamable HTTP.
 - **Notifications**: `notify_tools_list_changed()` and siblings push list changes to sessions and listen streams.
 - **Content blocks**: image, audio, and embedded resource results on every protocol version; resource links degrade to text on `2025-03-26`.
 - **Icons**: validated `Icon` on tools (`title`/`icons`) and `ServerIcon` on `ServerInfo`.
-- **Streamable HTTP**: JSON or SSE response based on the `Accept` header.
+- **Streamable HTTP**: JSON or SSE response. SSE needs `Accept: text/event-stream`, plus a session store on legacy versions. See [Request modes](docs/router.md#request-modes).
 - **Generator tools**: write the tool as an async generator (`async def` with `yield`); the router collects the yields into one result.
 - **Sessions**: in-memory and Redis stores for stateful connections.
 - **ToolContext**: one injected handle for progress, logging, sampling, elicitation, and tasks.
@@ -86,7 +86,7 @@ For a team adding MCP to an existing FastAPI app. Facts are from each project's 
 | Required packages beyond FastAPI and Pydantic | 0 | Installs 61 packages in a clean environment | 13 required packages |
 | Tasks extension (`io.modelcontextprotocol/tasks`) | Yes | Yes, in the separate `fastmcp-tasks` package | Not implemented |
 | `Origin` validation | On by default | Off by default | On by default |
-| Server conformance expected failures | 0 | 3 | 0 |
+| Server conformance expected failures | 0 | 3 | 0 in the core spec runs, 9 for the tasks extension |
 
 **Choose something else when you need:**
 

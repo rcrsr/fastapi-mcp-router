@@ -12,10 +12,11 @@ bash conformance/run.sh --scenario tools-list      # one scenario
 bash conformance/run.sh --suite all                # include pending scenarios
 ```
 
-Each spec revision pins the client to that `protocolVersion` and runs only
-the scenarios tagged for it, so the older run exercises the 2025-06-18
-negotiation path. `2025-03-26` is skipped on purpose: conformance 0.1.16 has no server
-scenarios for it and would exit 0 having tested nothing.
+`--spec-version` runs only the scenarios tagged for that revision. It does not
+change the version the client negotiates: conformance 0.1.16 sends `2025-11-25`
+on every run, so neither run exercises 2025-06-18 negotiation. `2025-03-26` is
+skipped on purpose: conformance 0.1.16 has no server scenarios for it and would
+exit 0 having tested nothing.
 
 The 2026-07-28 revision runs differently: it is a requirements suite
 (`--requirements 2026-07-28`), not a spec-version run, and needs a newer
@@ -23,8 +24,9 @@ client than the spec-version runs. `CONFORMANCE_VERSION` (default 0.1.16) pins
 the spec-version runs; `CONFORMANCE_REQUIREMENTS_VERSION` (default
 0.2.0-alpha.12) pins the requirements run. `CONFORMANCE_REQUIREMENTS` selects
 revisions (default `2026-07-28`); an empty value skips them, as an empty
-`CONFORMANCE_SPEC_VERSIONS` skips the spec-version runs. The suite also reports
-`tasks-*` scenarios that do not affect the exit code (tasks are a later tranche).
+`CONFORMANCE_SPEC_VERSIONS` skips the spec-version runs. The runner also reports
+`tasks-*` scenarios that do not affect its own exit code; `run.sh` gates on them
+separately (see below).
 
 Requires Node.js 20+ (`npx`). Results land in `conformance/results/` (gitignored).
 
@@ -34,7 +36,7 @@ Requires Node.js 20+ (`npx`). Results land in `conformance/results/` (gitignored
 | `summary.py` | Prints a Markdown table of scenario and check counts per run from `results/`, for the CI job summary |
 | `run.sh` | Starts uvicorn on port 3001, runs the suite, tears down |
 | `baseline.yml` | Expected failures for the spec-version runs (currently none) |
-| `baseline.2026-07-28.yml` | Expected failures for the requirements run, one comment per later-tranche gap |
+| `baseline.2026-07-28.yml` | Expected failures for the requirements run (currently none) |
 
 The suite exits 1 on any scenario that fails outside the baseline, and also on
 any baselined scenario that starts passing. When you close a gap, delete its
