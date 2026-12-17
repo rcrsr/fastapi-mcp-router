@@ -55,10 +55,8 @@ class Session:
     Attributes:
         session_id: UUID4 string, immutable after creation.
         created_at: UTC datetime when the session was created, immutable.
-        last_activity: UTC datetime of the last access. A store's get() sets it to the
-            current time on the returned object; the Redis store persists it only on
-            create(), update(), and an add_subscription() or remove_subscription()
-            that changes the record.
+        last_activity: UTC datetime of the last access. A store's get() returns it set
+            to the current time. When the stored value is written is up to the store.
         protocol_version: Negotiated MCP protocol version string.
         client_info: Client implementation info (clientInfo) from the initialize request.
         capabilities: Client capabilities from the initialize request.

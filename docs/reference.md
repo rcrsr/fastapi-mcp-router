@@ -1426,7 +1426,7 @@ Dataclass tracking a single MCP session.
 |-------|------|-------------|
 | `session_id` | `str` | UUID4 identifier |
 | `created_at` | `datetime` | UTC creation time |
-| `last_activity` | `datetime` | Last access time. `get()` sets it to now on the returned object; `RedisSessionStore` persists it only on `create()`, `update()`, and an `add_subscription()` or `remove_subscription()` that changes the record |
+| `last_activity` | `datetime` | Last access time. `get()` returns it set to the current time. When the stored value is written is up to the store; for Redis, see [How RedisSessionStore Keeps Sessions](sessions.md#how-redissessionstore-keeps-sessions) |
 | `protocol_version` | `str` | Negotiated protocol version |
 | `client_info` | `dict` | Client `clientInfo` |
 | `capabilities` | `dict` | Client capabilities |
