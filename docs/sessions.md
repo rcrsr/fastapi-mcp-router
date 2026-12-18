@@ -21,7 +21,7 @@ Pick the store by where your server runs:
 | Store | Use it when |
 |-------|-------------|
 | `InMemorySessionStore` | One process: local development, tests, or a single worker. Sessions are lost on restart. |
-| `RedisSessionStore` | Several workers or containers, or sessions must survive a restart. Install with `pip install fastapi-mcp-router[redis]`. |
+| `RedisSessionStore` | Several workers or containers, or sessions must survive a restart. Install with `uv add 'fastapi-mcp-router[redis]'` or `pip install 'fastapi-mcp-router[redis]'`. |
 | A custom `SessionStore` | You keep session state in another database. See [Custom SessionStore](#custom-sessionstore). |
 | `SessionCallbacks` | Your app already owns session records. See [Callback sessions](#callback-sessions). |
 

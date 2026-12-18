@@ -7,23 +7,37 @@
 [![License](https://img.shields.io/pypi/l/fastapi-mcp-router)](LICENSE)
 [![Author of Record](https://authorofrecord.org/version/0/1/badge.svg)](AUTHOR-OF-RECORD.txt)
 
-Add MCP to the FastAPI app you already run. The MCP endpoint is an `APIRouter`: mount it with `include_router()`, and tools use the same `Depends()`, `Request`, and `BackgroundTasks` as your routes.
+Add the Model Context Protocol (MCP) to the FastAPI app you already run. The MCP endpoint is an `APIRouter`: mount it with `include_router()`, and tools use the same `Depends()`, `Request`, and `BackgroundTasks` as your routes.
+
+**Status:** Beta. Breaking changes are possible before 1.0 and are marked BREAKING in the [changelog](CHANGELOG.md).
 
 ## Why fastapi-mcp-router
 
-- **It is an `APIRouter`, not a second app.** One `include_router()` call. No mounted sub-app, no lifespan wiring, no separate server process. Your middleware and route dependencies apply to MCP requests.
+This project started from one need: add full MCP support to an existing FastAPI application, including sessions, streaming, and tasks. The work had to fit the app as it was, without rewriting parts of it or adding dependencies. The existing libraries mount as a separate ASGI app that the host must wire into its lifespan, and they add required packages, so I built this one from scratch.
+
+- **It is an `APIRouter`, not a second app.** One `include_router()` call mounts it, with no sub-app, lifespan wiring, or separate server process. Your middleware and route dependencies apply to MCP requests.
 - **FastAPI dependency injection works in tools.** Reuse the `Depends()` functions that already give your routes a database session or the current user. See [Dependencies](docs/tools.md#dependencies).
-- **Nothing new to install.** The only requirements are FastAPI and Pydantic, which your app already has. Redis and OpenTelemetry are opt-in extras.
-- **Current spec, verified.** Serves `2026-07-28` down to `2025-03-26`, and passes the [official MCP conformance suite](https://github.com/modelcontextprotocol/conformance) for `2025-06-18` and later with zero expected failures.
-- **Runs on AWS Lambda.** Stateless, so no sticky routing. Wrap the app with Mangum and pass an `AuthConfig` ([AWS Lambda](docs/operations.md#aws-lambda)).
-- **Safe defaults.** [Origin validation, caller-bound sessions and tasks, loopback-only access without `AuthConfig`, body and session caps, and no exception text to clients](docs/design-decisions.md#security-defaults).
+- **No new dependencies.** The package requires only FastAPI and Pydantic, which your app already has. Redis and OpenTelemetry are opt-in extras.
+- **Conformance tested.** The router serves protocol versions `2026-07-28` down to `2025-03-26`. It passes the [official MCP conformance suite](https://github.com/modelcontextprotocol/conformance) for `2025-06-18` and later with zero expected failures.
+- **Runs on AWS Lambda.** Stateless requests need no sticky routing. Wrap the app with Mangum and pass an `AuthConfig`. See [AWS Lambda](docs/operations.md#aws-lambda).
+- **Safe defaults.** Origin validation, caller-bound sessions and tasks, and body and session caps are on. Without `AuthConfig`, only loopback clients connect. Clients never see exception text. See [Security defaults](docs/design-decisions.md#security-defaults).
 - **No lock-in.** Tools are regular async functions. Call them from tests, scripts, or other endpoints without MCP.
 
 ## Install
 
+With [uv](https://docs.astral.sh/uv/):
+
+```bash
+uv add fastapi-mcp-router
+```
+
+With pip:
+
 ```bash
 pip install fastapi-mcp-router
 ```
+
+The optional extras are `redis` and `otel`, for example `uv add 'fastapi-mcp-router[redis]'`.
 
 ## Quick Start
 
@@ -37,7 +51,7 @@ mcp = MCPRouter()
 
 @mcp.tool()
 async def write_message(payload: str) -> dict:
-    """Write coordination message."""
+    """Store a message and return its ID."""
     return {"success": True, "message_id": "msg-123"}
 
 
@@ -54,30 +68,11 @@ async def review_code(file_path: str, language: str = "python") -> list[dict]:
 app.include_router(mcp, prefix="/mcp")
 ```
 
-That's it. Your FastAPI app now speaks MCP over Streamable HTTP.
-
-## What You Get
-
-- **Protocol versions** `2026-07-28`, `2025-11-25`, `2025-06-18`, and `2025-03-26`; `2024-11-05` is not served. Legacy `initialize` clamps down and a legacy header must match exactly. See [Version negotiation](docs/protocol.md#protocol-version-negotiation).
-- **Stateless `2026-07-28` core** with no `initialize` or session, plus `server/discover`. See [Request modes](docs/router.md#request-modes).
-- **Multi round-trip input**: `ctx.elicit()`, `ctx.sample()`, and `ctx.list_roots()` work statelessly. See [Asking the client for input](docs/tool-context.md#asking-the-client-for-input-2026-07-28).
-- **`subscriptions/listen`** streams list-changed and resource-updated notifications. See [Listening](docs/sessions.md#listening-for-notifications-2026-07-28).
-- **Tasks extension** for long-running calls polled with `tasks/get`, with an in-memory or Redis task store. See [Tasks](docs/tasks.md).
-- **Pagination**: every `*/list` method, including `resources/templates/list`, takes a `cursor`.
-- **Notifications**: `notify_tools_list_changed()` and siblings push list changes to sessions and listen streams.
-- **Content blocks**: image, audio, and embedded resource results on every protocol version; resource links degrade to text on `2025-03-26`.
-- **Icons**: validated `Icon` on tools (`title`/`icons`) and `ServerIcon` on `ServerInfo`.
-- **Streamable HTTP**: JSON or SSE response. SSE needs `Accept: text/event-stream`, plus a session store on legacy versions. See [Request modes](docs/router.md#request-modes).
-- **Generator tools**: write the tool as an async generator (`async def` with `yield`); the router collects the yields into one result.
-- **Sessions**: in-memory and Redis stores for stateful connections.
-- **ToolContext**: one injected handle for progress, logging, sampling, elicitation, and tasks.
-- **Auth**: `auth=AuthConfig(validator=...)` callback and OAuth 2.1 Protected Resource Metadata (RFC 9728).
-- **Origin validation**: on by default; allow browser origins with `allowed_origins`. See [Origin Validation](docs/auth.md#origin-validation).
-- **OpenTelemetry**: spans and counters with `pip install fastapi-mcp-router[otel]`.
+The app now serves MCP over Streamable HTTP at `/mcp`. Without `auth=`, the router accepts only clients on the same machine that send an `X-API-Key` or `Authorization: Bearer` header. The [Quick Start](docs/quickstart.md) covers curl requests and real authentication.
 
 ## How It Compares
 
-For a team adding MCP to an existing FastAPI app. Facts are from each project's documentation, package metadata, and conformance baseline on 2026-12-03.
+This table is for a team adding MCP to an existing FastAPI app. Facts are from each project's documentation, package metadata, and conformance baseline on 2026-12-03.
 
 | | fastapi-mcp-router | [FastMCP](https://github.com/PrefectHQ/fastmcp) 4.2.6 | [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) 2.3.0 |
 |---|---|---|---|
@@ -95,27 +90,26 @@ For a team adding MCP to an existing FastAPI app. Facts are from each project's 
 - **Tools generated from an OpenAPI spec or existing endpoints.** Tools here are hand-written by design: a tool serves a model, an endpoint a developer ([Designing Tools](docs/tool-design.md)). FastMCP imports OpenAPI.
 - **Server composition, proxying, or managed hosting.** FastMCP provides them.
 
-**Status:** Beta. Breaking changes are possible before 1.0 and are marked BREAKING in the [changelog](CHANGELOG.md).
-
 ## Documentation
 
-- [Concepts](docs/concepts.md) — MCP in 5 minutes for FastAPI developers
-- [Quick Start](docs/quickstart.md) — install, first tool, stateful mode, Lambda
-- [Documentation index](docs/README.md) — every page, grouped by task
-- [Router Setup and Request Modes](docs/router.md) — the three request modes
-- [Designing Tools](docs/tool-design.md) — why tools are not endpoints, with a worked example
-- [Testing Your Tools](docs/testing.md) — call a tool from a test with `tool_call_request()`
-- [Authentication and Access Control](docs/auth.md) — validate credentials, hide tools per request, and rate limit
-- [Deployment and Operations](docs/operations.md) — deploy to Lambda or several workers, shut down cleanly, and trace with OpenTelemetry
-- [API Reference](docs/reference.md) — every public export
-- [Stability](docs/stability.md) — what 1.0 promises and how deprecation works
-- [Protocol Reference](docs/protocol.md) — methods, validation, status and error codes
-- [Examples](examples/README.md) — runnable servers for stateful, stateless input, and tasks
-- [Contributing](docs/contributing.md) — development setup and checks
-- [Changelog](CHANGELOG.md) — release notes and breaking changes, including the 0.4.0 Roots removal
+- [Concepts](docs/concepts.md): MCP in 5 minutes for FastAPI developers
+- [Quick Start](docs/quickstart.md): install, first tool, stateful mode, Lambda
+- [Features](docs/README.md#features): every protocol version, transport, and feature the router supports
+- [Documentation index](docs/README.md): every page, grouped by task
+- [Router Setup and Request Modes](docs/router.md): the three request modes
+- [Designing Tools](docs/tool-design.md): why tools are not endpoints, with a worked example
+- [Testing Your Tools](docs/testing.md): call a tool from a test with `tool_call_request()`
+- [Authentication and Access Control](docs/auth.md): validate credentials, hide tools per request, and rate limit
+- [Deployment and Operations](docs/operations.md): deploy to Lambda or several workers, shut down cleanly, and trace with OpenTelemetry
+- [API Reference](docs/reference.md): every public export
+- [Stability](docs/stability.md): what 1.0 promises and how deprecation works
+- [Protocol Reference](docs/protocol.md): methods, validation, status and error codes
+- [Examples](examples/README.md): runnable servers for stateful, stateless input, and tasks
+- [Contributing](docs/contributing.md): development setup and checks
+- [Changelog](CHANGELOG.md): release notes and breaking changes
 
 ## License
 
-MIT
+[MIT](LICENSE).
 
 This project has an [author of record](AUTHOR-OF-RECORD.txt).

@@ -10,11 +10,22 @@ Install the package, register a tool, and serve it over HTTP in under 5 minutes.
 
 ## Install
 
+With [uv](https://docs.astral.sh/uv/):
+
+```bash
+uv add fastapi-mcp-router uvicorn
+
+# With OpenTelemetry support
+uv add 'fastapi-mcp-router[otel]' uvicorn
+```
+
+With pip:
+
 ```bash
 pip install fastapi-mcp-router uvicorn
 
 # With OpenTelemetry support
-pip install fastapi-mcp-router[otel] uvicorn
+pip install 'fastapi-mcp-router[otel]' uvicorn
 ```
 
 ## Minimal Server
@@ -41,6 +52,9 @@ app.include_router(mcp, prefix="/mcp")
 Start the server:
 
 ```bash
+uv run uvicorn server:app --reload
+
+# Without uv
 uvicorn server:app --reload
 ```
 
@@ -145,7 +159,7 @@ POST requests with `Accept: text/event-stream` return SSE responses. Without tha
 
 ## Deploy to AWS Lambda
 
-Install Mangum with `pip install mangum`, then wrap the app for Lambda. Lambda needs a stateless mode, so do not pass `sessions=`. Lambda never sees a loopback client, so without an `AuthConfig` every request gets 401; see [Authentication](auth.md).
+Install Mangum with `uv add mangum` or `pip install mangum`, then wrap the app for Lambda. Lambda needs a stateless mode, so do not pass `sessions=`. Lambda never sees a loopback client, so without an `AuthConfig` every request gets 401; see [Authentication](auth.md).
 
 ```python
 import os
