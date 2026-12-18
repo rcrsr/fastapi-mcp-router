@@ -13,7 +13,7 @@ Add the Model Context Protocol (MCP) to the FastAPI app you already run. The MCP
 
 ## Why fastapi-mcp-router
 
-This project started from one need: add full MCP support to an existing FastAPI application, including sessions, streaming, and tasks. The work had to fit the app as it was, without rewriting parts of it or adding dependencies. No existing library did that, so I built this one from scratch.
+This project started from one need: add full MCP support to an existing FastAPI application, including sessions, streaming, and tasks. The work had to fit the app as it was, without rewriting parts of it or adding dependencies. The existing libraries mount as a separate ASGI app that the host must wire into its lifespan, and they add required packages, so I built this one from scratch.
 
 - **It is an `APIRouter`, not a second app.** One `include_router()` call mounts it, with no sub-app, lifespan wiring, or separate server process. Your middleware and route dependencies apply to MCP requests.
 - **FastAPI dependency injection works in tools.** Reuse the `Depends()` functions that already give your routes a database session or the current user. See [Dependencies](docs/tools.md#dependencies).
