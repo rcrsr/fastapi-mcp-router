@@ -1685,23 +1685,27 @@ class _Root(RootModel[list[int]]):
 @pytest.mark.unit
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("model", "returned"),
+    ("model", "returned", "expected"),
     [
-        (_Scaled, _Scaled(cents=2)),
-        (_Split, _Split(tags="a,b")),
-        (_Pathed, _Pathed.model_validate({"a": {"b": 1}})),
-        (_UseEnum, _UseEnum(color=_Color.RED)),
-        (_SmartUnion, _SmartUnion(value="x")),
-        (_Discriminated, _Discriminated(pet=_Dog(bark="woof"))),
-        (_Generic[int], _Generic[int](item=3)),
-        (_HoldsBase, _HoldsBase(member=_Derived(name="a", secret_extra="s"))),
-        (_Base, _Derived(name="a", secret_extra="s")),
-        (_HoldsAny, _HoldsAny(member=_Derived(name="a", secret_extra="s"))),
-        (_Computed, _Computed(width=2)),
-        (_Secret, _Secret(token=SecretStr("hunter2"))),
-        (_FieldSerialized, _FieldSerialized(amount=5)),
-        (_ModelSerialized, _ModelSerialized(amount=5)),
-        (_Root, _Root([1, 2])),
+        (_Scaled, _Scaled(cents=2), {"cents": 200}),
+        (_Split, _Split(tags="a,b"), {"tags": ["a", "b"]}),
+        (_Pathed, _Pathed.model_validate({"a": {"b": 1}}), {"x": 1}),
+        (_UseEnum, _UseEnum(color=_Color.RED), {"color": "red"}),
+        (_SmartUnion, _SmartUnion(value="x"), {"value": "x"}),
+        (_Discriminated, _Discriminated(pet=_Dog(bark="woof")), {"pet": {"kind": "dog", "bark": "woof"}}),
+        (_Generic[int], _Generic[int](item=3), {"item": 3}),
+        (_HoldsBase, _HoldsBase(member=_Derived(name="a", secret_extra="s")), {"member": {"name": "a"}}),
+        (_Base, _Derived(name="a", secret_extra="s"), {"name": "a"}),
+        (
+            _HoldsAny,
+            _HoldsAny(member=_Derived(name="a", secret_extra="s")),
+            {"member": {"name": "a", "secret_extra": "s"}},
+        ),
+        (_Computed, _Computed(width=2), {"width": 2, "double": 4}),
+        (_Secret, _Secret(token=SecretStr("hunter2")), {"token": "**********"}),
+        (_FieldSerialized, _FieldSerialized(amount=5), {"amount": "$5"}),
+        (_ModelSerialized, _ModelSerialized(amount=5), {"wrapped": 5}),
+        (_Root, _Root([1, 2]), [1, 2]),
     ],
     ids=[
         "after-validator",
@@ -1722,7 +1726,7 @@ class _Root(RootModel[list[int]]):
     ],
 )
 async def test_call_tool_model_instance_result_emits_declared_dump_without_revalidation(
-    model: type[BaseModel], returned: BaseModel
+    model: type[BaseModel], returned: BaseModel, expected: object
 ) -> None:
     registry = ToolRegistry()
 
@@ -1733,7 +1737,6 @@ async def test_call_tool_model_instance_result_emits_declared_dump_without_reval
 
     result = await registry._call_tool("make", {})
 
-    expected = model.__pydantic_serializer__.to_python(returned, mode="json", by_alias=True)
     assert cast(dict[str, object], result)["structuredContent"] == expected
 
 
@@ -1768,7 +1771,7 @@ async def test_call_tool_after_validator_instance_is_not_scaled_twice() -> None:
     ],
     ids=["subclass", "alias", "serialization-alias", "validation-alias", "alias-choices", "computed", "extra", "root"],
 )
-async def test_model_instance_result_is_revalidated_and_serialized(
+async def test_model_instance_result_emits_declared_fields_only(
     model: type[BaseModel], returned: BaseModel, expected: object
 ) -> None:
     registry = ToolRegistry()

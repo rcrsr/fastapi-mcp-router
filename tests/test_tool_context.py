@@ -300,10 +300,9 @@ class _Unencodable:
         return "SECRET-VALUE"
 
 
-def _nested(depth: int) -> list:
-    value: list = []
-    for _ in range(depth):
-        value = [value]
+def _circular() -> dict:
+    value: dict = {}
+    value["self"] = value
     return value
 
 
@@ -314,7 +313,8 @@ def _nested(depth: int) -> list:
     [
         ({"x": _Unencodable()}, "TypeError"),
         ({"x": float("nan")}, "ValueError"),
-        (_nested(100_000), "RecursionError"),
+        (_circular(), "ValueError"),
+        ({"x": "\ud800"}, "UnicodeEncodeError"),
     ],
 )
 async def test_log_with_unencodable_data_is_dropped_with_a_type_only_warning(
@@ -332,6 +332,32 @@ async def test_log_with_unencodable_data_is_dropped_with_a_type_only_warning(
 
     assert calls == []
     assert any(error_type in r.getMessage() for r in caplog.records if r.levelname == "WARNING")
+    assert "SECRET-VALUE" not in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_log_with_too_deeply_nested_data_is_dropped_with_a_type_only_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Whether json.dumps raises RecursionError for a deep list depends on the interpreter
+    # version, so the encoder failure is simulated rather than provoked.
+    def too_deep(value: object) -> None:
+        raise RecursionError("SECRET-VALUE")
+
+    monkeypatch.setattr("fastapi_mcp_router.session._require_wire_json", too_deep)
+    calls: list[object] = []
+
+    async def log(level: str, payload: object, logger: str | None) -> None:
+        calls.append(payload)
+
+    ctx = ToolContext(log=log)
+
+    with caplog.at_level("WARNING"):
+        await ctx.log("info", [])
+
+    assert calls == []
+    assert any("RecursionError" in r.getMessage() for r in caplog.records if r.levelname == "WARNING")
     assert "SECRET-VALUE" not in caplog.text
 
 

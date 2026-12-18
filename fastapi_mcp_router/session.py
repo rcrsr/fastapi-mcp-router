@@ -866,6 +866,10 @@ class ToolContext:
     async def log(self, level: str, data: object, logger: str | None = None) -> None:
         """Send a log message to the client; the level is validated even when unbound.
 
+        Data that JSON cannot encode (an unsupported type, NaN or infinity, a circular
+        or too deeply nested structure) never fails the call: the message is dropped
+        and a server-side warning names only the exception type.
+
         Args:
             level: MCP log level name.
             data: Serialisable log payload.
@@ -873,10 +877,6 @@ class ToolContext:
 
         Raises:
             MCPError: -32602 if level is not a recognised log level.
-
-        Data that JSON cannot encode (an unsupported type, NaN or infinity, a circular
-        or too deeply nested structure) never fails the call: the message is dropped
-        and a server-side warning names only the exception type.
         """
         normalised = _normalise_log_level(level)
         if self._log is None:
@@ -884,6 +884,7 @@ class ToolContext:
         try:
             _require_wire_json(data)
         except (TypeError, ValueError, RecursionError) as e:
+            # The ``logger`` parameter shadows the module logger, so look it up by name.
             logging.getLogger(__name__).warning(
                 "Dropped log message with data JSON cannot encode: %s", type(e).__name__
             )

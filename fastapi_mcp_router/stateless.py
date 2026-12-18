@@ -412,7 +412,7 @@ def _header_value_problem(decoded: str, body_value: object, prop: str, full_name
     mirrored faithfully and is always a mismatch. Everything else compares as text.
     """
     is_number = isinstance(body_value, int | float) and not isinstance(body_value, bool)
-    # is_integer() is False for inf and nan, which fall through to the exact comparison and mismatch.
+    # is_integer() is False for inf and nan: they skip the range check and compare as text.
     integral = isinstance(body_value, int) or (isinstance(body_value, float) and body_value.is_integer())
     if is_number and integral and abs(body_value) > _MAX_SAFE_INTEGER:
         return f"argument {prop!r} is outside the safe integer range +/-{_MAX_SAFE_INTEGER}"

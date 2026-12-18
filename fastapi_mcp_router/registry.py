@@ -133,7 +133,10 @@ def _encode_result(value: object, model: type[BaseModel] | None = None) -> tuple
 
     Raises:
         ToolError: If the value holds a type Pydantic cannot serialize, is
-            self-referential, or holds NaN/Infinity.
+            self-referential, or holds NaN/Infinity. With `model` set, a serializer
+            warning (a value that does not fit the declared field) also raises this,
+            whereas `_structured_result` maps the same condition on a model instance
+            to `MCPError` -32603; see docs/tools.md#output-schemas.
     """
     try:
         if model is None:

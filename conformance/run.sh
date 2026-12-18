@@ -8,7 +8,7 @@
 #   bash conformance/run.sh --requirements 2026-07-28  # one requirements revision only (--requirements=X also works)
 #
 # --scenario and --suite (space or = form) skip the default requirements run, because the
-# requirements runner rejects them; combining them with --requirements exits 2.
+# requirements runner rejects them; combining them, or --spec-version, with --requirements exits 2.
 #
 # Env:
 #   CONFORMANCE_PORT           port for the fixture server (default 3001)
@@ -38,11 +38,16 @@ BASELINE="conformance/baseline.yml"
 
 # Decide what to run from the flags in "$@"; print the mode on stdout:
 #   all | skip-requirements | spec | "requirements <revision>"
-# Exit 2 when --requirements is combined with --scenario or --suite (the requirements runner rejects them).
+# Exit 2 when --requirements is combined with --scenario, --suite or --spec-version (the requirements runner
+# rejects them), or has no revision.
 plan_run() {
   local arg rev="" has_req=0 has_spec=0 has_narrow=0 want_rev=0
   for arg in "$@"; do
-    if [ "$want_rev" -eq 1 ]; then rev="$arg"; want_rev=0; continue; fi
+    if [ "$want_rev" -eq 1 ]; then
+      want_rev=0
+      # A flag is not a revision: leave rev empty and scan the flag below.
+      case "$arg" in --*) ;; *) rev="$arg"; continue ;; esac
+    fi
     case "$arg" in
       --requirements) has_req=1; want_rev=1 ;;
       --requirements=*) has_req=1; rev="${arg#--requirements=}" ;;
@@ -52,6 +57,10 @@ plan_run() {
   done
   if [ "$has_req" -eq 1 ] && [ "$has_narrow" -eq 1 ]; then
     echo "ERROR: --requirements cannot be combined with --scenario or --suite; the requirements runner rejects them." >&2
+    return 2
+  fi
+  if [ "$has_req" -eq 1 ] && [ "$has_spec" -eq 1 ]; then
+    echo "ERROR: --requirements cannot be combined with --spec-version; the requirements runner rejects it." >&2
     return 2
   fi
   if [ "$has_req" -eq 1 ]; then

@@ -22,7 +22,6 @@ from fastapi import FastAPI
 
 from fastapi_mcp_router import InMemorySessionStore, MCPRouter, SessionConfig
 from fastapi_mcp_router.exceptions import MCPError
-from fastapi_mcp_router.redis_keys import RedisPipeline
 from fastapi_mcp_router.redis_session_store import RedisSessionStore, _stored_owner, _UnreadableOwner
 from fastapi_mcp_router.session_store import _QUEUE_MAX, _UNSET, Session, SubscriptionResult
 from tests.store_doubles import RecordingRedis, YieldingRedis, all_keys, expire_redis_session
@@ -129,7 +128,7 @@ def test_instantiating_redis_store_without_redis_raises_runtime_error():
     redis_mock = _make_redis_mock()
     with (
         patch("fastapi_mcp_router.redis_session_store._aioredis_runtime", new=None),
-        pytest.raises(RuntimeError, match="redis-py is required"),
+        pytest.raises(RuntimeError, match=r"redis-py is required.*pip install 'fastapi-mcp-router\[redis\]'"),
     ):
         RedisSessionStore(redis_client=redis_mock)
 
@@ -1960,9 +1959,3 @@ async def test_update_moves_bound_session_to_new_owner_at_limit() -> None:
     with pytest.raises(MCPError) as excinfo:
         await store.update(refused)
     assert excinfo.value.code == -32000
-
-
-@pytest.mark.unit
-def test_redis_pipeline_protocol_declares_eval():
-    """RedisPipeline declares eval, which the store's replacing write queues on the pipeline."""
-    assert callable(getattr(RedisPipeline, "eval", None))

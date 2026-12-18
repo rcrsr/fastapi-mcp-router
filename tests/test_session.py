@@ -374,8 +374,8 @@ def _freeze_clock(monkeypatch: pytest.MonkeyPatch, start: datetime) -> list[date
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_get_session_at_exact_ttl_age_is_valid_and_one_microsecond_later_is_expired(monkeypatch):
-    """A session aged exactly the TTL is still valid; one microsecond older is expired."""
+async def test_peek_session_at_exact_ttl_age_is_valid_and_one_microsecond_later_is_expired(monkeypatch):
+    """peek() treats a session aged exactly the TTL as valid; one microsecond older is expired."""
     clock = _freeze_clock(monkeypatch, datetime(2030, 1, 1, tzinfo=UTC))
     store = _make_store(ttl_seconds=60)
     session = await _create_session(store)

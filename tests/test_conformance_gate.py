@@ -135,6 +135,31 @@ def test_plan_rejects_requirements_with_scenario_or_suite(flags: list[str], requ
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--requirements", "--scenario", "x"],
+        ["--requirements", "--suite=all"],
+        ["--requirements", "2026-07-28", "--spec-version", "2025-06-18"],
+        ["--requirements=2026-07-28", "--spec-version=2025-06-18"],
+    ],
+)
+def test_plan_rejects_requirements_with_a_flag_in_place_of_its_revision_or_a_spec_version(args: list[str]) -> None:
+    result = _run_plan(*args)
+
+    assert result.returncode == 2
+    assert result.stdout.strip() == ""
+
+
+@pytest.mark.unit
+def test_plan_rejects_requirements_followed_by_a_flag_other_than_a_narrowing_one() -> None:
+    result = _run_plan("--requirements", "--filter", "x")
+
+    assert result.returncode == 2
+    assert "needs a revision" in result.stderr
+
+
+@pytest.mark.unit
 def test_plan_runs_everything_by_default() -> None:
     result = _run_plan()
 

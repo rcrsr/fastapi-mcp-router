@@ -469,8 +469,14 @@ def test_json_rpc_error_default_keeps_null_id() -> None:
     assert json.loads(bytes(response.body))["id"] is None
 
 
+def _circular_dict() -> dict:
+    value: dict = {}
+    value["self"] = value
+    return value
+
+
 @pytest.mark.unit
-@pytest.mark.parametrize("value", [object(), float("nan"), "\ud800"])
+@pytest.mark.parametrize("value", [object(), float("nan"), "\ud800", _circular_dict()])
 def test_require_wire_json_rejects_unencodable_values(value: object) -> None:
     """A value JSON cannot render as strict UTF-8 raises TypeError or ValueError."""
     with pytest.raises((TypeError, ValueError)):

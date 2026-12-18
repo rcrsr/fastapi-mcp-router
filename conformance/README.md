@@ -21,8 +21,8 @@ exit 0 having tested nothing.
 
 `--scenario` and `--suite` (space or `=` form) narrow the spec-version run, so
 `run.sh` skips the default requirements run and prints why: the requirements
-runner rejects both flags. Passing `--requirements` together with either exits
-2 before the fixture server starts, as does `--requirements` with no revision.
+runner rejects both flags. Passing `--requirements` together with either, or with `--spec-version`, exits
+2 before the fixture server starts, as does `--requirements` with no revision (a following flag is not read as the revision).
 With `--spec-version`, only the spec-version run happens. `run.sh` does not
 handle `--filter`: runner 0.2.0-alpha.12 has no such flag.
 

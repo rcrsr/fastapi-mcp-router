@@ -387,6 +387,10 @@ class RedisSessionStore(SessionStore):
     async def _leave_old_owner(self, session: Session, old_record: object) -> bool:
         """Remove the session from the previous owner's set when the replaced record had another owner.
 
+        This is a second round trip after the transaction commits, since the old owner is
+        known only from the replaced record, so it cannot be a key of the same script. If it
+        raises or the process dies first, the old owner's slot is held until its entry expires.
+
         Returns:
             True when the session was bound to a different previous owner, so its move is never refused.
         """

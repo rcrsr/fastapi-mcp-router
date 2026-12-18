@@ -181,7 +181,7 @@ def _missing_validator_hint(request: Request, auth_validator: AuthValidator | No
         return None
     return (
         "No auth validator is configured: local clients must send an X-API-Key or "
-        "Authorization: Bearer header (any value). Remote and proxied clients are "
+        "Authorization: Bearer header (any non-empty value). Remote and proxied clients are "
         "rejected until auth=AuthConfig(validator=...) is set."
     )
 
