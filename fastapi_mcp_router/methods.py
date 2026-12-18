@@ -517,7 +517,7 @@ def _invalid_arguments_as_result(protocol_version: str) -> bool:
 
 
 def _gate_structured_content(wire: dict[str, object], protocol_version: str) -> dict[str, object]:
-    """Drop structuredContent the negotiated version does not allow.
+    """Drop structuredContent the negotiated version does not allow, and keep a text block beside the rest.
 
     Before "2025-06-18" structuredContent does not exist, so it is dropped
     whatever its type. Before "2026-07-28" it must be an object, so a non-object
@@ -525,7 +525,9 @@ def _gate_structured_content(wire: dict[str, object], protocol_version: str) -> 
     kept as the only output. When the wire dict's "content" is missing or an empty
     list, a text block is built from the dropped value (the string itself, else its
     JSON encoding); any other content, including a non-list value, is returned
-    unchanged.
+    unchanged. When structuredContent is kept and "content" is missing, the same
+    text block is added so the result still carries the value as text; an explicit
+    "content" list, even an empty one, is kept as supplied.
     """
     if "structuredContent" not in wire:
         return wire
@@ -533,7 +535,9 @@ def _gate_structured_content(wire: dict[str, object], protocol_version: str) -> 
     if structured_output_supported(protocol_version) and (
         isinstance(value, dict) or any_json_output_supported(protocol_version)
     ):
-        return wire
+        if "content" in wire:
+            return wire
+        return {**wire, "content": [{"type": "text", "text": _encode_result(value)[1]}]}
     gated = {key: item for key, item in wire.items() if key != "structuredContent"}
     if "content" not in gated or gated["content"] == []:
         gated["content"] = [{"type": "text", "text": _encode_result(value)[1]}]

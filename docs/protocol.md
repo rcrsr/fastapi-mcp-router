@@ -14,17 +14,17 @@ The router dispatches the inbound methods below. On legacy stateful sessions it 
 | `resources/list` | Request | Returns registered resources, without URI templates |
 | `resources/templates/list` | Request | Returns registered resource URI templates |
 | `resources/read` | Request | Reads resource content by URI |
-| `resources/subscribe` | Request | Subscribes to resource changes (stateful) |
-| `resources/unsubscribe` | Request | Unsubscribes from resource changes |
+| `resources/subscribe` | Request | Subscribes to resource changes (stateful); a missing, empty or non-string `uri` gets `-32602` |
+| `resources/unsubscribe` | Request | Unsubscribes from resource changes; a missing, empty or non-string `uri` gets `-32602` |
 | `prompts/list` | Request | Returns registered prompts |
 | `prompts/get` | Request | Executes prompt with validated arguments |
 | `sampling/createMessage` | Outbound request | Server-to-client LLM sampling (stateful) |
 | `elicitation/create` | Outbound request | Server-to-client structured user input (stateful) |
 | `logging/setLevel` | Request | Sets minimum log level for the session |
-| `completion/complete` | Request | Returns argument completion suggestions |
+| `completion/complete` | Request | Returns argument completion suggestions; `hasMore` is `true` when the router cuts the values to 100 |
 | `ping` | Request | Health check (returns `{}`) |
-| `notifications/initialized` | Notification | Post-init acknowledgment (returns 202; with sessions, 400 without `Mcp-Session-Id` and 404 for an unknown session) |
-| `notifications/cancelled` | Notification | Request cancellation |
+| `notifications/initialized` | Notification | Post-init acknowledgment (returns 202, or 500 or 400 if handling fails; with sessions, 400 without `Mcp-Session-Id` and 404 for an unknown session) |
+| `notifications/cancelled` | Notification | Request cancellation (returns 202, or 500 or 400 if handling fails; sent with a JSON-RPC `id` it is a request and gets `-32601`) |
 | `server/discover` | Request | Capabilities and versions (`2026-07-28` only) |
 | `subscriptions/listen` | Request | Notification stream (`2026-07-28`, needs a session store); `_meta` `clientInfo` plus `clientCapabilities` over 16,384 bytes get `-32602` at HTTP 400 |
 | `tasks/get`, `tasks/update`, `tasks/cancel` | Request | Task polling and control (`2026-07-28`, tasks enabled) |
@@ -131,7 +131,7 @@ There is no `initialize` handshake and no `Mcp-Session-Id`. The version, client 
 }
 ```
 
-When this is the final page, `nextCursor` is omitted from the result. A malformed or undecodable `cursor` raises `MCPError(-32602, "Invalid params: malformed pagination cursor")`.
+When this is the final page, `nextCursor` is omitted from the result. A cursor must be exactly the value a previous `nextCursor` carried. A malformed or undecodable `cursor`, or one that only decodes after stray characters are dropped, raises `MCPError(-32602, "Invalid params: malformed pagination cursor")`.
 
 ## Stateless Request Validation and Errors
 
@@ -226,11 +226,13 @@ Registration fails with `ValueError` when:
 
 - the value is not a non-empty string, or is not a valid HTTP token (only letters, digits and ``!#$%&'*+-.^_`|~``);
 - two properties on the same tool use the same name (compared ignoring case);
-- the property type is not `string`, `integer`, `number`, or `boolean`.
+- the property type is not `string`, `integer`, or `boolean` (`number` is not allowed);
+- the annotation is not on a top-level property of the tool input. One at the schema root, in a nested object, or under `$defs`, `items`, or `anyOf` raises `ValueError` that names the JSON pointer, or "the schema root" for the root.
 
 On `tools/call`, for every mapped property:
 
-- the header value is compared with the body value: strings raw, other types as their JSON text (`true`, `42`, `1.5`);
+- the header value is compared with the body value: strings raw, booleans as `true` or `false`, and numbers by exact decimal value (`42.0` matches `42`). A header exponent over 400, or with more than 3 digits, is compared as text;
+- an integer or integral float body value beyond +/-(2^53-1) is rejected with a message naming the safe range;
 - a value wrapped as `=?base64?<data>?=` is decoded strictly; bad characters, bad padding, or non-UTF-8 content are rejected;
 - a header omitted while the body has a value, or sent while the body has none, is rejected;
 - header names are case-insensitive, values are case-sensitive, and surrounding whitespace is trimmed.
@@ -264,7 +266,7 @@ Standard JSON-RPC codes plus the codes this library defines:
 | `-32700` | Parse error (invalid JSON, or nesting deeper than 500 levels) | Any request |
 | `-32600` | Invalid request | Any request; a POST body over `max_body_bytes` (HTTP 413, `id` null) |
 | `-32601` | Method not found | Unknown or unroutable method; a `ToolContext` operation that is unavailable in the request mode |
-| `-32602` | Invalid params | `clientInfo` plus `capabilities` over 16,384 bytes on `initialize` with a session store, `subscriptions/listen` params (HTTP 400), unknown tool, non-object `arguments` on `tools/call` or `prompts/get` (every version), invalid arguments on versions before `2025-11-25`, bad cursor, bad `requestState`, unknown task, non-object `params` (including `null`) on a legacy request, an `MCP-Protocol-Version` header that names no supported legacy version (HTTP 400; a POST echoes the request `id`, a GET or DELETE has `id` null); a legacy notification (no `id` member) with such params gets 202 and no body |
+| `-32602` | Invalid params | `clientInfo` plus `capabilities` over 16,384 bytes on `initialize` with a session store, `subscriptions/listen` params (HTTP 400), unknown tool, non-object `arguments` on `tools/call` or `prompts/get` (every version), an argument a prompt does not declare on `prompts/get` (every version; a handler with `**kwargs` accepts any; an argument named after an injected `Request`, `ToolContext` or `Depends()` parameter is ignored, not rejected), a missing, empty or non-string `uri` on `resources/read`, `resources/subscribe` or `resources/unsubscribe`, invalid arguments on versions before `2025-11-25`, bad cursor, bad `requestState`, unknown task, non-object `params` (including `null`) on a legacy request, an `MCP-Protocol-Version` header that names no supported legacy version (HTTP 400; a POST echoes the request `id`, a GET or DELETE has `id` null); a legacy notification (no `id` member) with such params gets 202 and no body |
 | `-32603` | Internal error | Unexpected handler or store failure; a `ToolError` from a resource handler, resource provider, prompt, or completion handler, which keeps its message and carries `data.details` when `details` is set (raise `MCPError(INVALID_PARAMS, ...)` for an unknown resource instead) |
 | `-32000` | Limit reached, or Origin not allowed | Too many active tasks (`ctx.start_task()`), too many listen streams (HTTP 429; a legacy `GET /mcp` over the same limit returns 429 with `too_many_streams`, not a JSON-RPC error), or too many sessions (`max_sessions` or `max_sessions_per_caller` of `InMemorySessionStore` or `RedisSessionStore`; HTTP 200, on `initialize` and on `subscriptions/listen`); a disallowed `Origin` header on any request, with `id` null (HTTP 403, see [Origin Validation](auth.md#origin-validation)); a caller missing a scope the called tool declares (HTTP 403, `data.requiredScopes`, `WWW-Authenticate` with `error="insufficient_scope"`, see [Tool Scopes](auth.md#tool-scopes)) |
 | `-32020` | Header mismatch | A `2026-07-28` routing header is missing or disagrees with the body (HTTP 400) |
@@ -274,6 +276,7 @@ Standard JSON-RPC codes plus the codes this library defines:
 Legacy versions answer every JSON-RPC error with HTTP 200, with these exceptions on every version:
 
 - **403:** a disallowed Origin (see [Origin Validation](auth.md#origin-validation)), or a `tools/call` of a scoped tool by a caller without its scopes, `insufficient_scope` (see [Tool Scopes](auth.md#tool-scopes)).
+- **500 or 400:** a POST notification or client reply whose handling fails. An unexpected exception or `-32603` gets 500 with the message "Internal error"; any other `MCPError` gets 400 with its message. The body has no `id` member. A request keeps its JSON-RPC error at HTTP 200.
 - **401:** an authentication failure. Without `auth=`, that includes every request that is not a direct loopback request (see [Authentication](auth.md#auth-validator)).
 - **413:** a body over `max_body_bytes`.
 - **400:** an `MCP-Protocol-Version` header that names no supported legacy version, on a POST, GET or DELETE (`-32602`; a POST echoes the request `id`, a GET or DELETE has `id` null). Exceptions: a POST notification or client reply gets 202, and an `initialize` with a non-empty body `params.protocolVersion` is negotiated from the body.

@@ -18,6 +18,7 @@ SSE response reading strategy:
 """
 
 import asyncio
+import contextlib
 import json
 from collections.abc import MutableMapping
 from datetime import UTC, datetime, timedelta
@@ -1225,12 +1226,15 @@ async def test_sse_unserializable_log_payload_is_rejected_and_stream_still_respo
     app = mount_mcp(mcp)
     sid = await _initialize(app)
 
-    with caplog.at_level("ERROR"):
+    with caplog.at_level("WARNING"):
         call = _start_call(app, sid, _call_body("bad_log"))
         await call.wait_finished()
 
-    # ctx.log is best-effort: the rejected payload is logged, never framed or requeued.
-    assert any("Failed to enqueue log notification" in r.getMessage() for r in caplog.records)
+    # ctx.log is best-effort: the rejected payload is dropped with a warning naming only the exception type.
+    dropped = [r for r in caplog.records if r.name == "fastapi_mcp_router.session" and r.levelname == "WARNING"]
+    assert len(dropped) == 1
+    assert "TypeError" in dropped[0].getMessage()
+    assert "datetime" not in caplog.text
     assert len(call.frames) == 1
     assert call.frames[0]["id"] == 7
     assert call.frames[0]["result"]["content"][0]["text"] == "unreachable"
@@ -1379,3 +1383,105 @@ async def test_sse_tools_call_refreshes_session_while_running(monkeypatch: pytes
     await call.wait_finished()
 
     assert datetime.now(UTC) - last_activity < timedelta(seconds=30)
+
+
+class _FailingPeekStore(InMemorySessionStore):
+    """A store whose peek raises the configured error once armed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.error: Exception | None = None
+
+    async def peek(self, session_id: str):
+        """Raise the armed error, else look the session up."""
+        if self.error is not None:
+            raise self.error
+        return await super().peek(session_id)
+
+
+_NOTIFICATION_BODY: dict[str, object] = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+_CLIENT_REPLY_BODY: dict[str, object] = {"jsonrpc": "2.0", "id": "srv-1", "result": {}}
+
+
+async def _post_after_store_failure(error: Exception, body: dict[str, object]) -> httpx2.Response:
+    """Initialize a session, arm the store to fail with ``error``, then POST ``body`` on that session."""
+    store = _FailingPeekStore()
+    app = _build_stateful_app(store)
+    sid = await _initialize(app)
+    store.error = error
+    return await _post_json(app, sid, body)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [_NOTIFICATION_BODY, _CLIENT_REPLY_BODY], ids=["notification", "client-reply"])
+async def test_post_failing_store_on_notification_or_reply_returns_500_without_id(body: dict[str, object]) -> None:
+    """An unexpected failure handling a notification or client reply is HTTP 500 with an id-less error body."""
+    response = await _post_after_store_failure(RuntimeError("store down"), body)
+
+    assert response.status_code == 500
+    assert response.json() == {"jsonrpc": "2.0", "error": {"code": -32603, "message": "Internal error"}}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [_NOTIFICATION_BODY, _CLIENT_REPLY_BODY], ids=["notification", "client-reply"])
+async def test_post_mcp_error_on_notification_or_reply_returns_400_without_id(body: dict[str, object]) -> None:
+    """A non-internal MCPError handling a notification or client reply is HTTP 400 with an id-less error body."""
+    response = await _post_after_store_failure(MCPError(-32602, "bad session"), body)
+
+    assert response.status_code == 400
+    assert response.json() == {"jsonrpc": "2.0", "error": {"code": -32602, "message": "bad session"}}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_post_internal_mcp_error_on_notification_returns_500_without_id() -> None:
+    """An MCPError carrying INTERNAL_ERROR on a notification is HTTP 500 with the fixed message."""
+    response = await _post_after_store_failure(MCPError(-32603, "store detail"), _NOTIFICATION_BODY)
+
+    assert response.status_code == 500
+    assert response.json() == {"jsonrpc": "2.0", "error": {"code": -32603, "message": "Internal error"}}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_post_failing_store_on_request_keeps_http_200_with_internal_error() -> None:
+    """A request whose store fails still gets HTTP 200 with -32603 and its id."""
+    response = await _post_after_store_failure(
+        RuntimeError("store down"), {"jsonrpc": "2.0", "id": 7, "method": "ping"}
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"jsonrpc": "2.0", "id": 7, "error": {"code": -32603, "message": "Internal error"}}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_store_stream_subscriber_raising_on_call_ends_with_error_event() -> None:
+    """A subscriber that raises when called, before yielding, ends the store stream with the error frame."""
+
+    def subscriber(session_id: str, last_event_id: int | None):
+        raise RuntimeError("subscriber down")
+
+    app = mount_mcp(
+        MCPRouter(
+            auth=AuthConfig(validator=accept_any_credential),
+            sessions=SessionConfig(store=InMemorySessionStore(), event_subscriber=subscriber, legacy_sse=True),
+        )
+    )
+    sid = await _initialize(app)
+    capture = SseCapture(app)
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=capture), base_url="http://test") as client:
+        task = asyncio.create_task(client.get("/mcp", headers={**_AUTH_HEADERS, "Mcp-Session-Id": sid}))
+        await asyncio.wait_for(asyncio.shield(capture.headers_received.wait()), timeout=5.0)
+        await asyncio.sleep(0.3)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
+
+    body = "".join(capture.chunks)
+    error_payload = json.dumps(
+        {"jsonrpc": "2.0", "id": None, "error": {"code": -32603, "message": "Internal stream error"}}
+    )
+    assert body.endswith(f"event: error\ndata: {error_payload}\n\n"), body

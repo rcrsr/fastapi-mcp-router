@@ -10,11 +10,19 @@ from datetime import UTC, datetime, timedelta
 from types import TracebackType
 from unittest.mock import patch
 
+import httpx2
 import pytest
 
-from fastapi_mcp_router import InMemorySessionStore, SubscriptionResult
+from fastapi_mcp_router import (
+    AuthConfig,
+    InMemorySessionStore,
+    MCPRouter,
+    SessionConfig,
+    SubscriptionResult,
+)
 from fastapi_mcp_router.exceptions import MCPError
 from fastapi_mcp_router.redis_session_store import RedisSessionStore
+from tests.conftest import accept_test_key, mount_mcp
 from tests.store_doubles import YieldingRedis
 
 
@@ -277,3 +285,30 @@ async def test_add_subscription_redis_retry_exhaustion_raises_internal_error(red
 
     assert excinfo.value.code == -32603
     assert swap.await_count == 20
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["resources/subscribe", "resources/unsubscribe"])
+async def test_resource_subscription_with_non_string_uri_returns_invalid_params(method: str) -> None:
+    mcp = MCPRouter(auth=AuthConfig(validator=accept_test_key), sessions=SessionConfig(store=InMemorySessionStore()))
+    headers = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=mount_mcp(mcp)), base_url="http://test") as client:
+        init = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18", "clientInfo": {}, "capabilities": {}},
+            },
+            headers=headers,
+        )
+        response = await client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 2, "method": method, "params": {"uri": 5}},
+            headers={**headers, "Mcp-Session-Id": init.headers["mcp-session-id"]},
+        )
+
+    assert response.json()["error"]["code"] == -32602
+    assert response.json()["error"]["message"] == "Invalid params: uri must be a string"

@@ -65,13 +65,14 @@ All 13 parameters are keyword-only. `MCPRouter` is the only way to build the rou
 | `max_body_bytes` | `int \| None` | `4194304` | Largest POST body in bytes (4 MiB). A larger body gets HTTP 413 with `-32600` and `id` null, after the Origin and authentication checks. `None` disables the limit |
 
 **Raises:**
-- `ValueError` if `auth` is not an `AuthConfig`, `oauth` is not an `OAuthConfig`, or `sessions` is not a `SessionConfig` (each must be an instance or `None`); the config classes raise their own `ValueError`s when built
+- `ValueError` "{name} must be an instance of {Type} or None, got {T}." if `auth`, `oauth`, `sessions`, `stateless`, `tasks`, or `telemetry` is not an instance of its config class or `None`; the config classes raise their own `ValueError`s when built
 - `ValueError` if `allowed_origins` is a bare string other than `"*"`, not a sequence, or holds an empty or non-string entry, `"null"`, an entry that is not exactly `scheme://host[:port]`, a `"*"` inside a host, or `"*"` combined with other entries
 - `ValueError` if `max_body_bytes` is a `bool`, not an `int`, or not positive
 - `ValueError` if `tool_filter`'s first parameter is annotated `bool` or named `is_oauth` (the filter now receives the `Request`)
 - `ValueError` if `completion_handler` is not an `async def` callable
 - `ValueError` if `extensions` is not a dict or `None`, a key is not a non-empty string, a value is not a dict, or the mapping is not JSON-serializable
 - `ValueError` if `extensions` contains `TASKS_EXTENSION` ("tasks= is the only way to enable tasks"), with or without `tasks=`
+- `ValueError` if `tool_filter` is not callable or `None`, `server_info` is not a dict or `None`, or `server_info["icons"]` is not a list
 - `ValueError` if `server_info` holds an invalid icon
 
 
@@ -104,13 +105,13 @@ Decorator. Registers an async function as an MCP tool.
 | `description` | Docstring | Tool description |
 | `input_schema` | Auto-generated | `BaseModel` subclass describing the parameters; advertised as `model_json_schema()`, plus `additionalProperties: false` when unknown arguments are rejected, and used to validate arguments. A `dict` raises `ValueError` (see [Explicit Schemas](tools.md#explicit-schemas)) |
 | `annotations` | `None` | A `ToolAnnotations` model (e.g., `ToolAnnotations(readOnlyHint=True)`); a `dict` raises `ValueError` at registration. See [ToolAnnotations](#toolannotations). |
-| `output_schema` | `None` | Pydantic model class (`RootModel` subclasses allowed) for the structured result; enables `structuredContent`. `outputSchema` is `model_json_schema(mode="serialization")`; each result is validated and a failure is `-32603`. A dict or non-model raises `ValueError`. Neither `outputSchema` nor `structuredContent` is emitted on `2025-03-26` (including requests with no session and no version header); the tool still returns text. On `2025-06-18` and `2025-11-25` a non-object `outputSchema` or result is omitted as well; non-object structured output needs `2026-07-28` |
+| `output_schema` | `None` | Pydantic model class (`RootModel` subclasses allowed) for the structured result; enables `structuredContent`. `outputSchema` is `model_json_schema(mode="serialization")`; each result is validated and a failure is `-32603`, except a returned model instance, which is type-checked only (see [Output Schemas](tools.md#output-schemas)). A dict or non-model raises `ValueError`. Neither `outputSchema` nor `structuredContent` is emitted on `2025-03-26` (including requests with no session and no version header); the tool still returns text. On `2025-06-18` and `2025-11-25` a non-object `outputSchema` or result is omitted as well; non-object structured output needs `2026-07-28` |
 | `title` | `None` | Human-readable tool title. See [Titles and Icons](tools.md#titles-and-icons) |
 | `icons` | `None` | List of `Icon` models; a `dict` entry raises `ValueError` at registration. See [Icon](#icon) and [Titles and Icons](tools.md#titles-and-icons). |
 | `task_support` | `"forbidden"` | Whether the tool may run as a task: `"forbidden"`, `"optional"`, or `"required"`; `"required"` only checks the client declaration and does not force `start_task()`. Provisional. See [Tasks](tasks.md#enabling-tasks) |
 | `scopes` | `None` | Sequence of scope tokens a caller must all hold to call the tool; duplicates are removed, first-seen order kept. Requires a router built with `auth=AuthConfig(validator=..., granted_scopes=...)`: registering a tool with scopes on a router without it raises `ValueError`. Scopes are enforced only by such a router, and are not advertised in `tools/list`. A caller missing one gets HTTP 403 `insufficient_scope`; see [Tool Scopes](auth.md#tool-scopes) |
 
-**Raises:** `TypeError` if the function is not async, or the decorator is used without parentheses (`@mcp.tool` instead of `@mcp.tool()`). `ValueError` if the tool name is not 1-128 ASCII characters from `A-Z a-z 0-9 _ - .` (an explicit `name=""` included) or is already registered (the same function registered twice included). `ValueError` if `input_schema` is a dict, an instance, a `RootModel` subclass or not a model class, its root schema is not an object, or the model and handler disagree. `ValueError` if `output_schema` is a dict, an instance or not a Pydantic model class, cannot produce a JSON schema, or the tool is an async generator and the model's root schema type is not array. `ValueError` if `annotations` is not a `ToolAnnotations` instance, or `icons` is not a list of `Icon` instances. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter, or `scopes` is a bare string, is empty, or holds a non-string or invalid RFC 6749 scope token. `ValueError` if `scopes` is given and the router has no `AuthConfig.granted_scopes`. `ValueError` if `task_support` is not `"forbidden"` and the router has no `tasks=TaskConfig()`. `ValueError` if the `output_schema` model declares no fields, or the handler is annotated to return `ToolResponse` and `output_schema` is set. `ValueError` if an `x-mcp-header` annotation is invalid (see [x-mcp-header Rules](protocol.md#x-mcp-header-rules)). `ValueError` if a dependency reads query, path, body, form, file, `Response`, or `WebSocket` data, a bare `Depends()` has no callable type annotation, or a string annotation cannot be resolved.
+**Raises:** `TypeError` if the function is not async, or the decorator is used without parentheses (`@mcp.tool` instead of `@mcp.tool()`). `ValueError` if the tool name is not 1-128 ASCII characters from `A-Z a-z 0-9 _ - .` (an explicit `name=""` included) or is already registered (the same function registered twice included). `ValueError` if `input_schema` is a dict, an instance, a `RootModel` subclass or not a model class, its root schema is not an object, or the model and handler disagree. `ValueError` if `output_schema` is a dict, an instance or not a Pydantic model class, cannot produce a JSON schema, or the tool is an async generator and the model's root schema type is not array. `ValueError` if `annotations` is not a `ToolAnnotations` instance, or `icons` is not a list of `Icon` instances. `ValueError` if `task_support` is not one of the three values, or is not `"forbidden"` and the function has no `ToolContext` parameter, or `scopes` is a bare string, is empty, or holds a non-string or invalid RFC 6749 scope token. `ValueError` if `scopes` is given and the router has no `AuthConfig.granted_scopes`. `ValueError` if `task_support` is not `"forbidden"` and the router has no `tasks=TaskConfig()`. `ValueError` if the `output_schema` model declares no fields, or the handler is annotated to return `ToolResponse` and `output_schema` is set. `ValueError` if the handler's parameter types cannot produce a JSON schema (a plain class, for example). `ValueError` if an `x-mcp-header` annotation is invalid (see [x-mcp-header Rules](protocol.md#x-mcp-header-rules)). `ValueError` if a dependency reads query, path, body, form, file, `Response`, or `WebSocket` data, a bare `Depends()` has no callable type annotation, or a string annotation cannot be resolved.
 
 Filtered parameters (excluded from the auto-generated schema): `self`, `cls`, `*args`, `**kwargs`; `FastAPI.Depends()` defaults and `Annotated[T, Depends(...)]` parameters; `Request` and `BackgroundTasks`; `ProgressCallback` and `ToolContext`.
 
@@ -184,7 +185,7 @@ Decorator. Registers a sync or async function as an MCP prompt. Arguments are au
 | `description` | Docstring | Prompt description |
 | `icons` | `None` | List of `Icon` models. A `dict` entry raises `ValueError` at registration. Only emitted in `prompts/list` for clients negotiating `2025-11-25` or later |
 
-**Raises:** `TypeError` if the decorator is used without parentheses. `ValueError` if a prompt with the same name is already registered. `ValueError` if `icons` is not a list of `Icon` instances (a `dict` entry included). `ValueError` if a dependency reads query, path, body, form, file, `Response`, or `WebSocket` data, a bare `Depends()` has no callable type annotation, or a string annotation cannot be resolved.
+**Raises:** `TypeError` if the decorator is used without parentheses. `ValueError` if a prompt with the same name is already registered. `ValueError` if a parameter is annotated `BackgroundTasks`, `ProgressCallback` or `SamplingManager`, which prompts do not inject. `ValueError` if `icons` is not a list of `Icon` instances (a `dict` entry included). `ValueError` if a dependency reads query, path, body, form, file, `Response`, or `WebSocket` data, a bare `Depends()` has no callable type annotation, or a string annotation cannot be resolved.
 
 #### register_provider()
 
@@ -387,7 +388,7 @@ Frozen keyword-only dataclass holding the OAuth protected-resource metadata (RFC
 | `scopes_supported` | `Sequence[str]` | `()` | RFC 6749 scope tokens advertised in the metadata and as `scope=` in the challenge; stored as a de-duplicated tuple. Empty omits `scope` from the challenge and `scopes_supported` from the metadata |
 
 **Raises** at construction:
-- `ValueError` ("OAuthConfig.base_url must be an absolute http(s) URL with a host and no whitespace, quotes, control characters, userinfo, query or fragment, got {v!r}.") if `base_url` is invalid
+- `ValueError` ("OAuthConfig.base_url must be an absolute http(s) URL with a host and no whitespace, quotes, backslash, control characters, userinfo, query, fragment or invalid port, got {v!r}.") if `base_url` is invalid
 - `ValueError` ("OAuthConfig.resource must be an absolute http(s) URL with a host, no userinfo, query, fragment, dot or empty path segments, whitespace, quotes, backslash, braces, percent-encoding or non-ASCII characters, got {v!r}.") if `resource` is invalid
 - `ValueError` ("OAuthConfig.authorization_servers must be a non-empty sequence of non-empty strings, got {v!r}.") if `authorization_servers` is a bare string, not a sequence, empty, or holds an empty or non-string entry
 - `ValueError` if `scopes_supported` is not a sequence of valid RFC 6749 scope tokens (the message names `OAuthConfig.scopes_supported`)
@@ -536,14 +537,14 @@ The router builds a `ToolContext` on real calls. Build your own to unit-test a t
 | Method | Description |
 |--------|-------------|
 | `await report_progress(current, total, message=None)` | Emit a progress notification; no-op when unbound |
-| `await log(level, data, logger=None)` | Send a log message; raises `MCPError` (-32602) for an invalid level |
+| `await log(level, data, logger=None)` | Send a log message; raises `MCPError` (-32602) for an invalid level. Data that JSON cannot encode (an unsupported type, `NaN`, a circular or too deeply nested value) is dropped with a server warning that names only the exception type; the call does not fail |
 | `await sample(messages, *, max_tokens, system_prompt=None, temperature=None, stop_sequences=None, model_preferences=None, key=None)` | Request an LLM completion; returns the raw `CreateMessageResult` dict. `None` options are omitted |
 | `await elicit(message, requested_schema, *, key=None)` | Request user input; returns a dict with `action` and `content` |
 | `await elicit_url(message, url, *, key=None)` | Ask the client to send the user to an http(s) URL; returns `{"action": ...}` with no `content`. `accept` means consent to open the URL, not completion. Only bound on stateless `2026-07-28` requests |
 | `await start_task()` | Provisional. Turn the call into a task; returns `None`. No-op when tasks are not bound or it was already called. See [Tasks](tasks.md) |
 | `await list_roots(*, key=None)` | Request the client's roots; returns a dict with a `roots` list. Only bound on stateless `2026-07-28` requests |
 
-`sample()` and `elicit()` raise `MCPError` (-32601) when unavailable, and raise `MCPError` (-32021) on `2026-07-28` requests when the client did not declare the capability. On legacy stateful sessions, they raise `MCPError` with the client's code when the client replies with a JSON-RPC error. They also raise `MCPError` (-32603) there when the client does not answer within 60 s (`sample()`) or 30 s (`elicit()`). `list_roots()` and `elicit_url()` raise `MCPError` (-32601) when unbound, and `MCPError` (-32021) on `2026-07-28` requests when the client did not declare the capability. `elicit_url()` raises `ValueError` when `url` is not an absolute `http` or `https` URL with a host and without userinfo, whitespace, or control characters.
+`sample()` and `elicit()` raise `MCPError` (-32601) when unavailable, and raise `MCPError` (-32021) on `2026-07-28` requests when the client did not declare the capability. On legacy stateful sessions, they raise `MCPError` with the client's code when the client replies with a JSON-RPC error. They also raise `MCPError` (-32603) there when the client does not answer within 60 s (`sample()`) or 30 s (`elicit()`). `list_roots()` and `elicit_url()` raise `MCPError` (-32601) when unbound, and `MCPError` (-32021) on `2026-07-28` requests when the client did not declare the capability. `elicit_url()` raises `ValueError` when `url` is not an absolute `http` or `https` URL with a host and without userinfo, whitespace, or control characters. It raises `MCPError` (-32602) when the client's answer is invalid on a stateless run; after `start_task()` an invalid `tasks/update` answer is rejected with -32602 and the call keeps waiting.
 
 `key` must be a non-empty `str` (otherwise `ValueError`). On a stateless `2026-07-28` request it names the request in `inputRequests`/`inputResponses`; the default is `"<method>#<n>"`, counted from 1 per method per run. When the answer is not yet available the router returns an `input_required` result with a signed `requestState` and the handler re-runs on retry; after `start_task()` the call waits for the answer instead. Legacy session calls accept and ignore `key`. On a stateless `2026-07-28` request, using one `key` for two different requests in the same run raises `MCPError` (-32602). After `start_task()`, only a `key` whose earlier request is still pending raises it.
 
@@ -560,7 +561,7 @@ ProgressCallback = Callable[[int, int, str | None], Awaitable[None]]
 #                           current, total, message
 ```
 
-Injected into tools when `progress: ProgressCallback` appears in the signature. Legacy stateless mode injects a no-op; see [ToolContext by mode](tool-context.md#toolcontext-by-mode).
+Injected into tools when `progress: ProgressCallback` appears in the signature, also as `ProgressCallback | None` or `Annotated[ProgressCallback, ...]`. Legacy stateless mode injects a no-op; see [ToolContext by mode](tool-context.md#toolcontext-by-mode).
 
 ## CompletionHandler
 
@@ -626,7 +627,7 @@ Pydantic model for per-item icons attached to tools, resources, resource templat
 
 **Raises (on construction):**
 - `ValueError` if `src` uses a scheme other than `https://` or `data:`
-- `ValueError` if `src`, whatever its declared media type, contains `<script>`, an event-handler attribute (e.g. `onload=`), a `javascript:` URI, or other executable content. This includes such content hidden inside a percent-encoded or base64-encoded `data:` payload
+- `ValueError` if `src`, whatever its declared media type, contains `<script>`, an event-handler attribute (e.g. `onload=`), a `javascript:` URI, or other executable content. This includes such content hidden inside a percent-encoded or base64-encoded `data:` payload. The scan follows the WHATWG data URL rules: the `;base64` flag is matched without regard to case and whitespace around it, and the payload is split at the first comma
 - `ValueError` if a base64 `data:` payload cannot be decoded
 - `ValueError` if `mime_type` is set to a value outside the allowed image-type list
 
@@ -663,7 +664,7 @@ A tool that returns a `ToolResponse` sends it as the result. The blocks are buil
 from fastapi_mcp_router import ContentBlock
 ```
 
-Type alias `TextContent | ImageContent | AudioContent | ResourceLinkContent | EmbeddedResource`: the five MCP content block types a `ToolResponse` carries. A plain union, not discriminated.
+Type alias `TextContent | ImageContent | AudioContent | ResourceLinkContent | EmbeddedResource`: the five MCP content block types a `ToolResponse` carries. A union discriminated on `type`: a missing or unknown `type` raises `ValidationError`.
 
 Every block type also accepts two optional fields: `annotations` (`dict[str, object] | None`) and `meta` (`dict[str, object] | None`, sent as `_meta`).
 
@@ -677,7 +678,7 @@ Pydantic model for text content in MCP responses.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `type` | `str` | `"text"` | Content type identifier |
+| `type` | `Literal["text"]` | `"text"` | Content type identifier |
 | `text` | `str` | (required) | Text content |
 
 ## ImageContent
@@ -690,7 +691,7 @@ Pydantic model for image content in MCP tool responses. Flat base64-encoded wire
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `type` | `str` | `"image"` | Content type identifier |
+| `type` | `Literal["image"]` | `"image"` | Content type identifier |
 | `data` | `str` | (required) | Base64-encoded image bytes. A `data` value with a URI scheme is accepted at construction, but the call then fails with `-32602` |
 | `mime_type` | `str` | (required) | MIME type, e.g. `"image/png"` |
 
@@ -720,7 +721,7 @@ Pydantic model for audio content in MCP tool responses. Same flat base64-encoded
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `type` | `str` | `"audio"` | Content type identifier |
+| `type` | `Literal["audio"]` | `"audio"` | Content type identifier |
 | `data` | `str` | (required) | Base64-encoded audio bytes. A `data` value with a URI scheme is accepted at construction, but the call then fails with `-32602` |
 | `mime_type` | `str` | (required) | MIME type, e.g. `"audio/mpeg"` |
 
@@ -736,7 +737,7 @@ Pydantic model that points a tool result at a resource without embedding its ful
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `type` | `str` | `"resource_link"` | Content type identifier |
+| `type` | `Literal["resource_link"]` | `"resource_link"` | Content type identifier |
 | `uri` | `str` | (required) | URI identifying the linked resource |
 | `name` | `str` | (required) | Resource identifier/name |
 | `title` | `str \| None` | `None` | Human-readable display title |
@@ -759,7 +760,7 @@ Content block carrying a resource inline.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `type` | `str` | `"resource"` | Always `"resource"` |
+| `type` | `Literal["resource"]` | `"resource"` | Always `"resource"` |
 | `resource` | `EmbeddedResourceContents` | (required) | `uri`, optional `mime_type`, optional `meta` (sent as `_meta`), and exactly one of `text` or `blob` (base64) |
 
 Validation fails if both or neither of `text` and `blob` are set.
@@ -1057,7 +1058,7 @@ async SessionStore.find_subscribers(uri: str) -> list[str]
 | `create` | Creates session with UUID4 id and UTC timestamps. Raises `MCPError` when the session cannot be created: `-32000` ("Too many active sessions") from either built-in store at its `max_sessions` cap, `-32603` from a `RedisSessionStore` failure, including a Redis client or ACL user that rejects the sorted-set commands the cap uses |
 | `get` | Returns session or `None` if expired/absent; returns it with `last_activity` set to now and extends the session's lifetime (`check_get_extends_lifetime`). `RedisSessionStore` refreshes only the TTL (and index and owner entries) and does not rewrite the stored value |
 | `peek` | Returns session or `None` like `get` without updating `last_activity` or extending the session's lifetime (`check_peek_does_not_extend_lifetime`). Abstract: implement it as a read-only lookup. The router uses it before the owner check so a non-owner cannot keep another caller's session alive |
-| `update` | Persists changes to an existing session. A built-in store with a per-caller limit raises `MCPError` `-32000` here when the owner is at the limit; this can occur only when `update()` stores an unbound session: its first `update()` after `create()`, or one that was deleted or expired after the request read it (for example, a custom store whose `add_subscription()` calls `update()`, with `resources/subscribe` racing a `DELETE`; `InMemorySessionStore` and `RedisSessionStore` do not call `update()` there) |
+| `update` | Persists changes to an existing session. Both built-in stores set its `last_activity` to the current time; a custom store need not, because that is not an interface guarantee. When the owner of a bound session changed, a built-in store moves it to the new owner without a limit check. A built-in store with a per-caller limit raises `MCPError` `-32000` here when the owner is at the limit; this can occur only when `update()` stores an unbound session: its first `update()` after `create()`, or one that was deleted or expired after the request read it (for example, a custom store whose `add_subscription()` calls `update()`, with `resources/subscribe` racing a `DELETE`; `InMemorySessionStore` and `RedisSessionStore` do not call `update()` there) |
 | `delete` | Removes a session |
 | `enqueue_message` | Appends to queue (max 1000; silently drops if full; a message for an absent session is never returned by a later read) |
 | `dequeue_messages` | Returns all messages and clears queue atomically; returns `[]` when the session is absent or expired |
@@ -1448,7 +1449,7 @@ from fastapi_mcp_router import RedisClient
 from fastapi_mcp_router import RedisPipeline
 ```
 
-`Protocol` of the pipeline methods the session store batches: `lrange`, `get`, `exists`, `delete`, `set`, `expire`, `zadd`, `zremrangebyscore`, `zcard`, `zrem`, and the async `execute`. The object `RedisClient.pipeline()` returns must implement every one; a `redis.asyncio.Redis` pipeline does.
+`Protocol` of the pipeline methods the session store batches: `lrange`, `get`, `exists`, `delete`, `set`, `expire`, `zadd`, `zremrangebyscore`, `zcard`, `zrem`, `eval`, and the async `execute`. The object `RedisClient.pipeline()` returns must implement every one; a `redis.asyncio.Redis` pipeline does.
 
 ## RedisSessionStore
 

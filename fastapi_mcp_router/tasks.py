@@ -100,7 +100,7 @@ class TaskRecord:
         task_id: Unique task identifier.
         owner: Caller that created the task; None for anonymous callers.
         created_at: Creation time, timezone-aware UTC, millisecond precision.
-        last_updated_at: Time of the last status change, same type and precision.
+        last_updated_at: Time of the last update to the record, same type and precision.
         expires_at: Timezone-aware UTC instant after which the task no longer exists.
         status: Current task status.
         input_requests: Outstanding input requests keyed by request key.

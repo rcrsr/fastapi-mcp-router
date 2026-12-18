@@ -1574,7 +1574,7 @@ def test_mcp_header_map_empty_without_annotations():
 )
 def test_collect_mcp_headers_rejects_invalid_declaration(properties):
     """Invalid x-mcp-header declarations raise ValueError naming the tool."""
-    from fastapi_mcp_router.registry import _collect_mcp_headers
+    from fastapi_mcp_router.types import _collect_mcp_headers
 
     with pytest.raises(ValueError, match="Tool 'my_tool'"):
         _collect_mcp_headers("my_tool", {"type": "object", "properties": properties})
@@ -3578,19 +3578,20 @@ async def test_call_tool_serializes_list_of_models_as_list_of_dicts() -> None:
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_call_tool_rejects_model_with_unserializable_field(caplog: pytest.LogCaptureFixture) -> None:
-    """A model holding a non-JSON value raises the fixed ToolError and logs an escaped message."""
+    """A returned model instance holding a non-JSON value is a -32603 mismatch whose log carries only the type."""
     registry = ToolRegistry()
 
     @registry.tool(output_schema=_ResultOpaque)
     async def get_opaque() -> object:
         return _ResultOpaque(thing=object())
 
-    with caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.registry"), pytest.raises(ToolError) as exc:
+    with caplog.at_level(logging.ERROR, logger="fastapi_mcp_router.registry"), pytest.raises(MCPError) as exc:
         await registry._call_tool("get_opaque", {})
 
-    assert str(exc.value) == "Tool result is not JSON-serializable"
+    assert exc.value.code == -32603
+    assert exc.value.message == "Tool result does not match its output schema"
     assert exc.value.__cause__ is not None
-    assert any("not JSON-serializable" in r.getMessage() for r in caplog.records)
+    assert any("PydanticSerializationError" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.unit
@@ -4286,3 +4287,31 @@ async def test_advertise_additional_properties_false_iff_unknown_argument_reject
         assert rejected is True
     if model is _AllowArgs and with_kwargs:
         assert schema.get("additionalProperties") is True
+
+
+@pytest.mark.unit
+def test_tool_decorator_wraps_unschemable_parameter_type_in_value_error() -> None:
+    from pydantic import PydanticUserError
+
+    class Plain:
+        pass
+
+    registry = ToolRegistry()
+
+    async def handler(thing: Plain) -> str:
+        return "x"
+
+    with pytest.raises(ValueError, match="parameter types cannot produce a JSON schema") as exc_info:
+        registry.tool()(handler)
+    assert isinstance(exc_info.value.__cause__, PydanticUserError)
+
+
+@pytest.mark.unit
+def test_tool_decorator_rejects_plain_callable_parameter_with_value_error() -> None:
+    registry = ToolRegistry()
+
+    async def handler(callback: Callable[[int], int]) -> str:
+        return "x"
+
+    with pytest.raises(ValueError, match="parameter types cannot produce a JSON schema"):
+        registry.tool()(handler)

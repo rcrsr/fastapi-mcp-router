@@ -8,6 +8,13 @@ import pytest
 from fastapi_mcp_router import InMemorySessionStore, MCPError, ToolContext
 from fastapi_mcp_router.session import MCPLoggingHandler
 
+_SAMPLING_UNBOUND = (
+    "Sampling is not available here: use it from a tool in a stateful session, or on a 2026-07-28 request"
+)
+_ELICITATION_UNBOUND = (
+    "Elicitation is not available here: use it from a tool in a stateful session, or on a 2026-07-28 request"
+)
+
 
 @pytest.mark.unit
 @pytest.mark.asyncio
@@ -27,7 +34,7 @@ async def test_unbound_sample_raises_32601() -> None:
         await ctx.sample([], max_tokens=10)
 
     assert exc_info.value.code == -32601
-    assert "Sampling requires stateful mode" in exc_info.value.message
+    assert exc_info.value.message == _SAMPLING_UNBOUND
 
 
 @pytest.mark.unit
@@ -39,7 +46,7 @@ async def test_unbound_elicit_raises_32601() -> None:
         await ctx.elicit("name?", {"type": "object"})
 
     assert exc_info.value.code == -32601
-    assert "Elicitation requires stateful mode" in exc_info.value.message
+    assert exc_info.value.message == _ELICITATION_UNBOUND
 
 
 @pytest.mark.unit
@@ -284,3 +291,58 @@ async def test_bound_elicit_url_receives_message_url_and_key_only_when_given() -
     assert first == {"action": "accept"}
     assert calls[0] == ("m", "https://example.com/a", {})
     assert calls[1] == ("m2", "https://example.com/b", {"key": "pay"})
+
+
+class _Unencodable:
+    """Value JSON cannot encode; its repr must never reach a server log."""
+
+    def __repr__(self) -> str:
+        return "SECRET-VALUE"
+
+
+def _nested(depth: int) -> list:
+    value: list = []
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("data", "error_type"),
+    [
+        ({"x": _Unencodable()}, "TypeError"),
+        ({"x": float("nan")}, "ValueError"),
+        (_nested(100_000), "RecursionError"),
+    ],
+)
+async def test_log_with_unencodable_data_is_dropped_with_a_type_only_warning(
+    data: object, error_type: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    calls: list[object] = []
+
+    async def log(level: str, payload: object, logger: str | None) -> None:
+        calls.append(payload)
+
+    ctx = ToolContext(log=log)
+
+    with caplog.at_level("WARNING"):
+        await ctx.log("info", data)
+
+    assert calls == []
+    assert any(error_type in r.getMessage() for r in caplog.records if r.levelname == "WARNING")
+    assert "SECRET-VALUE" not in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_log_with_encodable_data_still_reaches_the_callback() -> None:
+    calls: list[object] = []
+
+    async def log(level: str, payload: object, logger: str | None) -> None:
+        calls.append(payload)
+
+    await ToolContext(log=log).log("info", {"x": [1, "é"]})
+
+    assert calls == [{"x": [1, "é"]}]

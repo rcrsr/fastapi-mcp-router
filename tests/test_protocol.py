@@ -15,6 +15,7 @@ import pytest
 
 from fastapi_mcp_router import protocol
 from fastapi_mcp_router.protocol import (
+    _require_wire_json,
     decode_cursor,
     decode_request_state,
     encode_cursor,
@@ -439,3 +440,44 @@ def test_request_state_mac_checked_before_json_parse(monkeypatch: pytest.MonkeyP
         decode_request_state(token, b"t" * 32)
 
     assert not isinstance(exc_info.value, Sentinel)
+
+
+@pytest.mark.unit
+def test_decode_cursor_rejects_non_canonical_base64() -> None:
+    with pytest.raises(ValueError, match="Malformed pagination cursor"):
+        decode_cursor("!!AAAAAAAAAAI=")
+    assert decode_cursor(encode_cursor(2)) == 2
+
+
+@pytest.mark.unit
+def test_json_rpc_error_include_id_false_omits_id_key() -> None:
+    """include_id=False drops the id member and keeps the status and error."""
+    response = json_rpc_error(None, -32603, "Internal error", status_code=500, include_id=False)
+
+    assert json.loads(bytes(response.body)) == {
+        "jsonrpc": "2.0",
+        "error": {"code": -32603, "message": "Internal error"},
+    }
+    assert response.status_code == 500
+
+
+@pytest.mark.unit
+def test_json_rpc_error_default_keeps_null_id() -> None:
+    """The default keeps an id member, even when it is null."""
+    response = json_rpc_error(None, -32600, "bad")
+
+    assert json.loads(bytes(response.body))["id"] is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("value", [object(), float("nan"), "\ud800"])
+def test_require_wire_json_rejects_unencodable_values(value: object) -> None:
+    """A value JSON cannot render as strict UTF-8 raises TypeError or ValueError."""
+    with pytest.raises((TypeError, ValueError)):
+        _require_wire_json(value)
+
+
+@pytest.mark.unit
+def test_require_wire_json_accepts_plain_data() -> None:
+    """Plain JSON data passes."""
+    _require_wire_json({"a": [1, "é", None]})

@@ -23,6 +23,7 @@ from fastapi_mcp_router.exceptions import (
 )
 from fastapi_mcp_router.protocol import (
     _is_wire_id,
+    _require_wire_json,
     encode_request_state,
 )
 from fastapi_mcp_router.registry import (
@@ -72,16 +73,6 @@ logger = logging.getLogger("fastapi_mcp_router.router")
 
 
 _TASKS_NOTIFICATION_METHOD = "notifications/tasks"
-
-
-def _require_wire_json(value: object) -> None:
-    """Raise unless ``value`` encodes to strict JSON in UTF-8, as a JSON response renders it.
-
-    Raises:
-        TypeError: If it holds a value JSON cannot encode.
-        ValueError: If it holds NaN, infinity, a circular reference, or a lone surrogate.
-    """
-    json.dumps(value, allow_nan=False, ensure_ascii=False).encode()
 
 
 @dataclass

@@ -19,7 +19,8 @@ import pytest
 from fastapi import FastAPI, Request
 
 from fastapi_mcp_router import AuthConfig, InMemorySessionStore, MCPRouter, SessionConfig
-from tests.conftest import SseCapture
+from fastapi_mcp_router.runtime_methods import _HANDLED_NOTIFICATIONS
+from tests.conftest import SseCapture, accept_test_key
 
 
 @pytest.mark.unit
@@ -378,3 +379,32 @@ async def test_notification_reaches_active_sse_stream_within_one_dequeue_cycle()
             stream_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await stream_task
+
+
+def _legacy_cancel_body(**extra: object) -> dict[str, object]:
+    return {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 5}, **extra}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_cancelled_notification_carrying_id_returns_method_not_found() -> None:
+    app = FastAPI()
+    app.include_router(MCPRouter(auth=AuthConfig(validator=accept_test_key)), prefix="/mcp")
+    headers = {"MCP-Protocol-Version": "2025-06-18", "X-API-Key": "test-key"}
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+        with_id = await client.post("/mcp", json=_legacy_cancel_body(id=9), headers=headers)
+        without_id = await client.post("/mcp", json=_legacy_cancel_body(), headers=headers)
+
+    assert with_id.json()["error"]["code"] == -32601
+    assert with_id.json()["id"] == 9
+    assert without_id.status_code == 202
+
+
+@pytest.mark.unit
+def test_handled_notifications_match_method_handler_table() -> None:
+    """The handled-notification set is exactly the notifications/ methods the router dispatches."""
+    mcp = MCPRouter()
+
+    table = {method for method in mcp._runtime._method_handlers if method.startswith("notifications/")}
+
+    assert table == _HANDLED_NOTIFICATIONS

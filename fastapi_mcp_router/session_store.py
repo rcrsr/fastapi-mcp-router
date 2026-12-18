@@ -731,6 +731,9 @@ class InMemorySessionStore(SessionStore):
     async def update(self, session: Session) -> None:
         """Persist changes to an existing session.
 
+        Sets ``last_activity`` to the current UTC time. A bound session whose owner changed
+        moves to the new owner without a limit check.
+
         Args:
             session: Session object with updated fields.
 
@@ -741,15 +744,27 @@ class InMemorySessionStore(SessionStore):
                 sessions; the session is removed first.
         """
         async with self._lock:
+            now = datetime.now(UTC)
+            session.last_activity = now
             self._sessions[session.session_id] = session
             if session.session_id in self._bound:
+                if self._bound[session.session_id] != session.owner:
+                    self._unbind(session.session_id)
+                    self._bind(session)
                 return
             limit = self.max_sessions_per_caller
-            if limit is not None and self._bound_count(session, datetime.now(UTC)) >= limit:
+            if limit is not None and self._bound_count(session, now) >= limit:
                 del self._sessions[session.session_id]
                 raise MCPError(code=SERVER_ERROR, message="Too many active sessions for this caller")
-            self._bound[session.session_id] = session.owner
-            self._bound_by_owner.setdefault(session.owner, set()).add(session.session_id)
+            self._bind(session)
+
+    def _bind(self, session: Session) -> None:
+        """Record the session in the per-caller binding index under its current owner.
+
+        Caller must hold the lock.
+        """
+        self._bound[session.session_id] = session.owner
+        self._bound_by_owner.setdefault(session.owner, set()).add(session.session_id)
 
     def _live_session(self, session_id: str) -> Session | None:
         """Return the live session, removing it when expired.

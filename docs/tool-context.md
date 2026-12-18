@@ -100,6 +100,8 @@ async def work(ctx: ToolContext) -> str:
 
 On legacy stateful sessions, the router sends `notifications/message` events, and clients set the minimum level with `logging/setLevel`. Until they do it is `info`, so `debug` messages are dropped. On `2026-07-28` the level comes from `_meta`. See [ToolContext by mode](#toolcontext-by-mode).
 
+Data that JSON cannot encode (an unsupported type, `NaN`, a circular or too deeply nested value) is dropped, and the server logs a warning that names only the exception type. The tool call still succeeds.
+
 Log levels follow the MCP specification (ascending priority): `debug`, `info`, `notice`, `warning`, `error`, `critical`, `alert`, `emergency`.
 
 ## Sampling
@@ -197,7 +199,7 @@ async def greet(ctx: ToolContext) -> str:
 - **Size limit:** A `requestState` longer than 64 KiB is rejected with `-32602`; a new one that would exceed it fails with `-32603`.
 - **Validation:** Every answer is validated each time it is consumed (elicitation answers against the requested schema). Invalid `inputResponses` or `requestState` return `-32602`; a `requestState` that fails its signature, was issued for a different method, tool, arguments, or caller, or is older than `StatelessConfig.request_state_ttl_seconds` (default 300) returns `-32602` "Invalid or expired requestState".
 - **Capabilities:** Requests are only emitted for capabilities declared in `_meta` `clientCapabilities`; otherwise the call raises `MCPError` `-32021`.
-- **URL elicitation:** `await ctx.elicit_url(message, url, *, key=None)` asks the client to send the user to a URL for an out-of-band interaction, and returns `{"action": "accept" | "decline" | "cancel"}` with no `content`. `accept` means the user consented to open the URL, not that the interaction completed. There is no `elicitationId` and no completion notification, so the handler cannot observe the outcome; check it by other means. The request params are `{"mode": "url", "url": ..., "message": ...}`.
+- **URL elicitation:** `await ctx.elicit_url(message, url, *, key=None)` asks the client to send the user to a URL for an out-of-band interaction, and returns `{"action": "accept" | "decline" | "cancel"}` with no `content`. `accept` means the user consented to open the URL, not that the interaction completed. There is no `elicitationId` and no completion notification, so the handler cannot observe the outcome; check it by other means. The request params are `{"mode": "url", "url": ..., "message": ...}`. An invalid answer raises `-32602` on a stateless run. After `start_task()`, an invalid `tasks/update` answer is rejected with `-32602` and the call keeps waiting.
 - **Elicitation modes:** `clientCapabilities.elicitation` selects modes: `{}` or `{"form": {}}` is form only, `{"url": {}}` is URL only, and `{"form": {}, "url": {}}` is both. `ctx.elicit()` needs form and `ctx.elicit_url()` needs `url`, else `-32021`.
 - **Reported capability:** `ctx.elicit()` reports `{"elicitation": {}}` when no `elicitation` capability was declared, and `{"elicitation": {"form": {}}}` when only `url` was. `ctx.elicit_url()` always reports `{"elicitation": {"url": {}}}`.
 - **URL rules:** `url` must be an absolute `http` or `https` URL with a host, no userinfo, no whitespace, and no control characters; anything else raises `ValueError`. Use HTTPS in production. Do not put credentials or personal information in the URL, and do not send pre-authenticated URLs.

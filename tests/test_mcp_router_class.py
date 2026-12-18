@@ -817,3 +817,29 @@ def test_create_prm_router_rejects_non_oauth_config() -> None:
     """A dict instead of an OAuthConfig raises ValueError naming the type."""
     with pytest.raises(ValueError, match=r"create_prm_router requires an OAuthConfig, got dict\."):
         create_prm_router({"resource": "https://api.example.com/mcp"})  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"auth": {}}, "auth must be an instance of AuthConfig or None, got dict."),
+        ({"stateless": {}}, "stateless must be an instance of StatelessConfig or None, got dict."),
+        ({"tasks": {}}, "tasks must be an instance of TaskConfig or None, got dict."),
+        ({"telemetry": {}}, "telemetry must be an instance of TelemetryConfig or None, got dict."),
+        ({"tool_filter": 5}, "tool_filter must be callable, got int."),
+        ({"server_info": 5}, "server_info must be a dict, got int."),
+        ({"server_info": {"icons": 5}}, "server_info icons must be a list, got int."),
+    ],
+)
+def test_init_rejects_wrong_typed_argument_with_clear_message(kwargs: dict[str, object], message: str) -> None:
+    with pytest.raises(ValueError) as exc_info:
+        MCPRouter(**cast("dict[str, None]", kwargs))
+
+    assert str(exc_info.value) == message
+
+
+@pytest.mark.unit
+def test_init_accepts_none_and_omitted_config_arguments() -> None:
+    MCPRouter()
+    MCPRouter(stateless=None, tasks=None, telemetry=None, tool_filter=None, server_info=None)

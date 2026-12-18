@@ -1178,3 +1178,23 @@ async def test_tools_call_span_reports_reader_exception_class(version: str, rais
     span.set_attribute.assert_any_call("error.type", error_type)
     span.set_status.assert_called_once()
     assert span.set_status.call_args.args[0].status_code == trace.StatusCode.ERROR
+
+
+@pytest.mark.unit
+def test_record_span_error_reports_first_public_class_in_mro() -> None:
+    from fastapi_mcp_router.exceptions import _InvalidToolArguments
+
+    span = MagicMock()
+
+    record_span_error(span, _InvalidToolArguments("bad"))
+
+    span.set_attribute.assert_called_with("error.type", "MCPError")
+
+
+@pytest.mark.unit
+def test_record_span_error_keeps_public_class_name() -> None:
+    span = MagicMock()
+
+    record_span_error(span, ValueError("x"))
+
+    span.set_attribute.assert_called_with("error.type", "ValueError")

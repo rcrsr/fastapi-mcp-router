@@ -33,7 +33,7 @@ import types
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Annotated, TypedDict, TypeVar
+from typing import Annotated, Literal, TypedDict, TypeVar
 from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
@@ -64,7 +64,7 @@ class ServerInfo(TypedDict, total=False):
     MCP server metadata for client discovery.
 
     Provides server identification and branding information returned in the
-    MCP initialize response. Used by Claude Custom Connectors to display
+    MCP ``initialize`` and ``server/discover`` responses. Used by Claude Custom Connectors to display
     server information in the UI.
 
     Attributes:
@@ -117,7 +117,7 @@ class TextContent(_ContentBlockBase):
         assert content.text == "Hello, world!"
     """
 
-    type: str = "text"
+    type: Literal["text"] = "text"
     text: str
 
 
@@ -227,34 +227,42 @@ def _decode_base64_variants(payload: str) -> list[str]:
     return decoded
 
 
+_BASE64_MEDIA_SUFFIX = re.compile(r";[ ]*base64\Z", re.IGNORECASE)
+_ASCII_WHITESPACE = "\t\n\f\r "
+_ASCII_WHITESPACE_RUN = re.compile(r"[\t\n\f\r ]+")
+
+
 def _svg_scan_candidates(v: str) -> list[str]:
     """Build every representation of ``v`` a conformant consumer might render.
 
-    Consumers may see the raw string, a percent-decoded ``data:`` payload
-    (per RFC 2397 / WHATWG when ``;base64,`` is absent), or a base64-decoded
-    payload (under either the standard or URL-safe alphabet). Scanning only
-    one representation lets executable content hide in whichever form is
-    not scanned; this returns every representation so a single detector can
-    be run over all of them uniformly.
+    Follows the WHATWG ``data:`` URL parser: the scheme is matched
+    case-insensitively, the URL splits at the first ",", and the payload is
+    base64 when the media type (ASCII whitespace trimmed) ends in ``;`` plus
+    optional spaces plus ``base64``, in any case. Consumers may see the raw
+    string, the percent-decoded payload, or the base64-decoded payload (under
+    either the standard or URL-safe alphabet, ASCII whitespace removed). This
+    returns every representation so a single detector can be run over all of
+    them uniformly.
 
     Raises:
-        ValueError: If ``v`` carries a ``;base64,`` payload that fails to
-            decode under every known base64 variant. A legitimate encoder
-            never emits an undecodable payload, so this is itself treated
-            as suspicious rather than silently falling back to the raw scan.
+        ValueError: If ``v`` carries a base64 payload that fails to decode
+            under every known base64 variant. A legitimate encoder never
+            emits an undecodable payload, so this is itself treated as
+            suspicious rather than silently falling back to the raw scan.
     """
     candidates = [v]
-    if not v.startswith("data:"):
+    if v[:5].lower() != "data:":
         return candidates
-    if ";base64," in v:
-        payload = v.split(";base64,", 1)[1]
-        decoded_variants = _decode_base64_variants(payload)
+    media_type, comma, payload = v[5:].partition(",")
+    if not comma:
+        return candidates
+    decoded_payload = unquote(payload)
+    candidates.append(decoded_payload)
+    if _BASE64_MEDIA_SUFFIX.search(media_type.strip(_ASCII_WHITESPACE)):
+        decoded_variants = _decode_base64_variants(_ASCII_WHITESPACE_RUN.sub("", decoded_payload))
         if not decoded_variants:
             raise ValueError(_SVG_UNDECODABLE_BASE64_MESSAGE)
         candidates.extend(decoded_variants)
-    elif "," in v:
-        payload = v.split(",", 1)[1]
-        candidates.append(unquote(payload))
     return candidates
 
 
@@ -454,7 +462,7 @@ class ImageContent(_ContentBlockBase):
         mime_type: MIME type of the image, e.g. "image/png"
     """
 
-    type: str = "image"
+    type: Literal["image"] = "image"
     data: str
     mime_type: Annotated[str, Field(alias="mimeType")]
 
@@ -472,7 +480,7 @@ class AudioContent(_ContentBlockBase):
         mime_type: MIME type of the audio, e.g. "audio/mpeg"
     """
 
-    type: str = "audio"
+    type: Literal["audio"] = "audio"
     data: str
     mime_type: Annotated[str, Field(alias="mimeType")]
 
@@ -495,7 +503,7 @@ class ResourceLinkContent(_ContentBlockBase):
         size: Optional size of the resource in bytes
     """
 
-    type: str = "resource_link"
+    type: Literal["resource_link"] = "resource_link"
     uri: str
     name: str
     title: str | None = None
@@ -543,7 +551,7 @@ class EmbeddedResource(_ContentBlockBase):
         resource: The embedded resource contents (text or blob)
     """
 
-    type: str = "resource"
+    type: Literal["resource"] = "resource"
     resource: EmbeddedResourceContents
 
 
@@ -573,7 +581,10 @@ class ToolAnnotations(BaseModel):
     openWorldHint: bool | None = None
 
 
-ContentBlock = TextContent | ImageContent | AudioContent | ResourceLinkContent | EmbeddedResource
+ContentBlock = Annotated[
+    TextContent | ImageContent | AudioContent | ResourceLinkContent | EmbeddedResource,
+    Field(discriminator="type"),
+]
 
 
 class ToolResponse(BaseModel):
@@ -951,13 +962,14 @@ def _is_valid_base_url(value: str) -> bool:
         value: Configured base_url.
 
     Returns:
-        False for a non-http(s) or scheme-less value, a missing host, or any whitespace,
-        quote, or control character; True otherwise.
+        False for a non-http(s) or scheme-less value, a missing host, an unparsable port, or any
+        whitespace, quote, backslash, or control character; True otherwise.
     """
-    if any(char.isspace() or char in "\"'" or not char.isprintable() for char in value):
+    if any(char.isspace() or char in "\"'\\" or not char.isprintable() for char in value):
         return False
     try:
         parts = urlsplit(value)
+        _ = parts.port
         if parts.query or parts.fragment or "?" in value or "#" in value or "@" in parts.netloc:
             return False
         return parts.scheme in ("http", "https") and bool(parts.hostname)
@@ -1101,7 +1113,7 @@ class OAuthConfig:
         if not isinstance(base_url, str) or not _is_valid_base_url(base_url):
             raise ValueError(
                 "OAuthConfig.base_url must be an absolute http(s) URL with a host and no whitespace, quotes, "
-                f"control characters, userinfo, query or fragment, got {base_url!r}."
+                f"backslash, control characters, userinfo, query, fragment or invalid port, got {base_url!r}."
             )
         _resource_metadata_path(self.resource)
         servers = self.authorization_servers
@@ -1120,3 +1132,131 @@ class OAuthConfig:
             object.__setattr__(self, "scopes_supported", ())
         else:
             object.__setattr__(self, "scopes_supported", _scope_tokens(scopes, what="OAuthConfig.scopes_supported"))
+
+
+_MCP_HEADER_KEY = "x-mcp-header"
+_MCP_HEADER_TYPES = ("string", "integer", "boolean")
+# RFC 9110 token: the characters a header field name may contain.
+_HTTP_TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+
+# Keywords whose value is a schema position; every other key (default, examples,
+# const, enum, unknown) holds data and is never walked.
+_SCHEMA_MAP_KEYWORDS = ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas")
+_SCHEMA_LIST_KEYWORDS = ("allOf", "anyOf", "oneOf", "prefixItems", "items")
+_SCHEMA_SINGLE_KEYWORDS = (
+    "items",
+    "not",
+    "if",
+    "then",
+    "else",
+    "additionalProperties",
+    "additionalItems",
+    "contains",
+    "propertyNames",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+)
+
+
+def _pointer_token(token: str | int) -> str:
+    return str(token).replace("~", "~0").replace("/", "~1")
+
+
+def _subschemas(node: dict[str, object]) -> list[tuple[str, str, dict[str, object]]]:
+    """List the schema-position children of ``node`` as (keyword, pointer suffix, schema)."""
+    found: list[tuple[str, str, dict[str, object]]] = []
+    for keyword in _SCHEMA_MAP_KEYWORDS:
+        children = node.get(keyword)
+        if isinstance(children, dict):
+            found.extend(
+                (keyword, f"/{keyword}/{_pointer_token(name)}", child)
+                for name, child in children.items()
+                if isinstance(child, dict)
+            )
+    for keyword in _SCHEMA_LIST_KEYWORDS:
+        children = node.get(keyword)
+        if isinstance(children, list):
+            found.extend(
+                (keyword, f"/{keyword}/{index}", child)
+                for index, child in enumerate(children)
+                if isinstance(child, dict)
+            )
+    for keyword in _SCHEMA_SINGLE_KEYWORDS:
+        child = node.get(keyword)
+        if isinstance(child, dict):
+            found.append((keyword, f"/{keyword}", child))
+    return found
+
+
+def _misplaced_header_pointer(node: dict[str, object], pointer: str = "", allowed: bool = False) -> str | None:
+    """Return the JSON pointer of the first x-mcp-header annotation outside root -> properties -> name.
+
+    Args:
+        node: Schema being walked.
+        pointer: JSON pointer of ``node`` from the root schema.
+        allowed: Whether ``node`` is a top-level input property.
+
+    Returns:
+        The pointer of the first misplaced annotation, or None when there is none.
+    """
+    if not allowed and _MCP_HEADER_KEY in node:
+        return pointer
+    for keyword, suffix, child in _subschemas(node):
+        found = _misplaced_header_pointer(child, pointer + suffix, allowed=pointer == "" and keyword == "properties")
+        if found is not None:
+            return found
+    return None
+
+
+def _collect_mcp_headers(tool_name: str, schema: dict[str, object]) -> dict[str, str]:
+    """Collect and validate x-mcp-header annotations from a tool input schema.
+
+    Args:
+        tool_name: Tool name, used in error messages.
+        schema: JSON schema for the tool input.
+
+    Returns:
+        Mapping of property name to header name; empty when none are declared.
+
+    Raises:
+        ValueError: If an annotation sits anywhere but a top-level input
+            property, a header value is not a non-empty string, is not a
+            valid HTTP token (RFC 9110 tchar set), duplicates another
+            header ignoring case, or annotates a property whose type is not
+            string, integer or boolean (an optional ``T | None`` field emits
+            ``anyOf`` without ``type`` and is rejected).
+    """
+    misplaced = _misplaced_header_pointer(schema)
+    if misplaced is not None:
+        where = misplaced or "the schema root"
+        raise ValueError(
+            f"Tool {tool_name!r}: {_MCP_HEADER_KEY} is only allowed on a top-level input property; found at {where}"
+        )
+    properties = schema.get("properties")
+    if not isinstance(properties, dict):
+        return {}
+
+    headers: dict[str, str] = {}
+    seen: dict[str, str] = {}
+    for prop_name, prop_schema in properties.items():
+        if not isinstance(prop_schema, dict) or _MCP_HEADER_KEY not in prop_schema:
+            continue
+        where = f"Tool {tool_name!r} property {prop_name!r}"
+        header = prop_schema[_MCP_HEADER_KEY]
+        if not isinstance(header, str) or not header:
+            raise ValueError(f"{where}: {_MCP_HEADER_KEY} must be a non-empty string")
+        if not _HTTP_TOKEN.fullmatch(header):
+            raise ValueError(
+                f"{where}: {_MCP_HEADER_KEY} {header!r} must be a valid HTTP token "
+                "(letters, digits and !#$%&'*+-.^_`|~ only)"
+            )
+        if prop_schema.get("type") not in _MCP_HEADER_TYPES:
+            raise ValueError(
+                f"{where}: {_MCP_HEADER_KEY} requires a string, integer or boolean property; number is not permitted"
+            )
+        folded = header.lower()
+        if folded in seen:
+            raise ValueError(f"{where}: duplicate {_MCP_HEADER_KEY} {header!r} (also used by {seen[folded]!r})")
+        seen[folded] = prop_name
+        headers[prop_name] = header
+    return headers

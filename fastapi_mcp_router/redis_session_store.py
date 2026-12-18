@@ -66,6 +66,13 @@ if redis.call('GET', KEYS[1]) == ARGV[1] then
 end
 return 0
 """
+# Unconditional SET with the TTL that returns the replaced record (nil when absent),
+# so update() learns the old owner atomically.
+_SET_RETURNING_OLD_SCRIPT = """
+local old = redis.call('GET', KEYS[1])
+redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[2]))
+return old
+"""
 _SUBSCRIPTION_CAS_ATTEMPTS = 20
 _SUBSCRIPTION_CAS_BACKOFF_STEP_SECONDS = 0.001
 _SUBSCRIPTION_CAS_BACKOFF_MAX_SECONDS = 0.01
@@ -286,7 +293,9 @@ class RedisSessionStore(SessionStore):
                 commands.
         """
         if _aioredis_runtime is None:
-            raise RuntimeError("redis-py is required for RedisSessionStore. Install it with: pip install redis")
+            raise RuntimeError(
+                "redis-py is required for RedisSessionStore. Install it with: pip install 'fastapi-mcp-router[redis]'"
+            )
         _reject_retrying_client("RedisSessionStore", redis_client)
         _validate_positive_limit("RedisSessionStore", "ttl_seconds", ttl_seconds, allow_none=False)
         resolved = _resolve_max_sessions_per_caller("RedisSessionStore", max_sessions, max_sessions_per_caller)
@@ -336,12 +345,16 @@ class RedisSessionStore(SessionStore):
         for key in (self._index_key(), *(self._subscriber_key(uri) for uri in uris)):
             pipe.zrem(key, session_id)
 
-    async def _write_session(self, session: Session, *, track_owner: bool = True, enforce_limit: bool = False) -> None:
+    async def _write_session(
+        self, session: Session, *, track_owner: bool = True, enforce_limit: bool = False, replace: bool = False
+    ) -> None:
         """Persist the session with its TTL and refresh its index score in one round trip.
 
         With a per-caller limit and track_owner, the same pipeline also adds the session to
         its owner set. With enforce_limit it first prunes expired owner entries and counts
-        the set; a new binding past the limit is removed and refused.
+        the set; a new binding past the limit is removed and refused. With replace, the write is
+        a Lua SET that returns the replaced record; a bound session whose owner changed leaves
+        the old owner's set and is never refused.
 
         Raises:
             MCPError: -32000 when enforce_limit refuses a new binding; -32603 if cleanup fails.
@@ -352,7 +365,10 @@ class RedisSessionStore(SessionStore):
         owner_key = self._owner_key(session.owner)
         track = limit is not None and track_owner
         pipe = self._redis.pipeline()
-        pipe.set(session_key, self._serialize(session), ex=self._ttl())
+        if replace:
+            pipe.eval(_SET_RETURNING_OLD_SCRIPT, 1, session_key, self._serialize(session), self._ttl())
+        else:
+            pipe.set(session_key, self._serialize(session), ex=self._ttl())
         self._index_session(pipe, session.session_id, session.subscriptions, expires_at)
         if track and enforce_limit:
             pipe.zremrangebyscore(owner_key, "-inf", time.time())
@@ -363,8 +379,23 @@ class RedisSessionStore(SessionStore):
         if track:
             pipe.expire(owner_key, self._ttl())
         results = await pipe.execute()
+        moved = track and replace and await self._leave_old_owner(session, results[0])
         if track and enforce_limit and limit is not None and results[-3] == 1 and int(results[-2]) > limit:  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]
-            await self._refuse_binding(session, owner_key)
+            if not moved:
+                await self._refuse_binding(session, owner_key)
+
+    async def _leave_old_owner(self, session: Session, old_record: object) -> bool:
+        """Remove the session from the previous owner's set when the replaced record had another owner.
+
+        Returns:
+            True when the session was bound to a different previous owner, so its move is never refused.
+        """
+        if not isinstance(old_record, str | bytes):
+            return False
+        old_owner = _stored_owner(old_record)
+        if old_owner is _UNREADABLE_OWNER or old_owner == session.owner:
+            return False
+        return bool(await self._redis.zrem(self._owner_key(old_owner), session.session_id))
 
     async def _refuse_binding(self, session: Session, owner_key: str) -> None:
         """Remove a session that exceeded the per-caller limit, then raise -32000."""
@@ -543,8 +574,9 @@ class RedisSessionStore(SessionStore):
     async def update(self, session: Session) -> None:
         """Persist changes to an existing session in Redis.
 
-        Refreshes the key TTL and the session's index and URI-set scores.
-        With a per-caller limit, a new binding past the limit removes the session.
+        Sets ``last_activity`` to the current UTC time and refreshes the key TTL and the session's
+        index and URI-set scores. With a per-caller limit, a new binding past the limit removes
+        the session; a bound session whose owner changed moves to the new owner and is never refused.
 
         Args:
             session: Session object with updated fields to persist.
@@ -553,8 +585,9 @@ class RedisSessionStore(SessionStore):
             MCPError: -32000 when a new binding exceeds max_sessions_per_caller;
                 -32603 if the Redis operation (or the refusal cleanup) fails.
         """
+        session.last_activity = datetime.now(UTC)
         try:
-            await self._write_session(session, enforce_limit=True)
+            await self._write_session(session, enforce_limit=True, replace=True)
         except MCPError:
             raise
         except Exception as e:

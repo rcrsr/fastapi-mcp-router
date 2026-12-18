@@ -21,6 +21,7 @@ from fastapi_mcp_router.auth import (
 from fastapi_mcp_router.exceptions import INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, PARSE_ERROR, MCPError
 from fastapi_mcp_router.protocol import _nests_too_deep, json_rpc_error
 from fastapi_mcp_router.runtime_base import _MethodCall
+from fastapi_mcp_router.runtime_methods import _HANDLED_NOTIFICATIONS
 from fastapi_mcp_router.runtime_sse import _delete_session_quietly, _keep_session_alive, _SseRuntime
 from fastapi_mcp_router.runtime_stateless import _StatelessRuntime
 from fastapi_mcp_router.session_store import SessionStore, _check_client_params_size
@@ -39,9 +40,6 @@ from fastapi_mcp_router.types import SessionCallbacks
 # Keep the router logger name: caplog tests and operators filter on it.
 logger = logging.getLogger("fastapi_mcp_router.router")
 
-
-# Notifications dispatched to a handler; every other notification is ignored.
-_HANDLED_NOTIFICATIONS = frozenset({"notifications/initialized", "notifications/cancelled"})
 
 _LOWEST_LEGACY_VERSION = _SUPPORTED_PROTOCOL_VERSIONS[-1]
 
@@ -73,6 +71,39 @@ class _PostState:
     def request_id(self) -> object:
         """The JSON-RPC id of the body, or None when there is no parsed body."""
         return self.body.get("id") if self.body and isinstance(self.body, dict) else None
+
+    @property
+    def is_notification_or_reply(self) -> bool:
+        """Whether the parsed body is a notification or client reply, not a request (id and method)."""
+        return isinstance(self.body, dict) and not ("id" in self.body and "method" in self.body)
+
+
+def _failure_response(state: _PostState, code: int, message: str, data: dict[str, object] | None) -> JSONResponse:
+    """Build the error response for a POST whose processing failed.
+
+    A request gets a JSON-RPC error at HTTP 200. A notification or client reply has no id to
+    echo, so the transport spec's HTTP error status applies: 500 for INTERNAL_ERROR (with the
+    fixed text "Internal error"), 400 for any other code, and a body without an ``id`` member.
+
+    Args:
+        state: What is known about the POST.
+        code: JSON-RPC error code.
+        message: Error message.
+        data: Optional error data; only a request's response carries it.
+
+    Returns:
+        The error response.
+    """
+    if not state.is_notification_or_reply:
+        return json_rpc_error(request_id=state.request_id, code=code, message=message, data=data)
+    is_internal = code == INTERNAL_ERROR
+    return json_rpc_error(
+        request_id=None,
+        code=code,
+        message="Internal error" if is_internal else message,
+        status_code=500 if is_internal else 400,
+        include_id=False,
+    )
 
 
 class _PostRuntime(_StatelessRuntime, _SseRuntime):
@@ -735,6 +766,9 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             - 401: Authentication required or identity not found
             - 403: Origin header not allowed (see allowed_origins)
             - 404: Session terminated, expired, or unknown (stateful mode)
+            - 400/500: A notification or client reply whose handling fails gets HTTP 500 for an
+              unexpected exception or INTERNAL_ERROR, HTTP 400 for any other MCPError, each with a
+              JSON-RPC error body without an ``id``; a request keeps -32603 at HTTP 200
             - 500: Internal server error (session creation failures)
 
         Stateless Requests (2026-07-28 and later):
@@ -745,11 +779,11 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
             - No session is read or created and Mcp-Session-Id is ignored and
               never returned
             - Every failure below is HTTP 400 and echoes the request id, in
-              this order: missing MCP-Protocol-Version (-32020); missing or
-              malformed params._meta, protocolVersion, or clientCapabilities
-              (-32602); header differs from _meta version (-32020);
+              this order: missing MCP-Protocol-Version (-32020);
               unsupported version (-32022, data supported/requested);
-              missing or different Mcp-Method (-32020); missing or different
+              missing or malformed params._meta, protocolVersion, or
+              clientCapabilities (-32602); header differs from _meta version
+              (-32020); missing or different Mcp-Method (-32020); missing or different
               Mcp-Name for tools/call, prompts/get, resources/read, and (with
               a router built with ``tasks=``) tasks/get, tasks/update,
               tasks/cancel (-32020);
@@ -800,9 +834,11 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
               is not yet covered).
 
         Error Handling:
-            - MCPError: Returns JSON-RPC error response with error code
+            - MCPError: Returns JSON-RPC error response with error code; for a notification or
+              client reply, HTTP 500 (INTERNAL_ERROR) or 400 with an id-less error body
             - ToolError: Returns tool result with isError: true
-            - Exception: Returns JSON-RPC error -32603 (Internal error)
+            - Exception: Returns JSON-RPC error -32603 (Internal error); for a notification or
+              client reply, HTTP 500 with an id-less "Internal error" body
             - Invalid JSON-RPC: Returns error -32600 (Invalid Request)
             - Method not found: Returns error -32601
 
@@ -876,11 +912,11 @@ class _PostRuntime(_StatelessRuntime, _SseRuntime):
         except MCPError as e:
             # Protocol-level errors return JSON-RPC error response
             logger.warning("MCP protocol error: %.80r (code: %s)", e.message, e.code)
-            return json_rpc_error(request_id=state.request_id, code=e.code, message=e.message, data=e.data)
+            return _failure_response(state, e.code, e.message, e.data)
         except Exception as e:
             # Unexpected errors return Internal error
             logger.error("Internal error: %s", type(e).__name__, exc_info=True)
-            return json_rpc_error(request_id=state.request_id, code=INTERNAL_ERROR, message="Internal error")
+            return _failure_response(state, INTERNAL_ERROR, "Internal error", None)
 
     async def _authenticate_post(self, request: Request) -> tuple[str | None, str | None] | Response:
         """Check Origin, then credentials, for a POST.

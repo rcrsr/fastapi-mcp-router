@@ -279,3 +279,24 @@ def test_build_request_deep_copies_nested_arguments_and_capabilities() -> None:
 
     assert arguments == {"filter": {"tags": ["a"]}}
     assert capabilities == {"ext": {"flags": ["x"]}}
+
+
+@pytest.mark.integration
+def test_call_tool_raw_structured_content_without_content_carries_json_text_block() -> None:
+    mcp = MCPRouter()
+
+    @mcp.tool()
+    async def raw() -> dict:
+        """Return a wire-shaped result with no content key."""
+        return {"structuredContent": {"a": 1}}
+
+    app = FastAPI()
+    app.include_router(mcp, prefix="/mcp")
+    request = tool_call_request("raw", {}, protocol_version="2025-11-25")
+    request["headers"]["X-API-Key"] = "dev"
+
+    response = TestClient(app).post("/mcp", **request)
+
+    result = response.json()["result"]
+    assert result["structuredContent"] == {"a": 1}
+    assert result["content"] == [{"type": "text", "text": '{"a": 1}'}]

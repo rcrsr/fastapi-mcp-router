@@ -22,6 +22,7 @@ from fastapi import FastAPI
 
 from fastapi_mcp_router import InMemorySessionStore, MCPRouter, SessionConfig
 from fastapi_mcp_router.exceptions import MCPError
+from fastapi_mcp_router.redis_keys import RedisPipeline
 from fastapi_mcp_router.redis_session_store import RedisSessionStore, _stored_owner, _UnreadableOwner
 from fastapi_mcp_router.session_store import _QUEUE_MAX, _UNSET, Session, SubscriptionResult
 from tests.store_doubles import RecordingRedis, YieldingRedis, all_keys, expire_redis_session
@@ -60,6 +61,7 @@ def _make_redis_mock() -> MagicMock:
     pipe.lrange = MagicMock()
     pipe.delete = MagicMock()
     pipe.set = MagicMock()
+    pipe.eval = MagicMock()
     pipe.expire = MagicMock()
     pipe.zadd = MagicMock()
     pipe.zremrangebyscore = MagicMock()
@@ -323,7 +325,7 @@ async def test_get_after_concurrent_delete_returns_none_without_resurrecting():
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_update_calls_set_with_ex():
-    """update() persists the session JSON with the TTL in one SET."""
+    """update() persists the session JSON with the TTL in one Lua SET that returns the replaced record."""
     store, redis_mock = _make_store(max_sessions_per_caller=None)
     session = _make_session()
 
@@ -331,9 +333,10 @@ async def test_update_calls_set_with_ex():
 
     expected_key = f"mcp:session:{session.session_id}"
     pipe = _pipe(redis_mock)
-    pipe.set.assert_called_once()
-    assert pipe.set.call_args[0][0] == expected_key
-    assert pipe.set.call_args.kwargs == {"ex": 7200}
+    pipe.set.assert_not_called()
+    pipe.eval.assert_called_once()
+    assert pipe.eval.call_args[0][1:3] == (1, expected_key)
+    assert pipe.eval.call_args[0][4] == 7200
     assert not call_args_has(pipe.expire.call_args_list, (expected_key, 7200))
 
 
@@ -347,7 +350,7 @@ async def test_update_serializes_changed_field():
 
     await store.update(session)
 
-    stored_json = _pipe(redis_mock).set.call_args[0][1]
+    stored_json = _pipe(redis_mock).eval.call_args[0][3]
     data = json.loads(stored_json)
     assert data["protocol_version"] == "2025-03-26"
 
@@ -1251,7 +1254,7 @@ async def test_update_saves_owner():
 
     await store.update(session)
 
-    assert json.loads(_pipe(redis_mock).set.call_args[0][1])["owner"] == "x"
+    assert json.loads(_pipe(redis_mock).eval.call_args[0][3])["owner"] == "x"
 
 
 # ---------------------------------------------------------------------------
@@ -1349,13 +1352,13 @@ async def test_get_rescores_index_after_expire_at_patched_time():
 async def test_update_rescores_index_after_expire_at_patched_time():
     store, redis_mock = _make_store(ttl_seconds=100, max_sessions=2, max_sessions_per_caller=None)
     session, _ = _make_old_serialized_session(store)
-    order = _record_call_order(redis_mock, ("set", "expire", "zadd"))
+    order = _record_call_order(redis_mock, ("eval", "expire", "zadd"))
 
     with patch("fastapi_mcp_router.redis_session_store.time.time", return_value=2000.0):
         await store.update(session)
 
     _pipe(redis_mock).zadd.assert_called_once_with(store._index_key(), {session.session_id: 2100.0})
-    assert order.index("set") < order.index("zadd")
+    assert order.index("eval") < order.index("zadd")
 
 
 @pytest.mark.unit
@@ -1562,7 +1565,7 @@ async def test_update_binding_pipelines_are_transactional():
     assert redis_mock.pipeline.call_args_list == [call(), call()]
     names = [c[0] for c in pipe.mock_calls]
     bind = names[: names.index("execute")]
-    assert bind == ["set", "zadd", "expire", "zremrangebyscore", "zadd", "zcard", "expire"]
+    assert bind == ["eval", "zadd", "expire", "zremrangebyscore", "zadd", "zcard", "expire"]
 
 
 @pytest.mark.unit
@@ -1907,3 +1910,59 @@ async def test_delete_skips_owner_entry_without_per_caller_limit() -> None:
     assert call("mcp:session:sess-1", "mcp:queue:sess-1") in _pipe(redis_mock).delete.call_args_list
     removed_keys = [c.args[0] for c in _pipe(redis_mock).zrem.call_args_list]
     assert removed_keys == [store._index_key()]
+
+
+def _fake_store(**kwargs: object) -> tuple[RedisSessionStore, fakeredis.FakeAsyncRedis]:
+    """Build a store on a fakeredis client."""
+    client = fakeredis.FakeAsyncRedis(decode_responses=True)
+    with patch("fastapi_mcp_router.redis_session_store._aioredis_runtime", new=object()):
+        return RedisSessionStore(redis_client=client, **kwargs), client  # type: ignore[arg-type]  # ty:ignore[invalid-argument-type]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_stores_current_last_activity() -> None:
+    """update() persists last_activity as about now, not the stale value on the passed session."""
+    store, client = _fake_store()
+    session = await store.create("2025-11-25", {}, {})
+    session.last_activity = datetime(2020, 1, 1, tzinfo=UTC)
+
+    await store.update(session)
+
+    stored = json.loads(str(await client.get(f"mcp:session:{session.session_id}")))
+    age = datetime.now(UTC) - datetime.fromisoformat(stored["last_activity"])
+    assert abs(age.total_seconds()) < 5
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_moves_bound_session_to_new_owner_at_limit() -> None:
+    """A bound session whose owner changed moves to the new owner's set, is never refused, and frees the old slot."""
+    store, client = _fake_store(max_sessions_per_caller=1)
+    a = await store.create("2025-11-25", {}, {})
+    a.owner = "A"
+    await store.update(a)
+    b = await store.create("2025-11-25", {}, {})
+    b.owner = "B"
+    await store.update(b)
+    b.owner = "A"
+
+    await store.update(b)
+
+    assert await store.peek(b.session_id) is not None
+    assert await client.zscore(store._owner_key("B"), b.session_id) is None
+    assert await client.zscore(store._owner_key("A"), b.session_id) is not None
+    freed = await store.create("2025-11-25", {}, {})
+    freed.owner = "B"
+    await store.update(freed)
+    refused = await store.create("2025-11-25", {}, {})
+    refused.owner = "A"
+    with pytest.raises(MCPError) as excinfo:
+        await store.update(refused)
+    assert excinfo.value.code == -32000
+
+
+@pytest.mark.unit
+def test_redis_pipeline_protocol_declares_eval():
+    """RedisPipeline declares eval, which the store's replacing write queues on the pipeline."""
+    assert callable(getattr(RedisPipeline, "eval", None))

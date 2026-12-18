@@ -16,6 +16,7 @@ import json
 import re
 import time
 from collections.abc import Collection, Mapping
+from decimal import Decimal
 from typing import cast
 
 from fastapi_mcp_router.exceptions import HEADER_MISMATCH, INVALID_PARAMS, UNSUPPORTED_PROTOCOL_VERSION, MCPError
@@ -187,6 +188,33 @@ def _param_header_text(value: object) -> str:
         The raw string for strings, otherwise the JSON text of the value.
     """
     return value if isinstance(value, str) else json.dumps(value)
+
+
+_JSON_NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE]([+-]?[0-9]+))?")
+_MAX_HEADER_EXPONENT = 400
+_MAX_SAFE_INTEGER = 2**53 - 1
+
+
+def _numeric_header_matches(decoded: str, body_value: int | float) -> bool | None:
+    """Compare a numeric body value to a header by exact decimal value.
+
+    Args:
+        decoded: Decoded header text.
+        body_value: Argument value, an int or float (not a bool).
+
+    Returns:
+        True or False when the header is a JSON number with a bounded exponent,
+        None when the caller should fall back to comparing text.
+    """
+    match = _JSON_NUMBER.fullmatch(decoded)
+    if match is None:
+        return None
+    exponent_digits = (match.group(1) or "0").lstrip("+-")
+    # Check the digit count before int(): a huge exponent string would raise ValueError.
+    if len(exponent_digits) > len(str(_MAX_HEADER_EXPONENT)) or int(exponent_digits) > _MAX_HEADER_EXPONENT:
+        return None
+    # repr() keeps 0.1 equal to the header "0.1"; Decimal(0.1) would be the binary expansion.
+    return Decimal(decoded) == Decimal(repr(body_value) if isinstance(body_value, float) else body_value)
 
 
 # Stateless rejection: (error code, message, error data).
@@ -376,6 +404,25 @@ def _argument_rejection(
     return None
 
 
+def _header_value_problem(decoded: str, body_value: object, prop: str, full_name: str) -> str | None:
+    """Describe how a decoded header disagrees with the body value, or None when they agree.
+
+    Numbers (not bools) compare by exact decimal value so 42.0 equals 42 and large
+    values keep every digit; an integer or integral float beyond +/-(2^53-1) cannot be
+    mirrored faithfully and is always a mismatch. Everything else compares as text.
+    """
+    is_number = isinstance(body_value, int | float) and not isinstance(body_value, bool)
+    # is_integer() is False for inf and nan, which fall through to the exact comparison and mismatch.
+    integral = isinstance(body_value, int) or (isinstance(body_value, float) and body_value.is_integer())
+    if is_number and integral and abs(body_value) > _MAX_SAFE_INTEGER:
+        return f"argument {prop!r} is outside the safe integer range +/-{_MAX_SAFE_INTEGER}"
+    numeric = (
+        _numeric_header_matches(decoded, body_value) if isinstance(body_value, int | float) and is_number else None
+    )
+    matches = numeric if numeric is not None else decoded == _param_header_text(body_value)
+    return None if matches else f"{full_name} header does not match argument {prop!r}"
+
+
 def _param_header_mismatch(
     headers: Mapping[str, str],
     params: dict,
@@ -415,8 +462,9 @@ def _param_header_mismatch(
         decoded = _decode_header_value(raw.strip())
         if decoded is None:
             return f"{full_name} header has a malformed base64 value"
-        if decoded != _param_header_text(body_value):
-            return f"{full_name} header does not match argument {prop!r}"
+        problem = _header_value_problem(decoded, body_value, prop, full_name)
+        if problem is not None:
+            return problem
     return None
 
 

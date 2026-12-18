@@ -64,6 +64,10 @@ from fastapi_mcp_router.telemetry import Spans, record_span_error, trace_context
 # Keep the router logger name: caplog tests and operators filter on it.
 logger = logging.getLogger("fastapi_mcp_router.router")
 
+# Notifications dispatched to a handler (and rejected when they carry an id); every other notification is ignored.
+_HANDLED_NOTIFICATIONS = frozenset({"notifications/initialized", "notifications/cancelled"})
+_MAX_COMPLETION_VALUES = 100
+
 
 def _cancel_key(session_id: str, request_id: object) -> str:
     """Build the per-session cancellation key, keeping 1 and "1" distinct."""
@@ -81,6 +85,27 @@ def _cursor_param(params: dict) -> str | None:
     """
     cursor = params.get("cursor") if params else None
     return str(cursor) if cursor is not None else None
+
+
+def _uri_param(call: _MethodCall) -> str:
+    """Return the ``uri`` param of a resources/read, subscribe, or unsubscribe call.
+
+    Args:
+        call: The routed call.
+
+    Returns:
+        The non-empty uri string.
+
+    Raises:
+        MCPError: -32602 "Missing uri parameter" when uri is absent, null, or empty;
+            -32602 "Invalid params: uri must be a string" when it is not a string.
+    """
+    uri = call.params.get("uri") if call.params else None
+    if uri is None or uri == "":
+        raise MCPError(INVALID_PARAMS, "Missing uri parameter")
+    if not isinstance(uri, str):
+        raise MCPError(INVALID_PARAMS, "Invalid params: uri must be a string")
+    return uri
 
 
 class _MethodsRuntime(_TasksRuntime):
@@ -107,13 +132,20 @@ class _MethodsRuntime(_TasksRuntime):
         Returns:
             ToolContext bound to the request.
         """
-        if sender is None or self.session_store is None or active_session_id is None:
+        sampling_ref = self._sampling_manager
+        elicitation_ref = self._elicitation_manager
+        # Both managers exist exactly when a session store does.
+        if (
+            sender is None
+            or self.session_store is None
+            or active_session_id is None
+            or sampling_ref is None
+            or elicitation_ref is None
+        ):
             return ToolContext()
         store_ref = self.session_store
         sid = active_session_id
         send_ref = sender
-        sampling_ref = self._sampling_manager
-        elicitation_ref = self._elicitation_manager
         logging_ref = self._logging_handler
 
         async def _require_capability(capability: str, label: str) -> None:
@@ -137,8 +169,6 @@ class _MethodsRuntime(_TasksRuntime):
             key: str | None = None,  # Stateless retry key; the session flow has no use for it.
         ) -> dict:
             await _require_capability("sampling", "sampling")
-            if sampling_ref is None:
-                raise MCPError(code=METHOD_NOT_FOUND, message="Sampling requires stateful mode")
             return await sampling_ref.create_message(
                 sid,
                 messages,
@@ -152,8 +182,6 @@ class _MethodsRuntime(_TasksRuntime):
 
         async def _elicit(message: str, requested_schema: dict, key: str | None = None) -> dict:
             await _require_capability("elicitation", "elicitation")
-            if elicitation_ref is None:
-                raise MCPError(code=METHOD_NOT_FOUND, message="Elicitation requires stateful mode")
             return cast(dict, await elicitation_ref.create(sid, message, requested_schema, send=send_ref))
 
         return ToolContext(
@@ -232,7 +260,7 @@ class _MethodsRuntime(_TasksRuntime):
             return self._handle_task_call
         if call.method == "server/discover" and not stateless_version:
             return None
-        if call.method == "notifications/initialized" and call.request_id is not None:
+        if call.method in _HANDLED_NOTIFICATIONS and call.request_id is not None:
             return None
         return self._method_handlers.get(call.method or "")
 
@@ -692,18 +720,17 @@ class _MethodsRuntime(_TasksRuntime):
             The session store, the caller's session, and the uri.
 
         Raises:
-            MCPError: -32601 without a session store; -32602 for a missing, over-long, or unknown-session uri.
+            MCPError: -32601 without a session store; -32602 for a missing, non-string, over-long, or
+                unknown-session uri.
         """
         if self.session_store is None:
             raise MCPError(METHOD_NOT_FOUND, f"{call.method} requires stateful mode")
-        uri = call.params.get("uri") if call.params else None
-        if not uri:
-            raise MCPError(INVALID_PARAMS, "Missing uri parameter")
-        _check_uri_length(str(uri))
+        uri = _uri_param(call)
+        _check_uri_length(uri)
         session = await self.session_store.get(call.active_session_id or "")
         if session is None:
             raise MCPError(INVALID_PARAMS, "Session not found")
-        return self.session_store, session, str(uri)
+        return self.session_store, session, uri
 
     async def _handle_resources_subscribe(self, call: _MethodCall) -> dict | Response:
         """Add a resource uri to the session's subscriptions."""
@@ -782,8 +809,8 @@ class _MethodsRuntime(_TasksRuntime):
         """Answer resources/read with the contents of the requested uri."""
         logger.info("Handling resources/read request")
         registry = self._require_resources(call.method)
-        uri = call.params.get("uri", "") if call.params else ""
-        contents = await registry.read_resource(str(uri), request=call.request, background_tasks=call.background_tasks)
+        uri = _uri_param(call)
+        contents = await registry.read_resource(uri, request=call.request, background_tasks=call.background_tasks)
         entry: dict[str, object] = {"uri": contents.uri}
         if contents.mime_type is not None:
             entry["mimeType"] = contents.mime_type
@@ -870,5 +897,7 @@ class _MethodsRuntime(_TasksRuntime):
                 completion_dict[str(k)] = v
         raw_values = completion_dict.get("values")
         if isinstance(raw_values, list):
-            completion_dict["values"] = raw_values[:100]
+            if len(raw_values) > _MAX_COMPLETION_VALUES:
+                completion_dict["hasMore"] = True
+            completion_dict["values"] = raw_values[:_MAX_COMPLETION_VALUES]
         return {"completion": completion_dict}

@@ -95,3 +95,65 @@ def test_gate_fails_when_no_tasks_results_exist(tmp_path: Path) -> None:
 
     assert result.returncode == 1
     assert "no server-tasks-* results" in result.stderr
+
+
+def _function(name: str) -> str:
+    """Extract one top-level function from run.sh."""
+    lines = RUN_SH.read_text().splitlines()
+    start = next(i for i, line in enumerate(lines) if re.match(rf"^{name}\(\)", line))
+    end = next(i for i in range(start + 1, len(lines)) if re.match(r"^}", lines[i]))
+    return "\n".join(lines[start : end + 1])
+
+
+def _run_plan(*args: str) -> subprocess.CompletedProcess[str]:
+    block = _function("plan_run")
+    return subprocess.run(
+        ["bash", "-c", block + '\nplan_run "$@"', "_", *args],
+        capture_output=True,
+        text=True,
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("flags", [["--scenario", "x"], ["--scenario=x"], ["--suite", "all"], ["--suite=all"]])
+def test_plan_skips_requirements_for_scenario_or_suite(flags: list[str]) -> None:
+    result = _run_plan(*flags)
+
+    assert result.returncode == 0
+    assert result.stdout.strip() == "skip-requirements"
+    assert "requirements run skipped" in result.stderr
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("flags", [["--scenario", "x"], ["--suite=all"]])
+@pytest.mark.parametrize("requirements", [["--requirements", "2026-07-28"], ["--requirements=2026-07-28"]])
+def test_plan_rejects_requirements_with_scenario_or_suite(flags: list[str], requirements: list[str]) -> None:
+    result = _run_plan(*requirements, *flags)
+
+    assert result.returncode == 2
+    assert "--requirements cannot be combined" in result.stderr
+
+
+@pytest.mark.unit
+def test_plan_runs_everything_by_default() -> None:
+    result = _run_plan()
+
+    assert result.returncode == 0
+    assert result.stdout.strip() == "all"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["--spec-version=2025-06-18"], "spec"),
+        (["--spec-version", "2025-06-18"], "spec"),
+        (["--requirements=2026-07-28"], "requirements 2026-07-28"),
+        (["--requirements", "2026-07-28"], "requirements 2026-07-28"),
+    ],
+)
+def test_plan_selects_explicit_run(args: list[str], expected: str) -> None:
+    result = _run_plan(*args)
+
+    assert result.returncode == 0
+    assert result.stdout.strip() == expected

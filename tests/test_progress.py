@@ -12,7 +12,7 @@ Covers:
 
 import asyncio
 import json
-from typing import cast
+from typing import Annotated, cast
 from unittest.mock import AsyncMock, patch
 
 import httpx2
@@ -767,3 +767,36 @@ async def test_progress_token_must_be_string_or_non_bool_int(token: object, expe
     assert len(queued) == expected_notifications
     if expected_notifications:
         assert queued[0]["params"]["progressToken"] == token
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_optional_and_annotated_progress_callbacks_are_injected_and_not_in_schema(
+    registry: ToolRegistry,
+) -> None:
+    seen: list[object] = []
+
+    async def callback(current: int, total: int, message: str | None = None) -> None:
+        seen.append((current, total))
+
+    @registry.tool()
+    async def optional_form(value: str, progress: ProgressCallback | None = None) -> str:
+        """Take the callback as an optional parameter."""
+        assert progress is not None
+        await progress(1, 2, None)
+        return value
+
+    @registry.tool()
+    async def annotated_form(value: str, progress: Annotated[ProgressCallback, "note"]) -> str:
+        """Take the callback under Annotated."""
+        await progress(2, 2, None)
+        return value
+
+    for tool in registry.list_tools():
+        assert list(tool["inputSchema"]["properties"]) == ["value"]  # ty: ignore[not-subscriptable]
+
+    for tool_name in ("optional_form", "annotated_form"):
+        result = await registry._call_tool(tool_name, {"value": "v"}, progress_callback=callback)
+        assert result == "v"
+
+    assert seen == [(1, 2), (2, 2)]

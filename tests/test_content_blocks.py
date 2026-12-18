@@ -643,3 +643,45 @@ async def test_handle_tools_call_list_of_tool_responses_stays_json_text():
     assert len(content) == 1
     assert content[0]["type"] == "text"
     assert json.loads(cast(str, content[0]["text"]))[0]["content"][0]["text"] == "x"
+
+
+@pytest.mark.unit
+def test_build_tool_response_audio_dict_gives_audio_content():
+    # Arrange
+    block = {"type": "audio", "data": "aGVsbG8=", "mimeType": "audio/mpeg"}
+
+    # Act
+    response = ToolResponse(content=[block])
+
+    # Assert
+    assert isinstance(response.content[0], AudioContent)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("block", [{"type": "video", "data": "x"}, {"text": "no type"}], ids=["unknown", "missing"])
+def test_build_tool_response_unknown_or_missing_type_raises(block):
+    with pytest.raises(ValidationError):
+        ToolResponse(content=[block])
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_audio_dict_response_sends_audio_type():
+    # Arrange
+    registry = ToolRegistry()
+
+    @registry.tool()
+    async def speak() -> ToolResponse:
+        """Return an audio block given as a dict."""
+        return ToolResponse(content=[{"type": "audio", "data": "aGk=", "mimeType": "audio/mpeg"}])
+
+    # Act
+    result = await handle_tools_call(
+        registry,
+        {"name": "speak", "arguments": {}},
+        request=cast(Request, None),
+        background_tasks=cast(BackgroundTasks, None),
+    )
+
+    # Assert
+    assert result["content"] == [{"type": "audio", "data": "aGk=", "mimeType": "audio/mpeg"}]

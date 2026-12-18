@@ -501,3 +501,28 @@ async def test_callback_stream_subscriber_error_ends_with_error_event(caplog: py
     assert body.endswith(f"event: error\ndata: {error_payload}\n\n"), body
     assert "SSE stream fatal error" in caplog.text
     assert closed == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_callback_stream_subscriber_raising_on_call_ends_with_error_event() -> None:
+    """A subscriber that raises when called, before yielding, ends the callback stream with the error frame."""
+
+    def event_subscriber(session_id: str, last_event_id: int | None) -> AsyncGenerator[tuple[int, dict]]:
+        raise RuntimeError("subscriber down")
+
+    fastapi_app, _ = _build_stateful_app(event_subscriber=event_subscriber)
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=fastapi_app), base_url="http://test") as client:
+        session_id = await _create_session(client)
+
+    capture = await _run_sse_capture(
+        fastapi_app,
+        headers={"Authorization": "Bearer test-token", "Mcp-Session-Id": session_id},
+        settle_seconds=0.3,
+    )
+
+    body = "".join(capture.chunks)
+    error_payload = json.dumps(
+        {"jsonrpc": "2.0", "id": None, "error": {"code": -32603, "message": "Internal stream error"}}
+    )
+    assert body.endswith(f"event: error\ndata: {error_payload}\n\n"), body
