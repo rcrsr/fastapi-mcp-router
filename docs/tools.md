@@ -65,7 +65,7 @@ The generated input schema:
 }
 ```
 
-Pydantic adds a `title` to each property; the generated root has no `title` or `$schema`.
+Pydantic adds a `title` to each property, except one that is only a `$ref` to a nested model; the generated root has no `title` or `$schema`.
 
 ## Supported Type Hints
 
@@ -130,10 +130,12 @@ When `output_schema` is set, `tools/call` returns both `structuredContent` and b
 - **`2025-11-25` and `2025-06-18`:** structured content must be an object. An `outputSchema` whose top-level `type` is not `object` is omitted from `tools/list`, and a non-object result is text only. A schema without `type` (`$ref`, `oneOf`) is kept. A tool-supplied raw dict whose `structuredContent` is not an object has that key dropped.
 - **`2025-03-26`:** `outputSchema` and `structuredContent` are omitted, including on requests with no session and no version header. A tool-supplied raw dict has its `structuredContent` dropped whatever the value's type.
 - **Dropped `structuredContent`:** On every version that drops a tool-supplied `structuredContent`, a dict whose `content` is missing or an empty list gets one text block holding the value (a string as-is, anything else as JSON). Any other `content` is returned unchanged.
+- **Returned instances:** A model instance the tool returns (an instance of the `output_schema` model or a subclass) is not validated again, so validators never rerun and a value is never transformed twice. It is only dumped through the declared model, and a value of the wrong type at any depth returns `-32603` "Tool result does not match its output schema". So does an instance that holds a type Pydantic cannot serialize, a self-referential value, or nesting past the recursion limit. An instance built with `model_construct()` or changed later is therefore checked for types, not for constraints such as `ge`, `pattern` or `min_length`, at any depth. A required field that `model_construct()` left unset is omitted from `structuredContent` and the text block. Return a dict or plain value if you want the router to validate it. A model instance nested inside a dict result is serialized as it is, and a nested type mismatch there gives the `Tool result is not JSON-serializable` error below. The same applies to a dict or plain value the router validates itself: if dumping it through the model raises a serializer warning, the result is the `Tool result is not JSON-serializable` tool error (`isError: true`), not `-32603`; only an instance the tool returns maps that condition to `-32603`.
+- **Structured content without `content`:** A raw dict result that has `structuredContent` and no `content` key gets one JSON text block, also on versions that keep `structuredContent`. An explicit `content: []` is kept as given on those versions.
 - **No `ToolResponse`:** A tool with `output_schema` cannot return a `ToolResponse` (see [Content Blocks](#content-blocks)). A `ToolResponse` return annotation raises `ValueError` at registration, and a `ToolResponse` returned at call time is a `-32603` error. Return the structured value, and report errors with `ToolError`.
 - **Explicit only:** The schema is never inferred from the return annotation; only `output_schema=Model` produces one. The advertised `outputSchema` is `Model.model_json_schema(mode="serialization")`, computed once at registration, so computed fields and serialized types such as `Decimal` match what the tool sends. A dict, an instance, or any non-model value raises `ValueError` at registration, as does a model that cannot produce a JSON schema, and a model that declares no fields (a bare `BaseModel`, a bare `RootModel`, or a model with neither fields nor computed fields). A generator tool needs a model whose root schema is an array, such as `RootModel[list[Item]]`.
-- **JSON conversion:** Results are converted as a FastAPI route converts its return value, with `pydantic_core.to_jsonable_python`. A Pydantic model becomes its by-alias JSON dump, and dataclasses, `datetime`, `UUID`, `Enum`, `Decimal`, sets and tuples become JSON, at any depth. This includes a wire-format dict the tool returns itself (one with a `structuredContent` key). `NaN`, `Infinity`, a self-referential value, and a type Pydantic cannot serialize give an `isError: true` result on every protocol version. The message is the fixed `Tool result is not JSON-serializable`; the exception type goes to the server log.
-- **Validation:** Each structured result is validated against the model before it is sent. `structuredContent` is the by-alias JSON dump of the validated value, so a key the model does not declare is dropped, and the text block holds the JSON of that same value. A result that fails validation is a server fault: the call returns a JSON-RPC `-32603` error with the fixed message `Tool result does not match its output schema` and nothing else is sent. Neither the message nor the log carries result values; the log holds only the exception type. This applies to a generator tool's collected yields too.
+- **JSON conversion:** Results are converted as a FastAPI route converts its return value, with `pydantic_core.to_jsonable_python`. A Pydantic model becomes its by-alias JSON dump, and dataclasses, `datetime`, `UUID`, `Enum`, `Decimal`, sets and tuples become JSON, at any depth. This includes a wire-format dict the tool returns itself (one with a `structuredContent` key). `NaN`, `Infinity`, a self-referential value, and a type Pydantic cannot serialize give an `isError: true` result on every protocol version. The message is the fixed `Tool result is not JSON-serializable`; the exception type goes to the server log. This does not cover an `output_schema` instance the tool returns: one that holds a type Pydantic cannot serialize, a self-referential value, or nesting past the recursion limit gives `-32603` (see Returned instances). `NaN` or infinity in a field typed `float` gives the `Tool result is not JSON-serializable` result. In a field typed `Any` with an `output_schema`, Pydantic writes `null` instead.
+- **Validation:** Each structured result that is not an instance of the model is validated against the model before it is sent. `structuredContent` is the by-alias JSON dump of the validated value, so a key the model does not declare is dropped (kept with `extra="allow"`, a failure with `extra="forbid"`), and the text block holds that same value (a string as-is, anything else as JSON). A result that fails validation is a server fault: the call returns a JSON-RPC `-32603` error with the fixed message `Tool result does not match its output schema` and nothing else is sent. Neither the message nor the log carries result values; the log holds only the exception type. This applies to a generator tool's collected yields too.
 
 ## Dependency Injection
 
@@ -143,7 +145,7 @@ The router auto-injects several FastAPI and MCP types when they appear in a tool
 |------|--------|----------|
 | `Request` | FastAPI | Injected from the HTTP request object |
 | `BackgroundTasks` | FastAPI | Injected for post-response task scheduling |
-| `ProgressCallback` | MCP types | Injected for progress reporting; see [ToolContext by mode](tool-context.md#toolcontext-by-mode) for when it does nothing |
+| `ProgressCallback` | MCP types | Injected for progress reporting, also as `ProgressCallback \| None` or `Annotated[ProgressCallback, ...]`; see [ToolContext by mode](tool-context.md#toolcontext-by-mode) for when it does nothing |
 | `ToolContext` | MCP request | Injected handle for progress, logging, sampling, and elicitation |
 | `Depends(fn)` / `Annotated[T, Depends(fn)]` | FastAPI | Solved by FastAPI's dependency solver at call time (see [Dependencies](#dependencies)) |
 
@@ -203,7 +205,7 @@ A `yield` dependency sees the handler's own exception, as in a FastAPI route. If
 | Failure | Result |
 |---------|--------|
 | Solver validation error, such as a missing `Header()` | `-32602` "Dependency validation failed: `<loc>: <msg>`; ...", at most 10 entries of 200 characters each, then "... and N more" |
-| `HTTPException` with status below 500 | `-32602` with `data={"status": <code>}`; the message is `detail` when it is a string |
+| `HTTPException` with status below 500 | `-32602` with `data={"status": <code>}`; the message is `detail` when it is a string, cut to 200 characters |
 | `HTTPException` with status 500 or above, or any other exception | `-32603` "Dependency failed"; the details go to the server log only |
 | `ToolError`, `MCPError`, or a `BaseException` such as cancellation | Passed through unchanged |
 
@@ -240,7 +242,7 @@ async def get_order(order_id: int, db=Depends(get_db)) -> dict:
 
 ## Content Blocks
 
-Tools may return `TextContent`, `ImageContent`, `AudioContent`, `ResourceLinkContent`, or `EmbeddedResource` (inline `text` or `blob` resource contents), or a list mixing them. A dict is also treated as a content block when its `type` is `text`, `image`, `audio`, `resource_link`, or `resource`. It must have that block's required fields and no other keys. The same holds for a list of only such dicts and content models. Any other dict or list, including a block with an extra or missing key, is serialized as JSON text. A `resource_link` block reaches a `2025-03-26` client as a text block (`name: uri`).
+Tools may return `TextContent`, `ImageContent`, `AudioContent`, `ResourceLinkContent`, or `EmbeddedResource` (inline `text` or `blob` resource contents), or a list mixing them. A dict is also treated as a content block when its `type` is `text`, `image`, `audio`, `resource_link`, or `resource`. It must have that block's required fields, and no keys that the block does not define. The same holds for a list of only such dicts and content models. Any other dict or list, including a block with an undefined key or a missing required one, is serialized as JSON text. A `resource_link` block reaches a `2025-03-26` client as a text block (`name: uri`).
 
 ```python
 from fastapi_mcp_router import EmbeddedResource
@@ -280,7 +282,7 @@ async def process_batch(items: list[str]) -> AsyncGenerator[dict, None]:
         yield {"item": item, "status": "done"}
 ```
 
-In every mode the router collects all yields into one result and handles it like a returned list; yields are not streamed as individual SSE events. When every yield is a content-block dict, the yields are the `content`. Otherwise the list (including an empty list) becomes one JSON text block, so the example above gives one JSON text block in every mode. With `output_schema` set, `structuredContent` is the array of yielded items.
+In every mode the router collects all yields into one result and handles it like a returned list; yields are not streamed as individual SSE events. When every yield is a content-block dict, the yields are the `content`. Otherwise the list (including an empty list) becomes one JSON text block, so the example above gives one JSON text block in every mode. With `output_schema` set, `structuredContent` is the array of yielded items on `2026-07-28`; earlier versions get only the text block, since the array is not an object (see [Output Schemas](#output-schemas)).
 
 Every yield must be a dict: any other yield, including a Pydantic model, content-block instance, or `ToolResponse` yielded directly, produces a `ToolError` with `isError: true`. Models inside a yielded dict are converted as for a returned value. A generator that raises an exception other than `ToolError` or `MCPError` produces an `isError: true` result with the fixed message `Generator raised an exception`; the details go to the server log. Raise `ToolError` to show text to the client. An `MCPError` raised in the generator, such as the `-32021` that `ctx.elicit()` raises when the client did not declare elicitation, passes through unchanged, as it does from a plain tool.
 
@@ -365,12 +367,12 @@ async def query(
     return {"region": region}
 ```
 
-The property needs a plain `string`, `integer`, `number` or `boolean` type; an optional `T | None` field has no `type` and raises `ValueError`. Or set it on a field of an `input_schema` model: `region: str = Field(json_schema_extra={"x-mcp-header": "Region"})`.
+The property needs a plain `string`, `integer` or `boolean` type; an optional `T | None` field has no `type` and raises `ValueError`. Or set it on a field of an `input_schema` model: `region: str = Field(json_schema_extra={"x-mcp-header": "Region"})`.
 
-- **Registration:** The header name must be a valid HTTP token (letters, digits and ``!#$%&'*+-.^_`|~``), unique per tool ignoring case. The property must be a `string`, `integer`, `number`, or `boolean`. An invalid annotation raises `ValueError`.
-- **Wire format:** For `{"region": "eu"}` the client sends `Mcp-Param-Region: eu`. Non-string values compare as JSON text.
+- **Registration:** The header name must be a valid HTTP token (letters, digits and ``!#$%&'*+-.^_`|~``), unique per tool ignoring case. The property must be a `string`, `integer`, or `boolean`; `number` is not allowed. It must be a top-level property of the tool input. An annotation in a nested object, `$defs`, `items`, `anyOf`, or at the schema root raises `ValueError` that names the JSON pointer, or "the schema root" for the root. An invalid annotation raises `ValueError`.
+- **Wire format:** For `{"region": "eu"}` the client sends `Mcp-Param-Region: eu`. Strings compare raw. Booleans compare as `true`/`false`. Integers compare by exact decimal value, so `42.0` matches `42`, and an integer or integral float argument beyond +/-(2^53-1) gets 400 with `-32020`.
 - **Tool name:** `Mcp-Name` must equal the tool name. A registered tool name only has characters from `A-Z a-z 0-9 _ - .`, so it is always header-safe and never needs wrapping; the decode rule still applies to resource URIs and prompt names. A name is sent wrapped as `=?base64?<data>?=` when it has any character outside 0x20-0x7E, leading or trailing whitespace, or starts with `=?base64?` and ends with `?=`; the router decodes before comparing.
-- **Mismatch:** The router returns HTTP 400 with `-32020` when `Mcp-Name` or an `Mcp-Param-*` header differs from the body, is missing or extra, or carries a malformed `=?base64?...?=` value; the message names the header and says "malformed base64 value".
+- **Mismatch:** The router returns HTTP 400 with `-32020` when `Mcp-Name` or an `Mcp-Param-*` header differs from the body, is missing, is sent for an argument with no value, or carries a malformed `=?base64?...?=` value; the message names the header and says "malformed base64 value".
 - **Secrets:** Proxies see mirrored values, so do not mirror secrets. The `Mcp-Param-*` redaction covers the header log only; the DEBUG request-body log still contains the arguments (see [Logging](operations.md#logging)).
 
 See the [reference](protocol.md#x-mcp-header-rules) for the full rules.

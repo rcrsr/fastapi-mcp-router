@@ -1,8 +1,8 @@
 # Expected failures for the 2026-07-28 requirements run of
 # `bash conformance/run.sh` (conformance/baseline.<revision>.yml).
 #
-# Every entry is a documented library gap on a later tranche of the stateless
-# 2026-07-28 work, not a fixture problem. The suite exits 1 when a listed
-# scenario or check starts passing, so remove the entry in the same PR that
-# closes the gap. Fixture: conformance/app.py.
+# No gaps today. Each entry added here must be a documented library gap, not a
+# fixture problem. The suite exits 1 when a listed scenario or check starts
+# passing, so remove the entry in the same PR that closes the gap.
+# Fixture: conformance/app.py.
 server: []

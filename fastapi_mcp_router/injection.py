@@ -77,15 +77,16 @@ def _is_progress_callback_annotation(annotation: object) -> bool:
     """Check if an annotation is the ProgressCallback type alias.
 
     Performs identity comparison against the ProgressCallback type alias
-    from fastapi_mcp_router.types.
+    from fastapi_mcp_router.types, after unwrapping ``Annotated`` and ``| None``.
 
     Args:
         annotation: Type annotation to check
 
     Returns:
-        True if annotation is exactly ProgressCallback
+        True if annotation is ProgressCallback, ``ProgressCallback | None`` or
+        ``Annotated[ProgressCallback, ...]``
     """
-    return annotation is ProgressCallback
+    return _base_type(annotation) is ProgressCallback
 
 
 def _annotation_allows_none(annotation: object) -> bool:
@@ -136,7 +137,7 @@ def _is_injected_annotation(annotation: object) -> bool:
     """Check if an annotation marks a parameter injected by the framework.
 
     Matches Request, BackgroundTasks, SamplingManager and ToolContext, bare or
-    inside a union or ``Annotated``, plus ProgressCallback by identity. This is
+    inside a union or ``Annotated``, plus ProgressCallback by identity (also under ``| None`` or ``Annotated``). This is
     the set ``_framework_value`` dispatches on.
 
     Args:

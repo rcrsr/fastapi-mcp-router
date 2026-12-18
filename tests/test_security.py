@@ -1487,3 +1487,87 @@ def test_mcp_router_rejects_invalid_auth_validator(validator: object) -> None:
 )
 def test_mcp_router_accepts_valid_auth_validator(validator: object) -> None:
     assert _build_with_validator(validator) is not None
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("authorization", ["Bearer ", "Bearer    "])
+def test_empty_bearer_token_without_validator_gets_401(authorization: str):
+    client = TestClient(_build_no_validator_app(), client=("127.0.0.1", 50000))
+
+    response = client.post("/mcp", json=make_jsonrpc_request("ping"), headers={"Authorization": authorization})
+
+    assert response.status_code == 401
+
+
+@pytest.mark.integration
+def test_no_identity_401_without_oauth_carries_bearer_challenge():
+    async def accept_all(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        return bearer_token is not None
+
+    async def getter(session_id: str) -> MCPSessionData | None:
+        return None
+
+    async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
+        return str(uuid4())
+
+    app = FastAPI()
+    app.include_router(
+        MCPRouter(
+            auth=AuthConfig(validator=accept_all),
+            sessions=SessionConfig(callbacks=SessionCallbacks(getter, creator), legacy_sse=True),
+        ),
+        prefix="/mcp",
+    )
+
+    response = TestClient(app).get("/mcp", headers={"Authorization": "Bearer t"})
+
+    assert response.status_code == 401
+    assert response.json()["error"] == "unauthorized"
+    assert response.headers["WWW-Authenticate"] == 'Bearer realm="mcp"'
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("header", ["Bearer ", "Bearer    "])
+def test_validate_auth_receives_none_for_empty_bearer_token(header: str) -> None:
+    """An empty or whitespace-only Bearer token reaches the validator as None."""
+    seen: list[str | None] = []
+
+    async def validate_auth(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        """Record the bearer token and accept the caller."""
+        seen.append(bearer_token)
+        return True
+
+    app = FastAPI()
+    app.include_router(MCPRouter(auth=AuthConfig(validator=validate_auth)), prefix="/mcp")
+
+    TestClient(app).post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}, headers={"Authorization": header})
+
+    assert seen == [None]
+
+
+@pytest.mark.integration
+def test_callback_get_with_api_key_and_empty_bearer_returns_405() -> None:
+    """An empty Bearer token does not make an API-key caller look like an OAuth connection."""
+
+    async def accept_all(request: Request, api_key: str | None, bearer_token: str | None) -> bool:
+        """Accept every caller."""
+        return True
+
+    async def getter(session_id: str) -> MCPSessionData | None:
+        """Return no session."""
+        return None
+
+    async def creator(oauth_client_id: UUID | None, connection_id: UUID | None) -> str:
+        """Never reached."""
+        return str(uuid4())
+
+    app = FastAPI()
+    mcp_router = MCPRouter(
+        auth=AuthConfig(validator=accept_all),
+        sessions=SessionConfig(callbacks=SessionCallbacks(getter, creator), legacy_sse=True),
+    )
+    app.include_router(mcp_router, prefix="/mcp")
+
+    response = TestClient(app).get("/mcp", headers={"X-API-Key": "k", "Authorization": "Bearer "})
+
+    assert response.status_code == 405

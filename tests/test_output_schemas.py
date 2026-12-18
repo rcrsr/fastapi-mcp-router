@@ -6,14 +6,28 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, cast
+from enum import Enum
+from typing import Annotated, Any, Generic, Literal, TypeVar, cast
 from uuid import UUID
 
 import httpx2
 import pytest
 import pytest_asyncio
 from fastapi import BackgroundTasks, FastAPI, Request
-from pydantic import BaseModel, ConfigDict, Field, RootModel, computed_field
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    ConfigDict,
+    Field,
+    RootModel,
+    SecretStr,
+    SerializeAsAny,
+    computed_field,
+    field_serializer,
+    field_validator,
+    model_serializer,
+)
 
 from fastapi_mcp_router import (
     AuthConfig,
@@ -1347,6 +1361,37 @@ def test_generator_tool_with_object_output_model_raises_value_error() -> None:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_call_tool_instance_serializer_recursion_error_is_output_mismatch(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A returned instance whose serializer hits the recursion limit gives the fixed MCPError."""
+
+    class _Deep(BaseModel):
+        x: int
+
+    class _ExplodingSerializer:
+        def to_python(self, *args: object, **kwargs: object) -> object:
+            raise RecursionError("secret-depth-detail")
+
+    monkeypatch.setattr(_Deep, "__pydantic_serializer__", _ExplodingSerializer())
+    registry = ToolRegistry()
+
+    @registry.tool(output_schema=_Deep)
+    async def deep() -> _Deep:
+        """Return an instance that cannot be serialized."""
+        return _Deep(x=1)
+
+    with caplog.at_level(logging.DEBUG, logger="fastapi_mcp_router"), pytest.raises(MCPError) as exc_info:
+        await registry._call_tool("deep", {})
+
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == _OUTPUT_MISMATCH_MESSAGE
+    assert "RecursionError" in caplog.text
+    assert "secret-depth-detail" not in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_violation_message_omits_result_values(caplog: pytest.LogCaptureFixture) -> None:
     """Neither the error message nor the log carries values from the rejected result."""
     registry = ToolRegistry()
@@ -1431,3 +1476,359 @@ async def test_error_tool_response_result_keeps_blocks_and_sets_is_error(
 
     assert result["isError"] is True
     assert result["content"] == _RESPONSE_WIRE
+
+
+class _NonNegative(BaseModel):
+    score: float = Field(ge=0)
+
+
+class _Pinned(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    score: float
+
+
+class _UserOut(BaseModel):
+    name: str
+
+
+class _UserSub(_UserOut):
+    password: str
+
+
+class _ValidationAliased(BaseModel):
+    model_config = ConfigDict(populate_by_name=False)
+
+    user_id: int = Field(validation_alias="uid")
+
+
+class _SerializationAliased(BaseModel):
+    user_id: int = Field(serialization_alias="userId")
+
+
+class _ChoiceAliased(BaseModel):
+    user_id: int = Field(validation_alias=AliasChoices("uid", "id"))
+
+
+class _Inner(BaseModel):
+    n: int = Field(ge=0)
+
+
+class _Outer(BaseModel):
+    inner: _Inner
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "returned"),
+    [
+        (_Score, _Score.model_construct(score="abc-secret")),
+        (_Outer, _Outer.model_construct(inner=_Inner.model_construct(n="abc-secret"))),
+        (_Outer, _Outer.model_construct(inner="abc-secret")),
+    ],
+    ids=["top-level", "nested", "nested-not-a-model"],
+)
+async def test_call_tool_model_construct_wrong_type_is_internal_error_without_value_leak(
+    model: type[BaseModel],
+    returned: BaseModel,
+    caplog: pytest.LogCaptureFixture,
+    capfd: pytest.CaptureFixture[str],
+    recwarn: pytest.WarningsRecorder,
+) -> None:
+    registry = ToolRegistry()
+
+    @registry.tool(output_schema=model)
+    async def unchecked() -> BaseModel:
+        """Return an instance that skipped validation."""
+        return returned
+
+    with caplog.at_level(logging.DEBUG, logger="fastapi_mcp_router"), pytest.raises(MCPError) as exc_info:
+        await registry._call_tool("unchecked", {})
+
+    assert exc_info.value.code == -32603
+    assert exc_info.value.message == _OUTPUT_MISMATCH_MESSAGE
+    assert "secret" not in caplog.text
+    assert "secret" not in capfd.readouterr().err
+    assert not [w for w in recwarn.list if "Pydantic" in str(w.message) or "serializ" in str(w.message).lower()]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [_NonNegative, _Outer], ids=["top-level", "nested"])
+async def test_call_tool_model_construct_constraint_violation_is_emitted_unchecked(model: type[BaseModel]) -> None:
+    """Documented limit: an instance built with model_construct is checked for types, not constraints, at any depth."""
+    registry = ToolRegistry()
+    returned = (
+        _NonNegative.model_construct(score=-1.0)
+        if model is _NonNegative
+        else _Outer.model_construct(inner=_Inner.model_construct(n=-1))
+    )
+
+    @registry.tool(output_schema=model)
+    async def unchecked() -> BaseModel:
+        """Return an instance that skipped validation."""
+        return returned
+
+    result = await registry._call_tool("unchecked", {})
+
+    expected = {"score": -1.0} if model is _NonNegative else {"inner": {"n": -1}}
+    assert cast(dict[str, object], result)["structuredContent"] == expected
+
+
+class _Scaled(BaseModel):
+    cents: int
+
+    @field_validator("cents")
+    @classmethod
+    def _to_cents(cls, v: int) -> int:
+        return v * 100
+
+
+class _Split(BaseModel):
+    tags: list[str]
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _split(cls, v: str) -> list[str]:
+        return v.split(",")
+
+
+class _Pathed(BaseModel):
+    x: int = Field(validation_alias=AliasPath("a", "b"))
+
+
+class _Color(Enum):
+    RED = "red"
+
+
+class _UseEnum(BaseModel):
+    model_config = ConfigDict(use_enum_values=True)
+
+    color: _Color
+
+
+class _SmartUnion(BaseModel):
+    value: int | str
+
+
+class _Cat(BaseModel):
+    kind: Literal["cat"] = "cat"
+    lives: int
+
+
+class _Dog(BaseModel):
+    kind: Literal["dog"] = "dog"
+    bark: str
+
+
+class _Discriminated(BaseModel):
+    pet: Annotated[_Cat | _Dog, Field(discriminator="kind")]
+
+
+_T = TypeVar("_T")
+
+
+class _Generic(BaseModel, Generic[_T]):
+    item: _T
+
+
+class _Base(BaseModel):
+    name: str
+
+
+class _Derived(_Base):
+    secret_extra: str
+
+
+class _HoldsBase(BaseModel):
+    member: _Base
+
+
+class _HoldsAny(BaseModel):
+    member: SerializeAsAny[_Base]
+
+
+class _Computed(BaseModel):
+    width: int
+
+    @computed_field
+    @property
+    def double(self) -> int:
+        return self.width * 2
+
+
+class _Secret(BaseModel):
+    token: SecretStr
+
+
+class _FieldSerialized(BaseModel):
+    amount: int
+
+    @field_serializer("amount")
+    def _ser_amount(self, v: int) -> str:
+        return f"${v}"
+
+
+class _ModelSerialized(BaseModel):
+    amount: int
+
+    @model_serializer
+    def _ser(self) -> dict[str, object]:
+        return {"wrapped": self.amount}
+
+
+class _Root(RootModel[list[int]]):
+    pass
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "returned", "expected"),
+    [
+        (_Scaled, _Scaled(cents=2), {"cents": 200}),
+        (_Split, _Split(tags="a,b"), {"tags": ["a", "b"]}),
+        (_Pathed, _Pathed.model_validate({"a": {"b": 1}}), {"x": 1}),
+        (_UseEnum, _UseEnum(color=_Color.RED), {"color": "red"}),
+        (_SmartUnion, _SmartUnion(value="x"), {"value": "x"}),
+        (_Discriminated, _Discriminated(pet=_Dog(bark="woof")), {"pet": {"kind": "dog", "bark": "woof"}}),
+        (_Generic[int], _Generic[int](item=3), {"item": 3}),
+        (_HoldsBase, _HoldsBase(member=_Derived(name="a", secret_extra="s")), {"member": {"name": "a"}}),
+        (_Base, _Derived(name="a", secret_extra="s"), {"name": "a"}),
+        (
+            _HoldsAny,
+            _HoldsAny(member=_Derived(name="a", secret_extra="s")),
+            {"member": {"name": "a", "secret_extra": "s"}},
+        ),
+        (_Computed, _Computed(width=2), {"width": 2, "double": 4}),
+        (_Secret, _Secret(token=SecretStr("hunter2")), {"token": "**********"}),
+        (_FieldSerialized, _FieldSerialized(amount=5), {"amount": "$5"}),
+        (_ModelSerialized, _ModelSerialized(amount=5), {"wrapped": 5}),
+        (_Root, _Root([1, 2]), [1, 2]),
+    ],
+    ids=[
+        "after-validator",
+        "before-validator",
+        "alias-path",
+        "use-enum-values",
+        "smart-union",
+        "discriminated-union",
+        "generic",
+        "subclass-in-field",
+        "subclass-top-level",
+        "serialize-as-any",
+        "computed-field",
+        "secret-str",
+        "field-serializer",
+        "model-serializer",
+        "root-model",
+    ],
+)
+async def test_call_tool_model_instance_result_emits_declared_dump_without_revalidation(
+    model: type[BaseModel], returned: BaseModel, expected: object
+) -> None:
+    registry = ToolRegistry()
+
+    @registry.tool(output_schema=model)
+    async def make() -> BaseModel:
+        """Return a valid model instance."""
+        return returned
+
+    result = await registry._call_tool("make", {})
+
+    assert cast(dict[str, object], result)["structuredContent"] == expected
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_call_tool_after_validator_instance_is_not_scaled_twice() -> None:
+    registry = ToolRegistry()
+
+    @registry.tool(output_schema=_Scaled)
+    async def make() -> BaseModel:
+        """Return a validated instance."""
+        return _Scaled(cents=2)
+
+    result = await registry._call_tool("make", {})
+
+    assert cast(dict[str, object], result)["structuredContent"] == {"cents": 200}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "returned", "expected"),
+    [
+        (_UserOut, _UserSub(name="ann", password="hunter2"), {"name": "ann"}),
+        (_Aliased, _Aliased(userId=7), {"userId": 7}),
+        (_SerializationAliased, _SerializationAliased(user_id=3), {"userId": 3}),
+        (_ValidationAliased, _ValidationAliased(uid=4), {"user_id": 4}),
+        (_ChoiceAliased, _ChoiceAliased.model_validate({"id": 5}), {"user_id": 5}),
+        (_Priced, _Priced(amount=Decimal("2")), {"amount": "2", "doubled": "4"}),
+        (_Pinned, _Pinned(score=1.5, extra_key="e"), {"score": 1.5, "extra_key": "e"}),
+        (_IntList, _IntList([1, 2]), [1, 2]),
+    ],
+    ids=["subclass", "alias", "serialization-alias", "validation-alias", "alias-choices", "computed", "extra", "root"],
+)
+async def test_model_instance_result_emits_declared_fields_only(
+    model: type[BaseModel], returned: BaseModel, expected: object
+) -> None:
+    registry = ToolRegistry()
+
+    @registry.tool(output_schema=model)
+    async def make() -> BaseModel:
+        """Return a model instance."""
+        return returned
+
+    result = await registry._call_tool("make", {})
+
+    assert cast(dict[str, object], result)["structuredContent"] == expected
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("negotiated_version", ["2025-06-18", "2025-11-25", "2026-07-28"])
+async def test_handle_tools_call_raw_structured_content_without_content_gets_text_block(
+    negotiated_version: str,
+) -> None:
+    registry = ToolRegistry()
+
+    @registry.tool()
+    async def raw() -> dict[str, object]:
+        """Return wire format with structuredContent and no content."""
+        return {"structuredContent": {"a": 1}}
+
+    result = await handle_tools_call(
+        registry,
+        {"name": "raw", "arguments": {}},
+        request=cast(Request, None),
+        background_tasks=cast(BackgroundTasks, None),
+        negotiated_version=negotiated_version,
+    )
+
+    assert result["structuredContent"] == {"a": 1}
+    assert result["content"] == [{"type": "text", "text": '{"a": 1}'}]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("negotiated_version", ["2025-06-18", "2025-11-25", "2026-07-28"])
+async def test_handle_tools_call_raw_structured_content_keeps_explicit_empty_content(negotiated_version: str) -> None:
+    registry = ToolRegistry()
+
+    @registry.tool()
+    async def raw() -> dict[str, object]:
+        """Return wire format with structuredContent and empty content."""
+        return {"structuredContent": {"a": 1}, "content": []}
+
+    result = await handle_tools_call(
+        registry,
+        {"name": "raw", "arguments": {}},
+        request=cast(Request, None),
+        background_tasks=cast(BackgroundTasks, None),
+        negotiated_version=negotiated_version,
+    )
+
+    assert result["structuredContent"] == {"a": 1}
+    assert result["content"] == []

@@ -44,6 +44,7 @@ from fastapi_mcp_router.types import (
     Icon,
     ToolAnnotations,
     ToolResponse,
+    _collect_mcp_headers,
     _scope_tokens,
     any_json_output_supported,
     icons_supported,
@@ -132,13 +133,16 @@ def _encode_result(value: object, model: type[BaseModel] | None = None) -> tuple
 
     Raises:
         ToolError: If the value holds a type Pydantic cannot serialize, is
-            self-referential, or holds NaN/Infinity.
+            self-referential, or holds NaN/Infinity. With `model` set, a serializer
+            warning (a value that does not fit the declared field) also raises this,
+            whereas `_structured_result` maps the same condition on a model instance
+            to `MCPError` -32603; see docs/tools.md#output-schemas.
     """
     try:
         if model is None:
             converted = to_jsonable_python(value)
         else:
-            converted = model.__pydantic_serializer__.to_python(value, mode="json", by_alias=True)
+            converted = model.__pydantic_serializer__.to_python(value, mode="json", by_alias=True, warnings="error")
     except (TypeError, ValueError, RecursionError) as e:
         # Model serializer errors can quote field values, so log only the type.
         logger.error("Tool result is not JSON-serializable: %s", type(e).__name__)
@@ -157,37 +161,62 @@ def _structured_result(value: object, model: type[BaseModel]) -> dict[str, objec
         model: The tool's output model.
 
     Returns:
-        Dict with the validated value's by-alias JSON dump through the declared
+        Dict with the value's by-alias JSON dump through the declared
         model (never the runtime subclass) under
         "structuredContent" and one text block of that same value under
         "content" (the string itself, else its JSON encoding).
 
+        An instance of the output model (a subclass included) is never validated
+        again, because re-running its validators would transform the data twice
+        (an after-validator that scales a value, a before-validator that expects
+        raw input). It is only dumped, with serializer warnings as errors, so a
+        value of the wrong type at any depth is caught. An instance built with
+        ``model_construct`` or mutated later is therefore checked for types, not
+        for constraints such as ``ge`` or ``pattern``, at any depth, and a required
+        field ``model_construct`` left unset is omitted from the dump. Any other
+        value goes through ``model.model_validate``.
+
     Raises:
-        MCPError: -32603 with a fixed message when the value is a ToolResponse
-            or does not validate against the model. The message and the log
-            carry no result values.
-        ToolError: If the validated value is not JSON-serializable (including NaN/Infinity).
+        MCPError: -32603 with a fixed message when the value is a ToolResponse,
+            does not validate against the model, is an instance of the model
+            whose fields hold values of the wrong type, or is an instance
+            Pydantic cannot serialize (unsupported type, self-reference, or
+            nesting past the recursion limit). The message and the log carry no
+            result values.
+        ToolError: If the converted value holds NaN or infinity, or a value that
+            is not an instance of the model is not JSON-serializable.
     """
     if isinstance(value, ToolResponse):
         logger.error("Tool result is a ToolResponse but the tool declares an output_schema")
         raise MCPError(code=INTERNAL_ERROR, message=_OUTPUT_MISMATCH_MESSAGE)
+    if isinstance(value, model):
+        try:
+            converted = model.__pydantic_serializer__.to_python(value, mode="json", by_alias=True, warnings="error")
+        except (TypeError, ValueError, RecursionError) as e:
+            # Serializer errors can quote field values, so log only the type.
+            logger.error("Tool result does not match its output schema: %s", type(e).__name__)
+            raise MCPError(code=INTERNAL_ERROR, message=_OUTPUT_MISMATCH_MESSAGE) from e
+        text = _json_text(converted)
+    else:
+        converted, text = _encode_result(_validate_output(value, model), model)
+    return {"structuredContent": converted, "content": [{"type": "text", "text": text}]}
+
+
+def _validate_output(value: object, model: type[BaseModel]) -> BaseModel:
+    """Validate ``value`` against ``model``, hiding its content on failure.
+
+    Raises:
+        MCPError: -32603 with a fixed message when validation fails.
+    """
     try:
-        validated = model.model_validate(value)
+        return model.model_validate(value)
     except ValidationError as e:
         # Validation errors quote the offending values, so log only the type.
         logger.error("Tool result does not match its output schema: %s", type(e).__name__)
         raise MCPError(code=INTERNAL_ERROR, message=_OUTPUT_MISMATCH_MESSAGE) from e
-    converted, text = _encode_result(validated, model)
-    return {"structuredContent": converted, "content": [{"type": "text", "text": text}]}
 
 
 _TASK_SUPPORT_VALUES = ("forbidden", "optional", "required")
-
-
-_MCP_HEADER_KEY = "x-mcp-header"
-_MCP_HEADER_TYPES = ("string", "integer", "number", "boolean")
-# RFC 9110 token: the characters a header field name may contain.
-_HTTP_TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 
 
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}", re.ASCII)
@@ -205,51 +234,6 @@ def _effective_tool_name(name: object, func: Callable) -> str:
         return candidate
     hint = " Name came from the function; pass name= to set a valid tool name." if from_function else ""
     raise ValueError(f"Invalid tool name {candidate!r}: must be 1-128 ASCII characters from [A-Za-z0-9_.-].{hint}")
-
-
-def _collect_mcp_headers(tool_name: str, schema: dict[str, object]) -> dict[str, str]:
-    """Collect and validate x-mcp-header annotations from a tool input schema.
-
-    Args:
-        tool_name: Tool name, used in error messages.
-        schema: JSON schema for the tool input.
-
-    Returns:
-        Mapping of property name to header name; empty when none are declared.
-
-    Raises:
-        ValueError: If a header value is not a non-empty string, is not a
-            valid HTTP token (RFC 9110 tchar set), duplicates another
-            header ignoring case, or annotates a property whose type is not
-            string, integer, number or boolean (an optional ``T | None``
-            field emits ``anyOf`` without ``type`` and is rejected).
-    """
-    properties = schema.get("properties")
-    if not isinstance(properties, dict):
-        return {}
-
-    headers: dict[str, str] = {}
-    seen: dict[str, str] = {}
-    for prop_name, prop_schema in properties.items():
-        if not isinstance(prop_schema, dict) or _MCP_HEADER_KEY not in prop_schema:
-            continue
-        where = f"Tool {tool_name!r} property {prop_name!r}"
-        header = prop_schema[_MCP_HEADER_KEY]
-        if not isinstance(header, str) or not header:
-            raise ValueError(f"{where}: {_MCP_HEADER_KEY} must be a non-empty string")
-        if not _HTTP_TOKEN.fullmatch(header):
-            raise ValueError(
-                f"{where}: {_MCP_HEADER_KEY} {header!r} must be a valid HTTP token "
-                "(letters, digits and !#$%&'*+-.^_`|~ only)"
-            )
-        if prop_schema.get("type") not in _MCP_HEADER_TYPES:
-            raise ValueError(f"{where}: {_MCP_HEADER_KEY} requires a string, integer, number or boolean property")
-        folded = header.lower()
-        if folded in seen:
-            raise ValueError(f"{where}: duplicate {_MCP_HEADER_KEY} {header!r} (also used by {seen[folded]!r})")
-        seen[folded] = prop_name
-        headers[prop_name] = header
-    return headers
 
 
 def _accepts_unknown_arguments(sig: Signature, model: type[BaseModel]) -> bool:
@@ -785,11 +769,16 @@ class ToolRegistry:
         Raises:
             ValueError: If input_schema is not a plain BaseModel subclass, it
                 cannot produce a JSON schema, its root schema is not an object,
-                or it disagrees with the handler.
+                it disagrees with the handler, or the handler's parameter types
+                cannot produce a JSON schema.
         """
         if input_schema is None:
-            model = self._build_arguments_model(func)
-            return model, self._schema_from_model(model, _accepts_unknown_arguments(_resolved_signature(func), model))
+            try:
+                model = self._build_arguments_model(func)
+                schema = self._schema_from_model(model, _accepts_unknown_arguments(_resolved_signature(func), model))
+            except PydanticUserError as e:
+                raise ValueError(f"Tool {tool_name!r}: parameter types cannot produce a JSON schema: {e}") from e
+            return model, schema
         model = _require_model_class(tool_name, input_schema)
         _check_model_matches_handler(tool_name, func, model)
         try:

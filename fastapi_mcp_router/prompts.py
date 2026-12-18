@@ -24,8 +24,11 @@ from fastapi_mcp_router.injection import (
     _NOT_INJECTED,
     _build_dependant,
     _depends_marker,
+    _is_progress_callback_annotation,
+    _is_sampling_manager_annotation,
     _is_tool_context_annotation,
     _is_type_or_contains_type,
+    _join_capped,
     _reject_bare_decorator,
     _request_value,
     _resolved_signature,
@@ -188,6 +191,8 @@ class PromptRegistry:
             TypeError: If name is callable (the decorator was used without parentheses)
             ValueError: If a prompt with the same name is already registered
             ValueError: If icons holds a non-Icon entry (for example a dict)
+            ValueError: If a parameter is annotated BackgroundTasks, ProgressCallback or
+                SamplingManager, which prompts do not inject
 
         Example:
             >>> @prompts.prompt()
@@ -211,7 +216,7 @@ class PromptRegistry:
                 raise ValueError(f"Prompt {prompt_name!r} is already registered. Use a different name")
             prompt_description = description or (getattr(func, "__doc__", "") or "").strip()
 
-            arguments = _extract_arguments(func)
+            arguments = _extract_arguments(prompt_name, func)
 
             validated_icons = require_icon_models(f"Prompt {prompt_name!r}", icons) if icons is not None else None
 
@@ -367,6 +372,8 @@ class PromptRegistry:
         Raises:
             MCPError: code -32602 if prompt not found
             MCPError: code -32602 if a required argument is missing
+            MCPError: code -32602 "Invalid arguments: ..." if an argument the prompt does not
+                declare is given and the handler takes no ``**kwargs``
             MCPError: code -32603 "Prompt handler failed" if the handler raises
                 any other exception
             MCPError: code -32602 if a dependency fails validation or raises
@@ -397,6 +404,8 @@ class PromptRegistry:
                     code=INVALID_PARAMS,
                     message=f"Missing required argument: {arg.name}",
                 )
+
+        _reject_undeclared_arguments(defn, call_args)
 
         for param_name in _context_param_names(defn.handler):
             call_args = {**call_args, param_name: context if context is not None else ToolContext()}
@@ -505,7 +514,46 @@ def _context_param_names(func: Callable) -> list[str]:
     ]
 
 
-def _extract_arguments(func: Callable) -> list[PromptArgument]:
+def _reject_undeclared_arguments(defn: PromptDefinition, call_args: dict[str, object]) -> None:
+    """Raise unless every given argument names a handler parameter or the handler takes ``**kwargs``.
+
+    Raises:
+        MCPError: -32602 listing each undeclared key, sorted, at most 10 shown.
+    """
+    params = _resolved_signature(defn.handler).parameters
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return
+    # Router-owned parameters (Request, ToolContext, Depends) are not arguments, but a
+    # client value for one is dropped later rather than rejected.
+    declared = set(params)
+    unknown = sorted(key for key in call_args if key not in declared)
+    if unknown:
+        raise MCPError(
+            code=INVALID_PARAMS,
+            message="Invalid arguments: " + _join_capped([f"{key}: Extra inputs are not permitted" for key in unknown]),
+        )
+
+
+def _reject_uninjected_parameter(prompt_name: str, param: inspect.Parameter) -> None:
+    """Raise ValueError when a prompt parameter has a type that only tools receive.
+
+    Raises:
+        ValueError: If the parameter is annotated BackgroundTasks, ProgressCallback or SamplingManager.
+    """
+    if _is_type_or_contains_type(param.annotation, BackgroundTasks, "BackgroundTasks"):
+        kind, advice = "BackgroundTasks", "; take it in a Depends() dependency instead"
+    elif _is_progress_callback_annotation(param.annotation):
+        kind, advice = "ProgressCallback", "; take ToolContext and call report_progress instead"
+    elif _is_sampling_manager_annotation(param.annotation):
+        kind, advice = "SamplingManager", "; take ToolContext and call sample instead"
+    else:
+        return
+    raise ValueError(
+        f"Prompt {prompt_name!r} parameter {param.name!r} is annotated {kind}, which prompts do not inject{advice}"
+    )
+
+
+def _extract_arguments(prompt_name: str, func: Callable) -> list[PromptArgument]:
     """Extract prompt arguments from a function signature.
 
     Inspects the function signature and creates a PromptArgument descriptor
@@ -514,10 +562,15 @@ def _extract_arguments(func: Callable) -> list[PromptArgument]:
     defaults are marked as required; parameters with defaults are optional.
 
     Args:
+        prompt_name: Prompt name, used in error messages
         func: Function to extract arguments from
 
     Returns:
         List of PromptArgument descriptors ordered by signature position
+
+    Raises:
+        ValueError: If a parameter is annotated BackgroundTasks, ProgressCallback
+            or SamplingManager, which prompts do not inject
     """
     sig = _resolved_signature(func)
     arguments: list[PromptArgument] = []
@@ -532,6 +585,8 @@ def _extract_arguments(func: Callable) -> list[PromptArgument]:
             continue
         if _is_tool_context_annotation(param.annotation):
             continue
+        if _depends_marker(param) is None:
+            _reject_uninjected_parameter(prompt_name, param)
         if _depends_marker(param) is not None or _is_type_or_contains_type(param.annotation, Request, "Request"):
             continue
 

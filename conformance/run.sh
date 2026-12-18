@@ -4,8 +4,11 @@
 # Usage:
 #   bash conformance/run.sh                            # active suite, every spec version below
 #   bash conformance/run.sh --scenario tools-list      # forward extra flags to the suite
-#   bash conformance/run.sh --spec-version 2025-06-18  # one spec version only
-#   bash conformance/run.sh --requirements 2026-07-28  # one requirements revision only
+#   bash conformance/run.sh --spec-version 2025-06-18  # one spec version only (--spec-version=X also works)
+#   bash conformance/run.sh --requirements 2026-07-28  # one requirements revision only (--requirements=X also works)
+#
+# --scenario and --suite (space or = form) skip the default requirements run, because the
+# requirements runner rejects them; combining them, or --spec-version, with --requirements exits 2.
 #
 # Env:
 #   CONFORMANCE_PORT           port for the fixture server (default 3001)
@@ -32,6 +35,51 @@ REQUIREMENTS="${CONFORMANCE_REQUIREMENTS-2026-07-28}"
 REQUIREMENTS_VERSION="${CONFORMANCE_REQUIREMENTS_VERSION:-0.2.0-alpha.12}"
 URL="http://127.0.0.1:${PORT}/mcp"
 BASELINE="conformance/baseline.yml"
+
+# Decide what to run from the flags in "$@"; print the mode on stdout:
+#   all | skip-requirements | spec | "requirements <revision>"
+# Exit 2 when --requirements is combined with --scenario, --suite or --spec-version (the requirements runner
+# rejects them), or has no revision.
+plan_run() {
+  local arg rev="" has_req=0 has_spec=0 has_narrow=0 want_rev=0
+  for arg in "$@"; do
+    if [ "$want_rev" -eq 1 ]; then
+      want_rev=0
+      # A flag is not a revision: leave rev empty and scan the flag below.
+      case "$arg" in --*) ;; *) rev="$arg"; continue ;; esac
+    fi
+    case "$arg" in
+      --requirements) has_req=1; want_rev=1 ;;
+      --requirements=*) has_req=1; rev="${arg#--requirements=}" ;;
+      --spec-version | --spec-version=*) has_spec=1 ;;
+      --scenario | --scenario=* | --suite | --suite=*) has_narrow=1 ;;
+    esac
+  done
+  if [ "$has_req" -eq 1 ] && [ "$has_narrow" -eq 1 ]; then
+    echo "ERROR: --requirements cannot be combined with --scenario or --suite; the requirements runner rejects them." >&2
+    return 2
+  fi
+  if [ "$has_req" -eq 1 ] && [ "$has_spec" -eq 1 ]; then
+    echo "ERROR: --requirements cannot be combined with --spec-version; the requirements runner rejects it." >&2
+    return 2
+  fi
+  if [ "$has_req" -eq 1 ]; then
+    if [ -z "$rev" ]; then
+      echo "ERROR: --requirements needs a revision." >&2
+      return 2
+    fi
+    echo "requirements $rev"
+  elif [ "$has_spec" -eq 1 ]; then
+    echo "spec"
+  elif [ "$has_narrow" -eq 1 ]; then
+    echo "requirements run skipped: the requirements runner rejects --scenario and --suite." >&2
+    echo "skip-requirements"
+  else
+    echo "all"
+  fi
+}
+
+PLAN=$(plan_run "$@") || exit $?
 
 rm -rf "$RESULTS"  # script-owned, gitignored; keep only the latest run
 mkdir -p "$RESULTS"
@@ -116,28 +164,29 @@ check_status_notifications_skipped() {
   fi
 }
 
-# The tasks gate needs the full scenario set, so it is skipped when a scenario
-# selection flag narrows the run.
-GATE=1
-case " $* " in
-  *" --scenario "* | *" --scenario="* | *" --filter "* | *" --filter="*) GATE=0 ;;
-esac
+# Drop --requirements and its revision (space or = form) from the forwarded flags.
+strip_requirements() {
+  local skip=0 arg
+  for arg in "$@"; do
+    if [ "$skip" -eq 1 ]; then skip=0; continue; fi
+    case "$arg" in
+      --requirements) skip=1 ;;
+      --requirements=*) ;;
+      *) printf '%s\0' "$arg" ;;
+    esac
+  done
+}
 
-# An explicit --spec-version or --requirements wins over the default loops.
-case " $* " in
-  *" --spec-version "*) run_suite --output-dir "$RESULTS" "$@"; exit $? ;;
-  *" --requirements "*)
-    args=("$@")
-    for i in "${!args[@]}"; do
-      if [ "${args[$i]}" = "--requirements" ]; then
-        rev="${args[$((i + 1))]:?--requirements needs a revision}"
-        unset "args[$i]" "args[$((i + 1))]"
-        break
-      fi
-    done
+case "$PLAN" in
+  spec) run_suite --output-dir "$RESULTS" "$@"; exit $? ;;
+  requirements\ *)
+    rev="${PLAN#requirements }"
+    args=()
+    while IFS= read -r -d '' arg; do args+=("$arg"); done < <(strip_requirements "$@")
     rc=0
-    run_requirements "$rev" --output-dir "$RESULTS" "${args[@]}" || rc=1
-    if [ "$GATE" -eq 1 ]; then check_tasks_gate "$RESULTS" || rc=1; check_status_notifications_skipped "$RESULTS" || rc=1; fi
+    run_requirements "$rev" --output-dir "$RESULTS" ${args[@]+"${args[@]}"} || rc=1
+    check_tasks_gate "$RESULTS" || rc=1
+    check_status_notifications_skipped "$RESULTS" || rc=1
     exit $rc
     ;;
 esac
@@ -147,12 +196,13 @@ for spec in $SPEC_VERSIONS; do
   echo "=== conformance: spec-version $spec ==="
   run_suite --spec-version "$spec" --output-dir "$RESULTS/$spec" "$@" || status=1
 done
+if [ "$PLAN" = "skip-requirements" ]; then
+  REQUIREMENTS=""
+fi
 for rev in $REQUIREMENTS; do
   echo "=== conformance: requirements $rev ==="
   run_requirements "$rev" --output-dir "$RESULTS/requirements-$rev" "$@" || status=1
-  if [ "$GATE" -eq 1 ]; then
-    check_tasks_gate "$RESULTS/requirements-$rev" || status=1
-    check_status_notifications_skipped "$RESULTS/requirements-$rev" || status=1
-  fi
+  check_tasks_gate "$RESULTS/requirements-$rev" || status=1
+  check_status_notifications_skipped "$RESULTS/requirements-$rev" || status=1
 done
 exit $status

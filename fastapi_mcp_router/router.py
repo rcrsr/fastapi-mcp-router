@@ -144,7 +144,29 @@ def _require_config(name: str, value: object, config_type: type) -> None:
         ValueError: When the value is neither None nor an instance of ``config_type``.
     """
     if value is not None and not isinstance(value, config_type):
-        raise ValueError(f"{name} must be a {config_type.__name__} instance, got {type(value).__name__}.")
+        raise ValueError(f"{name} must be an instance of {config_type.__name__} or None, got {type(value).__name__}.")
+
+
+def _require_callable_and_server_info(tool_filter: object, server_info: object) -> None:
+    """Fail at construction when ``tool_filter`` or ``server_info`` has the wrong type.
+
+    Args:
+        tool_filter: The callback passed to the router, or None.
+        server_info: The server metadata passed to the router, or None.
+
+    Raises:
+        ValueError: When tool_filter is neither None nor callable, server_info is neither None nor a dict, or
+            server_info holds an ``icons`` value that is not a list.
+    """
+    if tool_filter is not None and not callable(tool_filter):
+        raise ValueError(f"tool_filter must be callable, got {type(tool_filter).__name__}.")
+    if server_info is None:
+        return
+    if not isinstance(server_info, dict):
+        raise ValueError(f"server_info must be a dict, got {type(server_info).__name__}.")
+    icons = server_info.get("icons")
+    if icons is not None and not isinstance(icons, list):
+        raise ValueError(f"server_info icons must be a list, got {type(icons).__name__}.")
 
 
 # Upper bound on concurrent enqueue_message() calls during a notification
@@ -405,11 +427,18 @@ class MCPRouter(APIRouter):
                 non-empty string, a value is not a dict, or the mapping is not
                 JSON-serializable, or it contains TASKS_EXTENSION; use ``tasks=`` instead.
             ValueError: If server_info holds an invalid icon.
+            ValueError: If stateless, tasks, telemetry, auth, oauth, or sessions is neither None nor an
+                instance of its config class, tool_filter is neither None nor callable, server_info is
+                neither None nor a dict, or server_info["icons"] is not a list.
         """
         super().__init__()
         _require_config("auth", auth, AuthConfig)
         _require_config("oauth", oauth, OAuthConfig)
         _require_config("sessions", sessions, SessionConfig)
+        _require_config("stateless", stateless, StatelessConfig)
+        _require_config("tasks", tasks, TaskConfig)
+        _require_config("telemetry", telemetry, TelemetryConfig)
+        _require_callable_and_server_info(tool_filter, server_info)
 
         self._tool_registry = ToolRegistry()
         self._resource_registry = ResourceRegistry()
@@ -856,9 +885,9 @@ class MCPRouter(APIRouter):
             provider: ResourceProvider instance to handle matching URIs
 
         Raises:
-            ValueError: If list_resources is not async, or if a
+            ValueError: If list_resources is not async, if a
                 FileResourceProvider is registered under a prefix other than
-                "file://" or "file:///"
+                "file://" or "file:///", or if uri_prefix already has a provider.
 
         Example:
             >>> from fastapi_mcp_router import FileResourceProvider

@@ -248,6 +248,29 @@ async def test_session_per_caller_limit_refuses_and_removes_extra_binding(sessio
 
 
 @pytest.mark.asyncio
+async def test_session_update_moves_bound_session_to_full_owner_without_refusing(
+    client: aioredis.Redis, session_store: RedisSessionStore
+) -> None:
+    mover = await session_store.create("2025-11-25", {}, {})
+    mover.owner = "alice"
+    await session_store.update(mover)
+    for _ in range(2):
+        other = await session_store.create("2025-11-25", {}, {})
+        other.owner = "bob"
+        await session_store.update(other)
+    owner_sets = {key: await client.zrange(key, 0, -1) async for key in client.scan_iter(match="mcp:session-owner:*")}
+    assert sorted(len(ids) for ids in owner_sets.values()) == [1, 2]
+
+    mover.owner = "bob"
+    await session_store.update(mover)
+
+    assert await session_store.peek(mover.session_id) is not None
+    after = {key: await client.zrange(key, 0, -1) async for key in client.scan_iter(match="mcp:session-owner:*")}
+    assert [len(ids) for ids in after.values()] == [3]
+    assert mover.session_id in next(iter(after.values()))
+
+
+@pytest.mark.asyncio
 async def test_session_owner_index_tracks_binding_and_delete(
     client: aioredis.Redis, session_store: RedisSessionStore
 ) -> None:

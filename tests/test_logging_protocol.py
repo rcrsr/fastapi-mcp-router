@@ -8,6 +8,7 @@ Covers:
 - Logging without stateful mode → MCPError -32601
 """
 
+import json
 import logging
 from typing import ClassVar
 from unittest.mock import MagicMock
@@ -22,11 +23,12 @@ from fastapi_mcp_router import (
     MCPRouter,
     SessionConfig,
     SessionStore,
+    ToolContext,
 )
 from fastapi_mcp_router.session import MCPLoggingHandler
 from fastapi_mcp_router.session_store import _DEFAULT_MAX_SESSIONS
 from fastapi_mcp_router.telemetry import log_tag
-from tests.conftest import accept_test_key, mount_mcp
+from tests.conftest import accept_test_key, asgi_client, mount_mcp
 
 # ---------------------------------------------------------------------------
 # Shared constants and helpers
@@ -403,3 +405,90 @@ def test_logging_handler_falls_back_to_default_cap_for_invalid_or_missing_store_
     handler = MCPLoggingHandler(store)
 
     assert handler._max_levels == _DEFAULT_MAX_SESSIONS
+
+
+def _circular_dict() -> dict:
+    value: dict = {}
+    value["self"] = value
+    return value
+
+
+_UNENCODABLE_PAYLOADS = [
+    pytest.param({"x": object()}, "TypeError", id="unsupported-type"),
+    pytest.param({"x": float("nan")}, "ValueError", id="nan"),
+    pytest.param(_circular_dict(), "ValueError", id="circular"),
+    pytest.param({"x": "\ud800"}, "UnicodeEncodeError", id="lone-surrogate"),
+]
+
+
+_STATELESS_META = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities": {},
+    "io.modelcontextprotocol/logLevel": "info",
+}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("payload", "error_type"), _UNENCODABLE_PAYLOADS)
+async def test_log_with_unencodable_data_returns_normal_result_on_2026_sse(
+    payload: object, error_type: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    mcp = MCPRouter()
+
+    @mcp.tool()
+    async def bad_log(ctx: ToolContext) -> str:
+        """Log a payload JSON cannot encode."""
+        await ctx.log("info", payload)
+        return "finished"
+
+    headers = {
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": "bad_log",
+        "Accept": "application/json, text/event-stream",
+        "X-API-Key": "test-key",
+    }
+    body = {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {"name": "bad_log", "arguments": {}, "_meta": _STATELESS_META},
+    }
+    async with asgi_client(mount_mcp(mcp)) as client:
+        with caplog.at_level("WARNING"):
+            resp = await client.post("/mcp", json=body, headers=headers)
+
+    frames = [json.loads(line[len("data: ") :]) for line in resp.text.splitlines() if line.startswith("data: ")]
+    final = frames[-1] if frames else resp.json()
+    assert resp.status_code == 200
+    assert [f for f in frames if f.get("method") == "notifications/message"] == []
+    assert final["result"]["content"][0]["text"] == "finished"
+    assert any(error_type in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("payload", "error_type"), _UNENCODABLE_PAYLOADS)
+async def test_log_with_unencodable_data_returns_normal_result_on_legacy_stateful_session(
+    payload: object, error_type: str
+) -> None:
+    store = InMemorySessionStore()
+    mcp = MCPRouter(sessions=SessionConfig(store=store), auth=AuthConfig(validator=accept_test_key))
+
+    @mcp.tool()
+    async def bad_log(ctx: ToolContext) -> str:
+        """Log a payload JSON cannot encode."""
+        await ctx.log("info", payload)
+        return "finished"
+
+    async with asgi_client(mount_mcp(mcp)) as client:
+        session_id = await _initialize_session(client)
+        resp = await client.post(
+            "/mcp",
+            json=_rpc("tools/call", {"name": "bad_log", "arguments": {}}),
+            headers={**_HEADERS, "Mcp-Session-Id": session_id},
+        )
+
+    assert resp.json()["result"]["content"][0]["text"] == "finished"
+    assert await store.dequeue_messages(session_id) == []

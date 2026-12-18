@@ -35,7 +35,7 @@ A handler becomes a task only by calling `await ctx.start_task()`. A handler tha
 - **Before `start_task()`:** `ctx.elicit()`, `ctx.elicit_url()`, `ctx.sample()`, and `ctx.list_roots()` use the multi round-trip flow (`input_required` plus `requestState`).
 - **Re-run caveat:** Code before `start_task()` re-runs from the start on every multi round-trip retry, so call it early, ahead of side effects. Once it is called, the handler runs once and no `requestState` is issued.
 - **After `start_task()`:** The POST returns a `resultType: "task"` result with `taskId`, `status: "working"`, `createdAt`, `lastUpdatedAt`, and `ttlMs`. The handler keeps running in the background, detached from the POST; a client disconnect does not stop it. `ctx.report_progress()` and `ctx.log()` become no-ops, and `BackgroundTasks` are not guaranteed to run. `ctx.elicit()`, `ctx.elicit_url()`, `ctx.sample()`, and `ctx.list_roots()` park the task in `input_required` until `tasks/update` answers them.
-- **Before escalation:** A client disconnect cancels the handler as for any call.
+- **Before escalation:** A client disconnect is handled as for any call: it cancels the handler only after the first progress or log frame. See [Rules on 2026-07-28 requests](tool-context.md#rules-on-2026-07-28-requests).
 
 ## Polling and Ending a Task
 
@@ -115,7 +115,7 @@ A store implements `create`, `get`, and `update` (compare-and-set on `TaskRecord
 
 - Tasks live in process memory. A restart loses every task.
 - With several workers or Lambda containers, route every `tasks/*` call to the process that created the task (sticky routing). Otherwise it returns `-32602` "Unknown task".
-- `TaskConfig.max_tasks_per_caller` is counted per process.
+- `TaskConfig.max_tasks_per_caller` is counted per router in each process.
 
 **Shared custom store:**
 

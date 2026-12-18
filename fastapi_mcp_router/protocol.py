@@ -114,7 +114,7 @@ def decode_cursor(cursor: str) -> int:
         Zero-based offset encoded in the cursor.
 
     Raises:
-        ValueError: If the cursor is malformed or cannot be decoded.
+        ValueError: If the cursor is not the exact output of ``encode_cursor``.
 
     Example:
         >>> decode_cursor(encode_cursor(5))
@@ -128,7 +128,10 @@ def decode_cursor(cursor: str) -> int:
     if len(offset_bytes) != _CURSOR_BYTE_LENGTH:
         raise ValueError("Malformed pagination cursor")
 
-    return int.from_bytes(offset_bytes, byteorder="big", signed=False)
+    offset = int.from_bytes(offset_bytes, byteorder="big", signed=False)
+    if encode_cursor(offset) != cursor:
+        raise ValueError("Malformed pagination cursor")
+    return offset
 
 
 def paginate(
@@ -223,6 +226,8 @@ def json_rpc_error(
     message: str,
     data: dict[str, object] | None = None,
     status_code: int = 200,
+    *,
+    include_id: bool = True,
 ) -> JSONResponse:
     """
     Create JSON-RPC 2.0 error response.
@@ -247,6 +252,8 @@ def json_rpc_error(
         data: Optional additional error information. Only included in response
             if not None. Can contain debug details, stack traces, etc.
         status_code: HTTP status code for the response (default 200).
+        include_id: When False the body has no ``id`` member, as for a notification
+            or client reply that has no id to echo (default True).
 
     Returns:
         FastAPI JSONResponse with the given status (default 200) and JSON-RPC formatted error body.
@@ -287,14 +294,21 @@ def json_rpc_error(
     if data is not None:
         error["data"] = data
 
-    return JSONResponse(
-        status_code=status_code,
-        content={
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "error": error,
-        },
-    )
+    content: dict[str, object] = {"jsonrpc": "2.0"}
+    if include_id:
+        content["id"] = request_id
+    content["error"] = error
+    return JSONResponse(status_code=status_code, content=content)
+
+
+def _require_wire_json(value: object) -> None:
+    """Raise unless ``value`` encodes to strict JSON in UTF-8, as a JSON response renders it.
+
+    Raises:
+        TypeError: If it holds a value JSON cannot encode.
+        ValueError: If it holds NaN, infinity, a circular reference, or a lone surrogate.
+    """
+    json.dumps(value, allow_nan=False, ensure_ascii=False).encode()
 
 
 def _b64url_encode(raw: bytes) -> str:

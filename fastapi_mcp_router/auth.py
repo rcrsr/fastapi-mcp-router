@@ -78,7 +78,7 @@ _anonymous_tasks_warned = False
 
 
 def _warn_if_tasks_anonymous(caller: str | None) -> None:
-    """Warn once per process when a task is created for an anonymous caller.
+    """Warn once per process when a task-eligible call comes from an anonymous caller.
 
     Anonymous callers share one owner, so they can read and cancel each other's tasks.
 
@@ -89,7 +89,7 @@ def _warn_if_tasks_anonymous(caller: str | None) -> None:
     if caller is None and not _anonymous_tasks_warned:
         _anonymous_tasks_warned = True
         logger.warning(
-            "Task created for an anonymous caller; anonymous callers share one task owner. "
+            "A task-eligible call came from an anonymous caller; anonymous callers share one task owner. "
             "Set request.state.connection_id or request.state.oauth_client_id (for example in the "
             "auth validator) to isolate tasks per caller"
         )
@@ -181,7 +181,7 @@ def _missing_validator_hint(request: Request, auth_validator: AuthValidator | No
         return None
     return (
         "No auth validator is configured: local clients must send an X-API-Key or "
-        "Authorization: Bearer header (any value). Remote and proxied clients are "
+        "Authorization: Bearer header (any non-empty value). Remote and proxied clients are "
         "rejected until auth=AuthConfig(validator=...) is set."
     )
 
@@ -229,7 +229,7 @@ async def _check_authentication(
     Returns:
         Tuple of (api_key, bearer_token, auth_result) where:
         - api_key: Value from X-API-Key header or None
-        - bearer_token: Token from Authorization Bearer header or None
+        - bearer_token: Token from Authorization Bearer header, or None when absent, empty or whitespace-only
         - auth_result: The raw validator return value (truthy means
           authenticated and is stored at request.state.auth_context); False
           when the validator raises HTTPException(401), whose detail and
@@ -250,7 +250,7 @@ async def _check_authentication(
     # This only leaks whether the 7-char prefix exists, not the actual token value.
     # Real token validation with constant-time comparison occurs in auth_validator.
     has_bearer = auth_header.lower().startswith("bearer ")
-    bearer_token = auth_header[7:].strip() if has_bearer else None
+    bearer_token = (auth_header[7:].strip() or None) if has_bearer else None
 
     # If validator provided, capture the full return value
     if auth_validator is not None:
@@ -266,6 +266,6 @@ async def _check_authentication(
     else:
         # Default behavior: presence only (no validation), and only for direct loopback clients
         accepted = _accepts_header_presence_auth(request)
-        auth_result = bool(api_key or has_bearer) and accepted
+        auth_result = bool(api_key or bearer_token) and accepted
 
     return api_key, bearer_token, auth_result

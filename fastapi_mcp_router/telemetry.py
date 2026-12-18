@@ -122,13 +122,16 @@ def record_span_error(span: SpanLike, exc: Exception) -> None:
 
     Args:
         span: The span to mark.
-        exc: The exception leaving the tools/call block; only its class name reaches the span. The registry wraps
-            an unexpected tool exception as ``MCPError``, so such a failure reports ``MCPError``.
+        exc: The exception leaving the tools/call block; only a class name reaches the span: the first class in
+            its MRO whose name does not start with ``_``, so a private subclass such as the invalid-arguments
+            error reports its public base ``MCPError``. The registry wraps an unexpected tool exception as
+            ``MCPError``, so such a failure reports ``MCPError``.
     """
     # Status first: a tracer whose set_attribute raises must not leave the span without ERROR.
     if _otel_trace is not None:
         span.set_status(_otel_trace.Status(_otel_trace.StatusCode.ERROR))
-    span.set_attribute("error.type", type(exc).__name__)
+    public = next((cls for cls in type(exc).__mro__ if not cls.__name__.startswith("_")), type(exc))
+    span.set_attribute("error.type", public.__name__)
 
 
 def _get_otel_provider(enable: bool, module: object, factory: str) -> object:

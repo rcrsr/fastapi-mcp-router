@@ -274,6 +274,22 @@ def _message_frame(msg: dict) -> str:
     return f"event: message\ndata: {json.dumps(msg)}\n\n"
 
 
+def _closer(feed: "_EventFeed | _StoreFeed | None") -> Callable[[], Awaitable[None]]:
+    """Return the close coroutine function of a feed, or a no-op when no feed was built.
+
+    Args:
+        feed: The stream's feed, or None when building it raised.
+
+    Returns:
+        A coroutine function that closes the feed.
+    """
+
+    async def _noop() -> None:
+        """Close nothing."""
+
+    return _noop if feed is None else feed.close
+
+
 async def _stream_failed(close: Callable[[], Awaitable[None]], session_id: str, exc: Exception) -> str:
     """Log a fatal stream error, close the feed, and build the closing error frame.
 
@@ -567,25 +583,28 @@ class _SseRuntime(_RuntimeBase):
         Yields:
             SSE-formatted strings: subscriber events as ``id: N\nevent: message\n
             data: ...\n\n``, queued messages as ``event: message\ndata: ...\n\n``
-            (no id), keepalives as ``: keepalive\n\n``. When event_subscriber raises, the
-            last event is ``event: error\ndata: ...\n\n`` carrying JSON-RPC error -32603
+            (no id), keepalives as ``: keepalive\n\n``. When event_subscriber raises, when called or
+            while iterating, the last event is ``event: error\ndata: ...\n\n`` carrying JSON-RPC error -32603
             "Internal stream error" with id null. On shutdown, ``: server-shutdown\n\n``
             is sent before the stream closes.
         """
         logger.info("SSE stream established for session_store session: %s", log_tag(store_sid))
         yield ": SSE stream established\n\n"
 
-        feed = _StoreFeed(
-            store,
-            store_sid,
-            _EventFeed(self.event_subscriber(store_sid, last_event_id) if self.event_subscriber is not None else None),
-        )
+        feed: _StoreFeed | None = None
         keepalive_ticks = 0  # 1 tick = _SSE_POLL_SECONDS; keepalive every _SSE_KEEPALIVE_TICKS
         refresh_seconds = _session_refresh_seconds(store, _SSE_POLL_SECONDS * _SSE_KEEPALIVE_TICKS)
         last_refresh = time.monotonic()
         refresh_failures = _StoreFailures()
 
         try:
+            feed = _StoreFeed(
+                store,
+                store_sid,
+                _EventFeed(
+                    self.event_subscriber(store_sid, last_event_id) if self.event_subscriber is not None else None
+                ),
+            )
             while not self.shutdown_event.is_set():
                 event, messages = await feed.next_tick(_SSE_POLL_SECONDS)
                 if event is None:
@@ -619,10 +638,10 @@ class _SseRuntime(_RuntimeBase):
             logger.info("SSE stream cancelled for session_store session: %s", log_tag(store_sid))
             raise
         except Exception as e:
-            yield await _stream_failed(feed.close, store_sid, e)
+            yield await _stream_failed(_closer(feed), store_sid, e)
         finally:
             # Also runs on GeneratorExit when the stream is closed at a yield.
-            await feed.close()
+            await _closer(feed)()
 
     async def _open_callback_stream(
         self,
@@ -710,18 +729,16 @@ class _SseRuntime(_RuntimeBase):
         """Build the 401 answer for a session request whose auth validator set no identity.
 
         Returns:
-            401 JSONResponse, with a resource_metadata challenge when oauth is configured.
+            401 JSONResponse with a Bearer challenge: a resource_metadata one when oauth is configured,
+            else `Bearer realm="mcp"`.
         """
         logger.warning("Cannot create session: neither oauth_client_id nor connection_id found in request.state")
         logger.warning(
             "Auth validator must set request.state.oauth_client_id (OAuth) or request.state.connection_id (API key)"
         )
-        headers: dict[str, str] = {}
-        if self.oauth is not None:
-            headers["WWW-Authenticate"] = self._bearer_challenge(scope=self.challenge_scope)
         return JSONResponse(
             status_code=401,
-            headers=headers,
+            headers={"WWW-Authenticate": self._bearer_challenge(scope=self.challenge_scope)},
             content={
                 "error": "unauthorized",
                 "error_description": "Authentication succeeded but no associated identity found",
@@ -814,18 +831,19 @@ class _SseRuntime(_RuntimeBase):
         Yields:
             SSE-formatted strings: application events as
             ``id: N\nevent: message\ndata: ...\n\n``, or keepalive
-            comments as ``: keepalive\n\n``. When event_subscriber raises, the last
-            event is ``event: error\ndata: ...\n\n`` carrying JSON-RPC error -32603
+            comments as ``: keepalive\n\n``. When event_subscriber raises, when called or while
+            iterating, the last event is ``event: error\ndata: ...\n\n`` carrying JSON-RPC error -32603
             "Internal stream error" with id null. On shutdown, ``: server-shutdown\n\n``
             is sent before the stream closes.
         """
         logger.info("SSE stream established for session: %s", log_tag(session_id))
         yield ": SSE stream established\n\n"
 
-        feed = _EventFeed(
-            self.event_subscriber(session_id, last_event_id) if self.event_subscriber is not None else None
-        )
+        feed: _EventFeed | None = None
         try:
+            feed = _EventFeed(
+                self.event_subscriber(session_id, last_event_id) if self.event_subscriber is not None else None
+            )
             keepalive_ticks = 0
             while not self.shutdown_event.is_set():
                 event = await feed.next_event(_SSE_POLL_SECONDS)
@@ -851,10 +869,10 @@ class _SseRuntime(_RuntimeBase):
             logger.info("SSE stream cancelled for session: %s", log_tag(session_id))
             raise
         except Exception as e:
-            yield await _stream_failed(feed.close, session_id, e)
+            yield await _stream_failed(_closer(feed), session_id, e)
         finally:
             # Also runs on GeneratorExit when the stream is closed at a yield.
-            await feed.close()
+            await _closer(feed)()
 
     async def delete_mcp_session(self, request: Request) -> Response:
         """

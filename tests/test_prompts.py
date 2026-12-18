@@ -22,12 +22,14 @@ from pydantic import ValidationError
 from fastapi_mcp_router import (
     Icon,
     MCPRouter,
+    ProgressCallback,
     ToolContext,
     ToolError,
     injection,
 )
 from fastapi_mcp_router.exceptions import MCPError, _InputRequired
 from fastapi_mcp_router.prompts import PromptRegistry
+from fastapi_mcp_router.session import SamplingManager
 from tests.conftest import mount_mcp
 
 # ---------------------------------------------------------------------------
@@ -1023,22 +1025,30 @@ def test_depends_and_request_params_are_absent_from_prompts_list_arguments() -> 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_solved_dependency_overrides_client_argument_of_same_name() -> None:
+async def test_injected_parameters_override_client_arguments_of_same_name() -> None:
     # Arrange
     registry = PromptRegistry()
+    request = Request({"type": "http", "method": "POST", "path": "/mcp", "query_string": b"", "headers": []})
+    provided = ToolContext()
+    seen: list[object] = []
 
     def dep() -> str:
         return "solved"
 
     @registry.prompt()
-    async def ask(a: Annotated[str, Depends(dep)]) -> list[dict]:
+    async def ask(a: Annotated[str, Depends(dep)], req: Request, ctx: ToolContext) -> list[dict]:
+        seen.extend([req, ctx])
         return [{"role": "user", "content": a}]
 
     # Act
-    result = await registry._get_prompt("ask", {"a": "client"})
+    result = await registry._get_prompt(
+        "ask", {"a": "client", "req": "client", "ctx": "client"}, request=request, context=provided
+    )
 
     # Assert
     assert cast(dict, result[0]["content"])["text"] == "solved"
+    assert seen[0] is request
+    assert seen[1] is provided
 
 
 @pytest.mark.unit
@@ -1349,3 +1359,88 @@ async def test_get_prompt_tool_error_non_finite_details_are_dropped(bad: float) 
         await registry._get_prompt("ask")
 
     assert exc_info.value.data is None
+
+
+# ---------------------------------------------------------------------------
+# Undeclared arguments and unsupported injected parameter types
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_prompt_undeclared_argument_raises_32602_naming_the_key() -> None:
+    registry = PromptRegistry()
+    calls: list[str] = []
+
+    @registry.prompt()
+    async def greet(name: str) -> list[dict]:
+        """Greet."""
+        calls.append(name)
+        return [{"role": "user", "content": name}]
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry._get_prompt("greet", {"name": "a", "zeta": 1, "alpha": 2})
+
+    assert exc_info.value.code == -32602
+    assert exc_info.value.message == (
+        "Invalid arguments: alpha: Extra inputs are not permitted; zeta: Extra inputs are not permitted"
+    )
+    assert calls == []
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_prompt_kwargs_handler_accepts_undeclared_argument() -> None:
+    registry = PromptRegistry()
+
+    @registry.prompt()
+    async def open_prompt(name: str, **extra: object) -> list[dict]:
+        """Accept anything."""
+        return [{"role": "user", "content": f"{name}:{extra['more']}"}]
+
+    messages = await registry._get_prompt("open_prompt", {"name": "a", "more": "b"})
+
+    assert messages[0]["content"] == {"type": "text", "text": "a:b"}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_prompt_type_error_inside_handler_stays_32603() -> None:
+    registry = PromptRegistry()
+
+    @registry.prompt()
+    async def broken(name: str) -> list[dict]:
+        """Raise a TypeError in the body."""
+        raise TypeError("boom")
+
+    with pytest.raises(MCPError) as exc_info:
+        await registry._get_prompt("broken", {"name": "a"})
+
+    assert exc_info.value.code == -32603
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("annotation", "kind"),
+    [
+        (BackgroundTasks, "BackgroundTasks"),
+        (ProgressCallback, "ProgressCallback"),
+        (SamplingManager, "SamplingManager"),
+        (ProgressCallback | None, "ProgressCallback"),
+        (SamplingManager | None, "SamplingManager"),
+    ],
+)
+def test_prompt_decorator_rejects_parameter_prompts_do_not_inject(annotation: object, kind: str) -> None:
+    registry = PromptRegistry()
+
+    def handler(topic: str, extra) -> list[dict]:
+        return []
+
+    handler.__annotations__["extra"] = annotation
+
+    with pytest.raises(ValueError, match=kind) as exc_info:
+        registry.prompt(name="p")(handler)
+
+    assert "'p'" in str(exc_info.value)
+    assert "'extra'" in str(exc_info.value)
+    assert ("Depends()" in str(exc_info.value)) == (kind == "BackgroundTasks")

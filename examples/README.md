@@ -45,10 +45,10 @@ In the Inspector UI:
 
 ### CLI validation
 
-Initialize a session:
+Initialize a session (`-i` prints the response headers):
 
 ```bash
-curl -s -X POST http://localhost:8000/mcp \
+curl -si -X POST http://localhost:8000/mcp \
   -H "Content-Type: application/json" \
   -H "MCP-Protocol-Version: 2025-06-18" \
   -d '{

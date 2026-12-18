@@ -265,8 +265,7 @@ def test_oauth_initialize_without_connection_id_returns_401(
     assert "error" in data
     assert data["error"] == "unauthorized"
     assert "identity" in data["error_description"].lower()
-    # WWW-Authenticate is absent when oauth is not configured
-    assert "WWW-Authenticate" not in response.headers
+    assert response.headers["WWW-Authenticate"] == 'Bearer realm="mcp"'
 
 
 @pytest.mark.integration
@@ -570,5 +569,4 @@ def test_oauth_sse_without_connection_id_returns_401(
     assert "error" in data
     assert data["error"] == "unauthorized"
     assert "identity" in data["error_description"].lower()
-    # WWW-Authenticate is absent when oauth is not configured
-    assert "WWW-Authenticate" not in response.headers
+    assert response.headers["WWW-Authenticate"] == 'Bearer realm="mcp"'

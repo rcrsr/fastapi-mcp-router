@@ -1875,7 +1875,7 @@ async def test_task_creation_warns_once_about_anonymous_callers_only(
             created = (await _call(client, "work", api_key=api_key)).json()["result"]
             assert created["resultType"] == "task"
 
-    warnings = [r for r in caplog.records if "Task created for an anonymous caller" in r.getMessage()]
+    warnings = [r for r in caplog.records if "A task-eligible call came from an anonymous caller" in r.getMessage()]
     assert len(warnings) == expected
 
 

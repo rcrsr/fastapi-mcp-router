@@ -43,6 +43,9 @@ class RedisPipeline(Protocol):
     def zrem(self, name: str, *values: str) -> object:
         """Queue removing members from a sorted set."""
 
+    def eval(self, script: str, numkeys: int, *keys_and_args: str | int) -> object:
+        """Queue running a Lua script."""
+
     async def execute(self) -> list[object]:
         """Send every queued command and return their replies in order."""
 

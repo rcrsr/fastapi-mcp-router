@@ -2902,3 +2902,40 @@ async def test_read_resource_tool_error_non_finite_details_are_dropped(bad: floa
         await registry.read_resource("nan://1")
 
     assert exc_info.value.data is None
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
+@pytest.mark.parametrize(
+    ("params", "message"),
+    [
+        ({}, "Missing uri parameter"),
+        ({"uri": ""}, "Missing uri parameter"),
+        ({"uri": None}, "Missing uri parameter"),
+        ({"uri": 123}, "Invalid params: uri must be a string"),
+        ({"uri": []}, "Invalid params: uri must be a string"),
+        ({"uri": {}}, "Invalid params: uri must be a string"),
+    ],
+)
+async def test_resources_read_bad_uri_returns_invalid_params(
+    version: str, params: dict[str, object], message: str
+) -> None:
+    """A missing, empty, or non-string uri is -32602 with the subscribe wording."""
+    mcp = MCPRouter()
+    mcp.register_provider("mem://", provider=_TextOnlyProvider())
+    body_params = dict(params)
+    headers = {"MCP-Protocol-Version": version, "X-API-Key": "test-key"}
+    if version == "2026-07-28":
+        body_params["_meta"] = {
+            "io.modelcontextprotocol/protocolVersion": version,
+            "io.modelcontextprotocol/clientCapabilities": {},
+        }
+        headers["Mcp-Method"] = "resources/read"
+    transport = httpx2.ASGITransport(app=mount_mcp(mcp))
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post("/mcp", json=_rpc("resources/read", body_params), headers=headers)
+
+    error = resp.json()["error"]
+    assert error["code"] == -32602
+    assert error["message"] == message

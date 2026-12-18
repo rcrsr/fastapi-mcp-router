@@ -26,6 +26,8 @@ from fastapi_mcp_router import (
     TelemetryConfig,
     ToolContext,
 )
+from fastapi_mcp_router.registry import ToolRegistry
+from fastapi_mcp_router.stateless import _numeric_header_matches, _param_header_mismatch
 from tests.conftest import asgi_client, mount_mcp
 
 AUTH = {"X-API-Key": "test-key"}
@@ -1117,3 +1119,102 @@ async def test_prompts_get_non_object_arguments_returns_32602(
 
     assert response.status_code == 200
     assert response.json()["error"] == {"code": -32602, "message": "Invalid params: arguments must be an object"}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_mcp_param_header_numeric_equal_forms_match(stateless_client: httpx2.AsyncClient) -> None:
+    headers = _headers("tools/call", "regional", **{"Mcp-Param-Region": "eu", "Mcp-Param-Count": "42.0"})
+
+    response = await _post(
+        stateless_client, "tools/call", _params(name="regional", arguments={"region": "eu", "count": 42}), headers
+    )
+
+    assert response.status_code == 200
+
+
+def _regional_registry() -> ToolRegistry:
+    registry = ToolRegistry()
+
+    @registry.tool()
+    async def regional(count: Annotated[int, Field(json_schema_extra={"x-mcp-header": "Count"})]) -> str:
+        """Tool whose number argument is mirrored into a header."""
+        return str(count)
+
+    return registry
+
+
+@pytest.mark.unit
+def test_param_header_mismatch_compares_in_range_float_exactly() -> None:
+    params = {"name": "regional", "arguments": {"count": 9007199254740991.0}}
+
+    assert _param_header_mismatch({"Mcp-Param-Count": "9007199254740991"}, params, _regional_registry()) is None
+    assert _param_header_mismatch({"Mcp-Param-Count": "9007199254740990"}, params, _regional_registry()) is not None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("value", [9007199254740992.0, -9007199254740992.0])
+def test_param_header_mismatch_rejects_float_beyond_safe_range(value: float) -> None:
+    params = {"name": "regional", "arguments": {"count": value}}
+
+    mismatch = _param_header_mismatch({"Mcp-Param-Count": str(int(value))}, params, _regional_registry())
+
+    assert mismatch is not None
+    assert "9007199254740991" in mismatch
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
+def test_param_header_mismatch_survives_non_finite_float(value: float) -> None:
+    params = {"name": "regional", "arguments": {"count": value}}
+
+    mismatch = _param_header_mismatch({"Mcp-Param-Count": "5"}, params, _regional_registry())
+
+    assert mismatch is not None
+    assert "safe integer range" not in mismatch
+
+
+@pytest.mark.unit
+def test_numeric_header_matches_bounds_hostile_exponent() -> None:
+    assert _numeric_header_matches("5e999999999", 5) is None
+
+
+@pytest.mark.unit
+def test_param_header_mismatch_survives_very_long_exponent() -> None:
+    params = {"name": "regional", "arguments": {"count": 5}}
+
+    mismatch = _param_header_mismatch({"Mcp-Param-Count": "5e" + "9" * 5000}, params, _regional_registry())
+
+    assert mismatch is not None
+
+
+@pytest.mark.unit
+def test_param_header_mismatch_accepts_fractional_float_text() -> None:
+    params = {"name": "regional", "arguments": {"count": 0.1}}
+
+    assert _param_header_mismatch({"Mcp-Param-Count": "0.1"}, params, _regional_registry()) is None
+    assert _param_header_mismatch({"Mcp-Param-Count": "0.2"}, params, _regional_registry()) is not None
+
+
+@pytest.mark.unit
+def test_param_header_mismatch_leaves_booleans_as_text() -> None:
+    params = {"name": "regional", "arguments": {"count": True}}
+
+    assert _param_header_mismatch({"Mcp-Param-Count": "true"}, params, _regional_registry()) is None
+    assert _param_header_mismatch({"Mcp-Param-Count": "1"}, params, _regional_registry()) is not None
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_mcp_param_header_integer_beyond_safe_range_is_header_mismatch(
+    stateless_client: httpx2.AsyncClient,
+) -> None:
+    headers = _headers("tools/call", "regional", **{"Mcp-Param-Region": "eu", "Mcp-Param-Count": str(2**53)})
+
+    response = await _post(
+        stateless_client, "tools/call", _params(name="regional", arguments={"region": "eu", "count": 2**53}), headers
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == -32020
+    assert "9007199254740991" in response.json()["error"]["message"]

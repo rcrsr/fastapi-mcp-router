@@ -352,24 +352,41 @@ async def test_expired_session_removed_from_store():
     """get() returns None for an expired session and deletes it from storage."""
     store = _make_store(ttl_seconds=1)
     session = await _create_session(store)
-    session.last_activity = datetime.now(UTC) - timedelta(seconds=2)
     await store.update(session)
+    session.last_activity = datetime.now(UTC) - timedelta(seconds=2)
     assert await store.get(session.session_id) is None
     # Direct internal check — expired session must be gone
     assert session.session_id not in store._sessions
 
 
+def _freeze_clock(monkeypatch: pytest.MonkeyPatch, start: datetime) -> list[datetime]:
+    """Replace session_store's datetime with one whose now() returns the single item of the returned list."""
+    current = [start]
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current[0]
+
+    monkeypatch.setattr(session_store_module, "datetime", _FrozenDatetime)
+    return current
+
+
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_session_at_ttl_boundary_is_not_expired():
-    """A session whose last_activity is exactly at the TTL boundary is still valid."""
+async def test_peek_session_at_exact_ttl_age_is_valid_and_one_microsecond_later_is_expired(monkeypatch):
+    """peek() treats a session aged exactly the TTL as valid; one microsecond older is expired."""
+    clock = _freeze_clock(monkeypatch, datetime(2030, 1, 1, tzinfo=UTC))
     store = _make_store(ttl_seconds=60)
     session = await _create_session(store)
-    # 59 seconds old — still within TTL
-    session.last_activity = datetime.now(UTC) - timedelta(seconds=59)
     await store.update(session)
-    result = await store.get(session.session_id)
-    assert result is not None
+    stamped = clock[0]
+
+    clock[0] = stamped + timedelta(seconds=60)
+    assert await store.peek(session.session_id) is not None
+
+    clock[0] = stamped + timedelta(seconds=60, microseconds=1)
+    assert await store.peek(session.session_id) is None
 
 
 # ---------------------------------------------------------------------------
@@ -395,8 +412,8 @@ async def test_list_sessions_excludes_expired_sessions():
     store = _make_store(ttl_seconds=1)
     live = await _create_session(store)
     expired = await _create_session(store)
-    expired.last_activity = datetime.now(UTC) - timedelta(seconds=2)
     await store.update(expired)
+    expired.last_activity = datetime.now(UTC) - timedelta(seconds=2)
     ids = await store.list_sessions()
     assert ids == [live.session_id]
 

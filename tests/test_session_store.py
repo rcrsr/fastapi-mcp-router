@@ -1726,3 +1726,41 @@ def test_session_refresh_seconds_falls_back_to_ceiling_for_non_positive_ttl(ttl_
 @pytest.mark.unit
 def test_session_refresh_seconds_halves_a_short_positive_ttl() -> None:
     assert _session_refresh_seconds(InMemorySessionStore(ttl_seconds=4), 15.0) == 2.0
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_refreshes_last_activity_to_now() -> None:
+    """update() stamps last_activity with the current time, so the session outlives its old expiry."""
+    store = InMemorySessionStore(ttl_seconds=60)
+    session = await _create_owned(store, "a")
+    session.last_activity = datetime.now(UTC) - timedelta(seconds=50)
+
+    await store.update(session)
+
+    assert datetime.now(UTC) - session.last_activity < timedelta(seconds=5)
+    assert await store.peek(session.session_id) is session
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_update_moves_bound_session_to_new_owner_at_limit() -> None:
+    """A bound session whose owner changed is rebound without a limit check and frees the old slot."""
+    store = InMemorySessionStore(max_sessions_per_caller=1)
+    a = await _create_owned(store, "A")
+    b = await _create_owned(store, "B")
+    await store.update(a)
+    await store.update(b)
+    b.owner = "A"
+
+    await store.update(b)
+
+    assert b.session_id in store._sessions
+    assert store._bound[b.session_id] == "A"
+    assert "B" not in store._bound_by_owner
+    third = await _create_owned(store, "B")
+    await store.update(third)
+    fourth = await _create_owned(store, "A")
+    with pytest.raises(MCPError) as excinfo:
+        await store.update(fourth)
+    assert excinfo.value.code == -32000

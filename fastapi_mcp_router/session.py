@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from fastapi_mcp_router.exceptions import INTERNAL_ERROR, INVALID_PARAMS, METHOD_NOT_FOUND, MCPError
+from fastapi_mcp_router.protocol import _require_wire_json
 from fastapi_mcp_router.session_store import _DEFAULT_MAX_SESSIONS
 from fastapi_mcp_router.session_store import InMemorySessionStore as InMemorySessionStore
 from fastapi_mcp_router.session_store import Session as Session
@@ -734,8 +735,12 @@ class MCPLoggingHandler:
             )
 
 
-_UNBOUND_SAMPLING = "Sampling requires stateful mode"
-_UNBOUND_ELICITATION = "Elicitation requires stateful mode"
+_UNBOUND_SAMPLING = (
+    "Sampling is not available here: use it from a tool in a stateful session, or on a 2026-07-28 request"
+)
+_UNBOUND_ELICITATION = (
+    "Elicitation is not available here: use it from a tool in a stateful session, or on a 2026-07-28 request"
+)
 _UNBOUND_ROOTS = "Roots listing requires a 2026-07-28 request"
 _UNBOUND_URL_ELICITATION = "URL elicitation requires a 2026-07-28 request"
 
@@ -861,6 +866,11 @@ class ToolContext:
     async def log(self, level: str, data: object, logger: str | None = None) -> None:
         """Send a log message to the client; the level is validated even when unbound.
 
+        Data that JSON cannot encode (an unsupported type, NaN or infinity, a circular
+        structure, or one nested past the JSON encoder's recursion limit, which depends
+        on the Python version) never fails the call: the message is dropped and a
+        server-side warning names only the exception type.
+
         Args:
             level: MCP log level name.
             data: Serialisable log payload.
@@ -870,8 +880,17 @@ class ToolContext:
             MCPError: -32602 if level is not a recognised log level.
         """
         normalised = _normalise_log_level(level)
-        if self._log is not None:
-            await self._log(normalised, data, logger)
+        if self._log is None:
+            return
+        try:
+            _require_wire_json(data)
+        except (TypeError, ValueError, RecursionError) as e:
+            # The ``logger`` parameter shadows the module logger, so look it up by name.
+            logging.getLogger(__name__).warning(
+                "Dropped log message with data JSON cannot encode: %s", type(e).__name__
+            )
+            return
+        await self._log(normalised, data, logger)
 
     async def sample(
         self,
@@ -989,8 +1008,9 @@ class ToolContext:
             ValueError: If key is given and is not a non-empty string, or url is not
                 an absolute http or https URL without credentials.
             MCPError: -32601 when unbound, including every legacy request; -32021 when the client
-                did not declare elicitation or lacks url mode (stateless 2026-07-28); the client's
-                code on a client error.
+                did not declare elicitation or lacks url mode (stateless 2026-07-28); -32602 when
+                the client's answer is invalid on a stateless run. After ``start_task()`` an invalid
+                ``tasks/update`` answer is rejected with -32602 and the call keeps waiting.
         """
         _validate_key(key)
         _validate_elicitation_url(url)

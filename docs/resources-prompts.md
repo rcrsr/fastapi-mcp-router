@@ -23,7 +23,7 @@ Parameters in `{braces}` map to function arguments by name. Resources without pa
 - **One segment per placeholder:** A placeholder matches exactly one path segment and never matches `/`. For multi-segment needs, use one placeholder per segment or a `ResourceProvider`.
 - **Rejected at registration with `ValueError`:** More than one placeholder in a segment (`{a}-{b}`, `{a}{b}`, `{host}:{port}`), operator expressions (`{+path}`, `{?q}`, `{a,b}`), and template names that are not unique valid identifiers.
 - **Validate values yourself:** Values are passed undecoded and `..` is a valid segment, so check them before using them in paths, URLs, or keys.
-- **URI length:** `resources/read`, `resources/subscribe`, `resources/unsubscribe`, and `subscriptions/listen` `resourceSubscriptions` reject URIs over 2,048 characters with `-32602`.
+- **URI length:** `resources/read`, `resources/subscribe`, `resources/unsubscribe`, and `subscriptions/listen` `resourceSubscriptions` reject URIs over 2,048 characters with `-32602`. `resources/read`, `resources/subscribe`, and `resources/unsubscribe` also return `-32602` for a missing, null or empty `uri` ("Missing uri parameter") and for a non-string `uri` ("Invalid params: uri must be a string"), on every protocol version.
 
 A static resource:
 
@@ -112,6 +112,9 @@ The registry inspects the function signature:
 - Parameters without defaults become **required** arguments
 - Parameters with defaults become **optional** arguments
 - The `self` parameter is filtered out
+- An argument the prompt does not declare gets `-32602` "Invalid arguments: <key>: Extra inputs are not permitted" (keys sorted), and the handler does not run. A handler with `**kwargs` accepts any argument. A `TypeError` raised inside the handler stays `-32603`
+- A parameter typed `BackgroundTasks`, `ProgressCallback`, or `SamplingManager` raises `ValueError` at registration: prompts do not inject them. Take `BackgroundTasks` in a `Depends()` dependency, and use a `ToolContext` for progress or sampling
+- An argument named after an injected parameter (a `Request`, `ToolContext`, or `Depends()` parameter) is ignored, and the handler gets the injected value. These parameters are not listed as prompt arguments
 - Argument values are passed as the client sent them, without validation or conversion. MCP clients send strings, so an `int` parameter such as `max_length` receives a `str`; convert it in the handler
 
 Both sync and async handlers are supported. The handler must return `list[dict]` where each dict has `role` ("user" or "assistant") and `content` keys. A `str` content is wrapped as a `{"type": "text", "text": ...}` block on the wire. A `dict` content (text, image, audio, or embedded resource block) is forwarded unchanged, so a prompt can return an image or an embedded resource directly.
@@ -120,7 +123,7 @@ Both sync and async handlers are supported. The handler must return `list[dict]`
 
 Resource and prompt handlers both take `Depends()` parameters. The same FastAPI solver, `yield` teardown (after the handler returns), and dependency error mapping apply as for tools; see [Dependencies](tools.md#dependencies). `BackgroundTasks` in a dependency receives the request's tasks.
 
-Only prompt handlers get `Request` injected. A prompt handler's `Request` parameter receives the request of its `prompts/get` call. A resource handler gets the request through a dependency that takes `Request`; a `Request` parameter on the resource handler itself is not injected. `Depends` and `Request` parameters are not prompt arguments.
+Only prompt handlers get `Request` injected. A prompt handler's `Request` parameter receives the request of its `prompts/get` call. A resource handler gets the request through a dependency that takes `Request`; a `Request` parameter on the resource handler itself is not injected. The argument rules are listed once, above.
 
 A `ToolError` from a dependency, a resource or prompt handler, a resource provider, or a `yield` teardown reaches the client as a JSON-RPC `-32603` that keeps the message, with `data.details` set when `details` is not `None`. To reject an unknown resource, raise `MCPError(INVALID_PARAMS, ...)` instead. Any other exception from a handler or teardown is `-32603` "Resource handler failed" or "Prompt handler failed", with the details in the server log.
 
@@ -143,6 +146,6 @@ async def complete(ref: dict, argument: dict) -> dict:
 mcp = MCPRouter(completion_handler=complete)
 ```
 
-A `completion_handler` that is not `async def` raises `ValueError` when you construct the router. The router cuts a `values` list to its first 100 entries.
+A `completion_handler` that is not `async def` raises `ValueError` when you construct the router. The router cuts a `values` list to its first 100 entries and sets `hasMore` to `true` when it cuts. A `hasMore` the handler returns is kept when the list is within the cap.
 
 A `ToolError` from the completion handler returns a JSON-RPC `-32603` that keeps its message, with `data.details` set when `details` is not `None`, matching [resource and prompt handlers](#depends-and-request) and [Protocol](protocol.md).

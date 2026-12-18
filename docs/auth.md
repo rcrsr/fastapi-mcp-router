@@ -4,7 +4,7 @@ Read this page before you deploy. Without an `AuthConfig`, the router accepts on
 
 ## Auth Validator
 
-An `AuthConfig.validator` is an async function that decides whether a request may proceed. Pass it as `auth=AuthConfig(validator=...)`. It must be an `async def` (or a callable object whose `__call__` is `async def`) that accepts `(request, api_key, bearer_token)` as three positional arguments; a sync function, a sync wrapper, or a function with another arity raises `ValueError` when the `AuthConfig` is built. It runs on every POST, GET, and DELETE to the MCP endpoint. Return a truthy value to accept the caller, or a falsy value to reject it with HTTP 401:
+An `AuthConfig.validator` is an async function that decides whether a request may proceed. Pass it as `auth=AuthConfig(validator=...)`. It must be an `async def` (or a callable object whose `__call__` is `async def`) that accepts `(request, api_key, bearer_token)` as three positional arguments; a sync function, a sync wrapper, or a function with another arity raises `ValueError` when the `AuthConfig` is built. It runs on every POST and DELETE to the MCP endpoint, and on GET with `SessionConfig(legacy_sse=True)`, unless the Origin check (403) or the `2026-07-28` check on GET and DELETE (405) rejects the request first. Return a truthy value to accept the caller, or a falsy value to reject it with HTTP 401:
 
 ```python
 import secrets
@@ -36,7 +36,7 @@ The callback receives three positional arguments:
 
 - `request`: the FastAPI `Request`. Set `request.state.connection_id` or `request.state.oauth_client_id` here for a stable per-user identity (see [Session ownership](sessions.md#session-ownership)). Do not read the request body in the validator: it runs before the `max_body_bytes` check.
 - `api_key`: value from the `X-API-Key` header, or `None`
-- `bearer_token`: token from the `Authorization: Bearer <token>` header, or `None`
+- `bearer_token`: token from the `Authorization: Bearer <token>` header, or `None`. An empty or whitespace-only Bearer value is passed as `None`, not `""`
 
 **Return value semantics:**
 
@@ -58,7 +58,7 @@ async def my_tool(request: Request) -> str:
 When no `auth=` is configured, the router accepts a request only when three conditions hold; any other request gets HTTP 401. `request.state.auth_context` is not set.
 
 - **Loopback peer:** The ASGI peer address is a loopback IP (`127.0.0.0/8`, `::1`, or an IPv4-mapped loopback address) or the host `localhost` or `testclient`. A scope with no client address, such as a Unix socket, is not loopback.
-- **Credential header present:** The request carries a non-empty `X-API-Key` or `Authorization: Bearer` header. The value is not validated.
+- **Credential header present:** The request carries a non-empty `X-API-Key` or `Authorization: Bearer` header. The value is not validated, but a Bearer token that is empty or only whitespace does not count. On a callback-mode GET with `legacy_sse=True`, a caller with an `X-API-Key` and an empty Bearer value gets 405, like any caller without a Bearer token.
 - **No forwarded headers:** The request has none of `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, `X-Client-IP`, `Via`, `CF-Connecting-IP`, or `True-Client-IP`. A proxy that sets one makes the request count as remote.
 
 The router logs a warning once per process when it is built without `auth=`, and a second warning once per process on the first rejected remote or proxied request, with or without a credential. A direct loopback client rejected for a missing header gets a 401 whose `error_description` names the headers to send and `auth=`. Remote and proxied clients get the generic description, so they learn nothing about the server's configuration.
@@ -83,7 +83,7 @@ Only do this when nothing but the gateway can reach the endpoint. Caller identit
 
 The endpoint returns HTTP 401 with a `WWW-Authenticate` header. MCP clients read that header to start an OAuth flow.
 
-- **Default header:** `WWW-Authenticate: Bearer realm="mcp"`.
+- **Default header:** `WWW-Authenticate: Bearer realm="mcp"`. With callback sessions, a Bearer `initialize` or GET with no derivable identity also gets it when `oauth=` is not set. With `oauth=` it gets the protected-resource-metadata challenge described below.
 - **With Protected Resource Metadata (PRM):** The header references the PRM URL; see [OAuth Protected Resource Metadata](#oauth-protected-resource-metadata).
 - **`scope`:** When `oauth=OAuthConfig(...)` has a non-empty `scopes_supported`, the header also carries `scope="<scopes_supported joined by spaces>"`. It comes from `scopes_supported` only, never from tool scopes (see [Tool Scopes](#tool-scopes)). Each entry must be a valid RFC 6749 scope token (no whitespace, quotes, or backslashes), or `OAuthConfig` raises `ValueError`.
 

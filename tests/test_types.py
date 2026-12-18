@@ -592,8 +592,8 @@ def test_hash_oauth_config() -> None:
 )
 def test_reject_oauth_config_base_url_invalid(base_url: object) -> None:
     expected = (
-        "OAuthConfig.base_url must be an absolute http(s) URL with a host and no whitespace, quotes, control "
-        "characters, userinfo, query or fragment, got " + repr(base_url) + "."
+        "OAuthConfig.base_url must be an absolute http(s) URL with a host and no whitespace, quotes, backslash, "
+        "control characters, userinfo, query, fragment or invalid port, got " + repr(base_url) + "."
     )
     with pytest.raises(ValueError, match=re.escape(expected)):
         _oauth(base_url=base_url)
@@ -838,7 +838,9 @@ def test_get_type_hints_completion_handler_uses_alias() -> None:
 
 @pytest.mark.unit
 def test_content_block_is_union_of_five_block_types() -> None:
-    assert set(get_args(fastapi_mcp_router.ContentBlock)) == {
+    union, discriminator = get_args(fastapi_mcp_router.ContentBlock)
+    assert discriminator.discriminator == "type"
+    assert set(get_args(union)) == {
         fastapi_mcp_router.TextContent,
         fastapi_mcp_router.ImageContent,
         fastapi_mcp_router.AudioContent,
@@ -879,3 +881,103 @@ def test_icon_dump_emits_camel_case_mime_type() -> None:
 
     assert wire["mimeType"] == "image/png"
     assert "mime_type" not in wire
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "src",
+    [
+        "data:image/svg+xml;BASE64," + base64.b64encode(b"<svg><script>x</script></svg>").decode(),
+        "data:image/svg+xml; base64," + base64.b64encode(b"<svg><script>x</script></svg>").decode(),
+        "data:image/svg+xml;base64," + "".join(f"%{b:02X}" for b in base64.b64encode(b"<svg><script>x</script></svg>")),
+        "data:image/svg+xml;base64,"
+        + base64.b64encode(b"<svg><script>x</script></svg>").decode()[:8]
+        + " \n"
+        + base64.b64encode(b"<svg><script>x</script></svg>").decode()[8:],
+    ],
+    ids=["upper-case-flag", "space-before-flag", "percent-encoded", "whitespace-in-payload"],
+)
+def test_icon_rejects_script_hidden_in_whatwg_base64_data_url(src: str) -> None:
+    with pytest.raises(ValueError, match="executable content"):
+        Icon(src=src)
+
+
+@pytest.mark.unit
+def test_icon_accepts_benign_upper_case_base64_png() -> None:
+    payload = base64.b64encode(bytes.fromhex("89504e470d0a1a0a") + bytes(range(64))).decode()
+
+    assert Icon(src="data:image/png;BASE64," + payload).src.endswith(payload)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("base_url", ["https://a:abc", "https://a\\b", "https://a:99999"])
+def test_is_valid_base_url_rejects_backslash_and_bad_port(base_url: str) -> None:
+    from fastapi_mcp_router.types import _is_valid_base_url
+
+    assert _is_valid_base_url(base_url) is False
+
+
+@pytest.mark.unit
+def test_collect_mcp_headers_rejects_number_type() -> None:
+    from fastapi_mcp_router.types import _collect_mcp_headers
+
+    schema = {"type": "object", "properties": {"a": {"type": "number", "x-mcp-header": "N"}}}
+    with pytest.raises(ValueError, match=r"requires a string, integer or boolean property; number is not permitted"):
+        _collect_mcp_headers("t", cast(dict[str, object], schema))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("schema", "pointer"),
+    [
+        (
+            {"type": "object", "properties": {}, "$defs": {"D": {"properties": {"a": {"x-mcp-header": "H"}}}}},
+            "/$defs/D/properties/a",
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"l": {"type": "array", "items": {"type": "string", "x-mcp-header": "H"}}},
+            },
+            "/properties/l/items",
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"a": {"anyOf": [{"type": "string", "x-mcp-header": "H"}, {"type": "null"}]}},
+            },
+            "/properties/a/anyOf/0",
+        ),
+        ({"type": "object", "x-mcp-header": "H", "properties": {}}, "the schema root"),
+    ],
+    ids=["defs", "items", "anyof", "root"],
+)
+def test_collect_mcp_headers_rejects_annotation_off_top_level_property(schema: dict[str, object], pointer: str) -> None:
+    from fastapi_mcp_router.types import _collect_mcp_headers
+
+    with pytest.raises(
+        ValueError, match=r"only allowed on a top-level input property; found at " + re.escape(pointer) + "$"
+    ):
+        _collect_mcp_headers("t", schema)
+
+
+@pytest.mark.unit
+def test_collect_mcp_headers_accepts_property_named_like_annotation_and_ignores_data_keywords() -> None:
+    from fastapi_mcp_router.types import _collect_mcp_headers
+
+    schema: dict[str, object] = {
+        "type": "object",
+        "properties": {
+            "x-mcp-header": {"type": "string"},
+            "b": {
+                "type": "string",
+                "x-mcp-header": "B",
+                "default": {"x-mcp-header": "bad"},
+                "examples": [{"x-mcp-header": "bad"}],
+                "const": {"x-mcp-header": "bad"},
+                "enum": [{"x-mcp-header": "bad"}],
+            },
+        },
+    }
+
+    assert _collect_mcp_headers("t", schema) == {"b": "B"}

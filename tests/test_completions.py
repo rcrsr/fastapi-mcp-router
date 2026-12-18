@@ -412,3 +412,39 @@ async def test_initialize_omits_completions_without_handler(version: str) -> Non
     capabilities = await _initialize_capabilities(_make_app(), version)
 
     assert "completions" not in capabilities
+
+
+async def _complete_with(values: list[str], extra: dict) -> dict:
+    async def handler(ref: dict, argument: dict) -> dict:
+        """Return the given values."""
+        return {"values": values, **extra}
+
+    app = _make_app(completion_handler=handler)
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/mcp",
+            json=_completion_request(
+                ref={"type": "ref/prompt", "name": "my_prompt"}, argument={"name": "item", "value": "i"}
+            ),
+            headers=_HEADERS,
+        )
+    return resp.json()["result"]["completion"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_completion_complete_sets_has_more_when_truncating() -> None:
+    completion = await _complete_with([f"i{n}" for n in range(150)], {})
+
+    assert len(completion["values"]) == 100
+    assert completion["hasMore"] is True
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_completion_complete_keeps_has_more_false_under_cap() -> None:
+    completion = await _complete_with([f"i{n}" for n in range(50)], {"hasMore": False})
+
+    assert len(completion["values"]) == 50
+    assert completion["hasMore"] is False

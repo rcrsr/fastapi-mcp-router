@@ -462,3 +462,17 @@ async def test_tools_list_omits_icons_for_versions_below_2025_11_25(protocol_ver
     body = response.json()
     assert "error" not in body
     assert "icons" not in body["result"]["tools"][0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_cursor_with_stray_characters_returns_invalid_params() -> None:
+    """A cursor that only decodes after stray characters are discarded is rejected."""
+    app = _build_stateless_app()
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(
+        transport=transport, base_url="http://test", headers={"X-API-Key": "test-key"}
+    ) as client:
+        response = await client.post("/mcp", json=_rpc_body("tools/list", cursor="!!AAAAAAAAAAI="))
+
+    assert response.json()["error"]["code"] == -32602
