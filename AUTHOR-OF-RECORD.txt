@@ -1,6 +1,6 @@
 Author of Record Declaration
 
-Version 0.1 (draft)
+Version 0.2 (draft)
 
 Author of Record: Andre Bremer (https://andrebremer.com)
 
@@ -19,8 +19,7 @@ change code, tests, or documentation.
 DISCLOSURE
 
 AI tools write some or all of the Software. The Author directs the work,
-applies professional software development practices, reviews the
-deliverables, and answers for the result.
+reviews the deliverables, and answers for the result.
 
 GUIDING PRINCIPLE
 
@@ -52,27 +51,33 @@ By publishing this declaration with the Software, the Author declares that:
 
 6. Responsibility stays with the Author. The Author answers for the
    defects, security issues, and behavior of the Software, including every
-   contribution the Author accepts.
+   contribution the Author accepts, under the terms of the Software's
+   license.
 
 ACCOUNTABILITY
 
-The Author invites readers to hold the Software to the standard of any
-professionally engineered software.
+The Author invites readers to hold the Author to this declaration.
 
 SCOPE
 
 This declaration describes how the Software is built and who answers for
-it. It is not a warranty. It does not modify the license of the Software or
-its warranty terms.
+it. It states the Author's practice, not a promise about the quality,
+fitness, or behavior of the Software. It is not a warranty and creates no
+rights or remedies beyond those in the Software's license. It does not
+modify the license of the Software or its warranty terms.
 
 ABOUT THIS TEXT
 
-Canonical text: https://authorofrecord.org/version/0/1/
+Canonical text: https://authorofrecord.org/version/0/2/
 
 Find out more: https://authorofrecord.org/why/
 
 The text of this declaration is Copyright (C) 2026 GXP Software Solutions,
 LLC. The copyright covers this text only, not the Software.
+
+GXP Software Solutions, LLC publishes this text only. It does not endorse,
+certify, authorize, or verify any Software or any Author. Adopting this
+declaration creates no relationship with GXP Software Solutions, LLC.
 
 Everyone is permitted to copy and distribute verbatim copies of this
 declaration. Changing it is not allowed, except to complete the Author of
