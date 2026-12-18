@@ -166,7 +166,10 @@ All loggers live under `fastapi_mcp_router.*`, so one handler or level on that n
 Install the optional dependency to enable tracing and metrics:
 
 ```bash
-pip install fastapi-mcp-router[otel]
+uv add 'fastapi-mcp-router[otel]'
+
+# Or with pip
+pip install 'fastapi-mcp-router[otel]'
 ```
 
 The library emits one span per `tools/call` invocation and increments a `mcp.server.request.count` counter for each JSON-RPC request that passes protocol validation, and for legacy `notifications/initialized` and `notifications/cancelled`. The counter's only attribute is `rpc.method`: the method name, or `unknown` for a method name the router does not know or, on `2026-07-28`, does not route. Span attributes follow OTel RPC semantic conventions:
