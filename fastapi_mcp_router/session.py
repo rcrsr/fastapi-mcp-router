@@ -867,8 +867,9 @@ class ToolContext:
         """Send a log message to the client; the level is validated even when unbound.
 
         Data that JSON cannot encode (an unsupported type, NaN or infinity, a circular
-        or too deeply nested structure) never fails the call: the message is dropped
-        and a server-side warning names only the exception type.
+        structure, or one nested past the JSON encoder's recursion limit, which depends
+        on the Python version) never fails the call: the message is dropped and a
+        server-side warning names only the exception type.
 
         Args:
             level: MCP log level name.

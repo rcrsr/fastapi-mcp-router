@@ -537,7 +537,7 @@ The router builds a `ToolContext` on real calls. Build your own to unit-test a t
 | Method | Description |
 |--------|-------------|
 | `await report_progress(current, total, message=None)` | Emit a progress notification; no-op when unbound |
-| `await log(level, data, logger=None)` | Send a log message; raises `MCPError` (-32602) for an invalid level. Data that JSON cannot encode (an unsupported type, `NaN`, a circular or too deeply nested value) is dropped with a server warning that names only the exception type; the call does not fail |
+| `await log(level, data, logger=None)` | Send a log message; raises `MCPError` (-32602) for an invalid level. Data that JSON cannot encode (an unsupported type, `NaN`, a circular value, or a value nested past the JSON encoder's recursion limit, which depends on the Python version) is dropped with a server warning that names only the exception type; the call does not fail |
 | `await sample(messages, *, max_tokens, system_prompt=None, temperature=None, stop_sequences=None, model_preferences=None, key=None)` | Request an LLM completion; returns the raw `CreateMessageResult` dict. `None` options are omitted |
 | `await elicit(message, requested_schema, *, key=None)` | Request user input; returns a dict with `action` and `content` |
 | `await elicit_url(message, url, *, key=None)` | Ask the client to send the user to an http(s) URL; returns `{"action": ...}` with no `content`. `accept` means consent to open the URL, not completion. Only bound on stateless `2026-07-28` requests |

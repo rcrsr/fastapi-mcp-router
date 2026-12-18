@@ -100,7 +100,7 @@ async def work(ctx: ToolContext) -> str:
 
 On legacy stateful sessions, the router sends `notifications/message` events, and clients set the minimum level with `logging/setLevel`. Until they do it is `info`, so `debug` messages are dropped. On `2026-07-28` the level comes from `_meta`. See [ToolContext by mode](#toolcontext-by-mode).
 
-Data that JSON cannot encode (an unsupported type, `NaN`, a circular or too deeply nested value) is dropped, and the server logs a warning that names only the exception type. The tool call still succeeds.
+Data that JSON cannot encode (an unsupported type, `NaN`, a circular value, or a value nested past the JSON encoder's recursion limit, which depends on the Python version) is dropped, and the server logs a warning that names only the exception type. The tool call still succeeds.
 
 Log levels follow the MCP specification (ascending priority): `debug`, `info`, `notice`, `warning`, `error`, `critical`, `alert`, `emergency`.
 
