@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-18
+
 ### Added
 
 - **`SessionStoreHarness.elapse` and two lifetime checks:** An optional keyword `elapse(store, session_id, seconds)` lets part of a session's lifetime pass the way the backend's clock would. With it, `check_peek_does_not_extend_lifetime` and `check_get_extends_lifetime` (both in `SESSION_STORE_CHECKS`) verify that `peek()` leaves a session's lifetime alone and `get()` extends it. Without `elapse`, or for a store whose `ttl_seconds` is `None`, both raise `unittest.SkipTest`; existing harnesses keep working and skip them. ([#138](https://github.com/rcrsr/fastapi-mcp-router/pull/138))
